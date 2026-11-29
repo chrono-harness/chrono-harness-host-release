@@ -706,7 +706,7 @@ fn template_landing_binds_both_jobs_to_the_wrapper_attempt_and_the_selected_sha(
     checked["landing"] = json!({
         "id":run["id"], "attempt":1, "event":"workflow_run", "jobs":landing["jobs"],
         "pr_check_run":771, "pr_check_attempt":2,
-        "pr_check":{"id":771, "run_attempt":2, "event":"pull_request", "head_sha":head,
+        "pr_check":{"id":771, "run_attempt":2, "run_number":37, "event":"pull_request", "head_sha":head,
             "path":".github/workflows/copier.yml", "head_branch":branch, "status":"completed",
             "conclusion":"success", "repository":{"full_name":repository},
             "head_repository":{"full_name":repository}, "pull_requests":[]},
@@ -721,12 +721,15 @@ fn template_landing_binds_both_jobs_to_the_wrapper_attempt_and_the_selected_sha(
     let mut pr_promotion = stable.clone();
     pr_promotion["origin"] = checked["run"].clone();
     pr_promotion["landing"] = checked["landing"].clone();
+    assert!(promote(&pr_promotion).is_err());
+    pr_promotion["tag"] = json!("v0.1.0-alpha.37");
     promote(&pr_promotion).unwrap();
     for (pointer, value) in [
         ("/run/path", json!(".github/workflows/copier.yml")),
         ("/run/display_title", json!("CodeQL 771/2")),
         ("/landing/event", json!("workflow_dispatch")),
         ("/landing/pr_check/run_attempt", json!(1)),
+        ("/landing/pr_check/run_number", json!(0)),
         ("/landing/pr_check/head_branch", json!("other")),
         ("/landing/pr_check/head_sha", json!(first)),
         (

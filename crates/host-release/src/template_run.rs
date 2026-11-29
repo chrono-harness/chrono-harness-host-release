@@ -228,6 +228,7 @@ fn verify_pull_check(
         || !valid_release_oid(second.as_bytes())
         || !merged_pr_head(head, checked, first, second)
         || !positive(pr["number"].as_u64())
+        || !positive(check["run_number"].as_u64())
         || pr["merged"].as_bool() != Some(true)
         || pr["merged_at"].as_str().is_none_or(str::is_empty)
         || !topic.starts_with("dependabot/")
@@ -933,7 +934,12 @@ pub fn promotion(input: impl Read) -> Result<Value, String> {
                 core,
                 &version,
                 serial.as_bytes(),
-                origin["run_number"].as_u64(),
+                match landing.as_ref().map(|binding| &binding.source) {
+                    Some(LandingSource::PullCheck { pr_check, .. }) => {
+                        pr_check["run_number"].as_u64()
+                    }
+                    _ => origin["run_number"].as_u64(),
+                },
             ) {
                 return Err("main differs from the adopted preview or tag differs from the verified dev run".into());
             }
