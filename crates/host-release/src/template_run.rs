@@ -16,6 +16,12 @@ pub fn landing_event(branch: &str, event: &str, run: u64, attempt: u64, upstream
     same_text(branch, "dev") && (same_text(event, "workflow_run") || same_text(event, "workflow_dispatch"))
         && run > 0 && attempt > 0 && upstream > 0 && upstream_attempt > 0
 }
+
+pub fn merged_pr_head(head: &str, checked: &str, first: &str, second: &str) -> (ok: bool)
+    ensures ok == (head@ == checked@ && head@ == second@ && first@ != second@),
+{
+    same_text(head, checked) && same_text(head, second) && !same_text(first, second)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -60,14 +66,30 @@ fn read<T: serde::de::DeserializeOwned>(mut input: impl Read) -> Result<T, Strin
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Landing {
     id: u64,
     attempt: u64,
     event: String,
-    codeql_run: u64,
-    codeql_attempt: u64,
     jobs: Vec<Value>,
+    #[serde(flatten)]
+    source: LandingSource,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum LandingSource {
+    CodeQl {
+        codeql_run: u64,
+        codeql_attempt: u64,
+    },
+    PullCheck {
+        pr_check_run: u64,
+        pr_check_attempt: u64,
+        pr_check: Value,
+        pull_request: Value,
+        commit: Value,
+    },
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -82,15 +104,56 @@ impl Landing {
     ) -> Result<(), String> {
         use crate::verified_recipe::delivery::{number_fields, text_fields, valid_release_oid};
         let wrapper = run["head_sha"].as_str().ok_or("missing wrapper SHA")?;
-        let title = format!("CodeQL {}/{}", self.codeql_run, self.codeql_attempt);
-        let path = format!(".github/workflows/{workflow}");
+        let check_path = format!(".github/workflows/{workflow}");
+        let (upstream, upstream_attempt, title, path) = match &self.source {
+            LandingSource::CodeQl {
+                codeql_run,
+                codeql_attempt,
+            } => (
+                *codeql_run,
+                *codeql_attempt,
+                format!("CodeQL {codeql_run}/{codeql_attempt}"),
+                check_path.as_str(),
+            ),
+            LandingSource::PullCheck {
+                pr_check_run,
+                pr_check_attempt,
+                pr_check,
+                pull_request,
+                commit,
+            } => {
+                if self.event != "workflow_run"
+                    || !number_fields(&[
+                        (pr_check["id"].as_u64(), *pr_check_run),
+                        (pr_check["run_attempt"].as_u64(), *pr_check_attempt),
+                    ])
+                {
+                    return Err("different PR check attempt or wrapper event".into());
+                }
+                verify_pull_check(
+                    pr_check,
+                    pull_request,
+                    commit,
+                    repository,
+                    &check_path,
+                    branch,
+                    selected,
+                )?;
+                (
+                    *pr_check_run,
+                    *pr_check_attempt,
+                    format!("PR check {pr_check_run}/{pr_check_attempt}"),
+                    ".github/workflows/dependency-landing.yml",
+                )
+            }
+        };
         if !landing_event(
             branch,
             &self.event,
             self.id,
             self.attempt,
-            self.codeql_run,
-            self.codeql_attempt,
+            upstream,
+            upstream_attempt,
         ) || !valid_release_oid(wrapper.as_bytes())
             || !valid_release_oid(selected.as_bytes())
             || !number_fields(&[
@@ -100,7 +163,7 @@ impl Landing {
             || !text_fields(&[
                 (run["repository"]["full_name"].as_str(), repository),
                 (run["head_repository"]["full_name"].as_str(), repository),
-                (run["path"].as_str(), &path),
+                (run["path"].as_str(), path),
                 (run["head_branch"].as_str(), branch),
                 (run["display_title"].as_str(), &title),
                 (run["event"].as_str(), &self.event),
@@ -137,6 +200,62 @@ impl Landing {
         }
         Ok(())
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn verify_pull_check(
+    check: &Value,
+    pr: &Value,
+    commit: &Value,
+    repository: &str,
+    path: &str,
+    branch: &str,
+    selected: &str,
+) -> Result<(), String> {
+    use crate::verified_recipe::delivery::{positive, text_fields, valid_release_oid};
+    let head = pr["head"]["sha"].as_str().ok_or("missing PR head")?;
+    let checked = check["head_sha"].as_str().ok_or("missing PR check head")?;
+    let topic = pr["head"]["ref"].as_str().ok_or("missing PR branch")?;
+    let parents = commit["parents"]
+        .as_array()
+        .ok_or("missing merge parents")?;
+    let [first, second] = parents.as_slice() else {
+        return Err("dependency merge must have two parents".into());
+    };
+    let first = first["sha"].as_str().ok_or("missing first parent")?;
+    let second = second["sha"].as_str().ok_or("missing second parent")?;
+    if !valid_release_oid(first.as_bytes())
+        || !valid_release_oid(second.as_bytes())
+        || !merged_pr_head(head, checked, first, second)
+        || !positive(pr["number"].as_u64())
+        || !positive(check["run_number"].as_u64())
+        || pr["merged"].as_bool() != Some(true)
+        || pr["merged_at"].as_str().is_none_or(str::is_empty)
+        || !topic.starts_with("dependabot/")
+        || !text_fields(&[
+            (check["event"].as_str(), "pull_request"),
+            (check["status"].as_str(), "completed"),
+            (check["conclusion"].as_str(), "success"),
+            (check["path"].as_str(), path),
+            (check["repository"]["full_name"].as_str(), repository),
+            (check["head_repository"]["full_name"].as_str(), repository),
+            (check["head_branch"].as_str(), topic),
+            (pr["head"]["repo"]["full_name"].as_str(), repository),
+            (pr["base"]["repo"]["full_name"].as_str(), repository),
+            (pr["base"]["ref"].as_str(), branch),
+            (pr["user"]["login"].as_str(), "dependabot[bot]"),
+            (pr["merged_by"]["login"].as_str(), "github-actions[bot]"),
+            (
+                pr["auto_merge"]["enabled_by"]["login"].as_str(),
+                "github-actions[bot]",
+            ),
+            (pr["merge_commit_sha"].as_str(), selected),
+            (commit["sha"].as_str(), selected),
+        ])
+    {
+        return Err("PR check does not bind the selected dependency merge".into());
+    }
+    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -815,7 +934,12 @@ pub fn promotion(input: impl Read) -> Result<Value, String> {
                 core,
                 &version,
                 serial.as_bytes(),
-                origin["run_number"].as_u64(),
+                match landing.as_ref().map(|binding| &binding.source) {
+                    Some(LandingSource::PullCheck { pr_check, .. }) => {
+                        pr_check["run_number"].as_u64()
+                    }
+                    _ => origin["run_number"].as_u64(),
+                },
             ) {
                 return Err("main differs from the adopted preview or tag differs from the verified dev run".into());
             }

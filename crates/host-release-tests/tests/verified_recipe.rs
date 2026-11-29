@@ -164,6 +164,17 @@ fn landing_requires_both_real_attempts_and_the_development_branch(run: u64, a: u
 }
 
 #[cfg(verus_keep_ghost)]
+fn pr_check_names_the_second_parent(head: &str, first: &str)
+    requires head@ != first@,
+{
+    use policy::template_run::merged_pr_head;
+    expect_recipe(merged_pr_head(head, head, first, head));
+    expect_recipe(!merged_pr_head(head, first, first, head));
+    expect_recipe(!merged_pr_head(head, head, head, first));
+    expect_recipe(!merged_pr_head(head, head, head, head));
+}
+
+#[cfg(verus_keep_ghost)]
 fn registration_keeps_only_the_applicable_stream(stdout: Vec<u8>, diagnostic: Vec<u8>, code: i32)
     requires code != 0, diagnostic.len() > 0,
 {
