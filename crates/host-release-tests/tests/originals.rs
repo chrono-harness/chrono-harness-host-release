@@ -696,6 +696,69 @@ fn template_landing_binds_both_jobs_to_the_wrapper_attempt_and_the_selected_sha(
         "development":{"status":"ahead"},"main":{"status":"ahead"}});
     let promote = |q: &Value| promotion(serde_json::to_vec(q).unwrap().as_slice());
     promote(&stable).unwrap();
+    let head = "1111111111111111111111111111111111111111";
+    let first = "2222222222222222222222222222222222222222";
+    let branch = "dependabot/github_actions/dev/actions";
+    let mut checked = query.clone();
+    checked["run"]["display_title"] = json!("PR check 771/2");
+    checked["run"]["event"] = json!("workflow_run");
+    checked["run"]["path"] = json!(".github/workflows/dependency-landing.yml");
+    checked["landing"] = json!({
+        "id":run["id"], "attempt":1, "event":"workflow_run", "jobs":landing["jobs"],
+        "pr_check_run":771, "pr_check_attempt":2,
+        "pr_check":{"id":771, "run_attempt":2, "event":"pull_request", "head_sha":head,
+            "path":".github/workflows/copier.yml", "head_branch":branch, "status":"completed",
+            "conclusion":"success", "repository":{"full_name":repository},
+            "head_repository":{"full_name":repository}, "pull_requests":[]},
+        "pull_request":{"number":5, "merged":true, "merged_at":"2026-11-29T16:00:00Z",
+            "merge_commit_sha":selected, "base":{"ref":"dev", "repo":{"full_name":repository}},
+            "head":{"sha":head, "ref":branch, "repo":{"full_name":repository}},
+            "user":{"login":"dependabot[bot]"}, "merged_by":{"login":"github-actions[bot]"},
+            "auto_merge":{"enabled_by":{"login":"github-actions[bot]"}}},
+        "commit":{"sha":selected, "parents":[{"sha":first},{"sha":head}]}
+    });
+    verify(&checked).unwrap();
+    let mut pr_promotion = stable.clone();
+    pr_promotion["origin"] = checked["run"].clone();
+    pr_promotion["landing"] = checked["landing"].clone();
+    promote(&pr_promotion).unwrap();
+    for (pointer, value) in [
+        ("/run/path", json!(".github/workflows/copier.yml")),
+        ("/run/display_title", json!("CodeQL 771/2")),
+        ("/landing/event", json!("workflow_dispatch")),
+        ("/landing/pr_check/run_attempt", json!(1)),
+        ("/landing/pr_check/head_branch", json!("other")),
+        ("/landing/pr_check/head_sha", json!(first)),
+        (
+            "/landing/pr_check/path",
+            json!(".github/workflows/untrusted.yml"),
+        ),
+        ("/landing/pr_check/event", json!("push")),
+        (
+            "/landing/pr_check/head_repository/full_name",
+            json!("other/fork"),
+        ),
+        ("/landing/pull_request/merged", json!(false)),
+        ("/landing/pull_request/merge_commit_sha", json!(head)),
+        ("/landing/pull_request/base/ref", json!("main")),
+        ("/landing/pull_request/user/login", json!("someone")),
+        ("/landing/pull_request/merged_by/login", json!("someone")),
+        (
+            "/landing/pull_request/auto_merge/enabled_by/login",
+            json!("someone"),
+        ),
+        ("/landing/commit/parents/0/sha", json!("bad")),
+        ("/landing/commit/parents/1/sha", json!(first)),
+        ("/landing/commit/parents", json!([{"sha":head}])),
+    ] {
+        let mut wrong = checked.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        assert!(verify(&wrong).is_err(), "{pointer}");
+    }
+    let mut ambiguous = checked;
+    ambiguous["landing"]["codeql_run"] = json!(771);
+    ambiguous["landing"]["codeql_attempt"] = json!(2);
+    assert!(verify(&ambiguous).is_err());
     for (pointer, value) in [
         ("/tag", json!("v0.1.0-alpha.16")),
         ("/selected", json!(wrapper)),
