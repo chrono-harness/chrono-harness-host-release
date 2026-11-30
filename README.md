@@ -8,8 +8,6 @@
 
 按宿主登记执行 `mise run harness-maintain-checks` 与 `mise exec -- chrono-worktree maintain`，分别处理检查结果和工作树产物。
 
-[固定来源](https://github.com/ChronoAIProject/chrono-harness/tree/5f6892dfa2f73675a84e4ebdc3b06eb83b824d6e/crates/host-release)
-
 安装本仓清单固定的 chrono-judge-registration，并放入 PATH。发布配方从 execution-methods 读取登记方法，预览按固定提交读取登记字节，并从 test-owners 取得测试归属。两项查询的子进程使用宿主所选 chrono-harness 所在的目录作为 PATH，以调用同一份 runner。
 
 标签触发的发布工作流可调用 `chrono-host-release check-pushed-tag TAG --prerelease`。正式标签通过 main 检查后输出一行 `false`，预览标签通过 dev 历史检查后输出一行 `true`。拒绝时退出 2 并向 stderr 报错，stdout 为空。省略 `--prerelease` 时只通过退出码报告准入。
@@ -70,4 +68,4 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 发布重试沿用同一个 run ID。恢复只关闭该运行由 github-actions[bot] 创建、正文以运行标记开始的 open issue。再次失败可以重开同一事项；用户以 `not_planned` 关闭的事项会保留原状。
 
-新功能或公开行为变化在实现 PR 中同步更新对应条款及验收依据。可按稳定 ID 查阅依赖及已登记的版本记录。[本产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
+在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list host-release` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
