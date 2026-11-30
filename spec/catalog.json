@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "repository": "chrono-harness/chrono-harness-host-release",
+  "requirements": [
+    {
+      "id": "host-release/section-12-2",
+      "title": "12.2 CI 驱动的公开交付",
+      "requires": [],
+      "text": "### 12.2 CI 驱动的公开交付\n\n本仓持续交付的目标是：dev 的实际落地 CI 成功且本次变更选中检查单元（或首次清单）时，自动构建、验证并公开测试版。源码固定为该运行的完整提交和树；测试版版本由当前发布计划的版本核心、原 CI run ID、attempt 和完整源码提交确定，重跑不覆盖另一份公开版本。本次执行的单元和最终平台包绑定本次发布身份。自动测试版可沿用固定先前测试版中未受影响的组件。平台报告逐项区分本次执行与沿用，引用原组件的源码提交和树、生产运行、attempt、作业、固定 artifact ID 与原回执摘要；验证单元还要保留它实际消费的构建回执。公开版本和平台清单仍绑定当前落地源码。\n\n按组件选择须核对前后两端登记的生产与验证输入、平台、工具链、原命令以及验证消费的发行资产。生产输入变化时选中构建及其受影响的验证，测试自身输入变化也要选中对应验证。选择沿用前核对先前公开测试版和原件，单元缺少可核验的来源或输入等价依据时执行登记的原操作。已选中的检查按原入口运行。原回执的开始、结束和退出状态保持原值；本次平台时限从本次工作的实际开始计算，包含恢复、核验、构建、验证及组包，原执行另按所属运行的时限核验。\n\n普通按需构建继续使用已提交计划的版本。稳定版公开交付要求显式版本目标，该目标必须与固定源码中的计划一致且是正式版本；同时核对该源码对应的 dev 落地 CI。仅上传 Actions artifact 不算公开发布。发布者须核对原 CI 的工作流、事件、分支、提交、attempt 和真实成功结果，收齐全部登记平台及其通过的原报告，再复用现有 assemble 和安装入口。\n\n公开版本不得覆盖。先在 draft 中组合和核对固定资产，全部通过后才公开；失败保留原件和明确恢复边界。重试只能继续同一源码、版本和资产身份，已公开且完全一致的版本可核验复用，冲突则失败。最后核对实际 Release、标签源码、公开资产以及真实安装结果。实现和采用状态由负责文档记录，不能以规范或单元测试代替远端验收。\n\n",
+      "origin": [
+        1099,
+        1108
+      ],
+      "scope": "按本产品的独立版本和真实下游验收。发布计划、预览与已公开正式版分别核对。",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+      ]
+    },
+    {
+      "id": "host-release/section-release-boundaries",
+      "title": "发布配方、固定运行与晋升",
+      "requires": [],
+      "text": "宿主管理的原生发布配方只接受 `chrono-release-build/v5`，旧格式在启动工具或创建输出前失败。明确的 build、verification、collector 单元保留 `chrono-release-unit/v1` 回执，含真实源码观察、进程 argv／cwd、原 stdout／stderr 文件、哈希和退出。本地驱动保存 `chrono-release-local/v1` 及同一单元证据。预检拒绝无效登记和已有输出；无论构建成功或失败，原生上传都尝试保留产物。目录或报告存在不代表发布成功。\n\n当前配方明确声明 Rust 组件、逐 verifier 工具链选择、构建依赖、release-plan 资产及消费目的地；目的地须由一个 untracked 宿主产物声明接纳。staging 前拒绝 Git 已跟踪目的地、链接及源／目的重叠。验证或打包前暂存选中字节和 mode，每项操作前后核身份。漂移会阻止成功；子进程失败后，即使额外观察失败也保留原退出。这些有限时点观察不能证明期间无临时替换、硬终止／存储恢复、完整构建输入、所有测试调用 CLI 或原生 full 治理。配方约定归 `.chrono-harness/release/`，见[发布与安装](docs/distribution.md)。\n\n`chrono-github-release/v1` 在宿主 `.chrono-harness/` 明确声明 GitHub 发布构建投影，由现有 chrono-ci init／generate／verify 选择。每个 job 写明 runner、完整 argv、时限和字面产物目录／名称，生成器不推断语言、项目结构或配方。它与检查投影共用预检／写入器，但使用独立所有权标记。verify 不修漂移，未知声明和所有权冲突均失败。构建失败保留退出，`always()` 尝试上传产物；本地／CI 使用同一登记命令。\n\n宿主可用正整数 `artifact_retention_days` 为每个发布作业和预览传输组件指定 Actions 工件的保留天数。生成器将期限写入对应上传步骤，零天在生成前报错。未指定时由提供方决定期限。实际到期和删除由存储端核验。\n\ncheckout 的 source 是请求修订，生成器不认证其为不可变 OID；构建消费者负责源码身份和发布验收。生成不发布 Release，也不证明输入完整或同判。检查 schema 语义保留，宿主采用和限制见[发布 CI](docs/release-ci.md)。\n\n正式晋升继续由现有发布者负责：宿主逐项登记正式通道省去的构建作业，显式选择成功测试版的 run／attempt，核原 CI、工作流字节、不可变工件身份、完整原件、原平台期限及公开资产。原回执不得改为正式版身份；组包器只在新输出中改变版本、重建清单与安装入口，工具字节保持一致。正式版独立记录来源并完成公开及两平台安装验收。缺失、过期、损坏或不合格来源必须失败，不能仅凭同源码复用或自动回退重建；有限保留和真实下游采用仍按宿主合同执行。当前候选实现与原生验收范围由[发布 CI](docs/release-ci.md#正式版复用最终测试版)维护，不凭单元通过宣称已发布。\n\n",
+      "origin": [
+        1231,
+        1242
+      ]
+    },
+    {
+      "id": "host-release/issue-13",
+      "title": "让独立版本的发布绑定真实 run、attempt、资产与安装结果",
+      "requires": [
+        "copier/issue-6",
+        "distribution/section-12-1",
+        "host-release/section-12-2",
+        "main/section-14"
+      ],
+      "text": "让独立版本的发布绑定真实 run、attempt、资产与安装结果",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+      ]
+    },
+    {
+      "id": "host-release/version-policy",
+      "title": "产品版本选择、发布和验收",
+      "text": "维护者在行为或公开接口变化的同一 PR 更新本仓 spec/catalog.json、稳定条款 ID 及目标版本的交付行。通过保留 ID 描述修订，退役记录变更原因及使用方迁移证据。SPEC 格式版本 schema 与产品 SemVer 独立。每个产品按自己的发布计划选择版本。对稳定公共接口，不兼容变更提高主版本，兼容新增提高次版本，兼容修复提高补丁版本。0.x 处于初期开发，每项公共接口变化须列出影响、替代和迁移方式。文档整理记录归属及范围。版本号单独不证明功能已经交付。\n\n计划使用 planned，功能已落地且有验收原件后登记 ready。发布使用宿主已有的预览、实际下游验收和正式晋升入口。查询时以该仓已公开的 GitHub Release、SemVer 标签、具体提交及该提交的规范交付行确认版本范围。预览使用独立的预发行标签。引用已发布版本时固定标签和提交；修复、撤回或替代用新版本和新记录，保留旧版原件。使用方及其平台和行为范围以各自的采用 PR、落地提交和作业为准。\n\n每个版本保留已登记的交付历史。当标签早于目录迁移时，补录 historical 行，绑定准确版本、提交与原始行为证据。缺少原件的历史功能保持待核实。版本查询给出该版本声明的变化，跨版本可用性须核对之后的修订、移除和真实采用。",
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/149",
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/147"
+      ]
+    }
+  ],
+  "deliveries": []
+}

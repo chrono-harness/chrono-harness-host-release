@@ -69,3 +69,5 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 | `release-issue` | `status/conclusion/run_id` 和带 release-failure 标签的 `issues` 原件 | `{"action":"none/close/reopen/create","issue":号码或null}` |
 
 发布重试沿用同一个 run ID。恢复只关闭该运行由 github-actions[bot] 创建、正文以运行标记开始的 open issue。再次失败可以重开同一事项；用户以 `not_planned` 关闭的事项会保留原状。
+
+新功能或公开行为变化在实现 PR 中同步更新对应条款及验收依据。可按稳定 ID 查阅依赖及已登记的版本记录。[本产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
