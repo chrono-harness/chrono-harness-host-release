@@ -2,10 +2,17 @@ name: Release chrono-host-release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing public stable tag to publish as an installation Action
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   source:
+    if: github.event_name == 'push'
     outputs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
     runs-on: ubuntu-24.04
@@ -87,3 +94,40 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE" \
             chrono-host-release-macos-aarch64 chrono-host-release-linux-x86_64 chrono-host-release-linux-aarch64 SHA256SUMS
+  publish-install-action:
+    needs: [source, publish]
+    if: >-
+      always() && ((github.event_name == 'push' && needs.publish.result == 'success' &&
+      needs.source.outputs.prerelease == 'false') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the installation Action publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-copier
+          ref: ab178aa4df968c2d1767d05ab984094928ba91f8
+          path: copier
+          persist-credentials: false
+      - name: Publish the exact stable release as a fixed installation Action
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          source=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$source" = "$GITHUB_SHA"
+          fi
+          tools=$(mktemp -d "$RUNNER_TEMP/component-tools.XXXXXXXX")
+          curl --fail --silent --show-error --location \
+            https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.15/chrono-host-release-linux-x86_64 \
+            --output "$tools/chrono-host-release"
+          (cd "$tools" && echo '13cc8a4f0992f04c5f02da11933b433ad2772895cd161efc90b90be583bb32ac  chrono-host-release' | sha256sum --check --status)
+          chmod 755 "$tools/chrono-host-release"
+          PATH="$tools:$PATH" python3 copier/.github/release/publish_pin.py \
+            --repository "$GITHUB_REPOSITORY" --source-sha "$source" --tag "$TAG" --binary chrono-host-release
