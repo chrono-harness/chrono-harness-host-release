@@ -1306,3 +1306,43 @@ mod content_assets {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn temporary_install_refreshes_each_verified_release_url() {
+    use chrono_host_release::template_run::resolve_mise_tool;
+    let tmp = tempfile::tempdir().unwrap();
+    let assets=["one","two"].map(|name|json!({"name":name,"browser_download_url":format!("https://github.com/x/y/releases/download/v1.0.0-alpha.1/{name}"),"state":"uploaded","digest":format!("sha256:{}","a".repeat(64))}));
+    let release = json!([{"tag_name":"v1.0.0-alpha.1","draft":false,"prerelease":true,"published_at":"2026-02-10","assets":assets}]);
+    let path = tmp.path().join("page.json");
+    fs::write(&path, serde_json::to_vec(&release).unwrap()).unwrap();
+    let pages = [path.to_str().unwrap().to_owned()];
+    let actual = resolve_mise_tool("tool", "x/y", "preview", "one", "two", &pages).unwrap();
+    let fresh = chrono_host_release::template_run::render_install_tool(
+        "tool", "x/y", "preview", "one", "two", &pages, true,
+    )
+    .unwrap();
+    let mut fresh: toml::Value = toml::from_str(&fresh).unwrap();
+    let baseline: toml::Value = toml::from_str(&actual).unwrap();
+    let record = fresh["tools"]["http:tool"].as_table_mut().unwrap();
+    assert_eq!(
+        record.remove("headers").unwrap()["Cache-Control"].as_str(),
+        Some("no-cache")
+    );
+    for (_, asset) in record
+        .get_mut("platforms")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .iter_mut()
+    {
+        let url = asset["url"]
+            .as_str()
+            .unwrap()
+            .strip_suffix("?download={{ now() | date(format='%s') }}")
+            .unwrap()
+            .to_owned();
+        asset["url"] = toml::Value::String(url);
+    }
+    assert_eq!(fresh, baseline);
+}

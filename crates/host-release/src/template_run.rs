@@ -751,6 +751,19 @@ pub fn resolve_mise_tool(
     macos: &str,
     pages: &[String],
 ) -> Result<String, String> {
+    render_install_tool(command, repository, selector, linux, macos, pages, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn render_install_tool(
+    command: &str,
+    repository: &str,
+    selector: &str,
+    linux: &str,
+    macos: &str,
+    pages: &[String],
+    fresh_request: bool,
+) -> Result<String, String> {
     if pages.is_empty() {
         return Err("expected at least one GitHub Release page".into());
     }
@@ -776,17 +789,25 @@ pub fn resolve_mise_tool(
     let quote = |s: &str| Value::String(s.to_owned()).to_string();
     let key = quote(&format!("http:{command}"));
     let mut toml = format!(
-        "[tools.{key}]\nversion = {}\nbin = {}\n[tools.{key}.platforms]\n",
+        "[tools.{key}]\nversion = {}\nbin = {}\n",
         quote(install.version),
         quote(command)
     );
+    if fresh_request {
+        toml.push_str("headers = { \"Cache-Control\" = \"no-cache\" }\n");
+    }
+    toml.push_str(&format!("[tools.{key}.platforms]\n"));
     for (platform, asset) in [
         ("linux-x64", install.platforms.linux),
         ("macos-arm64", install.platforms.macos),
     ] {
         toml.push_str(&format!(
             "{platform} = {{ url = {}, checksum = {} }}\n",
-            quote(asset.url),
+            quote(&if fresh_request {
+                format!("{}?download={{{{ now() | date(format='%s') }}}}", asset.url)
+            } else {
+                asset.url.to_owned()
+            }),
             quote(asset.checksum)
         ));
     }
