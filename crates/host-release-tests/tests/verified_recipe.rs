@@ -319,6 +319,12 @@ fn matching_upload_needs_its_exact_byte_length(name: &str, digest: &str, size: u
     requires digest.spec_bytes().len() == 64, delivery::lower_hex(digest.spec_bytes()),
 {
     let row = (Some(name), Some("uploaded"), Some(digest));
+    let confirmed = delivery::confirmed_asset_id(name, digest, size, row, seen, Some(7));
+    assert((confirmed == Some(7)) == (seen == Some(size)));
+    let missing = delivery::confirmed_asset_id(name, digest, size, row, Some(size), None);
+    let zero = delivery::confirmed_asset_id(name, digest, size, row, Some(size), Some(0));
+    assert(missing is None && zero is None);
+
     let selected = delivery::sized_uploaded_asset(name, digest, size, row, seen);
     assert(selected == (seen == Some(size)));
     let interrupted = (Some(name), None, Some(digest));

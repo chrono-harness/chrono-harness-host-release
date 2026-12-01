@@ -737,6 +737,116 @@ pub mod content {
         }
     }
 
+    fn post_asset(
+        commands: &mut impl Commands,
+        repo: &str,
+        release: u64,
+        name: &str,
+        size: u64,
+        path: &str,
+    ) -> Result<Reply, String> {
+        commands.execute(
+            "gh",
+            &[
+                "api".into(),
+                "--method".into(),
+                "POST".into(),
+                format!(
+                    "https://uploads.github.com/repos/{repo}/releases/{release}/assets?name={name}"
+                ),
+                "-H".into(),
+                "Content-Type: application/octet-stream".into(),
+                "-H".into(),
+                format!("Content-Length: {size}"),
+                "--input".into(),
+                path.into(),
+            ],
+        )
+    }
+
+    pub fn run_stage_asset(args: &[String]) -> Result<Value, String> {
+        stage_asset(args, &mut Github(tempfile::tempdir().map_err(error)?))
+    }
+
+    pub fn stage_asset(args: &[String], commands: &mut impl Commands) -> Result<Value, String> {
+        let [repo, release, asset, digest, path] = args else {
+            return Err(error(
+                "expected stage-release-asset REPOSITORY RELEASE_ID NAME SHA256 PATH",
+            ));
+        };
+        let release = release.parse::<u64>().map_err(error)?;
+        if release == 0
+            || !repo
+                .split_once('/')
+                .is_some_and(|(owner, repo)| name(owner) && name(repo))
+            || !name(asset)
+            || !policy::valid_digest(digest)
+        {
+            return Err(error("invalid immutable asset request"));
+        }
+        let mut snapshot = tempfile::NamedTempFile::new().map_err(error)?;
+        let (actual, size) =
+            crate::files::copy_hashed(fs::File::open(path).map_err(error)?, &mut snapshot)?;
+        if actual != *digest {
+            return Err(error("local asset SHA-256 differs"));
+        }
+        let reply = post_asset(
+            commands,
+            repo,
+            release,
+            asset,
+            size,
+            snapshot
+                .path()
+                .to_str()
+                .ok_or_else(|| error("non UTF-8 snapshot path"))?,
+        )?;
+        let confirm = |row: Value| {
+            policy::confirmed_asset_id(
+                asset,
+                digest,
+                size,
+                observed_asset(&row),
+                row["size"].as_u64(),
+                row["id"].as_u64(),
+            )
+            .map(|_| row)
+            .ok_or_else(|| error("immutable release asset identity differs"))
+        };
+        if reply.exit == 0 {
+            if let Ok(row) = serde_json::from_slice(&reply.stdout) {
+                return confirm(row);
+            }
+        }
+        // A concurrent or interrupted POST may already have committed this exact asset.
+        let reply = commands.execute(
+            "gh",
+            &[
+                "api".into(),
+                "--paginate".into(),
+                "--slurp".into(),
+                format!("repos/{repo}/releases/{release}/assets?per_page=100"),
+            ],
+        )?;
+        if reply.exit != 0 {
+            return Err(error(format!(
+                "cannot reconcile release {release} asset {asset}"
+            )));
+        }
+        let pages: Vec<Vec<Value>> = serde_json::from_slice(&reply.stdout).map_err(error)?;
+        let mut matches = pages
+            .into_iter()
+            .flatten()
+            .filter(|row| row["name"].as_str() == Some(asset));
+        let row = matches
+            .next()
+            .ok_or_else(|| error("uploaded release asset missing"))?;
+        if matches.next().is_some() {
+            return Err(error("duplicate release asset name"));
+        }
+        confirm(row)
+    }
+
     pub fn run(args: &[String]) -> Result<String, String> {
         publish_assets(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
@@ -1015,23 +1125,7 @@ pub mod content {
                 if remote.contains_key(n) {
                     continue;
                 }
-                let reply = commands.execute(
-                    "gh",
-                    &[
-                        "api".into(),
-                        "--method".into(),
-                        "POST".into(),
-                        format!(
-                            "https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={n}"
-                        ),
-                        "-H".into(),
-                        "Content-Type: application/octet-stream".into(),
-                        "-H".into(),
-                        format!("Content-Length: {}", asset.size),
-                        "--input".into(),
-                        asset.path.clone(),
-                    ],
-                )?;
+                let reply = post_asset(commands, repo, id, n, asset.size, &asset.path)?;
                 if reply.exit != 0 {
                     let fresh = inventory(repo, id, &assets, commands)?;
                     if !fresh

@@ -1407,3 +1407,100 @@ fn temporary_install_refreshes_each_verified_release_url() {
     }
     assert_eq!(fresh, baseline);
 }
+
+#[test]
+fn immutable_asset_upload_returns_the_verified_row_from_the_post_or_the_same_release() {
+    use chrono_host_release::publication::{Commands, Reply, content::stage_asset};
+    use serde_json::{Value, json};
+    use std::{collections::VecDeque, fs, path::Path};
+
+    struct Upload {
+        replies: VecDeque<(i32, Value)>,
+        original: std::path::PathBuf,
+    }
+
+    impl Commands for Upload {
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            if args[1] == "--method" {
+                assert_eq!(args[2], "POST");
+                assert_eq!(
+                    args[3],
+                    "https://uploads.github.com/repos/org/project/releases/73/assets?name=cache.tar.gz"
+                );
+                assert!(args.iter().any(|a| a == "Content-Length: 5"));
+                let snapshot = Path::new(args.last().unwrap());
+                assert_ne!(snapshot, self.original);
+                assert_eq!(fs::read(snapshot).unwrap(), b"shard");
+            } else {
+                assert_eq!(
+                    args,
+                    &[
+                        "api",
+                        "--paginate",
+                        "--slurp",
+                        "repos/org/project/releases/73/assets?per_page=100"
+                    ]
+                );
+            }
+            let (exit, value) = self.replies.pop_front().expect("unexpected command");
+            Ok(Reply {
+                exit,
+                stdout: serde_json::to_vec(&value).unwrap(),
+            })
+        }
+
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("no JSON request body")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input");
+    fs::write(&path, b"shard").unwrap();
+    let digest = chrono_host_release::files::sha256(b"shard");
+    let args = [
+        "org/project",
+        "73",
+        "cache.tar.gz",
+        &digest,
+        path.to_str().unwrap(),
+    ]
+    .map(String::from);
+    let row = json!({"id":51,"name":"cache.tar.gz","size":5,"state":"uploaded","digest":format!("sha256:{digest}")});
+    let run = |replies: Vec<(i32, Value)>| {
+        let mut gh = Upload {
+            replies: replies.into(),
+            original: path.clone(),
+        };
+        let result = stage_asset(&args, &mut gh);
+        assert!(gh.replies.is_empty());
+        result
+    };
+    assert_eq!(run(vec![(0, row.clone())]).unwrap(), row);
+    assert_eq!(
+        run(vec![
+            (1, Value::Null),
+            (0, json!([[{"name":"other"}],[row]]))
+        ])
+        .unwrap(),
+        row
+    );
+    for (field, value) in [
+        ("id", json!(0)),
+        ("name", json!("other")),
+        ("size", json!(4)),
+        ("state", json!("starter")),
+        ("digest", json!("sha256:bad")),
+    ] {
+        let mut wrong = row.clone();
+        wrong[field] = value;
+        assert!(run(vec![(0, wrong)]).is_err());
+    }
+    for pages in [json!([[]]), json!([[row], [row]]), json!([{}])] {
+        assert!(run(vec![(1, Value::Null), (0, pages)]).is_err());
+    }
+    assert!(run(vec![(1, Value::Null), (1, Value::Null)]).is_err());
+    fs::write(&path, b"changed").unwrap();
+    assert!(run(vec![]).is_err());
+}
