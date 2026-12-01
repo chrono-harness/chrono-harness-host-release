@@ -1458,7 +1458,8 @@ fn immutable_asset_upload_returns_the_verified_row_from_the_post_or_the_same_rel
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input");
     fs::write(&path, b"shard").unwrap();
-    let digest = chrono_host_release::files::sha256(b"shard");
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(b"shard"));
     let args = [
         "org/project",
         "73",
