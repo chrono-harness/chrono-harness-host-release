@@ -1629,3 +1629,60 @@ fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries(
     let annotated = run("cache-", true, b"");
     assert!(!annotated.status.success() && annotated.stdout.is_empty());
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn release_document_observes_status_time_and_tag_on_the_cli() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let gh = root.path().join("gh");
+    fs::write(&gh, r#"#!/bin/sh
+set -eu
+test "$1 $2 $3 $4 $5" = 'api --include --hostname github.com repos/example/host/releases/tags/r%2Fv1'
+case "$MODE" in
+  ok) printf 'HTTP/2.0 200 OK\r\nETag: 3\r\n\r\n{"tag_name":"r/v1"}';;
+  wrong) printf 'HTTP/2.0 200 OK\n\n{"tag_name":"other"}';;
+  missing) printf 'HTTP/2.0 404 Not Found\n\n{}'; exit 1;;
+  denied) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;;
+  busy) printf 'HTTP/2.0 429 Rate limit\nRetry-After: 50\n\n{}'; exit 1;;
+  reset) printf 'HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
+  later) if test -f "$COUNT"; then printf 'HTTP/2.0 200 OK\n\n{"tag_name":"r/v1"}'; else touch "$COUNT"; printf 'HTTP/2.0 429 Busy\nRetry-After: 1\n\n{}'; exit 1; fi;;
+  stalled) exec sleep 12;;
+esac
+"#).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        root.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    for (mode, budget, expected) in [
+        ("ok", "5000", Some("{\"tag_name\":\"r/v1\"}")),
+        ("missing", "5000", Some("null\n")),
+        ("wrong", "5000", None),
+        ("denied", "5000", None),
+        ("busy", "5000", None),
+        ("reset", "5000", None),
+        ("later", "10000", Some("{\"tag_name\":\"r/v1\"}")),
+        ("stalled", "100", None),
+    ] {
+        let out = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+            .args(["release-document", "example/host", "r/v1", budget])
+            .env("PATH", &path)
+            .env("MODE", mode)
+            .env("COUNT", root.path().join("attempt"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            expected.is_some(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            expected.unwrap_or(""),
+            "{mode}"
+        );
+    }
+}
