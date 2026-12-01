@@ -914,6 +914,8 @@ mod content_assets {
         moved_on_push: bool,
         deletions: u32,
         ref_deletions: u32,
+        branch_ref: Option<Value>,
+        ref_denied: bool,
     }
     impl Github {
         fn record(&self) -> Value {
@@ -984,6 +986,7 @@ mod content_assets {
                     json!({"data":{"repository":{"release":self.draft.map(|_|json!({"databaseId":if self.replacement {8} else {7}}))}}})
                 }
                 ("GET", "repos/org/repo/commits/dev") => json!({"sha":OID}),
+                ("GET", "repos/org/repo/git/ref/heads/dev") => self.branch_ref.take().unwrap(),
                 ("GET", "repos/org/repo/releases/8") => {
                     let mut r = self.record();
                     r["id"] = json!(8);
@@ -1000,8 +1003,13 @@ mod content_assets {
                 }
                 ("POST", "repos/org/repo/git/refs") => {
                     assert!(self.tag.is_none());
-                    self.tag = Some(TAG_OID.into());
-                    json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+                    if self.ref_denied {
+                        exit = 1;
+                        json!({"status":"403","message":"Resource not accessible by integration"})
+                    } else {
+                        self.tag = Some(TAG_OID.into());
+                        json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+                    }
                 }
                 ("DELETE", "repos/org/repo/releases/7") => {
                     assert!(self.draft.is_some());
@@ -1206,6 +1214,59 @@ mod content_assets {
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect()
+    }
+    #[test]
+    fn temporary_branch_publication_records_the_exact_target_for_cleanup_on_failure() {
+        for (branch, kind, sha, deny) in [
+            ("refs/heads/dev", "commit", OID, false),
+            ("refs/heads/dev", "commit", OID, true),
+            ("refs/heads/other", "commit", OID, false),
+            ("refs/tags/dev", "commit", OID, false),
+            ("refs/heads/dev", "tag", OID, false),
+            ("refs/heads/dev", "commit", "invalid", false),
+        ] {
+            let (tmp, args) = request();
+            let output = tmp.path().join("step output");
+            fs::write(&output, "prior=value\n").unwrap();
+            let (mut publish, clean) = event_request(tmp.path(), &args, "events");
+            publish.splice(
+                2..2,
+                [
+                    "--branch-target-output".into(),
+                    output.to_str().unwrap().into(),
+                ],
+            );
+            let mut gh = Github {
+                branch_ref: Some(json!({"ref":branch,"object":{"type":kind,"sha":sha}})),
+                ref_denied: deny,
+                ..Default::default()
+            };
+            let result = publish_assets(&publish, &mut gh);
+            let resolved = branch == "refs/heads/dev" && kind == "commit" && sha == OID;
+            assert_eq!(result.is_ok(), resolved && !deny);
+            if deny {
+                assert!(result.unwrap_err().contains("git/refs"));
+            }
+            assert_eq!(gh.create_count, u32::from(resolved));
+            let mut expected = String::from("prior=value\n");
+            if resolved {
+                expected.push_str(&format!("target_commit={OID}\n"));
+            }
+            assert_eq!(fs::read_to_string(output).unwrap(), expected);
+            assert_eq!(
+                events(&clean).len(),
+                if !resolved {
+                    0
+                } else if deny {
+                    2
+                } else {
+                    3
+                }
+            );
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.deletions, u32::from(resolved));
+            assert_eq!(gh.ref_deletions, u32::from(resolved && !deny));
+        }
     }
     #[test]
     fn confirms_owner_before_upload_and_never_claims_a_reused_or_uncertain_record() {

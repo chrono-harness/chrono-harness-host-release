@@ -827,9 +827,17 @@ pub mod content {
         args: &[String],
         commands: &mut impl AssetCommands,
     ) -> Result<String, String> {
-        let usage = "usage: chrono-host-release publish-assets [--events PATH] REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... {dir} ...";
+        let usage = "usage: chrono-host-release publish-assets [--events PATH [--branch-target-output GITHUB_OUTPUT]] REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... {dir} ...";
         let (events_path, args) = match args {
             [flag, path, rest @ ..] if flag == "--events" => (Some(path), rest),
+            _ => (None, args),
+        };
+        let (branch_output, args) = match args {
+            [flag, file, rest @ ..]
+                if flag == "--branch-target-output" && events_path.is_some() =>
+            {
+                (Some(file), rest)
+            }
             _ => (None, args),
         };
         let separator = args.iter().position(|v| v == "--").ok_or(usage)?;
@@ -889,6 +897,10 @@ pub mod content {
             "Asset names: {}",
             serde_json::to_string(&assets.keys().collect::<Vec<_>>()).map_err(error)?
         );
+        let mut target_output = branch_output
+            .map(|path| fs::OpenOptions::new().append(true).open(path))
+            .transpose()
+            .map_err(error)?;
         let mut events = events_path
             .map(fs::File::create_new)
             .transpose()
@@ -896,13 +908,29 @@ pub mod content {
         let existing = release_by_pending_tag(repo, tag, commands)?;
         let mut source = None;
         if existing.as_ref().is_none_or(|r| r["draft"] != false) {
-            let commit = read_api(commands, format!("repos/{repo}/commits/{target}"))?;
+            let commit = if target_output.is_some() {
+                let branch = read_api(commands, format!("repos/{repo}/git/ref/heads/{target}"))?;
+                if !policy::text_fields(&[
+                    (branch["ref"].as_str(), &format!("refs/heads/{target}")),
+                    (branch["object"]["type"].as_str(), "commit"),
+                ]) {
+                    return Err(error("branch response differs from the requested target"));
+                }
+                branch["object"].clone()
+            } else {
+                read_api(commands, format!("repos/{repo}/commits/{target}"))?
+            };
             let oid = commit["sha"]
                 .as_str()
                 .filter(|s| policy::valid_release_oid(s.as_bytes()))
                 .ok_or_else(|| error("unresolved release target"))?
                 .to_owned();
             verify_tag(repo, tag, &oid, commands, true)?;
+            if let Some(output) = target_output.as_mut() {
+                use std::io::Write;
+                writeln!(output, "target_commit={oid}").map_err(error)?;
+                output.sync_data().map_err(error)?;
+            }
             source = Some(oid);
         }
         let mut owned_draft = false;
@@ -972,7 +1000,7 @@ pub mod content {
                 .ok_or_else(|| error("missing draft target"))?;
             if !release["target_commitish"]
                 .as_str()
-                .is_some_and(|old| old == target || old == oid)
+                .is_some_and(|old| old == oid || (branch_output.is_none() && old == target))
             {
                 return Err(error("different draft target"));
             }
