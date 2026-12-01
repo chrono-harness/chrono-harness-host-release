@@ -1,7 +1,42 @@
 version: 2
 updates:
-  - directory: /
+  - directories:
+    - /
+    - /.chrono-harness/ci/fixed-components
     groups:
+      chrono-ci:
+        patterns:
+        - chrono-harness/chrono-harness-ci
+      chrono-diagnostics:
+        patterns:
+        - chrono-harness/chrono-harness-diagnostics
+      chrono-host-bootstrap:
+        patterns:
+        - chrono-harness/chrono-harness-host-bootstrap
+      chrono-judge-ci:
+        patterns:
+        - chrono-harness/chrono-harness-judge-ci
+      chrono-judge-filemap:
+        patterns:
+        - chrono-harness/chrono-harness-judge-filemap
+      chrono-judge-projects:
+        patterns:
+        - chrono-harness/chrono-harness-judge-projects
+      chrono-judge-registration:
+        patterns:
+        - chrono-harness/chrono-harness-judge-registration
+      chrono-judge-routes:
+        patterns:
+        - chrono-harness/chrono-harness-judge-routes
+      chrono-harness:
+        patterns:
+        - chrono-harness/chrono-harness-runner
+      chrono-worktree:
+        patterns:
+        - chrono-harness/chrono-harness-worktree
+      chrono-host-release:
+        patterns:
+        - chrono-harness/chrono-harness-host-release
       github-actions:
         patterns:
         - '*'
