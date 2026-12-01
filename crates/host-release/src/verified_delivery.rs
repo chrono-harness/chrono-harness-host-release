@@ -259,7 +259,7 @@ pub open spec fn release_oid(bytes: Seq<u8>) -> bool {
 }
 
 /// Git 的空对象名由全零表示；发布摘要允许全零。
-fn hex_content(bytes: &[u8]) -> (nonzero: Option<bool>)
+pub(crate) fn hex_content(bytes: &[u8]) -> (nonzero: Option<bool>)
     ensures
         nonzero.is_some() == lower_hex(bytes@),
         nonzero.is_some() ==> nonzero.unwrap() == (exists|i: int| 0 <= i < bytes.len() && bytes[i] != 48),
