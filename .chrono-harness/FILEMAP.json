@@ -74,7 +74,16 @@
           "kind": "test-execution",
           "to": "test:host-release-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-release-tests/tests/host_setup.rs",
+            "operation": "verify.host-setup"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/ci/units.json",
@@ -379,6 +388,22 @@
     },
     {
       "path": ".github/workflows/actions.lock",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-release-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".chrono-harness/ci/fixed-components/action.yml",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",

@@ -21,19 +21,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install the fixed release verifier
+        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        with:
+          add-to-path: 'true'
       - name: Verify release branch
         id: tag
         shell: bash
         run: |
           set -euo pipefail
-          directory=$(mktemp -d "$RUNNER_TEMP/tag-check.XXXXXXXX")
-          trap 'rm -rf -- "$directory"' EXIT
-          curl --fail --silent --show-error --location \
-            'https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.3/chrono-host-release-linux-x86_64' \
-            --output "$directory/chrono-host-release"
-          (cd "$directory" && echo '96dd49fd2c6ad7bac8938ac351459e9b8751f7c917a7239e15994b26771a9a4e  chrono-host-release' | sha256sum --check --status)
-          chmod 700 "$directory/chrono-host-release"
-          prerelease=$("$directory/chrono-host-release" check-pushed-tag "$GITHUB_REF_NAME" --prerelease)
+          prerelease=$(chrono-host-release check-pushed-tag "$GITHUB_REF_NAME" --prerelease)
           printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
   build:
     needs: source
@@ -111,6 +108,10 @@ jobs:
           ref: ab178aa4df968c2d1767d05ab984094928ba91f8
           path: copier
           persist-credentials: false
+      - name: Install the fixed release verifier
+        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        with:
+          add-to-path: 'true'
       - name: Publish the exact stable release as a fixed installation Action
         shell: bash
         env:
@@ -123,11 +124,5 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$source" = "$GITHUB_SHA"
           fi
-          tools=$(mktemp -d "$RUNNER_TEMP/component-tools.XXXXXXXX")
-          curl --fail --silent --show-error --location \
-            https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.15/chrono-host-release-linux-x86_64 \
-            --output "$tools/chrono-host-release"
-          (cd "$tools" && echo '13cc8a4f0992f04c5f02da11933b433ad2772895cd161efc90b90be583bb32ac  chrono-host-release' | sha256sum --check --status)
-          chmod 755 "$tools/chrono-host-release"
-          PATH="$tools:$PATH" python3 copier/.github/release/publish_pin.py \
+          python3 copier/.github/release/publish_pin.py \
             --repository "$GITHUB_REPOSITORY" --source-sha "$source" --tag "$TAG" --binary chrono-host-release
