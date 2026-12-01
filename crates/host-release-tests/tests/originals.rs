@@ -1458,13 +1458,12 @@ fn immutable_asset_upload_returns_the_verified_row_from_the_post_or_the_same_rel
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input");
     fs::write(&path, b"shard").unwrap();
-    use sha2::{Digest, Sha256};
-    let digest = format!("{:x}", Sha256::digest(b"shard"));
+    let digest = "df3598cd66f1bb5bc4e2c17be89b7c7ecf0c81e53939f471a6b72db8d139edae";
     let args = [
         "org/project",
         "73",
         "cache.tar.gz",
-        &digest,
+        digest,
         path.to_str().unwrap(),
     ]
     .map(String::from);
