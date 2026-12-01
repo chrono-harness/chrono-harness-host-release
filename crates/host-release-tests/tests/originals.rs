@@ -897,6 +897,7 @@ mod content_assets {
         draft: Option<bool>,
         uploads: BTreeMap<String, Vec<u8>>,
         request: Value,
+        declaration: Option<String>,
         create_count: u32,
         upload_count: u32,
         patches: u32,
@@ -909,16 +910,14 @@ mod content_assets {
     }
     impl Github {
         fn record(&self) -> Value {
-            json!({"id":7,"tag_name":"content-123","target_commitish":OID,"draft":self.draft})
+            json!({"id":7,"tag_name":"content-123","target_commitish":OID,"draft":self.draft,"body":self.declaration})
         }
         fn rows(&self) -> Vec<Value> {
             let mut rows:Vec<_>=self.uploads.iter().enumerate().map(|(i,(name,bytes))|json!({
                 "id":i+1,"name":name,"state":"uploaded","digest":format!("sha256:{}", Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()),"size":bytes.len()
             })).collect();
-            if self.duplicate
-                && let Some(row) = rows.first().cloned()
-            {
-                rows.push(row);
+            if self.duplicate {
+                rows.extend(rows.first().cloned());
             }
             rows
         }
@@ -965,6 +964,7 @@ mod content_assets {
                     assert!(self.draft.is_none());
                     assert_eq!(self.request["draft"], true);
                     assert_eq!(self.request["target_commitish"], OID);
+                    self.declaration = self.request["body"].as_str().map(str::to_owned);
                     self.create_count += 1;
                     self.draft = Some(true);
                     self.record()
@@ -1075,6 +1075,7 @@ mod content_assets {
         let (_tmp, args) = request();
         for case in [
             "different partial",
+            "different declared names",
             "unexpected",
             "duplicate",
             "download",
@@ -1086,6 +1087,9 @@ mod content_assets {
             };
             gh.uploads.insert("carrier.dll".into(), b"dll".to_vec());
             match case {
+                "different declared names" => {
+                    gh.declaration = Some("Asset names: [\"extra\"]".into())
+                }
                 "different partial" => {
                     gh.uploads
                         .insert("carrier.dll".into(), b"conflict".to_vec());

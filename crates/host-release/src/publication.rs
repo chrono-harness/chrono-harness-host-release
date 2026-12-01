@@ -838,6 +838,10 @@ pub mod content {
                 return Err(error("duplicate asset name"));
             }
         }
+        let declaration = format!(
+            "Asset names: {}",
+            serde_json::to_string(&assets.keys().collect::<Vec<_>>()).map_err(error)?
+        );
         let existing = release_by_pending_tag(repo, tag, commands)?;
         let mut source = None;
         if existing.as_ref().is_none_or(|r| r["draft"] != false) {
@@ -858,7 +862,7 @@ pub mod content {
                     "POST",
                     format!("repos/{repo}/releases"),
                     Some(json!({
-                        "tag_name":tag,"name":tag,"target_commitish":source,"draft":true,"make_latest":"false"
+                        "tag_name":tag,"name":tag,"body":declaration,"target_commitish":source,"draft":true,"make_latest":"false"
                     })),
                     false,
                 );
@@ -876,6 +880,12 @@ pub mod content {
         let release_api = format!("repos/{repo}/releases/{id}");
         let mut remote = inventory(repo, id, &assets, commands)?;
         if draft {
+            if release["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("Asset names: ") && body != declaration)
+            {
+                return Err(error("draft declares a different asset set"));
+            }
             let oid = source
                 .as_deref()
                 .ok_or_else(|| error("missing draft target"))?;
@@ -960,6 +970,7 @@ pub mod content {
         let current = read_api(commands, release_api.clone())?;
         let (current_id, still_draft) = header(&current, tag)?;
         if current_id != id
+            || (still_draft && current["body"] != release["body"])
             || (still_draft
                 && (!draft || current["target_commitish"] != release["target_commitish"]))
         {
