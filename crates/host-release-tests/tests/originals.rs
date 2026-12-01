@@ -880,3 +880,245 @@ fn release_inventory_compares_one_release_including_asset_lengths() {
     assert!(run(json!({"expected":[pin("keep"),pin("keep")],"assets":[]})).is_err());
     assert!(run(json!({"expected":[{"name":"a","size":2,"sha256":"bad"}],"assets":[]})).is_err());
 }
+
+#[cfg(not(verus_keep_ghost))]
+mod content_assets {
+    use super::*;
+    use chrono_host_release::publication::{
+        Commands, Reply,
+        content::{AssetCommands, publish_assets},
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+    #[derive(Default)]
+    struct Github {
+        draft: Option<bool>,
+        uploads: BTreeMap<String, Vec<u8>>,
+        request: Value,
+        create_count: u32,
+        upload_count: u32,
+        patches: u32,
+        validations: u32,
+        reject: bool,
+        fail_patch: bool,
+        concurrent: bool,
+        duplicate: bool,
+        corrupt_download: bool,
+    }
+    impl Github {
+        fn record(&self) -> Value {
+            json!({"id":7,"tag_name":"content-123","target_commitish":OID,"draft":self.draft})
+        }
+        fn rows(&self) -> Vec<Value> {
+            let mut rows:Vec<_>=self.uploads.iter().enumerate().map(|(i,(name,bytes))|json!({
+                "id":i+1,"name":name,"state":"uploaded","digest":format!("sha256:{}", Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()),"size":bytes.len()
+            })).collect();
+            if self.duplicate
+                && let Some(row) = rows.first().cloned()
+            {
+                rows.push(row);
+            }
+            rows
+        }
+    }
+    impl Commands for Github {
+        fn body(&mut self, value: &Value) -> Result<String, String> {
+            self.request = value.clone();
+            Ok("body.json".into())
+        }
+        fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
+            if p == "validate" {
+                self.validations += 1;
+                assert_eq!(&args[1..], ["declared-manifest"]);
+                let dir = Path::new(&args[0]);
+                let valid = fs::read(dir.join("pack.zip")).unwrap() == b"pack"
+                    && fs::read(dir.join("carrier.dll")).unwrap() == b"dll";
+                if self.concurrent {
+                    self.draft = Some(false);
+                }
+                return Ok(Reply {
+                    exit: if valid && !self.reject { 0 } else { 9 },
+                    stdout: vec![],
+                });
+            }
+            assert_eq!(p, "gh");
+            let method = args[2].as_str();
+            let endpoint = &args[3];
+            let mut exit = 0;
+            let json = match (method, endpoint.as_str()) {
+                ("POST", "graphql") => {
+                    json!({"data":{"repository":{"release":self.draft.map(|_|json!({"databaseId":7}))}}})
+                }
+                ("GET", "repos/org/repo/commits/dev") => json!({"sha":OID}),
+                ("GET", "repos/org/repo/git/ref/tags/content-123") if self.draft == Some(false) => {
+                    json!({"object":{"type":"commit","sha":OID}})
+                }
+                ("GET", "repos/org/repo/git/ref/tags/content-123") => {
+                    exit = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
+                ("GET", "repos/org/repo/releases/7") => self.record(),
+                ("GET", "repos/org/repo/releases/7/assets?per_page=100") => json!(self.rows()),
+                ("POST", "repos/org/repo/releases") => {
+                    assert!(self.draft.is_none());
+                    assert_eq!(self.request["draft"], true);
+                    assert_eq!(self.request["target_commitish"], OID);
+                    self.create_count += 1;
+                    self.draft = Some(true);
+                    self.record()
+                }
+                ("POST", ep)
+                    if ep.starts_with(
+                        "https://uploads.github.com/repos/org/repo/releases/7/assets?name=",
+                    ) =>
+                {
+                    assert_eq!(self.draft, Some(true));
+                    let n = ep.split_once("name=").unwrap().1;
+                    let bytes = fs::read(args.last().unwrap()).unwrap();
+                    assert!(!self.uploads.contains_key(n));
+                    self.uploads.insert(n.to_owned(), bytes);
+                    self.upload_count += 1;
+                    json!({"name":n})
+                }
+                ("PATCH", "repos/org/repo/releases/7") => {
+                    assert!(self.validations > 0 && !self.reject);
+                    assert_eq!(self.draft, Some(true));
+                    if self.fail_patch {
+                        exit = 1;
+                        json!({"message":"failed before publication"})
+                    } else {
+                        self.draft = Some(false);
+                        self.patches += 1;
+                        self.record()
+                    }
+                }
+                ("GET", "repos/org/repo/releases/tags/content-123") => {
+                    assert_eq!(self.draft, Some(false));
+                    self.record()
+                }
+                pair => panic!("unexpected command {pair:?}"),
+            };
+            Ok(Reply {
+                exit,
+                stdout: serde_json::to_vec(&json).unwrap(),
+            })
+        }
+    }
+    impl AssetCommands for Github {
+        fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String> {
+            let n = destination.file_name().unwrap().to_str().unwrap();
+            let id = self.rows().iter().find(|row| row["name"] == n).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(endpoint, format!("repos/org/repo/releases/assets/{id}"));
+            let bytes = if self.corrupt_download {
+                b"corrupt"
+            } else {
+                self.uploads[n].as_slice()
+            };
+            fs::write(destination, bytes).map_err(|e| e.to_string())
+        }
+    }
+    fn request() -> (tempfile::TempDir, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = vec!["org/repo".into(), "content-123".into(), "dev".into()];
+        for (name, data) in [("pack.zip", b"pack".as_slice()), ("carrier.dll", b"dll")] {
+            let path = tmp.path().join(name);
+            fs::write(&path, data).unwrap();
+            args.push(path.to_str().unwrap().into());
+        }
+        args.extend(["--", "validate", "{dir}", "declared-manifest"].map(String::from));
+        (tmp, args)
+    }
+    #[test]
+    fn creates_and_reuses_validated_downloads_even_after_the_source_moves() {
+        let (tmp, mut args) = request();
+        let mut gh = Github::default();
+        assert_eq!(
+            publish_assets(&args, &mut gh).unwrap(),
+            "published content-123"
+        );
+        args[2] = "another-release-source".into();
+        fs::write(tmp.path().join("pack.zip"), b"regenerated bytes").unwrap();
+        assert_eq!(
+            publish_assets(&args, &mut gh).unwrap(),
+            "reused content-123"
+        );
+        assert_eq!(
+            (gh.create_count, gh.upload_count, gh.patches, gh.validations),
+            (1, 2, 1, 2)
+        );
+    }
+    #[test]
+    fn resumes_matching_partial_draft_after_a_publication_failure() {
+        let (_tmp, args) = request();
+        let mut gh = Github {
+            draft: Some(true),
+            fail_patch: true,
+            ..Default::default()
+        };
+        gh.uploads.insert("carrier.dll".into(), b"dll".to_vec());
+        assert!(publish_assets(&args, &mut gh).is_err());
+        assert_eq!(gh.draft, Some(true));
+        assert_eq!(gh.uploads.len(), 2);
+        gh.fail_patch = false;
+        assert_eq!(
+            publish_assets(&args, &mut gh).unwrap(),
+            "published content-123"
+        );
+        assert_eq!((gh.create_count, gh.upload_count, gh.patches), (0, 1, 1));
+    }
+    #[test]
+    fn rejects_invalid_extra_ambiguous_or_changed_downloads_before_publication() {
+        let (_tmp, args) = request();
+        for case in [
+            "different partial",
+            "unexpected",
+            "duplicate",
+            "download",
+            "validator",
+        ] {
+            let mut gh = Github {
+                draft: Some(true),
+                ..Default::default()
+            };
+            gh.uploads.insert("carrier.dll".into(), b"dll".to_vec());
+            match case {
+                "different partial" => {
+                    gh.uploads
+                        .insert("carrier.dll".into(), b"conflict".to_vec());
+                }
+                "unexpected" => {
+                    gh.uploads.insert("extra".into(), b"other".to_vec());
+                }
+                "duplicate" => gh.duplicate = true,
+                "download" => gh.corrupt_download = true,
+                "validator" => gh.reject = true,
+                _ => unreachable!(),
+            }
+            assert!(publish_assets(&args, &mut gh).is_err(), "{case}");
+            assert_eq!(gh.patches, 0);
+            assert_eq!(gh.draft, Some(true));
+        }
+    }
+    #[test]
+    fn reuses_a_concurrent_completed_publisher_and_leaves_incomplete_public_records_intact() {
+        let (_tmp, args) = request();
+        let mut gh = Github {
+            concurrent: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            publish_assets(&args, &mut gh).unwrap(),
+            "reused content-123"
+        );
+        assert_eq!(gh.patches, 0);
+        gh.uploads.remove("carrier.dll");
+        let n = gh.upload_count;
+        assert!(publish_assets(&args, &mut gh).is_err());
+        assert_eq!(n, gh.upload_count);
+        assert_eq!(gh.draft, Some(false));
+    }
+}

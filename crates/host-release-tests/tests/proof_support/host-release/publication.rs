@@ -21,4 +21,12 @@ fn original_run_and_attempt_must_both_be_positive_and_canonical() {
     let zero = delivery::canonical_positive(0, true);
     if !(valid && !absent_run && !absent_attempt && number && !padded && !zero) { panic!(); }
 }
+
+#[cfg(verus_keep_ghost)]
+fn content_visibility_requires_fresh_complete_validated_assets(draft:bool, complete:bool, approved:bool, same:bool) {
+    let action=publication::asset_visibility_action(draft,complete,approved,same);
+    assert((action == 1 || action == 2) == (approved && complete && same));
+    assert(action == 1 ==> draft);
+    assert(action == 2 ==> !draft);
+}
 }
