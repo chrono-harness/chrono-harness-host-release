@@ -48,6 +48,16 @@ mod staging_fixture;
 mod tool_fixture;
 
 verus! {
+#[test]
+fn exact_tag_claims_require_the_advertised_object() {
+    use policy::source_history::{source_tag, SourceTag};
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    expect_recipe(source_tag(oid, oid, false) matches SourceTag::Match);
+    expect_recipe(source_tag(oid, oid, true) matches SourceTag::Mismatch);
+    expect_recipe(source_tag(oid, "different", false) matches SourceTag::Mismatch);
+    expect_recipe(source_tag("unrelated", oid, false) matches SourceTag::Other);
+}
+
 #[cfg(verus_keep_ghost)]
 fn local_parent_failure_precedes_the_final_directory() {
     let result = policy::local::claim_output(

@@ -1504,3 +1504,128 @@ fn immutable_asset_upload_returns_the_verified_row_from_the_post_or_the_same_rel
     fs::write(&path, b"changed").unwrap();
     assert!(run(vec![]).is_err());
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries() {
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    // A side branch from the first commit and a merge after 130 mainline commits.
+    let mut history = String::new();
+    for index in 1..=130 {
+        history.push_str(&format!("commit refs/heads/dev\nmark :{index}\ncommitter CI <ci@example.invalid> {index} +0000\ndata 4\nmain\n"));
+        if index > 1 {
+            history.push_str(&format!("from :{}\n", index - 1));
+        }
+        history.push('\n');
+    }
+    history.push_str("commit refs/heads/side\nmark :131\ncommitter CI <ci@example.invalid> 131 +0000\ndata 4\nside\nfrom :1\n\ncommit refs/heads/dev\ncommitter CI <ci@example.invalid> 132 +0000\ndata 5\nmerge\nfrom :130\nmerge :131\n\ndone\n");
+    let mut load = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    load.stdin
+        .take()
+        .unwrap()
+        .write_all(history.as_bytes())
+        .unwrap();
+    assert!(load.wait().unwrap().success());
+
+    let first = git(&["rev-parse", "dev~130"]);
+    let tip = git(&["rev-parse", "dev"]);
+    let side = git(&["rev-parse", "side"]);
+    for sha in [&first, &tip, &side] {
+        git(&["tag", &format!("cache-{sha}"), sha]);
+    }
+    git(&["tag", "cache-other", &side]);
+    let fake = root.join("gh");
+    fs::write(&fake, "#!/bin/sh\n[ \"$1\" = api ] && [ \"$2\" = repos/example/host/branches/dev ] || exit 2\nprintf '%s' \"$BRANCH_REPLY\"\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |prefix: &str, protected: bool, advance: &[u8]| {
+        let mut child = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+            .args(["source-tag-history", "example/host", "dev", prefix])
+            .env("PATH", &path)
+            .env(
+                "BRANCH_REPLY",
+                json!({"protected":protected,"commit":{"sha":tip}}).to_string(),
+            )
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.file://{}.insteadOf", root.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", "https://github.com/example/host.git")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(advance).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let ok = run("cache-", true, b"\n\n");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(ok.stdout).unwrap(),
+        format!("{tip}\n{first}\n")
+    );
+    let first_only = run("cache-", true, b"");
+    assert!(first_only.status.success());
+    assert_eq!(
+        String::from_utf8(first_only.stdout).unwrap(),
+        format!("{tip}\n")
+    );
+    assert!(!run("cache-", true, b"x").status.success());
+    assert!(!run("cache-", false, b"").status.success());
+    let empty = run("absent-", false, b"");
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    git(&["tag", "-f", &format!("cache-{first}"), &tip]);
+    let mismatch = run("cache-", true, b"");
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    git(&[
+        "-c",
+        "user.name=CI",
+        "-c",
+        "user.email=ci@example.invalid",
+        "tag",
+        "-f",
+        "-a",
+        "-m",
+        "release",
+        &format!("cache-{first}"),
+        &first,
+    ]);
+    let annotated = run("cache-", true, b"");
+    assert!(!annotated.status.success() && annotated.stdout.is_empty());
+}

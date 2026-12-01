@@ -19,6 +19,7 @@ pub mod publication;
 pub mod receipt;
 pub mod recipe;
 mod registrations;
+pub mod source_history;
 pub mod staging;
 pub mod template_run;
 pub mod transport;
