@@ -45,10 +45,10 @@ mod native {
         raw.parse().ok()
     }
 
-    fn epoch(time: SystemTime) -> Result<i128, String> {
+    fn epoch(time: SystemTime) -> i128 {
         match time.duration_since(UNIX_EPOCH) {
-            Ok(d) => Ok(i128::from(d.as_secs())),
-            Err(e) => Ok(-i128::from(e.duration().as_secs())),
+            Ok(d) => i128::from(d.as_secs()),
+            Err(e) => -i128::from(e.duration().as_secs()),
         }
     }
 
@@ -58,7 +58,7 @@ mod native {
                 .get("date")
                 .and_then(|s| httpdate::parse_http_date(s).ok())
                 .unwrap_or_else(SystemTime::now),
-        )?;
+        );
         let mut wait = None;
         if let Some(raw) = headers.get("retry-after").filter(|s| !s.is_empty()) {
             wait = Some(match seconds(raw) {
@@ -67,14 +67,16 @@ mod native {
                     epoch(
                         httpdate::parse_http_date(raw)
                             .map_err(|_| "invalid GitHub Retry-After header")?,
-                    )? - now
+                    ) - now
                 }
             });
         }
-        if headers
+        let exhausted = headers
             .get("x-ratelimit-remaining")
-            .is_some_and(|s| s == "0")
-            && let Some(raw) = headers.get("x-ratelimit-reset").filter(|s| !s.is_empty())
+            .is_some_and(|s| s == "0");
+        if let Some(raw) = headers
+            .get("x-ratelimit-reset")
+            .filter(|s| exhausted && !s.is_empty())
         {
             let after = i128::from(seconds(raw).ok_or("invalid GitHub X-RateLimit-Reset header")?)
                 - now
