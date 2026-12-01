@@ -886,12 +886,13 @@ mod content_assets {
     use super::*;
     use chrono_host_release::publication::{
         Commands, Reply,
-        content::{AssetCommands, publish_assets},
+        content::{AssetCommands, cleanup, publish_assets},
     };
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
     const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TAG_OID: &str = "2222222222222222222222222222222222222222";
     #[derive(Default)]
     struct Github {
         draft: Option<bool>,
@@ -907,6 +908,12 @@ mod content_assets {
         concurrent: bool,
         duplicate: bool,
         corrupt_download: bool,
+        tag: Option<String>,
+        replacement: bool,
+        lose_create_response: bool,
+        moved_on_push: bool,
+        deletions: u32,
+        ref_deletions: u32,
     }
     impl Github {
         fn record(&self) -> Value {
@@ -942,15 +949,71 @@ mod content_assets {
                     stdout: vec![],
                 });
             }
+            if p == "git" {
+                if args[0] == "-C" {
+                    assert!(args.contains(&format!(
+                        "--force-with-lease=refs/tags/content-123:{TAG_OID}"
+                    )));
+                    assert_eq!(args.last().unwrap(), ":refs/tags/content-123");
+                    if self.moved_on_push {
+                        self.tag = Some(OID.into());
+                    }
+                    if self.tag.as_deref() == Some(TAG_OID) {
+                        self.tag = None;
+                        self.ref_deletions += 1;
+                    } else {
+                        return Ok(Reply {
+                            exit: 1,
+                            stdout: vec![],
+                        });
+                    }
+                } else {
+                    assert_eq!(args[0], "init");
+                }
+                return Ok(Reply {
+                    exit: 0,
+                    stdout: vec![],
+                });
+            }
             assert_eq!(p, "gh");
             let method = args[2].as_str();
             let endpoint = &args[3];
             let mut exit = 0;
             let json = match (method, endpoint.as_str()) {
                 ("POST", "graphql") => {
-                    json!({"data":{"repository":{"release":self.draft.map(|_|json!({"databaseId":7}))}}})
+                    json!({"data":{"repository":{"release":self.draft.map(|_|json!({"databaseId":if self.replacement {8} else {7}}))}}})
                 }
                 ("GET", "repos/org/repo/commits/dev") => json!({"sha":OID}),
+                ("GET", "repos/org/repo/releases/8") => {
+                    let mut r = self.record();
+                    r["id"] = json!(8);
+                    r
+                }
+                ("GET", "repos/org/repo/git/ref/tags/content-123") if self.tag.is_some() => {
+                    json!({"ref":"refs/tags/content-123","object":{"type":if self.tag.as_deref()==Some(TAG_OID) {"tag"} else {"commit"},"sha":self.tag}})
+                }
+                ("POST", "repos/org/repo/git/tags") => {
+                    json!({"tag":"content-123","sha":TAG_OID,"object":{"type":"commit","sha":OID}})
+                }
+                ("GET", ep) if ep == format!("repos/org/repo/git/tags/{TAG_OID}") => {
+                    json!({"tag":"content-123","sha":TAG_OID,"message":"Verified assets for GitHub release 7","object":{"type":"commit","sha":OID}})
+                }
+                ("POST", "repos/org/repo/git/refs") => {
+                    assert!(self.tag.is_none());
+                    self.tag = Some(TAG_OID.into());
+                    json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+                }
+                ("DELETE", "repos/org/repo/releases/7") => {
+                    assert!(self.draft.is_some());
+                    self.draft = None;
+                    self.uploads.clear();
+                    self.deletions += 1;
+                    Value::Null
+                }
+                ("GET", "repos/org/repo/releases/7") if self.draft.is_none() => {
+                    exit = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
                 ("GET", "repos/org/repo/git/ref/tags/content-123") if self.draft == Some(false) => {
                     json!({"object":{"type":"commit","sha":OID}})
                 }
@@ -967,6 +1030,9 @@ mod content_assets {
                     self.declaration = self.request["body"].as_str().map(str::to_owned);
                     self.create_count += 1;
                     self.draft = Some(true);
+                    if self.lose_create_response {
+                        exit = 1;
+                    }
                     self.record()
                 }
                 ("POST", ep)
@@ -1124,5 +1190,119 @@ mod content_assets {
         assert!(publish_assets(&args, &mut gh).is_err());
         assert_eq!(n, gh.upload_count);
         assert_eq!(gh.draft, Some(false));
+    }
+    fn event_request(tmp: &Path, args: &[String], filename: &str) -> (Vec<String>, Vec<String>) {
+        let path = tmp.join(filename).to_str().unwrap().to_owned();
+        let mut full = vec!["--events".to_owned(), path.clone()];
+        full.extend_from_slice(args);
+        (
+            full,
+            vec![path, "org/repo".into(), "content".into(), OID.into()],
+        )
+    }
+    fn events(clean: &[String]) -> Vec<Value> {
+        fs::read_to_string(&clean[0])
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    }
+    #[test]
+    fn confirms_owner_before_upload_and_never_claims_a_reused_or_uncertain_record() {
+        for scenario in ["new", "observed", "existing", "public", "no-events-file"] {
+            let (temp, args) = request();
+            let (with_events, clean) = event_request(temp.path(), &args, "events");
+            let mut gh = Github {
+                reject: true,
+                ..Default::default()
+            };
+            match scenario {
+                "existing" => gh.draft = Some(true),
+                "observed" => gh.lose_create_response = true,
+                "public" => {
+                    gh.draft = Some(false);
+                    gh.uploads.extend([
+                        ("pack.zip".into(), b"pack".to_vec()),
+                        ("carrier.dll".into(), b"dll".to_vec()),
+                    ]);
+                }
+                "no-events-file" => {
+                    cleanup(&clean, &mut gh).unwrap();
+                    assert_eq!(gh.deletions, 0);
+                    continue;
+                }
+                _ => {}
+            }
+            assert!(publish_assets(&with_events, &mut gh).is_err());
+            let records = events(&clean);
+            if scenario == "new" {
+                assert_eq!(records[1]["event"], "draft-created");
+                assert_eq!(records[1]["release_id"], 7);
+            }
+            if scenario == "observed" {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0]["event"], "draft-create-requested");
+            }
+            if scenario == "existing" || scenario == "public" {
+                assert!(records.is_empty());
+            }
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.deletions, u32::from(scenario == "new"));
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.deletions, u32::from(scenario == "new"));
+        }
+    }
+    #[test]
+    fn cleans_owned_release_and_tag_and_preserves_preexisting_moved_or_replaced_objects() {
+        for case in [
+            "owned",
+            "preexisting",
+            "moved",
+            "moved-on-push",
+            "replacement",
+            "failed-publication",
+            "wrong-scope",
+        ] {
+            let (temp, args) = request();
+            let (with_events, clean) = event_request(temp.path(), &args, "events");
+            let mut gh = Github::default();
+            if case == "preexisting" {
+                gh.tag = Some(OID.into());
+            }
+            gh.fail_patch = case == "failed-publication";
+            assert_eq!(
+                publish_assets(&with_events, &mut gh).is_ok(),
+                !gh.fail_patch
+            );
+            let rows = events(&clean);
+            assert_eq!(rows[0]["event"], "draft-create-requested");
+            assert_eq!(rows[1]["release_id"], 7);
+            assert_eq!(rows.len(), if case == "preexisting" { 2 } else { 3 });
+            if case == "moved" {
+                gh.tag = Some(OID.into());
+            }
+            gh.moved_on_push = case == "moved-on-push";
+            gh.replacement = case == "replacement";
+            if case == "wrong-scope" {
+                let mut other = clean.clone();
+                other[2] = "production".into();
+                assert!(cleanup(&other, &mut gh).is_err());
+                assert_eq!(gh.deletions, 0);
+                continue;
+            }
+            cleanup(&clean, &mut gh).unwrap();
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.deletions, u32::from(case != "replacement"));
+            assert_eq!(
+                gh.ref_deletions,
+                u32::from(case == "owned" || case == "failed-publication")
+            );
+            if matches!(case, "moved" | "moved-on-push" | "preexisting") {
+                assert_eq!(gh.tag.as_deref(), Some(OID));
+            }
+            if case == "replacement" {
+                assert_eq!(gh.tag.as_deref(), Some(TAG_OID));
+            }
+        }
     }
 }

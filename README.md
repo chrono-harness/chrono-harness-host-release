@@ -16,6 +16,10 @@
 
 新草稿绑定到 TARGET 解析出的提交，相同草稿只追加缺失的命名资产。已公开的同标签记录允许跨后续源码提交复用。验证器读取完整的实际下载，退出 0 后重新核对资产清单并读取最终公开状态。成功输出一行 `published TAG` 或 `reused TAG`。命令保留失败草稿，供以相同输入重试。GitHub 提供发行记录和资产观察，验证器负责解释领域内容。[发布契约](https://github.com/chrono-harness/chrono-harness-host-release/issues/158)
 
+临时资源发行可传 `publish-assets --events PATH REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... '{dir}' ...`。PATH 是本次作业保护的全新文件路径。JSONL 在请求创建前写入 `draft-create-requested`；GitHub 确认该请求创建了与 tag 和目标提交匹配的草稿时写入 `draft-created` 与正数 `release_id`。存在的草稿或公开发行、请求失去回包后重新观察到的对象都没有创建归属。新建草稿在领域验证通过后可显式创建 annotated tag，只有 GitHub 确认创建 ref 才会写入 `tag-created` 与 `ref_oid`。每条事件带 `repository`、`tag`、`target_commit`，写盘后才进入后续阶段。
+
+对专用前缀下实行单写者的验证发行，运行 `chrono-host-release cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT`。调用方从受保护的作业传入同一事件文件、独立确定的仓库、前缀和完整提交 OID。清理按已确认的 release ID 以及 `PREFIX-后缀` 的实际 tag 和目标检查发行。若有已确认的 tag 创建回执，清理还核对 annotated tag 对象及 release ID，再用 Git 的精确 OID lease 删除 ref。已有或移动的 ref、替换的发行均保留。空文件、文件缺失、仅有创建意图和重复清理均可成功结束。GitHub 已写入而创建确认尚未落盘的对象会保留。发行删除与 ref 删除分别由 GitHub 和 Git 执行。
+
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。
 
 原生发行前端使用 PATH 中提供 `original-report-v1` 的 chrono-host-bootstrap 验收构建原件。本仓安装清单固定该工具的发行版本与两平台摘要。导出从宿主根目录读取登记的构建报告与操作流；历史验收向报告生产者传入原提交和原树。发布配方及工作流由 release 自己从宿主的固定 Git 树读取。
