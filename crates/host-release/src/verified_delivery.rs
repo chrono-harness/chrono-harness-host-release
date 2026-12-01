@@ -328,6 +328,21 @@ pub fn sized_uploaded_asset(
     observed_bytes == Some(bytes) && uploaded_asset((name, Some(digest)), actual)
 }
 
+/// An immutable upload receipt binds a positive asset ID to the complete pinned identity.
+pub fn confirmed_asset_id(
+    name: &str, digest: &str, bytes: u64, actual: ObservedAsset,
+    observed_bytes: Option<u64>, id: Option<u64>,
+) -> (confirmed: Option<u64>)
+    ensures confirmed == (if matching_asset((name, Some(digest)), actual)
+        && observed_bytes == Some(bytes) && id is Some && id.unwrap() > 0 { id } else { None }),
+{
+    if sized_uploaded_asset(name, digest, bytes, actual, observed_bytes) {
+        match id { Some(value) if value > 0 => Some(value), _ => None }
+    } else {
+        None
+    }
+}
+
 /// The publisher owns a BTreeMap keyed by asset name. A successful take
 /// returns the original pin and consumes exactly one key.
 pub trait PendingAssets {
