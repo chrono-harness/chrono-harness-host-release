@@ -15,3 +15,7 @@
 ## 本仓验证
 
 产品位于 [`crates/host-release`](../crates/host-release)。原生测试位于 [`crates/host-release-tests`](../crates/host-release-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更选择发布配方的生产证明、独立边界预期及原生检查。GitHub 汇总读取固定候选的单元原件。
+
+## 安装 Action
+
+正式发行作业将精确版本与 Linux x86_64、macOS arm64 下载摘要写入本仓的 `component-actions/stable`。回补公开正式版时，从 `dev` 派发同一 Release 工作流，`tag` 填完整版本标签。沿用本仓内容写入权限。同版重放复用提交，晚到旧版不移动分支。
