@@ -81,6 +81,13 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "cleanup-created-assets")
+    {
+        chrono_host_release::publication::content::run_cleanup(&args[1..])?;
+        return Ok(0);
+    }
     if let Some(("publish-assets", request)) =
         args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest))
     {

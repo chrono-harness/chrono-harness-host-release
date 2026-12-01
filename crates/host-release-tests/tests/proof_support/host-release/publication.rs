@@ -29,4 +29,12 @@ fn content_visibility_requires_fresh_complete_validated_assets(draft:bool, compl
     assert(action == 1 ==> draft);
     assert(action == 2 ==> !draft);
 }
+#[cfg(verus_keep_ghost)]
+fn cleanup_requires_a_confirmed_matching_release(id: u64, seen: Option<u64>, visible: bool, tag: bool, target: bool) {
+    let created=publication::confirmed_draft_id(seen,Some(!visible),tag,target);
+    let owned=publication::matches_cleanup_release(id,seen,tag,target);
+    assert(created is Some ==> !visible && tag && target);
+    assert(owned ==> seen == Some(id) && id > 0 && tag && target);
+}
+
 }

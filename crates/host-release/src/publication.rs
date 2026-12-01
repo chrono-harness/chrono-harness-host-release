@@ -20,6 +20,22 @@ pub fn asset_visibility_action(draft: bool, complete: bool, validated: bool, sam
     else if draft { 1 } else { 2 }
 }
 
+/// A create response identifies an owned draft only when it confirms the requested identity.
+pub fn confirmed_draft_id(id: Option<u64>, draft: Option<bool>, same_tag: bool, same_target: bool) -> (owned: Option<u64>)
+    ensures owned == (if draft == Some(true) && same_tag && same_target && id is Some && id.unwrap() > 0 { id } else { None }),
+{
+    match id {
+        Some(value) if value > 0 && draft == Some(true) && same_tag && same_target => Some(value),
+        _ => None,
+    }
+}
+
+pub fn matches_cleanup_release(wanted: u64, observed: Option<u64>, same_tag: bool, same_target: bool) -> (owned: bool)
+    ensures owned == (wanted > 0 && observed == Some(wanted) && same_tag && same_target),
+{
+    wanted > 0 && observed == Some(wanted) && same_tag && same_target
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -105,9 +121,24 @@ fn api(
     body: Option<Value>,
     absent: bool,
 ) -> Result<Option<Value>, String> {
+    let prepared = body
+        .as_ref()
+        .map(|value| commands.body(value))
+        .transpose()?;
+    api_with_body_path(commands, method, endpoint, prepared, absent)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn api_with_body_path(
+    commands: &mut impl Commands,
+    method: &str,
+    endpoint: String,
+    body: Option<String>,
+    absent: bool,
+) -> Result<Option<Value>, String> {
     let mut args = vec!["api".into(), "--method".into(), method.into(), endpoint];
-    if let Some(body) = body {
-        args.extend(["--input".into(), commands.body(&body)?]);
+    if let Some(path) = body {
+        args.extend(["--input".into(), path]);
     }
     let reply = commands.execute("gh", &args)?;
     let value: Value = crate::codec::json(&reply.stdout)?;
@@ -780,11 +811,27 @@ pub mod content {
         ))
     }
 
+    fn record_event(file: &mut Option<fs::File>, event: Value) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(file) = file {
+            let mut line = serde_json::to_vec(&event).map_err(error)?;
+            line.push(b'\n');
+            file.write_all(&line)
+                .and_then(|()| file.sync_data())
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
     pub fn publish_assets(
         args: &[String],
         commands: &mut impl AssetCommands,
     ) -> Result<String, String> {
-        let usage = "usage: chrono-host-release publish-assets REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... {dir} ...";
+        let usage = "usage: chrono-host-release publish-assets [--events PATH] REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... {dir} ...";
+        let (events_path, args) = match args {
+            [flag, path, rest @ ..] if flag == "--events" => (Some(path), rest),
+            _ => (None, args),
+        };
         let separator = args.iter().position(|v| v == "--").ok_or(usage)?;
         let [repo, tag, target, paths @ ..] = &args[..separator] else {
             return Err(usage.into());
@@ -842,6 +889,10 @@ pub mod content {
             "Asset names: {}",
             serde_json::to_string(&assets.keys().collect::<Vec<_>>()).map_err(error)?
         );
+        let mut events = events_path
+            .map(fs::File::create_new)
+            .transpose()
+            .map_err(error)?;
         let existing = release_by_pending_tag(repo, tag, commands)?;
         let mut source = None;
         if existing.as_ref().is_none_or(|r| r["draft"] != false) {
@@ -854,20 +905,50 @@ pub mod content {
             verify_tag(repo, tag, &oid, commands, true)?;
             source = Some(oid);
         }
+        let mut owned_draft = false;
         let release = match existing {
             Some(record) => record,
             None => {
-                let created = api(
+                let oid = source
+                    .as_deref()
+                    .ok_or_else(|| error("missing creation target"))?;
+                let request = commands.body(&json!({
+                    "tag_name": tag, "name": tag, "body": declaration,
+                    "target_commitish": oid, "draft": true, "make_latest": "false"
+                }))?;
+                record_event(
+                    &mut events,
+                    json!({
+                        "event":"draft-create-requested","repository":repo,"tag":tag,"target_commit":oid
+                    }),
+                )?;
+                let created = api_with_body_path(
                     commands,
                     "POST",
                     format!("repos/{repo}/releases"),
-                    Some(json!({
-                        "tag_name":tag,"name":tag,"body":declaration,"target_commitish":source,"draft":true,"make_latest":"false"
-                    })),
+                    Some(request),
                     false,
                 );
                 match created {
-                    Ok(Some(record)) => record,
+                    Ok(Some(record)) => {
+                        let id = confirmed_draft_id(
+                            record["id"].as_u64(),
+                            record["draft"].as_bool(),
+                            record["tag_name"].as_str() == Some(tag),
+                            record["target_commitish"].as_str() == Some(oid),
+                        )
+                        .ok_or_else(|| {
+                            error("creation response did not confirm the requested draft")
+                        })?;
+                        record_event(
+                            &mut events,
+                            json!({
+                                "event":"draft-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id
+                            }),
+                        )?;
+                        owned_draft = events.is_some();
+                        record
+                    }
                     failed => release_by_pending_tag(repo, tag, commands)?.ok_or_else(|| {
                         failed
                             .err()
@@ -995,6 +1076,18 @@ pub mod content {
                     commands,
                     true,
                 )?;
+                if owned_draft {
+                    claim_tag(
+                        &mut events,
+                        repo,
+                        tag,
+                        source
+                            .as_deref()
+                            .ok_or_else(|| error("missing tag target"))?,
+                        id,
+                        commands,
+                    )?;
+                }
                 let result = api(
                     commands,
                     "PATCH",
@@ -1039,5 +1132,266 @@ pub mod content {
             "{} {tag}",
             if published { "published" } else { "reused" }
         ))
+    }
+
+    fn claim_tag(
+        events: &mut Option<fs::File>,
+        repo: &str,
+        tag: &str,
+        oid: &str,
+        id: u64,
+        commands: &mut impl Commands,
+    ) -> Result<(), String> {
+        let reference = format!("refs/tags/{tag}");
+        let endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
+        if api(commands, "GET", endpoint, None, true)?.is_some() {
+            return verify_tag(repo, tag, oid, commands, false);
+        }
+        let object=api(commands,"POST",format!("repos/{repo}/git/tags"),Some(json!({
+            "tag":tag,"message":format!("Verified assets for GitHub release {id}"),"object":oid,"type":"commit"
+        })),false)?.ok_or_else(|| error("missing annotated tag object"))?;
+        let tag_oid = object["sha"]
+            .as_str()
+            .filter(|sha| policy::valid_release_oid(sha.as_bytes()))
+            .ok_or_else(|| error("invalid annotated tag OID"))?;
+        if object["tag"] != tag
+            || object["object"]["type"] != "commit"
+            || object["object"]["sha"] != oid
+        {
+            return Err(error(
+                "annotated tag response differs from the requested target",
+            ));
+        }
+        let created = api(
+            commands,
+            "POST",
+            format!("repos/{repo}/git/refs"),
+            Some(json!({"ref":reference,"sha":tag_oid})),
+            false,
+        );
+        match created {
+            Ok(Some(row))
+                if row["ref"] == reference
+                    && row["object"]["type"] == "tag"
+                    && row["object"]["sha"] == tag_oid =>
+            {
+                record_event(
+                    events,
+                    json!({"event":"tag-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id,"ref_oid":tag_oid}),
+                )
+            }
+            Ok(_) => Err(error(
+                "tag creation response differs from the requested ref",
+            )),
+            Err(original) => verify_tag(repo, tag, oid, commands, false).map_err(|_| original),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Event {
+        event: String,
+        repository: String,
+        tag: String,
+        target_commit: String,
+        release_id: Option<u64>,
+        ref_oid: Option<String>,
+    }
+    struct Ownership {
+        tag: String,
+        release: u64,
+        ref_oid: Option<String>,
+    }
+
+    fn read_ownership(
+        path: &Path,
+        repo: &str,
+        prefix: &str,
+        oid: &str,
+    ) -> Result<Option<Ownership>, String> {
+        let contents = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(error(err)),
+        };
+        let mut tag = None;
+        let mut release = None;
+        let mut ref_oid = None;
+        for line in contents.lines() {
+            let row: Event = serde_json::from_str(line).map_err(error)?;
+            if row.repository != repo
+                || row.target_commit != oid
+                || !name(&row.tag)
+                || !row
+                    .tag
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                || tag.as_ref().is_some_and(|t| t != &row.tag)
+            {
+                return Err(error(
+                    "creation event is outside the requested cleanup scope",
+                ));
+            }
+            match row.event.as_str() {
+                "draft-create-requested"
+                    if tag.is_none() && row.release_id.is_none() && row.ref_oid.is_none() =>
+                {
+                    tag = Some(row.tag)
+                }
+                "draft-created"
+                    if tag.is_some()
+                        && release.is_none()
+                        && row.release_id.is_some_and(|id| id > 0)
+                        && row.ref_oid.is_none() =>
+                {
+                    release = row.release_id
+                }
+                "tag-created"
+                    if release.is_some()
+                        && release == row.release_id
+                        && ref_oid.is_none()
+                        && row
+                            .ref_oid
+                            .as_ref()
+                            .is_some_and(|oid| policy::valid_release_oid(oid.as_bytes())) =>
+                {
+                    ref_oid = row.ref_oid
+                }
+                _ => return Err(error("invalid creation event sequence")),
+            }
+        }
+        Ok(release.map(|release| Ownership {
+            tag: tag.expect("draft creation follows a request"),
+            release,
+            ref_oid,
+        }))
+    }
+
+    pub fn run_cleanup(args: &[String]) -> Result<(), String> {
+        cleanup(args, &mut Github(tempfile::tempdir().map_err(error)?))
+    }
+
+    pub fn cleanup(args: &[String], commands: &mut impl Commands) -> Result<(), String> {
+        let [path, repo, prefix, oid] = args else {
+            return Err(error(
+                "usage: cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT",
+            ));
+        };
+        if !name(prefix)
+            || !repo
+                .split_once('/')
+                .is_some_and(|(a, b)| name(a) && name(b))
+            || !policy::valid_release_oid(oid.as_bytes())
+        {
+            return Err(error("invalid cleanup scope"));
+        }
+        let Some(owned) = read_ownership(Path::new(path), repo, prefix, oid)? else {
+            return Ok(());
+        };
+        let tag = &owned.tag;
+        let id = owned.release;
+        if let Some(replacement) = release_by_pending_tag(repo, tag, commands)? {
+            if header(&replacement, tag)?.0 != id || replacement["target_commitish"] != oid.as_str()
+            {
+                return Ok(());
+            }
+        }
+        let endpoint = format!("repos/{repo}/releases/{id}");
+        if let Some(release) = api(commands, "GET", endpoint.clone(), None, true)? {
+            if !matches_cleanup_release(
+                id,
+                release["id"].as_u64(),
+                release["tag_name"] == tag.as_str(),
+                release["target_commitish"] == oid.as_str(),
+            ) {
+                return Ok(());
+            }
+            let deleted = commands.execute(
+                "gh",
+                &[
+                    "api".into(),
+                    "--method".into(),
+                    "DELETE".into(),
+                    endpoint.clone(),
+                ],
+            )?;
+            if api(commands, "GET", endpoint, None, true)?.is_some() {
+                return Err(error(format!(
+                    "release {id} still exists after deletion (exit {})",
+                    deleted.exit
+                )));
+            }
+        }
+        let Some(ref_oid) = owned.ref_oid else {
+            return Ok(());
+        };
+        if release_by_pending_tag(repo, tag, commands)?.is_some() {
+            return Ok(());
+        }
+        let ref_endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
+        let matches_owned = |row: &Value| {
+            row["ref"] == format!("refs/tags/{tag}")
+                && row["object"]["type"] == "tag"
+                && row["object"]["sha"] == ref_oid.as_str()
+        };
+        if !api(commands, "GET", ref_endpoint.clone(), None, true)?
+            .as_ref()
+            .is_some_and(matches_owned)
+        {
+            return Ok(());
+        }
+        let obj = read_api(commands, format!("repos/{repo}/git/tags/{ref_oid}"))?;
+        if obj["sha"] != ref_oid.as_str()
+            || obj["tag"] != tag.as_str()
+            || obj["object"]["type"] != "commit"
+            || obj["object"]["sha"] != oid.as_str()
+            || obj["message"].as_str().map(str::trim_end)
+                != Some(format!("Verified assets for GitHub release {id}").as_str())
+        {
+            return Ok(());
+        }
+        let scratch = tempfile::tempdir().map_err(error)?;
+        let scratch = scratch
+            .path()
+            .to_str()
+            .ok_or_else(|| error("non UTF-8 Git directory"))?
+            .to_owned();
+        let status = commands.execute(
+            "git",
+            &[
+                "init".into(),
+                "--quiet".into(),
+                "--bare".into(),
+                scratch.clone(),
+            ],
+        )?;
+        if status.exit != 0 {
+            return Err(error("could not prepare Git ref cleanup"));
+        }
+        let status = commands.execute(
+            "git",
+            &[
+                "-C".into(),
+                scratch,
+                "-c".into(),
+                "credential.helper=".into(),
+                "-c".into(),
+                "credential.helper=!gh auth git-credential".into(),
+                "push".into(),
+                format!("--force-with-lease=refs/tags/{tag}:{ref_oid}"),
+                format!("https://github.com/{repo}.git"),
+                format!(":refs/tags/{tag}"),
+            ],
+        )?;
+        if api(commands, "GET", ref_endpoint, None, true)?
+            .as_ref()
+            .is_some_and(matches_owned)
+        {
+            return Err(error(format!(
+                "owned tag still exists after compare-and-swap (exit {})",
+                status.exit
+            )));
+        }
+        Ok(())
     }
 }
