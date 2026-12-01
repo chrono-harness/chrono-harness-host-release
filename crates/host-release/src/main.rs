@@ -82,7 +82,10 @@ fn run() -> Result<i32, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     if args.first().is_some_and(|cmd| cmd == "source-tag-history") {
-        chrono_host_release::source_history::run(&args[1..], &mut std::io::stdout().lock())?;
+        chrono_host_release::verified_recipe::source_history::run(
+            &args[1..],
+            &mut std::io::stdout().lock(),
+        )?;
         return Ok(0);
     }
     if matches!(

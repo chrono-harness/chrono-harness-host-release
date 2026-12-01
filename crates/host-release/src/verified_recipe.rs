@@ -40,7 +40,6 @@ pub mod recipe;
 #[cfg(verus_keep_ghost)]
 #[path = "registrations.rs"]
 pub mod registrations;
-#[cfg(verus_keep_ghost)]
 #[path = "source_history.rs"]
 pub mod source_history;
 #[cfg(verus_keep_ghost)]
@@ -50,7 +49,7 @@ pub mod staging;
 #[path = "transport.rs"]
 pub mod transport;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::{execution, frontend, receipt, recipe, source_history, staging};
+pub use crate::{execution, frontend, receipt, recipe, staging};
 
 #[cfg(verus_keep_ghost)]
 #[path = "delivery.rs"]
