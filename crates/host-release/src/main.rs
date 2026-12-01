@@ -81,6 +81,15 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(("publish-assets", request)) =
+        args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest))
+    {
+        println!(
+            "{}",
+            chrono_host_release::publication::content::run(request)?
+        );
+        return Ok(0);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "match-release-assets")

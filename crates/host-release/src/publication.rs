@@ -10,6 +10,16 @@ pub fn publication_attempt(run: u64, attempt: u64) -> (valid: bool)
 {
     run > 0 && attempt > 0
 }
+/// A validated, complete inventory may be reused when public or published when still a draft.
+pub fn asset_visibility_action(draft: bool, complete: bool, validated: bool, same_inventory: bool) -> (action: u8)
+    ensures (action == 1) == (draft && complete && validated && same_inventory),
+            (action == 2) == (!draft && complete && validated && same_inventory),
+            (action == 0) == (!complete || !validated || !same_inventory),
+{
+    if !complete || !validated || !same_inventory { 0 }
+    else if draft { 1 } else { 2 }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -406,18 +416,16 @@ fn remote_assets(
 
 #[cfg(not(verus_keep_ghost))]
 fn verify_tag(
-    config: &Config,
-    identity: &Identity,
+    repository: &str,
+    tag: &str,
+    source: &str,
     commands: &mut impl Commands,
     allow_absent: bool,
 ) -> Result<(), String> {
     let reference = api(
         commands,
         "GET",
-        format!(
-            "repos/{}/git/ref/tags/{}",
-            config.repository, identity.version
-        ),
+        format!("repos/{repository}/git/ref/tags/{tag}"),
         None,
         allow_absent,
     )?;
@@ -431,12 +439,12 @@ fn verify_tag(
             .filter(|s| crate::verified_recipe::delivery::valid_release_oid(s.as_bytes()))
             .ok_or_else(|| error("invalid tag object identity"))?;
         match object["type"].as_str() {
-            Some("commit") if oid == identity.source_commit => return Ok(()),
+            Some("commit") if oid == source => return Ok(()),
             Some("tag") => {
                 object = api(
                     commands,
                     "GET",
-                    format!("repos/{}/git/tags/{oid}", config.repository),
+                    format!("repos/{repository}/git/tags/{oid}"),
                     None,
                     false,
                 )?
@@ -469,24 +477,29 @@ pub(crate) fn verify_published(
     if release["draft"] != false || !remote_assets(config, id, assets, commands)?.is_empty() {
         return Err(error("origin must remain a complete public release"));
     }
-    verify_tag(config, identity, commands, false)?;
+    verify_tag(
+        &config.repository,
+        &identity.version,
+        &identity.source_commit,
+        commands,
+        false,
+    )?;
     Ok(json!({"release":release,"verified_ci":ci,"assets":assets}))
 }
 
 /// REST 按标签只能可靠读取公开版本。先按待发布标签定位，再按 ID 读取同一 Release。
 #[cfg(not(verus_keep_ghost))]
 fn release_by_pending_tag(
-    config: &Config,
-    identity: &Identity,
+    repository: &str,
+    tag: &str,
     commands: &mut impl Commands,
 ) -> Result<Option<Value>, String> {
-    let (owner, repo) = config
-        .repository
+    let (owner, repo) = repository
         .split_once('/')
         .ok_or_else(|| error("invalid repository"))?;
     let lookup = api(commands, "POST", "graphql".into(), Some(json!({
         "query": "query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
-        "variables": {"owner":owner, "repo":repo, "tag":identity.version}
+        "variables": {"owner":owner, "repo":repo, "tag":tag}
     })), false)?.ok_or_else(|| error("missing release lookup"))?;
     if lookup.get("errors").is_some() {
         return Err(error("GitHub reported errors looking up the release"));
@@ -501,10 +514,7 @@ fn release_by_pending_tag(
         .as_u64()
         .filter(|id| *id > 0)
         .ok_or_else(|| error("invalid release database ID"))?;
-    let release = read_api(
-        commands,
-        format!("repos/{}/releases/{id}", config.repository),
-    )?;
+    let release = read_api(commands, format!("repos/{repository}/releases/{id}"))?;
     if release["id"].as_u64() != Some(id) {
         return Err(error("release ID differs from lookup"));
     }
@@ -551,12 +561,18 @@ pub fn publish(
         "repos/{}/releases/tags/{}",
         config.repository, identity.version
     );
-    let existing = release_by_pending_tag(config, identity, commands)?;
+    let existing = release_by_pending_tag(&config.repository, &identity.version, commands)?;
     if existing
         .as_ref()
         .is_none_or(|release| release["draft"] == true)
     {
-        verify_tag(config, identity, commands, true)?;
+        verify_tag(
+            &config.repository,
+            &identity.version,
+            &identity.source_commit,
+            commands,
+            true,
+        )?;
     }
     let mut release = match existing {
         Some(release) => release,
@@ -599,7 +615,13 @@ pub fn publish(
         if !remote_assets(config, id, assets, commands)?.is_empty() {
             return Err(error("draft upload incomplete"));
         }
-        verify_tag(config, identity, commands, true)?;
+        verify_tag(
+            &config.repository,
+            &identity.version,
+            &identity.source_commit,
+            commands,
+            true,
+        )?;
         let note = format!(
             "Source: {}\nLanding CI: {} attempt {}\nRelease run: https://github.com/{}/actions/runs/{run}/attempts/{attempt}",
             identity.source_commit, ci["id"], ci["run_attempt"], config.repository,
@@ -623,6 +645,399 @@ pub fn publish(
     {
         return Err(error("public release verification failed"));
     }
-    verify_tag(config, identity, commands, false)?;
+    verify_tag(
+        &config.repository,
+        &identity.version,
+        &identity.source_commit,
+        commands,
+        false,
+    )?;
     Ok(json!({"release":observed,"verified_ci":ci,"release_branch":release_branch,"assets":assets}))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod content {
+    use super::*;
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    pub trait AssetCommands: Commands {
+        fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String>;
+    }
+
+    struct Github(tempfile::TempDir);
+
+    impl Commands for Github {
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            let result = Command::new(program)
+                .args(args)
+                .stderr(Stdio::inherit())
+                .output()
+                .map_err(error)?;
+            Ok(Reply {
+                exit: result.status.code().unwrap_or(-1),
+                stdout: result.stdout,
+            })
+        }
+
+        fn body(&mut self, value: &Value) -> Result<String, String> {
+            let path = self.0.path().join("request.json");
+            fs::write(&path, serde_json::to_vec(value).map_err(error)?).map_err(error)?;
+            Ok(path.to_string_lossy().into_owned())
+        }
+    }
+
+    impl AssetCommands for Github {
+        fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String> {
+            let file = fs::File::create_new(destination).map_err(error)?;
+            let status = Command::new("gh")
+                .args(["api", endpoint, "-H", "Accept: application/octet-stream"])
+                .stdout(file)
+                .status()
+                .map_err(error)?;
+            if !status.success() {
+                return Err(error(format!("asset download failed: {status}")));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn run(args: &[String]) -> Result<String, String> {
+        publish_assets(args, &mut Github(tempfile::tempdir().map_err(error)?))
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Remote {
+        id: u64,
+        digest: String,
+        size: u64,
+    }
+
+    fn inventory(
+        repo: &str,
+        id: u64,
+        expected: &BTreeMap<String, Asset>,
+        commands: &mut impl Commands,
+    ) -> Result<BTreeMap<String, Remote>, String> {
+        let page = read_api(
+            commands,
+            format!("repos/{repo}/releases/{id}/assets?per_page=100"),
+        )?;
+        let mut entries = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for row in page
+            .as_array()
+            .ok_or_else(|| error("invalid asset inventory"))?
+        {
+            let (n, state, digest) = observed_asset(row);
+            let key = n
+                .filter(|s| expected.contains_key(*s))
+                .ok_or_else(|| error("unexpected remote asset"))?;
+            let id = row["id"]
+                .as_u64()
+                .filter(|id| *id > 0 && ids.insert(*id))
+                .ok_or_else(|| error("ambiguous asset ID"))?;
+            let digest = digest
+                .filter(|d| policy::valid_digest(d) && state == Some("uploaded"))
+                .ok_or_else(|| error("invalid uploaded asset"))?;
+            let size = row["size"]
+                .as_u64()
+                .ok_or_else(|| error("invalid asset size"))?;
+            if entries
+                .insert(
+                    key.to_owned(),
+                    Remote {
+                        id,
+                        digest: digest.into(),
+                        size,
+                    },
+                )
+                .is_some()
+            {
+                return Err(error("duplicate asset name"));
+            }
+        }
+        Ok(entries)
+    }
+
+    fn header(record: &Value, tag: &str) -> Result<(u64, bool), String> {
+        if record["tag_name"].as_str() != Some(tag) {
+            return Err(error("different release tag"));
+        }
+        let id = record["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| error("invalid release ID"))?;
+        Ok((
+            id,
+            record["draft"]
+                .as_bool()
+                .ok_or_else(|| error("invalid release visibility"))?,
+        ))
+    }
+
+    pub fn publish_assets(
+        args: &[String],
+        commands: &mut impl AssetCommands,
+    ) -> Result<String, String> {
+        let usage = "usage: chrono-host-release publish-assets REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... {dir} ...";
+        let separator = args.iter().position(|v| v == "--").ok_or(usage)?;
+        let [repo, tag, target, paths @ ..] = &args[..separator] else {
+            return Err(usage.into());
+        };
+        let [validator, validator_args @ ..] = &args[separator + 1..] else {
+            return Err(usage.into());
+        };
+        if paths.is_empty()
+            || paths.len() >= 100
+            || validator.is_empty()
+            || validator_args
+                .iter()
+                .filter(|s| s.as_str() == "{dir}")
+                .count()
+                != 1
+            || !repo
+                .split_once('/')
+                .is_some_and(|(owner, repo)| name(owner) && name(repo))
+            || !name(tag)
+            || !target.split('/').all(name)
+        {
+            return Err(usage.into());
+        }
+        let mut assets = BTreeMap::new();
+        for supplied in paths {
+            let path = Path::new(supplied);
+            let key = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| name(n))
+                .ok_or_else(|| error("invalid asset name"))?;
+            let path = fs::canonicalize(path).map_err(error)?;
+            if !path.is_file() {
+                return Err(error("invalid asset file"));
+            }
+            let (sha256, size) = crate::files::file_identity(&path)?;
+            if assets
+                .insert(
+                    key.to_owned(),
+                    Asset {
+                        path: path
+                            .to_str()
+                            .ok_or_else(|| error("non UTF-8 asset path"))?
+                            .into(),
+                        sha256,
+                        size,
+                    },
+                )
+                .is_some()
+            {
+                return Err(error("duplicate asset name"));
+            }
+        }
+        let declaration = format!(
+            "Asset names: {}",
+            serde_json::to_string(&assets.keys().collect::<Vec<_>>()).map_err(error)?
+        );
+        let existing = release_by_pending_tag(repo, tag, commands)?;
+        let mut source = None;
+        if existing.as_ref().is_none_or(|r| r["draft"] != false) {
+            let commit = read_api(commands, format!("repos/{repo}/commits/{target}"))?;
+            let oid = commit["sha"]
+                .as_str()
+                .filter(|s| policy::valid_release_oid(s.as_bytes()))
+                .ok_or_else(|| error("unresolved release target"))?
+                .to_owned();
+            verify_tag(repo, tag, &oid, commands, true)?;
+            source = Some(oid);
+        }
+        let release = match existing {
+            Some(record) => record,
+            None => {
+                let created = api(
+                    commands,
+                    "POST",
+                    format!("repos/{repo}/releases"),
+                    Some(json!({
+                        "tag_name":tag,"name":tag,"body":declaration,"target_commitish":source,"draft":true,"make_latest":"false"
+                    })),
+                    false,
+                );
+                match created {
+                    Ok(Some(record)) => record,
+                    failed => release_by_pending_tag(repo, tag, commands)?.ok_or_else(|| {
+                        failed
+                            .err()
+                            .unwrap_or_else(|| error("draft creation failed"))
+                    })?,
+                }
+            }
+        };
+        let (id, draft) = header(&release, tag)?;
+        let release_api = format!("repos/{repo}/releases/{id}");
+        let mut remote = inventory(repo, id, &assets, commands)?;
+        if draft {
+            if release["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("Asset names: ") && body != declaration)
+            {
+                return Err(error("draft declares a different asset set"));
+            }
+            let oid = source
+                .as_deref()
+                .ok_or_else(|| error("missing draft target"))?;
+            if !release["target_commitish"]
+                .as_str()
+                .is_some_and(|old| old == target || old == oid)
+            {
+                return Err(error("different draft target"));
+            }
+            for (n, entry) in &remote {
+                if (entry.digest.as_str(), entry.size)
+                    != (assets[n].sha256.as_str(), assets[n].size)
+                {
+                    return Err(error(format!("conflicting draft asset: {n}")));
+                }
+            }
+            for (n, asset) in &assets {
+                if remote.contains_key(n) {
+                    continue;
+                }
+                let reply = commands.execute(
+                    "gh",
+                    &[
+                        "api".into(),
+                        "--method".into(),
+                        "POST".into(),
+                        format!(
+                            "https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={n}"
+                        ),
+                        "-H".into(),
+                        "Content-Type: application/octet-stream".into(),
+                        "-H".into(),
+                        format!("Content-Length: {}", asset.size),
+                        "--input".into(),
+                        asset.path.clone(),
+                    ],
+                )?;
+                if reply.exit != 0 {
+                    let fresh = inventory(repo, id, &assets, commands)?;
+                    if !fresh
+                        .get(n)
+                        .is_some_and(|row| row.digest == asset.sha256 && row.size == asset.size)
+                    {
+                        return Err(error(format!("asset upload exited {}: {n}", reply.exit)));
+                    }
+                }
+            }
+            remote = inventory(repo, id, &assets, commands)?;
+            if remote
+                .iter()
+                .any(|(n, row)| row.digest != assets[n].sha256 || row.size != assets[n].size)
+            {
+                return Err(error("draft upload changed bytes"));
+            }
+        }
+        if remote.len() != assets.len() {
+            return Err(error("incomplete release inventory"));
+        }
+        let downloads = tempfile::tempdir().map_err(error)?;
+        for (n, row) in &remote {
+            let path = downloads.path().join(n);
+            commands.download(&format!("repos/{repo}/releases/assets/{}", row.id), &path)?;
+            if crate::files::file_identity(&path)? != (row.digest.clone(), row.size) {
+                return Err(error(format!("download differs from release asset: {n}")));
+            }
+        }
+        let dir = downloads
+            .path()
+            .to_str()
+            .ok_or_else(|| error("non UTF-8 download directory"))?;
+        let argv = validator_args
+            .iter()
+            .map(|arg| {
+                if arg == "{dir}" {
+                    dir.into()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let validated = commands.execute(validator, &argv)?.exit == 0;
+        let current = read_api(commands, release_api.clone())?;
+        let (current_id, still_draft) = header(&current, tag)?;
+        if current_id != id
+            || (still_draft && current["body"] != release["body"])
+            || (still_draft
+                && (!draft || current["target_commitish"] != release["target_commitish"]))
+        {
+            return Err(error("release identity changed during validation"));
+        }
+        let fresh = inventory(repo, id, &assets, commands)?;
+        let action = asset_visibility_action(
+            still_draft,
+            fresh.len() == assets.len(),
+            validated,
+            fresh == remote,
+        );
+        let mut published = false;
+        match action {
+            1 => {
+                verify_tag(
+                    repo,
+                    tag,
+                    source
+                        .as_deref()
+                        .ok_or_else(|| error("missing draft target"))?,
+                    commands,
+                    true,
+                )?;
+                let result = api(
+                    commands,
+                    "PATCH",
+                    release_api,
+                    Some(json!({"draft":false,"make_latest":"false"})),
+                    false,
+                );
+                published = matches!(result,Ok(Some(ref r)) if header(r,tag)==Ok((id,false)));
+                if !published
+                    && !read_api(commands, format!("repos/{repo}/releases/{id}"))
+                        .is_ok_and(|r| header(&r, tag) == Ok((id, false)))
+                {
+                    return Err(result
+                        .err()
+                        .unwrap_or_else(|| error("draft publication failed")));
+                }
+            }
+            2 => {}
+            _ => {
+                return Err(error(
+                    "release validator rejected downloads or inventory changed",
+                ));
+            }
+        }
+        let public = read_api(commands, format!("repos/{repo}/releases/tags/{tag}"))?;
+        if header(&public, tag)? != (id, false) || inventory(repo, id, &assets, commands)? != remote
+        {
+            return Err(error("public release verification failed"));
+        }
+        if published {
+            verify_tag(
+                repo,
+                tag,
+                source
+                    .as_deref()
+                    .ok_or_else(|| error("missing publication target"))?,
+                commands,
+                false,
+            )?;
+        }
+        Ok(format!(
+            "{} {tag}",
+            if published { "published" } else { "reused" }
+        ))
+    }
 }

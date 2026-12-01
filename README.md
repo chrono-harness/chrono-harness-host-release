@@ -12,6 +12,10 @@
 
 标签触发的发布工作流可调用 `chrono-host-release check-pushed-tag TAG --prerelease`。正式标签通过 main 检查后输出一行 `false`，预览标签通过 dev 历史检查后输出一行 `true`。拒绝时退出 2 并向 stderr 报错，stdout 为空。省略 `--prerelease` 时只通过退出码报告准入。
 
+内容寻址的资源用 `chrono-host-release publish-assets REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... '{dir}' ...` 发布。每个输入文件的 basename 是资产名。命令按 GitHub 资产 ID 下载到临时目录，并核对大小与 SHA-256。它把验证器 argv 中唯一的 `{dir}` 参数替换为该目录。调用方提供只读的领域验证器，并用其余参数传入清单摘要等领域身份。
+
+新草稿绑定到 TARGET 解析出的提交，相同草稿只追加缺失的命名资产。已公开的同标签记录允许跨后续源码提交复用。验证器读取完整的实际下载，退出 0 后重新核对资产清单并读取最终公开状态。成功输出一行 `published TAG` 或 `reused TAG`。命令保留失败草稿，供以相同输入重试。GitHub 提供发行记录和资产观察，验证器负责解释领域内容。[发布契约](https://github.com/chrono-harness/chrono-harness-host-release/issues/158)
+
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。
 
 原生发行前端使用 PATH 中提供 `original-report-v1` 的 chrono-host-bootstrap 验收构建原件。本仓安装清单固定该工具的发行版本与两平台摘要。导出从宿主根目录读取登记的构建报告与操作流；历史验收向报告生产者传入原提交和原树。发布配方及工作流由 release 自己从宿主的固定 Git 树读取。
