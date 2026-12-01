@@ -7,7 +7,8 @@
       "title": "从产品版本追到发行资产和安装结果",
       "behavior": "每个产品独立发行。维护者从公开版本定位对应 GitHub 原始 run/attempt、固定源码、实际发布资产与安装记录，并据此确认该版本交付的功能。",
       "acceptance": [
-        "选择一个真实版本，逐项比对标签提交、平台资产身份、原作业和安装结果；取不到的原件在该版本验收中明确标为待核实。"
+        "选择一个真实版本，逐项比对标签提交、平台资产身份、原作业和安装结果；取不到的原件在该版本验收中明确标为待核实。",
+        "给定同一发行的预期资产和 GitHub 清单，match-release-assets 仅返回名称、上传状态、字节数、SHA-256 全部匹配的成员。缺失及不符成员不入选，重复名称或非法 pin 退出 2。"
       ],
       "requires": [
         "copier/template-version-roadmap",
@@ -16,7 +17,8 @@
         "main/coverage-claims"
       ],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-host-release/issues/13"
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/155"
       ]
     },
     {

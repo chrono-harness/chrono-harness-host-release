@@ -919,3 +919,38 @@ fn github_release_pagination_uses_the_final_complete_response() {
         assert!(release_page_state(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn release_inventory_compares_one_release_including_asset_lengths() {
+    use chrono_host_release::publication::match_release_assets;
+    use serde_json::json;
+
+    let hash = "a".repeat(64);
+    let pin = |name: &str| json!({"name":name, "size":2, "sha256":hash});
+    let asset = |name: &str, state: &str, size: u64, digest: &str| json!({"name":name,"state":state,"size":size,"digest":format!("sha256:{digest}")});
+    let good = asset("keep", "uploaded", 2, &hash);
+    let expected = [
+        "wrong-length",
+        "keep",
+        "wrong-digest",
+        "interrupted",
+        "missing",
+    ]
+    .map(pin);
+    let request = json!({
+        "expected": expected,
+        "assets":[asset("wrong-length","uploaded",3,&hash), good.clone(),
+            asset("wrong-digest","uploaded",2,&"b".repeat(64)), asset("interrupted","starter",2,&hash),
+            asset("extra","uploaded",2,&hash)]
+    });
+    let run = |value: serde_json::Value| match_release_assets(value.to_string().as_bytes());
+    assert_eq!(run(request).unwrap(), ["keep"]);
+    assert!(
+        run(json!({"expected":[pin("keep")],"assets":[]}))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(run(json!({"expected":[],"assets":[good.clone(),good]})).is_err());
+    assert!(run(json!({"expected":[pin("keep"),pin("keep")],"assets":[]})).is_err());
+    assert!(run(json!({"expected":[{"name":"a","size":2,"sha256":"bad"}],"assets":[]})).is_err());
+}
