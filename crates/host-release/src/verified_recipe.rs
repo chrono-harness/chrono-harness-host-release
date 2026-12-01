@@ -40,6 +40,8 @@ pub mod recipe;
 #[cfg(verus_keep_ghost)]
 #[path = "registrations.rs"]
 pub mod registrations;
+#[path = "release_document.rs"]
+pub mod release_document;
 #[path = "source_history.rs"]
 pub mod source_history;
 #[cfg(verus_keep_ghost)]

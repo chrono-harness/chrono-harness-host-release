@@ -81,6 +81,13 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if args.first().is_some_and(|cmd| cmd == "release-document") {
+        chrono_host_release::verified_recipe::release_document::run(
+            &args[1..],
+            std::io::stdout().lock(),
+        )?;
+        return Ok(0);
+    }
     if args.first().is_some_and(|cmd| cmd == "source-tag-history") {
         chrono_host_release::verified_recipe::source_history::run(
             &args[1..],
