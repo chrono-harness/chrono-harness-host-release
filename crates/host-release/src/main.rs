@@ -81,11 +81,15 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if args.first().is_some_and(|arg| arg == "match-release-assets") {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "match-release-assets")
+    {
         if args.len() != 1 {
             return Err("usage: chrono-host-release match-release-assets < inventory.json".into());
         }
-        let names = chrono_host_release::publication::match_release_assets(std::io::stdin().lock())?;
+        let names =
+            chrono_host_release::publication::match_release_assets(std::io::stdin().lock())?;
         serde_json::to_writer(std::io::stdout().lock(), &names).map_err(|err| err.to_string())?;
         println!();
         return Ok(0);
