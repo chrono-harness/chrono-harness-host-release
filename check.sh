@@ -21,11 +21,18 @@ cargo fmt --check --manifest-path crates/host-release/Cargo.toml
 product=crates/host-release/Cargo.toml
 cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl"
 cargo fmt --check --manifest-path crates/host-release-tests/Cargo.toml
-cargo test --locked --manifest-path crates/host-release-tests/Cargo.toml
 coverage_failure() {
   echo "E_VERUS_COVERAGE: $*" >&2
   exit 1
 }
+
+# The CLI root participates in the proof and is compiled as Cargo's binary target.
+executable=$(chrono-harness compiler-output-v1 select-cargo-bin \
+  "$(pwd -P)/$product" "$(pwd -P)/crates/host-release/src/main.rs" < "$scratch/build.jsonl") ||
+  coverage_failure "native release entry was not identified"
+test -x "$executable" || coverage_failure "native release executable is missing"
+CHRONO_HOST_RELEASE_TEST_EXE="$executable" \
+  cargo test --locked --manifest-path crates/host-release-tests/Cargo.toml
 
 # Read the exact library selected by Cargo in the build of the tested executable.
 stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl") ||
@@ -35,12 +42,6 @@ chrono-host-bootstrap check-compiler-sources native "$stem" \
   src/local.rs src/frontend.rs src/evidence.rs src/execution.rs src/receipt.rs src/preview.rs \
   src/process.rs src/transport.rs src/staging.rs src/delivery.rs src/publication.rs src/template_run.rs src/roadmap.rs ||
   coverage_failure "native library differs from required sources"
-
-# The CLI root participates in the proof and is compiled as Cargo's binary target.
-executable=$(chrono-harness compiler-output-v1 select-cargo-bin \
-  "$(pwd -P)/$product" "$(pwd -P)/crates/host-release/src/main.rs" < "$scratch/build.jsonl") ||
-  coverage_failure "native release entry was not identified"
-test -x "$executable" || coverage_failure "native release executable is missing"
 
 src=crates/host-release/src
 tests=crates/host-release-tests/tests

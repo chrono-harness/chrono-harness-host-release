@@ -135,10 +135,13 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
     if let Some(headers) = release_page_headers(&args) {
+        use std::io::Write;
+
         let raw = std::fs::read_to_string(headers).map_err(|e| format!("{headers}: {e}"))?;
         let output =
             release_page_output(chrono_host_release::template_run::release_page_state(&raw))?;
-        println!("{output}");
+        writeln!(std::io::stdout().lock(), "{output}")
+            .map_err(|error| format!("failed printing to stdout: {error}"))?;
         return Ok(0);
     }
     match args.as_slice() {
