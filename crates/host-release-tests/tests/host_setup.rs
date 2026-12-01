@@ -107,4 +107,33 @@ mod native {
         let extra = "[tools]\n[tasks.harness-setup]\nrun = ['sh .chrono-harness/install-tools.sh', 'another-command']";
         assert!(!setup_matches(extra, false));
     }
+
+    #[test]
+    fn installer_page_state_reports_a_closed_stdout_pipe() {
+        use std::process::{Command, Stdio};
+
+        let headers = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(headers.path(), b"HTTP/2 200\r\n\r\n").unwrap();
+        let executable = std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE")
+            .expect("the native check must provide the built chrono-host-release executable");
+        let mut command = Command::new(executable);
+        command
+            .args(["resolve-install-v1", "--page-state"])
+            .arg(headers.path());
+
+        let normal = command.output().unwrap();
+        assert_eq!(normal.status.code(), Some(0));
+        assert_eq!(normal.stdout, b"done\n");
+        assert!(normal.stderr.is_empty());
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let broken = command.stdout(Stdio::from(writer)).output().unwrap();
+        let stderr = String::from_utf8(broken.stderr).unwrap();
+        assert_eq!(broken.status.code(), Some(2), "{stderr}");
+        assert_eq!(
+            stderr,
+            "failed printing to stdout: Broken pipe (os error 32)\n"
+        );
+    }
 }
