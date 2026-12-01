@@ -2,7 +2,7 @@
 use super::policy::native_delivery as delivery;
 
 #[cfg(verus_keep_ghost)]
-use super::policy::publication;
+use super::policy::{delivery as verified_fields, publication};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -35,6 +35,17 @@ fn cleanup_requires_a_confirmed_matching_release(id: u64, seen: Option<u64>, vis
     let owned=publication::matches_cleanup_release(id,seen,tag,target);
     assert(created is Some ==> !visible && tag && target);
     assert(owned ==> seen == Some(id) && id > 0 && tag && target);
+}
+
+#[cfg(verus_keep_ghost)]
+fn temporary_branch_target_requires_the_requested_ref_and_a_commit_oid(
+    expected: &str, observed: Option<&str>, kind: Option<&str>, oid: &[u8]
+) {
+    let fields = [(observed, expected), (kind, "commit")];
+    let matches = verified_fields::text_fields(&fields);
+    let valid = verified_fields::valid_release_oid(oid);
+    assert(matches && valid ==> verified_fields::text_pair(fields@[0])
+        && verified_fields::text_pair(fields@[1]) && verified_fields::release_oid(oid@));
 }
 
 }

@@ -18,6 +18,8 @@
 
 临时资源发行可传 `publish-assets --events PATH REPOSITORY TAG TARGET ASSET... -- VALIDATOR ... '{dir}' ...`。PATH 是本次作业保护的全新文件路径。JSONL 在请求创建前写入 `draft-create-requested`；GitHub 确认该请求创建了与 tag 和目标提交匹配的草稿时写入 `draft-created` 与正数 `release_id`。存在的草稿或公开发行、请求失去回包后重新观察到的对象都没有创建归属。新建草稿在领域验证通过后可显式创建 annotated tag，只有 GitHub 确认创建 ref 才会写入 `tag-created` 与 `ref_oid`。每条事件带 `repository`、`tag`、`target_commit`，写盘后才进入后续阶段。
 
+受保护的临时验证作业可使用 `publish-assets --events PATH --branch-target-output "$GITHUB_OUTPUT" REPOSITORY TAG BRANCH ASSET... -- VALIDATOR ...`。资源准备完毕后，发布器读取指定分支的精确 ref 和提交对象，向现有步骤输出追加 `target_commit`，再以该提交创建草稿。后续步骤用这个输出清理本次作业创建的对象。复用已公开的发行时没有创建归属，也不输出目标。
+
 对专用前缀下实行单写者的验证发行，运行 `chrono-host-release cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT`。调用方从受保护的作业传入同一事件文件、独立确定的仓库、前缀和完整提交 OID。清理按已确认的 release ID 以及 `PREFIX-后缀` 的实际 tag 和目标检查发行。若有已确认的 tag 创建回执，清理还核对 annotated tag 对象及 release ID，再用 Git 的精确 OID lease 删除 ref。已有或移动的 ref、替换的发行均保留。空文件、文件缺失、仅有创建意图和重复清理均可成功结束。GitHub 已写入而创建确认尚未落盘的对象会保留。发行删除与 ref 删除分别由 GitHub 和 Git 执行。
 
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。
