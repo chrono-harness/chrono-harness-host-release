@@ -156,8 +156,8 @@ fn run() -> Result<i32, String> {
             chrono_host_release::template_run::acceptance(std::io::stdin().lock())?;
             Ok(0)
         },
-        [command, flag, binary, repo, selector, linux, macos, pages @ ..] if command == "resolve-install-v1" && flag == "--mise-tool" => {
-            let tool = chrono_host_release::template_run::resolve_mise_tool(binary,repo,selector,linux,macos,pages)?;
+        [command, flag, binary, repo, selector, linux, macos, pages @ ..] if command == "resolve-install-v1" && matches!(flag.as_str(),"--mise-tool"|"--fresh-mise-tool") => {
+            let tool = chrono_host_release::template_run::render_install_tool(binary,repo,selector,linux,macos,pages,flag=="--fresh-mise-tool")?;
             print!("{tool}");
             Ok(0)
         },

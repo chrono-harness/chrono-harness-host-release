@@ -894,6 +894,33 @@ fn mise_installation_reads_all_original_pages_and_emits_one_tool() {
             "[tools.\"http:tool\"]\nversion = \"5.4.3-beta.2\"\nbin = \"tool\"\n[tools.\"http:tool\".platforms]\nlinux-x64 = {{ url = \"{prefix}/one\", checksum = \"{checksum}\" }}\nmacos-arm64 = {{ url = \"{prefix}/two\", checksum = \"{checksum}\" }}\n"
         )
     );
+    let fresh = chrono_host_release::template_run::render_install_tool(
+        "tool", "x/y", "preview", "one", "two", &pages, true,
+    )
+    .unwrap();
+    let mut fresh: toml::Value = toml::from_str(&fresh).unwrap();
+    let baseline: toml::Value = toml::from_str(&actual).unwrap();
+    let record = fresh["tools"]["http:tool"].as_table_mut().unwrap();
+    assert_eq!(
+        record.remove("headers").unwrap()["Cache-Control"].as_str(),
+        Some("no-cache")
+    );
+    for (_, asset) in record
+        .get_mut("platforms")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .iter_mut()
+    {
+        let url = asset["url"]
+            .as_str()
+            .unwrap()
+            .strip_suffix("?download={{ now() | date(format='%s') }}")
+            .unwrap()
+            .to_owned();
+        asset["url"] = toml::Value::String(url);
+    }
+    assert_eq!(fresh, baseline);
     assert!(resolve_mise_tool("tool", "x/y", "stable", "one", "two", &pages).is_err());
 }
 
