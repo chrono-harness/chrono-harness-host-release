@@ -1,0 +1,6 @@
+[tools."http:chrono-host-release"]
+version = "0.1.14"
+bin = "chrono-host-release"
+[tools."http:chrono-host-release".platforms]
+linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.14/chrono-host-release-linux-x86_64", checksum = "sha256:88a9c99ffae4028a64275dea5aaba894fe3ce4f50010267aca89559b630d4183" }
+macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.14/chrono-host-release-macos-aarch64", checksum = "sha256:cdd8b3c1f1e7cfe53ef1d6e04fac97e63345376f9b87ddeb9ffffc68fd418853" }
