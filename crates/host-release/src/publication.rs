@@ -305,6 +305,59 @@ pub(crate) fn observed_asset(asset: &Value) -> policy::ObservedAsset<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn match_release_assets(input: impl std::io::Read) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pin {
+        name: String,
+        size: u64,
+        sha256: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inventory {
+        expected: Vec<Pin>,
+        assets: Vec<Value>,
+    }
+
+    let inventory: Inventory = serde_json::from_reader(input).map_err(error)?;
+    let mut assets = BTreeMap::new();
+    for asset in &inventory.assets {
+        let name = asset["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| error("missing remote asset name"))?;
+        if assets.insert(name, asset).is_some() {
+            return Err(error(format!("duplicate remote asset: {name}")));
+        }
+    }
+    let mut pins = BTreeMap::new();
+    for pin in &inventory.expected {
+        if pin.name.is_empty() || !policy::valid_digest(&pin.sha256) {
+            return Err(error("invalid expected asset identity"));
+        }
+        if pins.insert(&pin.name, pin).is_some() {
+            return Err(error(format!("duplicate expected asset: {}", pin.name)));
+        }
+    }
+    Ok(pins
+        .into_iter()
+        .filter_map(|(name, pin)| {
+            let asset = assets.get(name.as_str())?;
+            policy::sized_uploaded_asset(
+                name,
+                &pin.sha256,
+                pin.size,
+                observed_asset(asset),
+                asset["size"].as_u64(),
+            )
+            .then(|| name.clone())
+        })
+        .collect())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn remote_assets(
     config: &Config,
     id: u64,
@@ -337,8 +390,13 @@ fn remote_assets(
             .get(name)
             .ok_or_else(|| error(format!("unexpected remote asset {name}")))?;
         if !remaining.remove(name)
-            || !policy::uploaded_asset((name, Some(&expected.sha256)), observed_asset(asset))
-            || !policy::number_fields(&[(asset["size"].as_u64(), expected.size)])
+            || !policy::sized_uploaded_asset(
+                name,
+                &expected.sha256,
+                expected.size,
+                observed_asset(asset),
+                asset["size"].as_u64(),
+            )
         {
             return Err(error(format!("remote asset identity conflicts: {name}")));
         }

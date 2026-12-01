@@ -68,4 +68,6 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 发布重试沿用同一个 run ID。恢复只关闭该运行由 github-actions[bot] 创建、正文以运行标记开始的 open issue。再次失败可以重开同一事项；用户以 `not_planned` 关闭的事项会保留原状。
 
+同一 GitHub Release 的资产清单可通过 `chrono-host-release match-release-assets` 比对。stdin 为 JSON 对象，`expected` 数组逐项给出 `name`、`size` 和小写十六进制 `sha256`，`assets` 数组传入 GitHub 返回的该次发行的所有资产记录。stdout 为按名称排序的 JSON 数组，包含状态为 `uploaded` 且名称、字节数及摘要均匹配的资产。空清单返回空数组，非法 pin 或任一清单中的重复名称退出 2。调用方负责取得同一发行的完整分页记录。
+
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list host-release` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)

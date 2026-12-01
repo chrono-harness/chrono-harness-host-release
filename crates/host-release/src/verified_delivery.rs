@@ -319,6 +319,15 @@ pub fn uploaded_asset(expected: ExpectedAsset, actual: ObservedAsset) -> (valid:
     }
 }
 
+/// A pinned inventory row binds the complete uploaded identity and byte length.
+pub fn sized_uploaded_asset(
+    name: &str, digest: &str, bytes: u64, actual: ObservedAsset, observed_bytes: Option<u64>,
+) -> (matches: bool)
+    ensures matches == (matching_asset((name, Some(digest)), actual) && observed_bytes == Some(bytes)),
+{
+    observed_bytes == Some(bytes) && uploaded_asset((name, Some(digest)), actual)
+}
+
 /// The publisher owns a BTreeMap keyed by asset name. A successful take
 /// returns the original pin and consumes exactly one key.
 pub trait PendingAssets {
