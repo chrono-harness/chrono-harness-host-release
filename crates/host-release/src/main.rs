@@ -119,6 +119,14 @@ fn run() -> Result<i32, String> {
         );
         return Ok(0);
     }
+    if args.first().is_some_and(|cmd| cmd == "update-release-page") {
+        let code = chrono_host_release::publication::content::run_update_page(&args[1..])
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
+                1
+            });
+        return Ok(code);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "match-release-assets")
