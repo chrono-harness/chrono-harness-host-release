@@ -328,6 +328,16 @@ pub fn sized_uploaded_asset(
     observed_bytes == Some(bytes) && uploaded_asset((name, Some(digest)), actual)
 }
 
+/// The downloaded bytes must agree with both the caller pin and the uploaded asset.
+pub fn matches_asset_readback(
+    name: &str, pin: &str, readback: &str, bytes: u64, actual: ObservedAsset, observed_bytes: Option<u64>,
+) -> (matches: bool)
+    ensures matches == (pin@ == readback@ && matching_asset((name, Some(pin)), actual)
+        && observed_bytes == Some(bytes)),
+{
+    same_text(pin, readback) && sized_uploaded_asset(name, pin, bytes, actual, observed_bytes)
+}
+
 /// An immutable upload receipt binds a positive asset ID to the complete pinned identity.
 pub fn confirmed_asset_id(
     name: &str, digest: &str, bytes: u64, actual: ObservedAsset,
