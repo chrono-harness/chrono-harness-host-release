@@ -39,10 +39,10 @@ mod native {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        // Copier v0.1.67 rendered with this host's template answers.
+        // Copier v0.1.71 rendered with this host's template answers.
         assert_eq!(
             digest,
-            "e88d4e55d8a2e37d7b3a09b9b47e84cc7d4c70eadd42c75bc650da87d953f6da"
+            "d2e58f16ca79696585d1537524318f579f1c2dae5956514602e32c0083aa20ee"
         );
     }
 
