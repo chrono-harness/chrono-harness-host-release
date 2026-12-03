@@ -847,6 +847,52 @@ mod execution_fixture;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn release_readback_binds_the_pin_catalog_and_downloaded_bytes() {
+    use chrono_host_release::publication::verify_release_readback;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("readback");
+    let name = "report-index.candidate.json";
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let input = [
+        name.to_owned(),
+        digest.to_owned(),
+        path.to_str().unwrap().to_owned(),
+    ];
+    let asset = json!({"id": 19, "name": name, "state": "uploaded", "size": 3,
+                       "digest": format!("sha256:{digest}")});
+    let check = |row: &Value| verify_release_readback(&input, row.to_string().as_bytes());
+    fs::write(&path, b"abc").unwrap();
+    assert_eq!(check(&asset).unwrap(), digest);
+
+    for (key, wrong) in [
+        ("name", json!("other")),
+        ("state", json!("starter")),
+        ("size", json!(4)),
+        ("size", json!(-1)),
+        ("digest", json!(format!("sha256:{}", "0".repeat(64)))),
+        ("digest", json!(digest)),
+    ] {
+        let mut row = asset.clone();
+        row[key] = wrong;
+        assert!(check(&row).is_err(), "{key}");
+    }
+    assert!(check(&json!({})).is_err());
+    assert!(verify_release_readback(&input, &b"{"[..]).is_err());
+    let mut wrong_pin = input.clone();
+    wrong_pin[1] = "0".repeat(64);
+    assert!(verify_release_readback(&wrong_pin, asset.to_string().as_bytes()).is_err());
+
+    for bytes in [b"abd".as_slice(), b"ab".as_slice()] {
+        fs::write(&path, bytes).unwrap();
+        assert!(check(&asset).is_err());
+    }
+    fs::remove_file(path).unwrap();
+    assert!(check(&asset).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn release_inventory_compares_one_release_including_asset_lengths() {
     use chrono_host_release::publication::match_release_assets;
     use serde_json::json;

@@ -105,6 +105,17 @@ fn run() -> Result<i32, String> {
     }
     if args
         .first()
+        .is_some_and(|cmd| cmd == "verify-release-readback")
+    {
+        let digest = chrono_host_release::publication::verify_release_readback(
+            &args[1..],
+            std::io::stdin().lock(),
+        )?;
+        println!("{digest}");
+        return Ok(0);
+    }
+    if args
+        .first()
         .is_some_and(|cmd| cmd == "cleanup-created-assets")
     {
         chrono_host_release::publication::content::run_cleanup(&args[1..])?;
