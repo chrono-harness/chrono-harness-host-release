@@ -335,6 +335,11 @@ fn matching_upload_needs_its_exact_byte_length(name: &str, digest: &str, size: u
     let zero = delivery::confirmed_asset_id(name, digest, size, row, Some(size), Some(0));
     assert(missing is None && zero is None);
 
+    let readback = delivery::matches_asset_readback(name, digest, digest, size, row, seen);
+    assert(readback == (seen == Some(size)));
+    let pending = (Some(name), None, Some(digest));
+    let partial = delivery::matches_asset_readback(name, digest, digest, size, pending, Some(size));
+    assert(!partial);
     let selected = delivery::sized_uploaded_asset(name, digest, size, row, seen);
     assert(selected == (seen == Some(size)));
     let interrupted = (Some(name), None, Some(digest));

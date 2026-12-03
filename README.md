@@ -84,6 +84,8 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 同一 GitHub Release 的资产清单可通过 `chrono-host-release match-release-assets` 比对。stdin 为 JSON 对象，`expected` 数组逐项给出 `name`、`size` 和小写十六进制 `sha256`，`assets` 数组传入 GitHub 返回的该次发行的所有资产记录。stdout 为按名称排序的 JSON 数组，包含状态为 `uploaded` 且名称、字节数及摘要均匹配的资产。空清单返回空数组，非法 pin 或任一清单中的重复名称退出 2。调用方负责取得同一发行的完整分页记录。
 
+发布者在下载后执行 `chrono-host-release verify-release-readback NAME SHA256 PATH`，并将对应的 GitHub 资产 JSON 作为标准输入。命令读取文件一次，核对请求的名称和 SHA-256、上传状态、资产大小及摘要。全部相符时，标准输出为下载文件的 SHA-256 和换行。读取失败或任一身份不符时退出 2，标准输出为空。调用方负责将文件和资产元数据取自对应发行。
+
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list host-release` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
 
 `chrono-host-release source-tag-history OWNER/REPO BRANCH TAG_PREFIX` emits the newest matching release source on a protected branch’s first-parent chain. Each source is a lowercase Git SHA-1 from a lightweight tag named `TAG_PREFIX<SHA>` pointing to that commit. The reader examines the candidate and writes a newline to stdin to request the next older source. Closing stdin finishes discovery and releases the temporary Git repository. An empty result succeeds. Tag identity, branch protection and Git or API failures exit nonzero.

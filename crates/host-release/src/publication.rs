@@ -391,6 +391,35 @@ pub(crate) fn observed_asset(asset: &Value) -> policy::ObservedAsset<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn verify_release_readback(
+    args: &[String],
+    input: impl std::io::Read,
+) -> Result<String, String> {
+    let [name, pin, path] = args else {
+        return Err(error("expected verify-release-readback NAME SHA256 PATH"));
+    };
+    if name.is_empty() || !policy::valid_digest(pin) {
+        return Err(error("invalid expected asset identity"));
+    }
+    let asset: Value = serde_json::from_reader(input).map_err(error)?;
+    let file = std::fs::File::open(path).map_err(error)?;
+    let (sha256, size) = crate::files::copy_hashed(file, std::io::sink())?;
+    if !policy::matches_asset_readback(
+        name,
+        pin,
+        &sha256,
+        size,
+        observed_asset(&asset),
+        asset["size"].as_u64(),
+    ) {
+        return Err(error(
+            "Release asset readback differs from its pinned identity",
+        ));
+    }
+    Ok(sha256)
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub fn match_release_assets(input: impl std::io::Read) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
