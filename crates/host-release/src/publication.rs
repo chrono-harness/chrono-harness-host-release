@@ -1,4 +1,8 @@
 //! GitHub 发布状态机。命令边界可替换；同一版本只续传相同资产。
+#[cfg(verus_keep_ghost)]
+use super::{delivery as policy, same_text};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::{delivery as policy, same_text};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -36,13 +40,39 @@ pub fn matches_cleanup_release(wanted: u64, observed: Option<u64>, same_tag: boo
     wanted > 0 && observed == Some(wanted) && same_tag && same_target
 }
 
+pub fn public_page_id(id: Option<u64>, draft: Option<bool>, observed_tag: Option<&str>, tag: &str) -> (selected: Option<u64>)
+    ensures selected == match (id, observed_tag) {
+        (Some(id), Some(observed)) if id > 0 && draft == Some(false) && observed@ == tag@ => Some(id),
+        _ => None,
+    },
+{
+    match (id, observed_tag) {
+        (Some(id), Some(observed)) if id > 0 && draft == Some(false) && same_text(observed, tag) => Some(id),
+        _ => None,
+    }
+}
+
+pub enum PageChange { Current, Rename, Prepend }
+
+pub fn public_page_change(name: Option<&str>, title: &str, has_intro_line: bool) -> (change: PageChange)
+    ensures
+        (change is Prepend) == !has_intro_line,
+        (change is Current) == (has_intro_line && policy::text_pair((name, title))),
+        (change is Rename) == (has_intro_line && !policy::text_pair((name, title))),
+{
+    if !has_intro_line {
+        PageChange::Prepend
+    } else if policy::text_fields(&[(name, title)]) {
+        PageChange::Current
+    } else {
+        PageChange::Rename
+    }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::{
-    identity::{Channel, Identity},
-    verified_recipe::delivery as policy,
-};
+use crate::identity::{Channel, Identity};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -136,11 +166,7 @@ fn api_with_body_path(
     body: Option<String>,
     absent: bool,
 ) -> Result<Option<Value>, String> {
-    let mut args = vec!["api".into(), "--method".into(), method.into(), endpoint];
-    if let Some(path) = body {
-        args.extend(["--input".into(), path]);
-    }
-    let reply = commands.execute("gh", &args)?;
+    let reply = api_request(commands, method, &endpoint, body)?;
     let value: Value = crate::codec::json(&reply.stdout)?;
     match policy::api_outcome(
         reply.exit,
@@ -154,8 +180,27 @@ fn api_with_body_path(
     }
     Err(error(format!(
         "original GitHub API exited {}: {}",
-        reply.exit, args[3]
+        reply.exit, endpoint
     )))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn api_request(
+    commands: &mut impl Commands,
+    method: &str,
+    endpoint: &str,
+    body: Option<String>,
+) -> Result<Reply, String> {
+    let mut args = vec![
+        "api".into(),
+        "--method".into(),
+        method.into(),
+        endpoint.into(),
+    ];
+    if let Some(path) = body {
+        args.extend(["--input".into(), path]);
+    }
+    commands.execute("gh", &args)
 }
 
 /// 显式原件读取复用发布者的原退出／JSON 判法，不允许写入或接受缺失。
@@ -849,6 +894,78 @@ pub mod content {
 
     pub fn run(args: &[String]) -> Result<String, String> {
         publish_assets(args, &mut Github(tempfile::tempdir().map_err(error)?))
+    }
+
+    pub fn run_update_page(args: &[String]) -> Result<i32, String> {
+        update_page(args, &mut Github(tempfile::tempdir().map_err(error)?))
+    }
+
+    // Match the line boundaries used by the former caller's str.splitlines().
+    fn line_break(character: char) -> bool {
+        matches!(
+            character,
+            '\n' | '\r'
+                | '\x0b'
+                | '\x0c'
+                | '\x1c'
+                | '\x1d'
+                | '\x1e'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    }
+
+    fn update_page(args: &[String], commands: &mut impl Commands) -> Result<i32, String> {
+        let [repo, tag, title, intro] = args else {
+            return Err(error(
+                "expected update-release-page REPOSITORY TAG TITLE INTRO_LINE",
+            ));
+        };
+        if !repo
+            .split_once('/')
+            .is_some_and(|(owner, project)| name(owner) && name(project))
+            || !name(tag)
+            || intro.is_empty()
+            || intro.contains(line_break)
+        {
+            return Err(error("invalid release page repository, tag or intro line"));
+        }
+
+        let endpoint = format!("repos/{repo}/releases");
+        let reply = api_request(commands, "GET", &format!("{endpoint}/tags/{tag}"), None)?;
+        if reply.exit != 0 {
+            return Ok(reply.exit);
+        }
+        let release = crate::codec::json(&reply.stdout)?;
+        let id = public_page_id(
+            release["id"].as_u64(),
+            release["draft"].as_bool(),
+            release["tag_name"].as_str(),
+            tag,
+        )
+        .ok_or_else(|| error(format!("Expected a public release with an ID for {tag}")))?;
+        let body = match release.get("body") {
+            Some(Value::String(body)) => body,
+            Some(Value::Null) => "",
+            _ => return Err(error("expected a release body string or null")),
+        };
+        let has_intro_line = body.split(line_break).any(|line| line == intro);
+        let body = match public_page_change(release["name"].as_str(), title, has_intro_line) {
+            PageChange::Current => return Ok(0),
+            PageChange::Rename => body.to_owned(),
+            PageChange::Prepend if body.is_empty() => intro.to_owned(),
+            PageChange::Prepend => format!("{intro}\n\n{body}"),
+        };
+        let request =
+            commands.body(&json!({"name": title, "body": body, "make_latest": "false"}))?;
+        Ok(api_request(
+            commands,
+            "PATCH",
+            &format!("{endpoint}/{id}"),
+            Some(request),
+        )?
+        .exit)
     }
 
     #[derive(PartialEq, Eq)]

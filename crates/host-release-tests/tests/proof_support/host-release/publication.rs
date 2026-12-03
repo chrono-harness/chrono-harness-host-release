@@ -48,4 +48,18 @@ fn temporary_branch_target_requires_the_requested_ref_and_a_commit_oid(
         && verified_fields::text_pair(fields@[1]) && verified_fields::release_oid(oid@));
 }
 
+#[cfg(verus_keep_ghost)]
+fn page_changes_require_a_public_exact_tag_and_preserve_current_pages(tag: &str, other: &str)
+    requires tag@ != other@,
+{
+    let exact = publication::public_page_id(Some(73), Some(false), Some(tag), tag);
+    let wrong = publication::public_page_id(Some(73), Some(false), Some(other), tag);
+    let draft = publication::public_page_id(Some(73), Some(true), Some(tag), tag);
+    assert(exact == Some(73u64) && wrong.is_none() && draft.is_none());
+    let current = publication::public_page_change(Some(tag), tag, true);
+    let rename = publication::public_page_change(Some(other), tag, true);
+    let prepend = publication::public_page_change(Some(tag), tag, false);
+    assert(current is Current && rename is Rename && prepend is Prepend);
+}
+
 }
