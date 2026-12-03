@@ -1268,6 +1268,36 @@
       "owner": "host",
       "kind": "pr-reminder-state",
       "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/release-proofs/",
+      "kind": "proof-compiler-output",
+      "owner": "host",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/native-check/",
+      "kind": "build",
+      "owner": "host",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/worktrees/",
+      "owner": "host",
+      "kind": "worktree-record",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/local/",
+      "owner": "host",
+      "kind": "worktree-record",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/origins/",
+      "owner": "host",
+      "kind": "worktree-record",
+      "tracked": false
     }
   ],
   "execution_units": {
