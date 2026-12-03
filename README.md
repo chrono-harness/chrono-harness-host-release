@@ -20,6 +20,8 @@
 
 受保护的临时验证作业可使用 `publish-assets --events PATH --branch-target-output "$GITHUB_OUTPUT" REPOSITORY TAG BRANCH ASSET... -- VALIDATOR ...`。资源准备完毕后，发布器读取指定分支的精确 ref 和提交对象，向现有步骤输出追加 `target_commit`，再以该提交创建草稿。后续步骤用这个输出清理本次作业创建的对象。复用已公开的发行时没有创建归属，也不输出目标。
 
+`chrono-host-release update-release-page OWNER/REPO TAG TITLE INTRO_LINE` 读取指定标签的公开发行。正文中没有完整的导语行时，在原文前插入导语，非空原文以两个换行隔开。标题和导语已就位时直接成功。需要更新时按读取到的发行 ID 写入标题和完整正文，并设置 `make_latest: "false"`。成功时 stdout 为空，GitHub 命令的失败保留原退出码，输入或发行身份错误退出 1。
+
 对专用前缀下实行单写者的验证发行，运行 `chrono-host-release cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT`。调用方从受保护的作业传入同一事件文件、独立确定的仓库、前缀和完整提交 OID。清理按已确认的 release ID 以及 `PREFIX-后缀` 的实际 tag 和目标检查发行。若有已确认的 tag 创建回执，清理还核对 annotated tag 对象及 release ID，再用 Git 的精确 OID lease 删除 ref。已有或移动的 ref、替换的发行均保留。空文件、文件缺失、仅有创建意图和重复清理均可成功结束。GitHub 已写入而创建确认尚未落盘的对象会保留。发行删除与 ref 删除分别由 GitHub 和 Git 执行。
 
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。

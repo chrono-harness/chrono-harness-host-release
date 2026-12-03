@@ -882,6 +882,118 @@ fn release_inventory_compares_one_release_including_asset_lengths() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn updates_only_the_exact_public_release_page() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    let get = [
+        "api",
+        "--method",
+        "GET",
+        "repos/example/host/releases/tags/pack-123",
+    ];
+    let patch = [
+        "api",
+        "--method",
+        "PATCH",
+        "repos/example/host/releases/73",
+        "--input",
+        "<input>",
+    ];
+    let title = "Verified pack · 01234567";
+    let intro = "The verified pack.";
+    let run = || {
+        Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+            .args([
+                "update-release-page",
+                "example/host",
+                "pack-123",
+                title,
+                intro,
+            ])
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .output()
+            .unwrap()
+    };
+    let page = |name: &str, body: Value| {
+        json!({
+            "id":73,"tag_name":"pack-123","draft":false,"name":name,"body":body
+        })
+    };
+    let unchanged = format!("original\r\n{intro}\u{2028}more\n");
+    let fragment = format!("original {intro}\r\nlast\n");
+    let prepend = format!("{intro}\n\n{fragment}");
+    for (name, body, replacement, exit, stderr) in [
+        (title, json!(unchanged), None, 0, ""),
+        (
+            "old",
+            json!(unchanged),
+            Some(unchanged.as_str()),
+            0,
+            "patched\n",
+        ),
+        (
+            title,
+            json!(fragment),
+            Some(prepend.as_str()),
+            0,
+            "patched\n",
+        ),
+        ("old", Value::Null, Some(intro), 0, "patched\n"),
+        ("old", json!(""), Some(intro), 23, "patch denied\n"),
+    ] {
+        let mut commands = vec![(
+            get.as_slice(),
+            json!({"stdout":page(name, body).to_string()}),
+        )];
+        if let Some(body) = replacement {
+            commands.push((
+                patch.as_slice(),
+                json!({
+                    "input":{"name":title,"body":body,"make_latest":"false"},
+                    "stdout":"ignored PATCH response","stderr":stderr,"exit":exit,
+                }),
+            ));
+        }
+        replies(root, &commands);
+        let out = run();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, stderr.as_bytes());
+    }
+    for (field, value) in [
+        ("tag_name", json!("pack-1234")),
+        ("draft", json!(true)),
+        ("draft", Value::Null),
+        ("id", json!(0)),
+    ] {
+        let mut wrong = page("old", json!("original"));
+        wrong[field] = value;
+        replies(root, &[(&get, json!({"stdout":wrong.to_string()}))]);
+        let out = run();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Expected a public release"));
+    }
+    replies(
+        root,
+        &[(
+            &get,
+            json!({"stdout":"","stderr":"lookup failed\n","exit":9}),
+        )],
+    );
+    let out = run();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"lookup failed\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod content_assets {
     use super::*;
     use chrono_host_release::publication::{

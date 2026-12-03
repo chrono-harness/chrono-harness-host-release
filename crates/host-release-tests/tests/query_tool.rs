@@ -93,10 +93,24 @@ fn main() -> ExitCode {
     } else {
         &args[..]
     };
-    let key = serde_json::to_string(args).unwrap();
+    let mut key_args = args.to_vec();
+    let input = match args {
+        [.., flag, path] if flag == "--input" => {
+            *key_args.last_mut().unwrap() = "<input>".into();
+            Some(fs::read(path).unwrap())
+        }
+        _ => None,
+    };
+    let key = serde_json::to_string(&key_args).unwrap();
     let reply = replies
         .get(&key)
         .unwrap_or_else(|| panic!("unexpected command {args:?}"));
+    if let Some(bytes) = input {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            reply["input"]
+        );
+    }
     if let Some(expected) = reply.get("stdin") {
         let mut bytes = Vec::new();
         std::io::stdin().read_to_end(&mut bytes).unwrap();
