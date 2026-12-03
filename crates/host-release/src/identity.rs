@@ -87,6 +87,7 @@ pub fn tag_branch(parts: &[&[u8]], suffix: Option<&[u8]>) -> (branch: TagBranch)
     }
 }
 
+/// Admit the tag only when its source is the exact main commit selected for release.
 pub fn pushed_main(source: &str, main: &str) -> (admit: bool)
     ensures admit == (policy::release_oid(source.spec_bytes()) && source@ == main@),
 {
