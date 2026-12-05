@@ -24,6 +24,8 @@
 
 对专用前缀下实行单写者的验证发行，运行 `chrono-host-release cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT`。调用方从受保护的作业传入同一事件文件、独立确定的仓库、前缀和完整提交 OID。清理按已确认的 release ID 以及 `PREFIX-后缀` 的实际 tag 和目标检查发行。若有已确认的 tag 创建回执，清理还核对 annotated tag 对象及 release ID，再用 Git 的精确 OID lease 删除 ref。已有或移动的 ref、替换的发行均保留。空文件、文件缺失、仅有创建意图和重复清理均可成功结束。GitHub 已写入而创建确认尚未落盘的对象会保留。发行删除与 ref 删除分别由 GitHub 和 Git 执行。
 
+在本仓的受保护 `dev` 分支手动运行 [Qualify temporary publication](.github/workflows/qualify-publication.yml)，可用该作业的普通令牌发布固定的 Linux 发行产物、从公开发行认证取回产物并核对摘要。每次运行按自己的发行 ID、标签对象和发布时解析的提交清理。作业日志保留创建回执、下载摘要与清理结果。
+
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。
 
 原生发行前端使用 PATH 中提供 `original-report-v1` 的 chrono-host-bootstrap 验收构建原件。本仓安装清单固定该工具的发行版本与两平台摘要。导出从宿主根目录读取登记的构建报告与操作流；历史验收向报告生产者传入原提交和原树。发布配方及工作流由 release 自己从宿主的固定 Git 树读取。
