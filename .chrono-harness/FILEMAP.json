@@ -535,6 +535,22 @@
       }
     },
     {
+      "path": ".github/workflows/qualify-publication.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-release-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/workflows/release.yml",
       "owner": "host",
       "surface": "product",
