@@ -26,7 +26,7 @@ pub fn merged_pr_head(head: &str, checked: &str, first: &str, second: &str) -> (
 
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::delivery::{
-    ConsumerAcceptance, JobEvidence, acceptance_job, consumer_acceptance, landed_push,
+    ConsumerAcceptance, JobEvidence, acceptance_job, consumer_acceptance, landed_run,
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -294,7 +294,7 @@ fn verify_check(
         run["conclusion"].as_str(),
     ];
     let workflow_path = format!(".github/workflows/{workflow}");
-    if landed_push(&fields, repository, &workflow_path, branch, sha) {
+    if landed_run(&fields, repository, &workflow_path, branch, sha) {
         Ok(())
     } else {
         Err(format!(
