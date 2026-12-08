@@ -35,23 +35,27 @@ pub fn text_fields(fields: &[(Option<&str>, &str)]) -> (valid: bool)
 }
 
 /// The identity and outcome of the GitHub run selected to publish a commit.
-pub fn landed_push(fields: &[Option<&str>; 8], repository: &str, workflow_path: &str, branch: &str, sha: &str) -> (valid: bool)
+pub fn landed_run(fields: &[Option<&str>; 8], repository: &str, workflow_path: &str, branch: &str, sha: &str) -> (valid: bool)
     ensures valid == (
         text_pair((fields@[0], repository)) && text_pair((fields@[1], repository))
         && text_pair((fields@[2], workflow_path)) && text_pair((fields@[3], branch))
-        && text_pair((fields@[4], sha)) && text_pair((fields@[5], "push"))
+        && text_pair((fields@[4], sha)) && (text_pair((fields@[5], "push"))
+            || (workflow_path@ == ".github/workflows/pages.yml"@ && text_pair((fields@[5], "schedule"))))
         && text_pair((fields@[6], "completed")) && text_pair((fields@[7], "success"))),
 {
+    let allowed_event = text_fields(&[(fields[5], "push")])
+        || (same_text(workflow_path, ".github/workflows/pages.yml") && text_fields(&[(fields[5], "schedule")]));
+    if !allowed_event { return false; }
     let pairs = [(fields[0], repository), (fields[1], repository), (fields[2], workflow_path),
-        (fields[3], branch), (fields[4], sha), (fields[5], "push"),
+        (fields[3], branch), (fields[4], sha),
         (fields[6], "completed"), (fields[7], "success")];
     let valid = text_fields(&pairs);
     assert(valid == (text_pair(pairs@[0]) && text_pair(pairs@[1]) && text_pair(pairs@[2])
         && text_pair(pairs@[3]) && text_pair(pairs@[4]) && text_pair(pairs@[5])
-        && text_pair(pairs@[6]) && text_pair(pairs@[7]))) by {
+        && text_pair(pairs@[6]))) by {
         if !valid {
             let i = choose|i:int| 0 <= i < pairs.len() && !text_pair(pairs@[i]);
-            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 7);
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6);
         }
     }
     valid

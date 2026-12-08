@@ -608,7 +608,7 @@ fn every_run_identity_field_is_required(omitted: usize)
     fields[omitted] = None;
     assert(omitted == 0 || omitted == 1 || omitted == 2 || omitted == 3
         || omitted == 4 || omitted == 5 || omitted == 6 || omitted == 7);
-    expect_recipe(!delivery::landed_push(&fields, "repo", "path", "dev", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", "path", "dev", "sha"));
 }
 
 #[cfg(verus_keep_ghost)]
@@ -682,19 +682,49 @@ fn decoder_only_relabels_the_reported_duplicate(key: &str, at: &str) {
 fn release_requires_the_selected_successful_push() {
     proof {
         reveal_strlit("success"); reveal_strlit("failure"); reveal_strlit("pull_request"); reveal_strlit("push");
+        reveal_strlit("schedule");
         assert("success"@.len() != "failure"@.len() || "success"@[0] != "failure"@[0]);
         assert("pull_request"@.len() != "push"@.len());
+        assert("pull_request"@.len() != "schedule"@.len());
     }
     let mut fields = [Some("repo"), Some("repo"), Some("path"), Some("dev"), Some("sha"), Some("push"), Some("completed"), Some("success")];
-    expect_recipe(delivery::landed_push(&fields, "repo", "path", "dev", "sha"));
+    expect_recipe(delivery::landed_run(&fields, "repo", "path", "dev", "sha"));
     fields[7] = Some("failure");
-    expect_recipe(!delivery::landed_push(&fields, "repo", "path", "dev", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", "path", "dev", "sha"));
     fields[7] = Some("success");
     fields[5] = Some("pull_request");
-    expect_recipe(!delivery::landed_push(&fields, "repo", "path", "dev", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", "path", "dev", "sha"));
     fields[5] = Some("push");
     fields[1] = None;
-    expect_recipe(!delivery::landed_push(&fields, "repo", "path", "dev", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", "path", "dev", "sha"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn scheduled_pages_requires_the_same_successful_workflow_and_commit() {
+    proof {
+        reveal_strlit(".github/workflows/pages.yml"); reveal_strlit(".github/workflows/file-checks.yml");
+        reveal_strlit("sha"); reveal_strlit("other"); reveal_strlit("main"); reveal_strlit("dev");
+        reveal_strlit("schedule"); reveal_strlit("push"); reveal_strlit("pull_request");
+        assert(".github/workflows/pages.yml"@.len() != ".github/workflows/file-checks.yml"@.len());
+        assert("sha"@.len() != "other"@.len());
+        assert("main"@.len() != "dev"@.len());
+        assert("pull_request"@.len() != "schedule"@.len() && "pull_request"@.len() != "push"@.len());
+    }
+    let pages = ".github/workflows/pages.yml";
+    let file_checks = ".github/workflows/file-checks.yml";
+    let mut fields = [Some("repo"), Some("repo"), Some(pages), Some("main"),
+                      Some("sha"), Some("schedule"), Some("completed"), Some("success")];
+    expect_recipe(delivery::landed_run(&fields, "repo", pages, "main", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", pages, "dev", "sha"));
+    expect_recipe(!delivery::landed_run(&fields, "repo", pages, "main", "other"));
+    fields[1] = None;
+    expect_recipe(!delivery::landed_run(&fields, "repo", pages, "main", "sha"));
+    fields[1] = Some("repo");
+    fields[5] = Some("pull_request");
+    expect_recipe(!delivery::landed_run(&fields, "repo", pages, "main", "sha"));
+    fields[5] = Some("schedule");
+    fields[2] = Some(file_checks);
+    expect_recipe(!delivery::landed_run(&fields, "repo", file_checks, "main", "sha"));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
