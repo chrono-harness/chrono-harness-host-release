@@ -105,14 +105,14 @@ pub mod host {
             }
         }
 
-        pub(crate) fn gh_exit(args: &[String], exit: i32, native: String) -> Self {
+        pub(crate) fn gh_exit(args: &[String], exit: i32, native: Option<String>) -> Self {
             Self {
                 class: "subprocess.CalledProcessError",
                 reason: format!(
                     "Command '{}' returned non-zero exit status {exit}.",
                     command_text(args)
                 ),
-                native: Some(native),
+                native,
             }
         }
 
@@ -360,14 +360,7 @@ pub mod host {
                 ApiOutcome::Json => json_input(stdout).map(Some),
                 ApiOutcome::Patched => Ok(Some(Value::Null)),
                 ApiOutcome::Absent => Ok(None),
-                ApiOutcome::Rejected if patch => Err(Failure::typed(
-                    "subprocess.CalledProcessError",
-                    format!(
-                        "Command '{}' returned non-zero exit status {}.",
-                        command_text(&args),
-                        out.exit
-                    ),
-                )),
+                ApiOutcome::Rejected if patch => Err(Failure::gh_exit(&args, out.exit, None)),
                 ApiOutcome::Rejected => Err(Failure::runtime(format!(
                     "GitHub rejected {endpoint}: {}",
                     stderr.trim()

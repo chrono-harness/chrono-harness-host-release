@@ -104,7 +104,7 @@ pub mod host {
             let native = native_failure
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), reply.exit));
-            return Err(Failure::gh_exit(&args, reply.exit, native));
+            return Err(Failure::gh_exit(&args, reply.exit, Some(native)));
         }
         let response = super::super::component_cli::host::json_input(
             super::super::component_cli::host::utf8(&reply.stdout)?,
