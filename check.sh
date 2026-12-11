@@ -40,7 +40,7 @@ stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$
 chrono-host-bootstrap check-compiler-sources native "$stem" \
   src/lib.rs src/bootstrap.rs src/files.rs src/verified_recipe.rs src/codec.rs src/identity.rs src/verified_delivery.rs src/version_order.rs src/recipe.rs src/registrations.rs \
   src/local.rs src/frontend.rs src/evidence.rs src/execution.rs src/receipt.rs src/preview.rs \
-  src/process.rs src/source_history.rs src/release_document.rs src/transport.rs src/staging.rs src/delivery.rs src/publication.rs src/template_run.rs src/template_plan.rs src/template_publish.rs src/roadmap.rs src/component_pin.rs ||
+  src/process.rs src/source_history.rs src/release_document.rs src/transport.rs src/staging.rs src/delivery.rs src/publication.rs src/template_run.rs src/template_build.rs src/template_plan.rs src/template_publish.rs src/roadmap.rs src/component_pin.rs ||
   coverage_failure "native library differs from required sources"
 
 src=crates/host-release/src

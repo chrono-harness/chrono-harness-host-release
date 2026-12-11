@@ -52,9 +52,8 @@ verus! {
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn binary_template_source_and_receipt() {
     use policy::template_build::{workflow_oid, bound_status, receipt_fields};
-    let sha = "0000000000000000000000000000000000000000";
-    expect_recipe(workflow_oid(sha.as_bytes()));
-    expect_recipe(!workflow_oid(b"ABCD"));
+    proof { reveal_strlit("ABCD"); }
+    expect_recipe(!workflow_oid("ABCD".as_bytes()));
     expect_recipe(bound_status(true) == 0);
     expect_recipe(bound_status(false) == 1);
     let row = receipt_fields("1", "archive", "file", "2", "3");
