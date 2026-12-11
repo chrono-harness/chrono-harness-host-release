@@ -66,6 +66,8 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 模板预览发布通过 `template-publication-v1` 检查草稿正文。传入 `{"kind":"notes","release":原始发行对象,"expected":预期正文字符串}`，返回 JSON 布尔值。只有原对象的 `body` 是字符串且全文相同时才返回 true。调用方据此更新草稿，并在上传资产后复核构建来源。
 
+发行完成事件可运行 `chrono-host-release sync-release-issue OWNER/REPO RUN_ID`，传入 `workflow_run.id` 并向 gh 提供该仓 actions:read 和 issues:write 的令牌。工具读取该次运行的最新尝试，按所有页的带标签事项创建、重开或恢复关闭对应故障单。保持工作流按 run ID 的并发组。默认正文为中文，`CHRONO_ROADMAP_LANGUAGE=en` 时为英文。成功退出 0，错误写入 stderr 并退出 2。
+
 可选的 GitHub issue-roadmap 工作流用 `chrono-host-release roadmap-v1` 判定哪些 GitHub 对象需要更新。标准输入和输出各为一个 JSON 值。无效输入退出 2，调用方应停止写入。工作流自行分页读取 GitHub 原件并按返回结果调用原 API。
 
 | 输入中的 `operation` | 其余输入 | 输出 |

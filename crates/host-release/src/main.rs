@@ -186,6 +186,14 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
     match args.as_slice() {
+        [cmd, repo, run] if cmd == "sync-release-issue" => {
+            let commands = &mut chrono_host_release::publication::content::roadmap_commands()?;
+            chrono_host_release::verified_recipe::roadmap::sync_release_issue(
+                commands, repo, run.parse().map_err(|_| "invalid workflow run ID")?,
+                std::env::var("CHRONO_ROADMAP_LANGUAGE").as_deref() == Ok("en"),
+            )?;
+            Ok(0)
+        }
         [command] if command == "template-promotion-v1" => {
             let decision = chrono_host_release::template_run::promotion(std::io::stdin().lock())?;
             println!("{}", decision);
