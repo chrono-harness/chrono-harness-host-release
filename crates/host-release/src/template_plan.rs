@@ -10,6 +10,15 @@ pub fn landing_workflow(copier: bool, enabled: bool, selected_workflow: bool, re
     ensures valid == (copier && enabled && selected_workflow && repositories && completed && success),
 { copier && enabled && selected_workflow && repositories && completed && success }
 
+pub fn merge_allowed(open: bool, draft: bool, fork: bool, actions_enabled: bool, merge_method: bool) -> (allowed: bool)
+    ensures allowed == (open && !draft && !fork && actions_enabled && merge_method),
+{ open && !draft && !fork && actions_enabled && merge_method }
+
+/// A conflicting protected merge may have been performed concurrently.
+pub fn competing_merge(status: u16) -> (reread: bool)
+    ensures reread == (status == 405 || status == 409),
+{ status == 405 || status == 409 }
+
 pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
     ensures accepted == (merger && automatic),
 { merger && automatic }
@@ -142,14 +151,6 @@ pub mod host {
                 "jobs",
             )
         }
-        fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
-            let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
-            check(
-                result["id"] == run && result["run_attempt"] == attempt,
-                "different run or attempt",
-            )?;
-            Ok(result)
-        }
         fn successful(
             &mut self,
             repo: &str,
@@ -173,19 +174,6 @@ pub mod host {
             runs.into_iter()
                 .find(|run| checked_run(run, repo, branch, workflow, revision, None).is_ok())
                 .ok_or_else(|| format!("no successful {workflow} push for {repo}@{revision}"))
-        }
-        fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
-            let mut result = Vec::new();
-            let mut page = 1u64;
-            loop {
-                let data = self.get(repo, &format!("{endpoint}?per_page=100&page={page}"))?;
-                let rows = data.as_array().ok_or("invalid response page")?;
-                result.extend_from_slice(rows);
-                if rows.len() < 100 {
-                    return Ok(result);
-                }
-                page = page.checked_add(1).ok_or("release page limit")?;
-            }
         }
         fn latest(&mut self, repo: &str) -> Result<Option<(String, String)>, String> {
             let rows = self.all_pages(repo, "releases")?;
@@ -276,12 +264,37 @@ pub mod host {
         output
     }
 
-    struct Landing {
-        receipt: Value,
-        evidence: Value,
-    }
-
-    impl<C: Commands> Github<'_, C> {
+    pub trait LandingApi {
+        fn get(&mut self, repo: &str, path: &str) -> Result<Value, String>;
+        fn merge(
+            &mut self,
+            _repo: &str,
+            _number: u64,
+            _head: &str,
+        ) -> Result<Option<String>, String> {
+            Err("the checked PR has not merged".into())
+        }
+        fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
+            let mut result = Vec::new();
+            let mut page = 1u64;
+            loop {
+                let data = self.get(repo, &format!("{endpoint}?per_page=100&page={page}"))?;
+                let rows = data.as_array().ok_or("invalid response page")?;
+                result.extend_from_slice(rows);
+                if rows.len() < 100 {
+                    return Ok(result);
+                }
+                page = page.checked_add(1).ok_or("release page limit")?;
+            }
+        }
+        fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
+            let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
+            check(
+                result["id"] == run && result["run_attempt"] == attempt,
+                "different run or attempt",
+            )?;
+            Ok(result)
+        }
         fn verified_merge(
             &mut self,
             repo: &str,
@@ -365,13 +378,14 @@ pub mod host {
             repo: &str,
             workflow: &str,
             run: &Value,
+            may_merge: bool,
         ) -> Result<Option<(Value, Value)>, String> {
             let revision = field(run, "head_sha")?;
             let branch = field(run, "head_branch")?;
             check(
                 same_repo(run, repo)
                     && run["event"] == "pull_request"
-                    && run["path"] == format!(".github/workflows/{workflow}")
+                    && run["path"] == workflow
                     && run["status"] == "completed"
                     && run["conclusion"] == "success"
                     && run["actor"]["login"] == "dependabot[bot]"
@@ -396,7 +410,7 @@ pub mod host {
             let [n] = numbers.as_slice() else {
                 return Err("expected one Dependabot PR at the checked head".into());
             };
-            let pr = self.get(repo, &format!("pulls/{n}"))?;
+            let mut pr = self.get(repo, &format!("pulls/{n}"))?;
             check(
                 pr["number"] == *n && matches(&pr),
                 "dependency PR identity changed after its check",
@@ -405,12 +419,51 @@ pub mod host {
                 if pr["state"] == "closed" {
                     return Ok(None);
                 }
-                return Err("the checked PR has not merged".into());
+                check(may_merge, "the checked PR has not merged")?;
+                let auto = &pr["auto_merge"];
+                check(
+                    super::merge_allowed(
+                        pr["state"] == "open",
+                        pr["draft"] == true,
+                        pr["head"]["repo"]["fork"] == true,
+                        auto["enabled_by"]["login"] == "github-actions[bot]",
+                        auto["merge_method"]
+                            .as_str()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("merge")),
+                    ),
+                    "checked PR has no authorized native auto-merge; inspect and rerun this check",
+                )?;
+                let response = self.merge(repo, *n, revision)?;
+                pr = self.get(repo, &format!("pulls/{n}"))?;
+                check(
+                    pr["number"] == *n && pr["merged"] == true && matches(&pr),
+                    "protected merge did not land the checked head; inspect and rerun this check",
+                )?;
+                if let Some(fixed) = response {
+                    check(
+                        pr["merge_commit_sha"] == fixed,
+                        "protected merge and PR record disagree",
+                    )?;
+                }
             }
             let revision = field(&pr, "merge_commit_sha")?;
             let selected = self.verified_merge(repo, *n, revision, &pr)?;
             Ok(selected.map(|v| (v, pr)))
         }
+    }
+
+    impl<C: Commands> LandingApi for Github<'_, C> {
+        fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
+            Github::get(self, repo, path)
+        }
+    }
+
+    struct Landing {
+        receipt: Value,
+        evidence: Value,
+    }
+
+    impl<C: Commands> Github<'_, C> {
         fn landing(&mut self, repo: &str, run: &Value) -> Result<Option<Landing>, String> {
             let fixed = field(run, "head_sha")?;
             check(sha(fixed), "invalid landing workflow revision")?;
@@ -427,8 +480,12 @@ pub mod host {
                 )?;
                 let (up_id, up_attempt) = locator(title, "PR check ")?;
                 let check_run = self.attempts(repo, up_id, up_attempt)?;
-                let Some((selected, pr)) =
-                    self.pull_check(repo, field(&config["check"], "file")?, &check_run)?
+                let Some((selected, pr)) = self.pull_check(
+                    repo,
+                    &format!(".github/workflows/{}", field(&config["check"], "file")?),
+                    &check_run,
+                    false,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -734,6 +791,170 @@ pub mod host {
             ]))
         }
     }
+    /// Execute the original workflow's event with an injectable GitHub boundary.
+    pub fn select_event(
+        api: &mut impl LandingApi,
+        repo: &str,
+        event_name: &str,
+        event: &Value,
+        workflow: Option<&str>,
+    ) -> Result<Option<Value>, String> {
+        if let Some(workflow) = workflow {
+            check(
+                event_name == "workflow_run",
+                "expected a workflow_run for --pr-check WORKFLOW_PATH",
+            )?;
+            let run = &event["workflow_run"];
+            let selected = api.pull_check(repo, workflow, run, true)?;
+            if let Some((mut value, _)) = selected {
+                value["pr_check_run"] = json!(integer(run, "id")?);
+                value["pr_check_attempt"] = json!(integer(run, "run_attempt")?);
+                return Ok(Some(value));
+            }
+            return Ok(None);
+        }
+        let recovered;
+        let run = match event_name {
+            "workflow_run" => &event["workflow_run"],
+            "workflow_dispatch" => {
+                let (run, attempt) = locator(field(&event["inputs"], "codeql_attempt")?, "")?;
+                recovered = api.attempts(repo, run, attempt)?;
+                &recovered
+            }
+            _ => return Err("unsupported landing event".into()),
+        };
+        let Some(mut selected) = api.codeql_select(repo, run)? else {
+            check(
+                event_name != "workflow_dispatch",
+                "recovery requires a landed dependency merge by GitHub Actions",
+            )?;
+            return Ok(None);
+        };
+        selected["codeql_run"] = json!(integer(run, "id")?);
+        selected["codeql_attempt"] = json!(integer(run, "run_attempt")?);
+        Ok(Some(selected))
+    }
+
+    pub struct EventSource<'a, C> {
+        pub commands: &'a mut C,
+        pub authenticated: bool,
+    }
+    impl<C: Commands> LandingApi for EventSource<'_, C> {
+        fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
+            if self.authenticated {
+                return Github {
+                    commands: self.commands,
+                }
+                .get(repo, path);
+            }
+            let url = format!("https://api.github.com/repos/{repo}/{path}");
+            let reply = self.commands.execute(
+                "curl",
+                &[
+                    "--disable".into(),
+                    "--silent".into(),
+                    "--show-error".into(),
+                    "--fail".into(),
+                    "--location".into(),
+                    "--max-time".into(),
+                    "30".into(),
+                    url,
+                ],
+            )?;
+            check(
+                reply.exit == 0,
+                &format!("GitHub GET {path} exited {}", reply.exit),
+            )?;
+            codec::json(&reply.stdout)
+        }
+        fn merge(&mut self, repo: &str, number: u64, head: &str) -> Result<Option<String>, String> {
+            check(self.authenticated, "missing GH_TOKEN")?;
+            let path = format!("repos/{repo}/pulls/{number}/merge");
+            let body = self
+                .commands
+                .body(&json!({"sha":head,"merge_method":"merge"}))?;
+            let reply = self.commands.execute(
+                "gh",
+                &[
+                    "api".into(),
+                    "--method".into(),
+                    "PUT".into(),
+                    path.clone(),
+                    "--include".into(),
+                    "--input".into(),
+                    body,
+                ],
+            )?;
+            let (status, _, bytes) =
+                crate::verified_recipe::template_publish::host::http_parts(&reply, "PUT", &path)?;
+            if super::competing_merge(status) {
+                return Ok(None);
+            }
+            check(
+                reply.exit == 0 && (200..300).contains(&status),
+                &format!(
+                    "protected merge HTTP {status}: {}",
+                    String::from_utf8_lossy(bytes)
+                ),
+            )?;
+            let response = codec::json(bytes)?;
+            let commit = field(&response, "sha")?;
+            check(
+                response["merged"] == true && sha(commit),
+                "protected merge returned no merge commit",
+            )?;
+            Ok(Some(commit.to_string()))
+        }
+    }
+
+    pub fn run_selector(args: &[String]) -> Result<(), String> {
+        let (workflow, codeql_only) = match args {
+            [] => (None, false),
+            [flag] if flag == "--codeql-only" => (None, true),
+            [flag, path] if flag == "--pr-check" => (Some(path.as_str()), false),
+            _ => return Err("expected a workflow_run for --pr-check WORKFLOW_PATH".into()),
+        };
+        let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
+        let mut commands = crate::publication::content::landing_commands()?;
+        let mut source = EventSource {
+            commands: &mut commands,
+            authenticated: !codeql_only
+                && std::env::var_os("GH_TOKEN").is_some_and(|v| !v.is_empty()),
+        };
+        let event = codec::json(&fs::read(env("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?)?;
+        let selected = select_event(
+            &mut source,
+            &env("GITHUB_REPOSITORY")?,
+            &env("GITHUB_EVENT_NAME")?,
+            &event,
+            workflow,
+        )?;
+        let Some(value) = selected else {
+            println!(
+                "{}",
+                if codeql_only {
+                    "No Actions-merged dependency pull request at this CodeQL commit"
+                } else {
+                    "No Actions-merged dependency pull request for this event"
+                }
+            );
+            return Ok(());
+        };
+        println!("{}", sorted_json(&value)?);
+        let mut output = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(env("GITHUB_OUTPUT")?)
+            .map_err(|e| e.to_string())?;
+        writeln!(
+            output,
+            "sha={}\nbase={}",
+            field(&value, "sha")?,
+            field(&value, "base")?
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn run() -> Result<(), String> {
         let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
         let repository = env("GITHUB_REPOSITORY")?;

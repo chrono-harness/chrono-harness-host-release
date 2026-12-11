@@ -790,6 +790,14 @@ pub mod content {
         })
     }
 
+    pub fn landing_commands() -> Result<impl Commands, String> {
+        Ok(TimedCommands {
+            github: Github(tempfile::tempdir().map_err(error)?),
+            seconds: 30,
+            http_only: false,
+        })
+    }
+
     pub fn template_commands() -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),

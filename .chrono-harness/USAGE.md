@@ -25,3 +25,5 @@
 ```sh
 uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
 ```
+
+依赖落地工作流运行 `chrono-host-release select-dependency-landing`，从 GITHUB_REPOSITORY、GITHUB_EVENT_NAME 和 GITHUB_EVENT_PATH 读取本次事件。CodeQL 工作流支持 workflow_run 和带 codeql_attempt 的 workflow_dispatch。只用匿名 CodeQL 源的宿主传入 --codeql-only。同仓 Dependabot 写作业传入 --pr-check .github/workflows/check.yml，由固定 head 和原生自动合并授权约束一次合并请求。命中时在 stdout 写 JSON，向 GITHUB_OUTPUT 追加 sha 和 base；自动事件未命中时说明原因并退出 0，输入、来源或操作失败时退出 1。
