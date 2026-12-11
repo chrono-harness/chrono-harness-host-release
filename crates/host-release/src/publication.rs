@@ -776,24 +776,40 @@ pub mod content {
 
     struct Github(tempfile::TempDir);
 
-    /// The existing component publisher bounds each individual GitHub call at 60 seconds.
-    pub struct ComponentCommands(Github);
-
-    pub fn component_commands() -> Result<ComponentCommands, String> {
-        Ok(ComponentCommands(Github(
-            tempfile::tempdir().map_err(error)?,
-        )))
+    pub struct TimedCommands {
+        github: Github,
+        seconds: u64,
+        http_only: bool,
     }
 
-    impl Commands for ComponentCommands {
+    pub fn component_commands() -> Result<TimedCommands, String> {
+        Ok(TimedCommands {
+            github: Github(tempfile::tempdir().map_err(error)?),
+            seconds: 60,
+            http_only: false,
+        })
+    }
+
+    pub fn template_commands() -> Result<impl Commands, String> {
+        Ok(TimedCommands {
+            github: Github(tempfile::tempdir().map_err(error)?),
+            seconds: 45,
+            http_only: true,
+        })
+    }
+
+    impl Commands for TimedCommands {
         fn body(&mut self, value: &Value) -> Result<String, String> {
-            self.0.body(value)
+            self.github.body(value)
         }
 
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            if self.http_only && !args.iter().any(|arg| arg == "--include") {
+                return self.github.execute(program, args);
+            }
             use std::io::{Read, Seek};
             use wait_timeout::ChildExt;
-            let mut capture = tempfile::tempfile_in(self.0.0.path()).map_err(error)?;
+            let mut capture = tempfile::tempfile_in(self.github.0.path()).map_err(error)?;
             let mut child = Command::new(program)
                 .args(args)
                 .stdin(Stdio::null())
@@ -801,14 +817,17 @@ pub mod content {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(error)?;
-            let status = match child.wait_timeout(std::time::Duration::from_secs(60)) {
+            let status = match child.wait_timeout(std::time::Duration::from_secs(self.seconds)) {
                 Ok(Some(status)) => status,
                 observed => {
                     let _ = child.kill();
                     child.wait().map_err(error)?;
                     return Err(match observed {
                         Err(e) => error(e),
-                        _ => error("GitHub command timed out after 60 seconds"),
+                        _ => error(format!(
+                            "GitHub command timed out after {} seconds",
+                            self.seconds
+                        )),
                     });
                 }
             };

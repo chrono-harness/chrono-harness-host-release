@@ -108,14 +108,8 @@ pub mod host {
             Ok(rows)
         }
         fn contents(&mut self, repo: &str, path: &str, revision: &str) -> Result<String, String> {
-            use base64::{Engine, engine::general_purpose::STANDARD};
             let data = self.get(repo, &format!("contents/{path}?ref={revision}"))?;
-            let content: Vec<u8> = field(&data, "content")?
-                .bytes()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            String::from_utf8(STANDARD.decode(content).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())
+            component_pin::host::decode_contents(&data)
         }
         fn config(&mut self, repo: &str, revision: &str) -> Result<Value, String> {
             check(sha(revision), "release config requires a commit SHA")?;
@@ -549,28 +543,7 @@ pub mod host {
         }
     }
     fn sorted_json(value: &Value) -> Result<String, String> {
-        let raw = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        let mut output = String::new();
-        let mut quoted = false;
-        let mut escaped = false;
-        for ch in raw.chars() {
-            if !ch.is_ascii() || ch == '\u{7f}' {
-                use std::fmt::Write;
-                for word in ch.encode_utf16(&mut [0u16; 2]) {
-                    write!(output, "\\u{word:04x}").unwrap();
-                }
-            } else {
-                output.push(ch);
-                if !quoted && matches!(ch, ',' | ':') {
-                    output.push(' ');
-                }
-                if ch == '"' && !escaped {
-                    quoted = !quoted;
-                }
-                escaped = quoted && ch == '\\' && !escaped;
-            }
-        }
-        Ok(output)
+        crate::verified_recipe::template_publish::host::notes_json(value, false)
     }
     impl<C: Commands> Github<'_, C> {
         pub fn plan(

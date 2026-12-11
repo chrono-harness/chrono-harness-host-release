@@ -65,6 +65,27 @@ fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
 }
 
 
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn only_a_public_sibling_preview_for_the_same_source_recovers_a_landing() {
+    use policy::template_publish::{Existing, landing_preview, next_page};
+    expect_recipe(landing_preview(true, true, true, true, true) matches Existing::Verify);
+    expect_recipe(landing_preview(true, true, true, true, false) matches Existing::Unfinished);
+    expect_recipe(landing_preview(false, true, true, true, false) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, false, true, true, true) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, true, false, true, true) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, true, true, false, true) matches Existing::Unrelated);
+    use policy::template_publish::{response_action, HttpReply};
+    expect_recipe(response_action(201, true, true) matches HttpReply::Read);
+    expect_recipe(response_action(404, false, true) matches HttpReply::Missing);
+    expect_recipe(response_action(404, false, false) matches HttpReply::Error);
+    expect_recipe(response_action(403, false, true) matches HttpReply::Error);
+    expect_recipe(response_action(200, false, false) matches HttpReply::Error);
+    expect_recipe(!next_page(99));
+    expect_recipe(next_page(100));
+}
+
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_refresh_requires_the_existing_component_set_and_digests() {
     use policy::component_pin::{select_update, platform_status, Update, PlatformStatus};
