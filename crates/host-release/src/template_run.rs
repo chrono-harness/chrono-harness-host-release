@@ -17,6 +17,55 @@ pub fn landing_event(branch: &str, event: &str, run: u64, attempt: u64, upstream
         && run > 0 && attempt > 0 && upstream > 0 && upstream_attempt > 0
 }
 
+/// Each call records exactly one observation at the requested page.
+pub trait InstallPageReader<E> {
+    spec fn history(&self) -> Seq<(u64, Result<bool, E>)>;
+    fn read(&mut self, page: u64) -> (response: Result<bool, E>)
+        ensures self.history() == old(self).history().push((page, response));
+}
+
+pub enum PageEnd<E> { Complete, Failed(E), Exhausted }
+
+/// Every preceding page had a next link. The last response decides the outcome.
+pub fn collect_install_pages<E, R: InstallPageReader<E>>(reader: &mut R) -> (end: PageEnd<E>)
+    ensures ({
+        let start = old(reader).history().len() as int;
+        let h = reader.history();
+        &&& h.len() > start
+        &&& h.take(start) == old(reader).history()
+        &&& forall|i: int| start <= i < h.len() ==> (#[trigger] h[i]).0 == i - start + 1
+        &&& forall|i: int| start <= i < h.len() - 1 ==> (#[trigger] h[i]).1 == Ok::<bool,E>(true)
+        &&& match end {
+            PageEnd::Complete => h.last().1 == Ok::<bool,E>(false),
+            PageEnd::Failed(e) => h.last().1 == Err::<bool,E>(e),
+            PageEnd::Exhausted => h.last().1 == Ok::<bool,E>(true) && h.last().0 == u64::MAX,
+        }
+    }),
+{
+    let ghost start = reader.history().len() as int;
+    let mut page: u64 = 1;
+    loop
+        invariant
+            start == old(reader).history().len(),
+            1 <= page,
+            page == reader.history().len() - start + 1,
+            reader.history().take(start) == old(reader).history(),
+            forall|i: int| start <= i < reader.history().len() ==> (#[trigger] reader.history()[i]).0 == i - start + 1,
+            forall|i: int| start <= i < reader.history().len() ==> (#[trigger] reader.history()[i]).1 == Ok::<bool,E>(true),
+        decreases u64::MAX - page,
+    {
+        let ghost before = reader.history();
+        let result = reader.read(page);
+        assert(reader.history().take(start) =~= before.take(start));
+        match result {
+            Err(e) => return PageEnd::Failed(e),
+            Ok(false) => return PageEnd::Complete,
+            Ok(true) if page == u64::MAX => return PageEnd::Exhausted,
+            Ok(true) => page += 1,
+        }
+    }
+}
+
 pub fn merged_pr_head(head: &str, checked: &str, first: &str, second: &str) -> (ok: bool)
     ensures ok == (head@ == checked@ && head@ == second@ && first@ != second@),
 {
@@ -1431,4 +1480,131 @@ pub fn publication(input: impl Read) -> Result<Value, String> {
             )
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<E, F: FnMut(u64) -> Result<bool, E>> InstallPageReader<E> for F {
+    fn read(&mut self, page: u64) -> Result<bool, E> {
+        self(page)
+    }
+}
+
+/// Collect the original response files in a fresh directory in the caller's private
+/// installation scratch. Only a complete, successfully parsed series is published.
+#[cfg(not(verus_keep_ghost))]
+pub fn download_install_pages(
+    repository: &str,
+    directory: &std::path::Path,
+    token: Option<&str>,
+    mut run_curl: impl FnMut(std::process::Command, &[u8]) -> Result<i32, String>,
+) -> Result<i32, String> {
+    use crate::verified_recipe::delivery::name;
+    use std::{fs, io::ErrorKind, process::Command};
+
+    let (owner, project) = repository
+        .split_once('/')
+        .ok_or("invalid GitHub repository")?;
+    if !name(owner.as_bytes()) || !name(project.as_bytes()) {
+        return Err("invalid GitHub repository".into());
+    }
+    match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {
+            return Err(format!(
+                "page directory already exists: {}",
+                directory.display()
+            ));
+        }
+    }
+    let parent = directory
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let mut authorization = String::new();
+    if let Some(value) = token.filter(|v| !v.is_empty()) {
+        if value.bytes().any(|c| c.is_ascii_control()) {
+            return Err("invalid GITHUB_TOKEN header value".into());
+        }
+        authorization = format!("Authorization: Bearer {value}\n");
+    }
+    enum Failure {
+        Transport(i32),
+        Invalid(String),
+    }
+    let mut read = |page: u64| -> Result<bool, Failure> {
+        let stem = format!("{page:020}");
+        let headers = stage.path().join(format!("{stem}.headers"));
+        let body = stage.path().join(format!("{stem}.json"));
+        let mut curl = Command::new("curl");
+        curl.args([
+            "--disable",
+            "--proto",
+            "=https",
+            "--fail",
+            "--silent",
+            "--show-error",
+        ]);
+        if !authorization.is_empty() {
+            curl.args(["-H", "@-"]);
+        }
+        curl.arg("-D")
+            .arg(&headers)
+            .arg("-o")
+            .arg(&body)
+            .arg(format!(
+                "https://api.github.com/repos/{repository}/releases?per_page=100&page={page}"
+            ));
+        let status = run_curl(curl, authorization.as_bytes()).map_err(Failure::Invalid)?;
+        if status != 0 {
+            eprintln!("Failed to read releases for {repository} (page {page}).");
+            return Err(Failure::Transport(status));
+        }
+        let raw = fs::read_to_string(&headers)
+            .map_err(|e| Failure::Invalid(format!("{}: {e}", headers.display())))?;
+        let more = release_page_state(&raw).map_err(Failure::Invalid)?;
+        if !body.is_file() {
+            return Err(Failure::Invalid(format!(
+                "missing release page {}",
+                body.display()
+            )));
+        }
+        Ok(more)
+    };
+    match collect_install_pages(&mut read) {
+        PageEnd::Failed(Failure::Transport(status)) => return Ok(status),
+        PageEnd::Failed(Failure::Invalid(error)) => return Err(error),
+        PageEnd::Exhausted => return Err("release page number overflow".into()),
+        PageEnd::Complete => fs::rename(stage.path(), directory).map_err(|e| e.to_string())?,
+    }
+    Ok(0)
+}
+
+/// Pass the optional authentication header on stdin. Always join curl so its
+/// transport failure takes precedence when the child exited before reading it.
+#[cfg(not(verus_keep_ghost))]
+pub fn run_page_curl(mut command: std::process::Command, input: &[u8]) -> Result<i32, String> {
+    use std::{io::Write, os::unix::process::ExitStatusExt, process::Stdio};
+    let mut child = command
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    let wrote = child
+        .stdin
+        .take()
+        .map(|mut pipe| pipe.write_all(input))
+        .transpose();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        wrote.map_err(|e| e.to_string())?;
+    }
+    Ok(status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(2))
 }
