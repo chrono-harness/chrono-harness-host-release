@@ -11,6 +11,10 @@ pub fn source_commit(bytes: &[u8]) -> (accepted: bool)
     bytes.len() == 40 && super::delivery::hex_content(bytes).is_some()
 }
 
+pub fn workflow_source(push: bool, same_revision: bool) -> (accepted: bool)
+    ensures accepted == (!push || same_revision),
+{ !push || same_revision }
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Update { Retain, ChangedComponentSet, CompareAction, Publish }
 
@@ -389,7 +393,72 @@ pub mod host {
         Ok(oid.to_owned())
     }
 
+    /// The reusable workflow resolves a stable ref and, for tag pushes, binds it to
+    /// the triggering commit before publication. The publisher re-reads the ref.
+    pub fn workflow_request(
+        commands: &mut impl Commands,
+        env: &BTreeMap<String, String>,
+        action_template: PathBuf,
+        refresh_on_dispatch: bool,
+    ) -> Result<Request, String> {
+        let read = |key: &str| {
+            env.get(key)
+                .map(String::as_str)
+                .ok_or_else(|| format!("missing {key}"))
+        };
+        let repository = read("GITHUB_REPOSITORY")?;
+        let tag = read("TAG")?;
+        version(
+            tag.strip_prefix('v')
+                .ok_or("expected an exact stable release tag")?,
+        )?;
+        let event = read("GITHUB_EVENT_NAME")?;
+        let tagged = read_api(commands, format!("repos/{repository}/git/ref/tags/{tag}"))?;
+        let source = field(&tagged["object"], "sha")?;
+        if !super::workflow_source(
+            event == "push",
+            env.get("GITHUB_SHA").is_some_and(|s| s == source),
+        ) {
+            return Err("release tag differs from the push source".into());
+        }
+        let binary = read("BINARY")?;
+        Ok(Request {
+            repository: repository.into(),
+            source: source.into(),
+            tag: tag.into(),
+            binary: Some(binary.into()),
+            companion: env.get("COMPANION").filter(|s| !s.is_empty()).cloned(),
+            action_template,
+            refresh: refresh_on_dispatch && event == "workflow_dispatch",
+        })
+    }
+
     pub fn run(args: &[String]) -> Result<String, String> {
+        if args.first().map(String::as_str) == Some("--workflow") {
+            let (path, refresh) = match args {
+                [_, path] => (path, false),
+                [_, path, option] if option == "--refresh-on-dispatch" => (path, true),
+                _ => {
+                    return Err(
+                        "expected --workflow ACTION_TEMPLATE [--refresh-on-dispatch]".into(),
+                    );
+                }
+            };
+            let mut commands = crate::publication::content::component_commands()?;
+            let env = [
+                "GITHUB_REPOSITORY",
+                "GITHUB_SHA",
+                "GITHUB_EVENT_NAME",
+                "TAG",
+                "BINARY",
+                "COMPANION",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_string(), v)))
+            .collect();
+            let request = workflow_request(&mut commands, &env, PathBuf::from(path), refresh)?;
+            return publish(&mut commands, &request);
+        }
         let mut options = BTreeMap::new();
         let mut refresh = false;
         let mut tokens = args.iter();
