@@ -141,7 +141,9 @@ fn run() -> Result<i32, String> {
                     return Ok(component_cli::host::finish(template_plan::host::run()));
                 }
                 "publish-template-release" => {
-                    return Ok(component_cli::host::finish(template_publish::host::run()));
+                    return Ok(component_cli::host::finish(
+                        template_publish::host::run_mode(true),
+                    ));
                 }
                 _ => {}
             }

@@ -105,6 +105,24 @@ pub mod host {
             }
         }
 
+        pub(crate) fn http(
+            status: u16,
+            reason: &str,
+            method: &str,
+            path: &str,
+            detail: &str,
+            native: String,
+        ) -> Self {
+            Self {
+                class: "urllib.error.HTTPError",
+                reason: format!(
+                    "HTTP Error {status}: {reason} ({method} {path}): {}",
+                    quoted(detail)
+                ),
+                native: Some(native),
+            }
+        }
+
         pub(crate) fn gh_exit(args: &[String], exit: i32, native: Option<String>) -> Self {
             Self {
                 class: "subprocess.CalledProcessError",
