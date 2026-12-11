@@ -105,7 +105,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: chrono-harness/chrono-harness-copier
-          ref: ab178aa4df968c2d1767d05ab984094928ba91f8
+          ref: feacacf9d405d476299c1040529a9ad19dccd904
           path: copier
           persist-credentials: false
       - name: Install the verified component publisher
@@ -115,10 +115,10 @@ jobs:
           cache: false
           mise_toml: |
             [tools."http:chrono-host-release"]
-            version = "0.1.17-alpha.2"
+            version = "0.1.17-alpha.5"
             bin = "chrono-host-release"
-            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17-alpha.2/chrono-host-release-linux-x86_64"
-            checksum = "sha256:8aedd1d1b6bd5d6921f13d3077654dcc01bb93d4521d1a21232d5827daedca34"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17-alpha.5/chrono-host-release-linux-x86_64"
+            checksum = "sha256:2ea2cfc5c89b93e55527f59e7a1ff09e8df98055437d9ca5094f45cf30200091"
       - name: Publish the exact stable release as a fixed installation Action
         env:
           GH_TOKEN: ${{ github.token }}
