@@ -105,6 +105,17 @@ pub mod host {
             }
         }
 
+        pub(crate) fn gh_exit(args: &[String], exit: i32, native: String) -> Self {
+            Self {
+                class: "subprocess.CalledProcessError",
+                reason: format!(
+                    "Command '{}' returned non-zero exit status {exit}.",
+                    command_text(args)
+                ),
+                native: Some(native),
+            }
+        }
+
         pub(crate) fn runtime(reason: impl Into<String>) -> Self {
             Self::typed("RuntimeError", reason)
         }

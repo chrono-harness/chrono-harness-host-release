@@ -159,7 +159,7 @@ pub mod host {
         decode(doc).map_err(|err| err.native())
     }
 
-    fn decode(doc: &Value) -> Result<String, Failure> {
+    pub(crate) fn decode(doc: &Value) -> Result<String, Failure> {
         let content = field(doc, "content")?;
         if !content.is_ascii() {
             return Err("string argument should contain only ASCII characters".into());

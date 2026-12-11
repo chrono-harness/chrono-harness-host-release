@@ -193,25 +193,15 @@ pub mod host {
                 &format!("gh release exited {}", reply.exit),
             )
         }
-        fn config(&mut self, sha: &str) -> Result<Value, String> {
-            require(
-                sha.len() == 40
-                    && sha
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                "release config requires a commit SHA",
-            )?;
-            let path = self.path(&format!("contents/.chrono-harness/release.json?ref={sha}"));
-            let reply = self.commands.execute("gh", &["api".into(), path])?;
-            require(
-                reply.exit == 0,
-                "cannot read release config at fixed source",
-            )?;
-            let contents = crate::verified_recipe::component_pin::host::decode_contents(
-                &codec::json(&reply.stdout)?,
-            )?;
-            codec::json(contents.as_bytes())
+        fn config(&mut self, sha: &str) -> Result<Value, Failure> {
+            super::super::template_plan::host::fixed_config(
+                self.commands,
+                self.repo,
+                sha,
+                Some("cannot read release config at fixed source"),
+            )
         }
+
         fn jobs(&mut self, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             let argv = vec![
                 "api".into(),
@@ -441,7 +431,7 @@ pub mod host {
         publish_component(gh, env).map_err(Failure::native)
     }
 
-    fn publish_component<C: Commands>(
+    pub fn publish_component<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
     ) -> Result<Option<String>, Failure> {

@@ -89,6 +89,29 @@ pub mod host {
         ))
     }
 
+    /// Both historical Python entrypoints used the same config_at(repo, commit) read.
+    pub(crate) fn fixed_config(
+        commands: &mut impl Commands,
+        repo: &str,
+        revision: &str,
+        native_failure: Option<&str>,
+    ) -> Result<Value, Failure> {
+        check(sha(revision), "release config requires a commit SHA")?;
+        let path = format!("repos/{repo}/contents/.chrono-harness/release.json?ref={revision}");
+        let args = ["api".to_owned(), path];
+        let reply = commands.execute("gh", &args)?;
+        if reply.exit != 0 {
+            let native = native_failure
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), reply.exit));
+            return Err(Failure::gh_exit(&args, reply.exit, native));
+        }
+        let response = super::super::component_cli::host::json_input(
+            super::super::component_cli::host::utf8(&reply.stdout)?,
+        )?;
+        super::super::component_cli::host::json_input(&component_pin::host::decode(&response)?)
+    }
+
     pub struct Github<'a, C> {
         pub commands: &'a mut C,
     }
@@ -121,12 +144,8 @@ pub mod host {
             let data = self.get(repo, &format!("contents/{path}?ref={revision}"))?;
             component_pin::host::decode_contents(&data)
         }
-        fn config(&mut self, repo: &str, revision: &str) -> Result<Value, String> {
-            check(sha(revision), "release config requires a commit SHA")?;
-            codec::json(
-                self.contents(repo, ".chrono-harness/release.json", revision)?
-                    .as_bytes(),
-            )
+        fn config(&mut self, repo: &str, revision: &str) -> Result<Value, Failure> {
+            fixed_config(self.commands, repo, revision, None)
         }
         fn reference(&mut self, repo: &str, name: &str) -> Result<String, String> {
             let data = self.get(repo, &format!("git/ref/{name}"))?;
@@ -621,6 +640,16 @@ pub mod host {
             event_name: &str,
             workflow_sha: &str,
         ) -> Result<Plan, String> {
+            self.plan_script(repo, event, event_name, workflow_sha)
+                .map_err(Failure::native)
+        }
+        pub fn plan_script(
+            &mut self,
+            repo: &str,
+            event: &Value,
+            event_name: &str,
+            workflow_sha: &str,
+        ) -> Result<Plan, Failure> {
             let run = &event["workflow_run"];
             let route = promotion(
                 json!({"kind":"event","repository":repo,"event_name":event_name,
@@ -992,7 +1021,7 @@ pub mod host {
         let result = Github {
             commands: &mut commands,
         }
-        .plan(
+        .plan_script(
             &repository,
             &event,
             &env("GITHUB_EVENT_NAME")?,
