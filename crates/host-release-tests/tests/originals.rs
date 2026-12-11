@@ -3343,3 +3343,91 @@ mod dependency_landing {
         }
     }
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
+    use chrono_host_release::verified_recipe::template_build::host::bind;
+    let sha = "ab".repeat(20);
+    let mut calls = Vec::new();
+    let result = bind(&sha, &mut |program, args, capture| {
+        assert_eq!(program, "git");
+        calls.push((args.join(" "), capture));
+        Ok((0, format!("{sha}\n\n").into_bytes()))
+    });
+    assert_eq!(result, 0);
+    assert_eq!(
+        calls,
+        [
+            (format!("merge-base --is-ancestor {sha} HEAD"), false),
+            (format!("checkout --detach {sha}"), false),
+            ("rev-parse HEAD".into(), true)
+        ]
+    );
+    assert_eq!(
+        bind("ABC", &mut |_, _, _| panic!("invalid SHA invoked Git")),
+        1
+    );
+    assert_eq!(
+        bind(&sha, &mut |_, args, _| {
+            assert_eq!(args[0], "merge-base");
+            Ok((17, vec![]))
+        }),
+        17
+    );
+    assert_eq!(bind(&sha, &mut |_, _, _| Ok((0, b"wrong\n".to_vec()))), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn binary_template_build_and_receipt_use_the_original_artifact() {
+    use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("release.json");
+    let dist = root.path().join("dist");
+    let output = root.path().join("out");
+    fs::write(
+        &config,
+        r#"{"build":"release/test program","binary":"chrono-pr"}"#,
+    )
+    .unwrap();
+    let result = build(&config, &dist, "linux-x86_64", &mut |cmd, args, capture| {
+        assert_eq!(cmd, "./release/test program");
+        assert_eq!(args, ["linux-x86_64", dist.to_str().unwrap()]);
+        assert!(!capture && dist.is_dir());
+        Ok((41, vec![]))
+    })
+    .unwrap();
+    assert_eq!(result, 41);
+    assert_eq!(
+        build(&config, &dist, "linux-x86_64", &mut |_, _, _| panic!(
+            "existing directory invoked build"
+        ))
+        .unwrap_err()
+        .0,
+        1
+    );
+    let producer = || Producer {
+        platform: "linux-x86_64",
+        key: "linux",
+        id: "12",
+        archive: "hash",
+        run: "5",
+        attempt: "2",
+    };
+    assert_eq!(
+        receipt(&config, &dist, &output, producer()).unwrap_err().0,
+        1
+    );
+    assert!(!output.exists());
+    fs::write(dist.join("chrono-pr-linux-x86_64"), b"abc").unwrap();
+    fs::write(&output, "previous=value\n").unwrap();
+    receipt(&config, &dist, &output, producer()).unwrap();
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        concat!(
+            "previous=value\nlinux={\"id\":\"12\",\"archive\":\"hash\",",
+            "\"file\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"run\":\"5\",\"attempt\":\"2\"}\n"
+        )
+    );
+}

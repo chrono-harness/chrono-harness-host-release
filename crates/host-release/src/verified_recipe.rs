@@ -70,6 +70,9 @@ pub mod process;
 #[path = "template_run.rs"]
 pub mod template_run;
 
+#[path = "template_build.rs"]
+pub mod template_build;
+
 #[path = "template_plan.rs"]
 pub mod template_plan;
 

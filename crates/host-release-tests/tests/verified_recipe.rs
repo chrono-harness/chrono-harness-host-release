@@ -50,6 +50,18 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn binary_template_source_and_receipt() {
+    use policy::template_build::{workflow_oid, bound_status, receipt_fields};
+    let short = [65u8, 66u8, 67u8, 68u8];
+    expect_recipe(!workflow_oid(&short));
+    expect_recipe(bound_status(true) == 0);
+    expect_recipe(bound_status(false) == 1);
+    let row = receipt_fields("1", "archive", "file", "2", "3");
+    expect_recipe(policy::same_text(row.id,"1") && policy::same_text(row.archive,"archive")
+        && policy::same_text(row.file,"file") && policy::same_text(row.run,"2") && policy::same_text(row.attempt,"3"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
     use policy::template_plan::{actions_merged, competing_merge, landing_workflow, merge_allowed, merge_parent_matches};
     expect_recipe(merge_allowed(true, false, false, true, true));
