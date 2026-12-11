@@ -2475,11 +2475,6 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         }
     }
 
-    fn encode_content(bytes: &[u8]) -> String {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        STANDARD.encode(bytes)
-    }
-
     let directory = tempfile::tempdir().unwrap();
     let template = directory.path().join("setup-component.yml");
     fs::write(&template, "install COMPONENT_NAME\n").unwrap();
@@ -2924,6 +2919,153 @@ fn origins_from_workflow_metadata(
     );
     assert!(commands.0.is_empty());
     receipt
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_plan::host::Github;
+    const REPO: &str = "owner/copier";
+    const DOWN: &str = "example/host";
+    const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ADOPTED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const TAG: &str = "v0.1.0-alpha.15";
+    struct State {
+        skip: bool,
+        paths: Vec<String>,
+    }
+    fn run(repo: &str, sha: &str, file: &str) -> Value {
+        json!({"id":135,"run_attempt":1,"run_number":15,"repository":{"full_name":repo},"head_repository":{"full_name":repo},
+            "path":format!(".github/workflows/{file}"),"event":"push","status":"completed","conclusion":"success",
+            "head_sha":sha,"head_branch":"dev","html_url":format!("https://github.com/{repo}/actions/runs/135")})
+    }
+    impl Commands for State {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("plan must only read")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            assert_eq!(args[0], "api");
+            let path = args.last().unwrap();
+            self.paths.push(path.clone());
+            let data = if path
+                == &format!("repos/{REPO}/contents/.chrono-harness/release.json?ref={SOURCE}")
+            {
+                let config = json!({"kind":"copier","version":"0.1.0","check":{"file":"check.yml"},
+                    "consumer":{"repository":DOWN,"branch":"dev","workflow":"copier.yml","pin":".chrono-harness/template-answers.yml","jobs":["copier"],"step":"render"}});
+                json!({"content":encode_content(config.to_string().as_bytes())})
+            } else if path == &format!("repos/{DOWN}/git/ref/heads/dev") {
+                json!({"object":{"type":"commit","sha":ADOPTED}})
+            } else if path == &format!("repos/{REPO}/git/ref/tags/{TAG}") {
+                json!({"object":{"type":"commit","sha":SOURCE}})
+            } else if path
+                == &format!(
+                    "repos/{DOWN}/actions/workflows/copier.yml/runs?event=push&branch=dev&head_sha={ADOPTED}&status=success&per_page=1"
+                )
+            {
+                json!({"workflow_runs":[]})
+            } else if path == &format!("repos/{DOWN}/actions/runs?head_sha={ADOPTED}&per_page=100")
+            {
+                assert_eq!(&args[1..3], ["--paginate", "--slurp"]);
+                json!([{"workflow_runs":[{"path":"unrelated"}]},{"workflow_runs":[run(DOWN,ADOPTED,"copier.yml")]}])
+            } else if path == &format!("repos/{DOWN}/actions/runs/135/attempts/1/jobs?per_page=100")
+            {
+                assert_eq!(&args[1..3], ["--paginate", "--slurp"]);
+                json!([{"jobs":[]},{"jobs":[{"name":"copier","conclusion":"success","head_sha":ADOPTED,
+                    "steps":[{"name":"render","conclusion":if self.skip {"skipped"}else{"success"}}]}]}])
+            } else if path
+                == &format!(
+                    "repos/{DOWN}/contents/.chrono-harness/template-answers.yml?ref={ADOPTED}"
+                )
+            {
+                json!({"content":encode_content(format!("_src_path: gh:{REPO}\n_commit: {TAG}\n").as_bytes())})
+            } else if path
+                == &format!(
+                    "repos/{REPO}/actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SOURCE}&status=success&per_page=1"
+                )
+            {
+                json!({"workflow_runs":[run(REPO,SOURCE,"check.yml")]})
+            } else if path == &format!("repos/{REPO}/compare/{SOURCE}...dev")
+                || path == &format!("repos/{REPO}/compare/main...{SOURCE}")
+            {
+                json!({"status":"ahead"})
+            } else if path == &format!("repos/{REPO}/releases/tags/{TAG}") {
+                json!({"tag_name":TAG,"prerelease":true,"draft":false,"assets":[]})
+            } else if path == &format!("repos/{REPO}/git/matching-refs/tags/v0.1.0") {
+                json!([])
+            } else {
+                panic!("unexpected {args:?}")
+            };
+            Ok(Reply {
+                exit: 0,
+                stdout: serde_json::to_vec(&data).unwrap(),
+            })
+        }
+    }
+    let mut state = State {
+        skip: true,
+        paths: vec![],
+    };
+    let event = json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev"});
+    assert!(
+        Github {
+            commands: &mut state
+        }
+        .plan(REPO, &event, "workflow_dispatch", SOURCE)
+        .is_err()
+    );
+    assert!(
+        !state
+            .paths
+            .iter()
+            .any(|p| p.contains("template-answers.yml"))
+    );
+    state.skip = false;
+    let plan = Github {
+        commands: &mut state,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SOURCE)
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("outputs");
+    std::fs::write(&output, "prior=kept\n").unwrap();
+    let mut stdout = Vec::new();
+    plan.write(&mut stdout, &output).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        format!(
+            "prior=kept\nmode=stable\nsha={SOURCE}\ntag=v0.1.0\npreview={TAG}\nconsumer={DOWN}\nadopted={ADOPTED}\nproof=https://github.com/{DOWN}/actions/runs/135\n"
+        )
+    );
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        format!(
+            "{{\"mode\": \"stable\", \"sha\": \"{SOURCE}\", \"tag\": \"v0.1.0\", \"preview\": \"{TAG}\", \"consumer\": \"{DOWN}\", \"adopted\": \"{ADOPTED}\", \"proof\": \"https://github.com/{DOWN}/actions/runs/135\"}}\n"
+        )
+    );
+    let preview = Github {
+        commands: &mut state,
+    }
+    .plan(
+        REPO,
+        &json!({"repository":{"full_name":REPO},"workflow_run":run(REPO,SOURCE,"check.yml")}),
+        "workflow_run",
+        SOURCE,
+    )
+    .unwrap();
+    let mut stdout = Vec::new();
+    preview.write(&mut stdout, &output).unwrap();
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        format!("{{\"mode\": \"preview\", \"sha\": \"{SOURCE}\", \"tag\": \"{TAG}\"}}\n")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn encode_content(bytes: &[u8]) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.encode(bytes)
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -95,6 +95,10 @@ fn run() -> Result<i32, String> {
         println!("{commit}");
         return Ok(0);
     }
+    if args.as_slice() == ["plan-template-release"] {
+        chrono_host_release::verified_recipe::template_plan::host::run()?;
+        return Ok(0);
+    }
     if args.first().is_some_and(|cmd| cmd == "release-document") {
         chrono_host_release::verified_recipe::release_document::run(
             &args[1..],

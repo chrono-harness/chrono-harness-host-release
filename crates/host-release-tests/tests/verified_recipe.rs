@@ -50,6 +50,23 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
+    use policy::template_plan::{actions_merged, landing_workflow, merge_parent_matches};
+    expect_recipe(landing_workflow(true,true,true,true,true,true));
+    expect_recipe(!landing_workflow(true,true,false,true,true,true));
+    expect_recipe(!landing_workflow(true,true,true,true,true,false));
+    expect_recipe(actions_merged(true,true));
+    expect_recipe(!actions_merged(false,true));
+    expect_recipe(!actions_merged(true,false));
+    expect_recipe(!actions_merged(false,false));
+    expect_recipe(merge_parent_matches(true,true,true,true,true));
+    expect_recipe(!merge_parent_matches(true,true,true,true,false));
+    expect_recipe(!merge_parent_matches(true,false,true,true,true));
+}
+
+
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn only_a_public_sibling_preview_for_the_same_source_recovers_a_landing() {
     use policy::template_publish::{Existing, landing_preview, next_page};
     expect_recipe(landing_preview(true, true, true, true, true) matches Existing::Verify);
