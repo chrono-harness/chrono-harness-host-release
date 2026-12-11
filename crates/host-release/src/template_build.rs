@@ -1,0 +1,207 @@
+//! Build steps shared by binary release workflows. GitHub supplies the job environment.
+use super::delivery;
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+pub fn workflow_oid(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (bytes.len() == 40 && delivery::lower_hex(bytes@)),
+{
+    bytes.len() == 40 && delivery::hex_content(bytes).is_some()
+}
+
+pub fn bound_status(same_head: bool) -> (result: i32)
+    ensures result == if same_head { 0 } else { 1 },
+{
+    // The shell's final test compares command substitution stdout, even on a failing rev-parse.
+    if same_head { 0 } else { 1 }
+}
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub struct Receipt<'a> { pub id: &'a str, pub archive: &'a str, pub file: &'a str, pub run: &'a str, pub attempt: &'a str }
+
+pub fn receipt_fields<'a>(id: &'a str, archive: &'a str, file: &'a str, run: &'a str, attempt: &'a str) -> (r: Receipt<'a>)
+    ensures r.id@ == id@, r.archive@ == archive@, r.file@ == file@, r.run@ == run@, r.attempt@ == attempt@,
+{
+    Receipt { id, archive, file, run, attempt }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod host {
+    use crate::{codec, files};
+    use serde_json::Value;
+    use std::{
+        env, fs,
+        io::{self, Write},
+        os::unix::process::ExitStatusExt,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    /// Only rev-parse stdout is captured. Both output streams of the host build remain live.
+    pub type Invoke<'a> = dyn FnMut(&str, &[&str], bool) -> io::Result<(i32, Vec<u8>)> + 'a;
+
+    fn invoke(program: &str, args: &[&str], capture: bool) -> io::Result<(i32, Vec<u8>)> {
+        let mut command = Command::new(program);
+        command.args(args);
+        let (status, stdout) = if capture {
+            let output = command
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .output()?;
+            (output.status, output.stdout)
+        } else {
+            (command.status()?, Vec::new())
+        };
+        Ok((
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+            stdout,
+        ))
+    }
+
+    fn execute(
+        invoke: &mut Invoke<'_>,
+        program: &str,
+        args: &[&str],
+        capture: bool,
+    ) -> (i32, Vec<u8>) {
+        match invoke(program, args, capture) {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("{program}: {error}");
+                (
+                    if error.kind() == io::ErrorKind::NotFound {
+                        127
+                    } else {
+                        126
+                    },
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    pub fn bind(source: &str, invoke: &mut Invoke<'_>) -> i32 {
+        if !super::workflow_oid(source.as_bytes()) {
+            return 1;
+        }
+        for args in [
+            &["merge-base", "--is-ancestor", source, "HEAD"][..],
+            &["checkout", "--detach", source],
+        ] {
+            let (status, _) = execute(invoke, "git", args, false);
+            if status != 0 {
+                return status;
+            }
+        }
+        let (_, mut head) = execute(invoke, "git", &["rev-parse", "HEAD"], true);
+        while head.last() == Some(&b'\n') {
+            head.pop();
+        }
+        super::bound_status(head == source.as_bytes())
+    }
+
+    fn field(config: &Path, name: &str) -> Result<String, (i32, String)> {
+        let bytes = fs::read(config).map_err(|e| (2, e.to_string()))?;
+        let value = codec::json(&bytes).map_err(|e| (5, e))?;
+        match &value[name] {
+            Value::Null | Value::Bool(false) => Err((1, String::new())),
+            Value::String(text) => Ok(text.trim_end_matches('\n').to_owned()),
+            other => Ok(other.to_string()),
+        }
+    }
+
+    pub fn build(
+        config: &Path,
+        dist: &Path,
+        platform: &str,
+        invoke: &mut Invoke<'_>,
+    ) -> Result<i32, (i32, String)> {
+        fs::create_dir(dist).map_err(|e| (1, e.to_string()))?;
+        let build = field(config, "build")?;
+        let destination = dist
+            .to_str()
+            .ok_or_else(|| (1, "non-UTF-8 distribution path".into()))?;
+        Ok(execute(
+            invoke,
+            &format!("./{build}"),
+            &[platform, destination],
+            false,
+        )
+        .0)
+    }
+
+    pub struct Producer<'a> {
+        pub platform: &'a str,
+        pub key: &'a str,
+        pub id: &'a str,
+        pub archive: &'a str,
+        pub run: &'a str,
+        pub attempt: &'a str,
+    }
+
+    pub fn receipt(
+        config: &Path,
+        dist: &Path,
+        output: &Path,
+        producer: Producer<'_>,
+    ) -> Result<(), (i32, String)> {
+        let binary = field(config, "binary")?;
+        let (file, _) = files::file_identity(&dist.join(format!("{binary}-{}", producer.platform)))
+            .map_err(|e| (1, e))?;
+        let row = super::receipt_fields(
+            producer.id,
+            producer.archive,
+            &file,
+            producer.run,
+            producer.attempt,
+        );
+        let json = serde_json::to_string(&row).map_err(|e| (1, e.to_string()))?;
+        let mut output = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(output)
+            .map_err(|e| (1, e.to_string()))?;
+        writeln!(output, "{}={json}", producer.key).map_err(|e| (1, e.to_string()))
+    }
+
+    fn run_inner(operation: &str) -> Result<i32, (i32, String)> {
+        let env = |name: &str| env::var(name).map_err(|_| (1, format!("{name}: unbound variable")));
+        if operation == "bind-template-source" {
+            return Ok(bind(&env("SOURCE_SHA")?, &mut invoke));
+        }
+        let dist = Path::new(&env("RUNNER_TEMP")?).join("dist");
+        let config = Path::new(".chrono-harness/release.json");
+        let platform = env("PLATFORM")?;
+        if operation == "build-template-binary" {
+            return build(config, &dist, &platform, &mut invoke);
+        }
+        receipt(
+            config,
+            &dist,
+            Path::new(&env("GITHUB_OUTPUT")?),
+            Producer {
+                platform: &platform,
+                key: &env("OUTPUT_KEY")?,
+                id: &env("ARTIFACT_ID")?,
+                archive: &env("ARCHIVE_SHA")?,
+                run: &env("GITHUB_RUN_ID")?,
+                attempt: &env("GITHUB_RUN_ATTEMPT")?,
+            },
+        )?;
+        Ok(0)
+    }
+
+    pub fn run(operation: &str) -> i32 {
+        run_inner(operation).unwrap_or_else(|(code, message)| {
+            if !message.is_empty() {
+                eprintln!("{message}");
+            }
+            code
+        })
+    }
+}

@@ -109,6 +109,14 @@ fn run() -> Result<i32, String> {
             }
         };
     }
+    if let [command] = args.as_slice() {
+        if matches!(
+            command.as_str(),
+            "bind-template-source" | "build-template-binary" | "record-template-artifact"
+        ) {
+            return Ok(chrono_host_release::verified_recipe::template_build::host::run(command));
+        }
+    }
     if args.as_slice() == ["plan-template-release"] {
         chrono_host_release::verified_recipe::template_plan::host::run()?;
         return Ok(0);
