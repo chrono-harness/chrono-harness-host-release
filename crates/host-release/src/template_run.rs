@@ -500,7 +500,14 @@ struct ReleaseRow {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn latest_stable(input: impl Read) -> Result<Option<String>, String> {
-    let rows: Vec<ReleaseRow> = read(input)?;
+    let rows = read(input)?;
+    latest_stable_rows(&rows)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn latest_stable_rows(input: &serde_json::Value) -> Result<Option<String>, String> {
+    use serde::Deserialize;
+    let rows = Vec::<ReleaseRow>::deserialize(input).map_err(|e| e.to_string())?;
     Ok(latest_stable_from(rows.iter().map(|row| {
         (
             row.tag_name.as_str(),
