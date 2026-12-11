@@ -447,13 +447,17 @@ pub mod host {
         }
         let stable = mode == "stable";
         let landing = !stable && env.0.get("LANDING").is_some_and(|s| !s.is_empty());
-        if landing && let Some(existing) = gh.existing_landing(tag, sha)? {
+        if let Some(existing) = if landing {
+            gh.existing_landing(tag, sha)?
+        } else {
+            None
+        } {
             return Ok(Some(format!(
                 "Dependency landing {sha} already has preview {existing}"
             )));
         }
         let mut release = gh.tagged(tag)?;
-        if !stable && let Some(bin) = binary {
+        if let Some(bin) = binary.filter(|_| !stable) {
             let mut lines = String::new();
             for name in binary_names(bin) {
                 let (digest, _) = files::file_identity(&dist.join(&name))?;
