@@ -101,28 +101,28 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out the installation Action publisher
+      - name: Check out the installation Action template
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: chrono-harness/chrono-harness-copier
           ref: ab178aa4df968c2d1767d05ab984094928ba91f8
           path: copier
           persist-credentials: false
-      - name: Install the fixed release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+      - name: Install the verified component publisher
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
         with:
-          add-to-path: 'true'
+          version: 2026.11.12
+          cache: false
+          working_directory: ${{ runner.temp }}
+          mise_toml: |
+            [tools."http:chrono-host-release"]
+            version = "0.1.17-alpha.2"
+            bin = "chrono-host-release"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17-alpha.2/chrono-host-release-linux-x86_64"
+            checksum = "sha256:8aedd1d1b6bd5d6921f13d3077654dcc01bb93d4521d1a21232d5827daedca34"
       - name: Publish the exact stable release as a fixed installation Action
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          source=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            test "$source" = "$GITHUB_SHA"
-          fi
-          python3 copier/.github/release/publish_pin.py \
-            --repository "$GITHUB_REPOSITORY" --source-sha "$source" --tag "$TAG" --binary chrono-host-release
+          BINARY: chrono-host-release
+        run: chrono-host-release publish-component-action --workflow copier/.github/release/setup-component.yml
