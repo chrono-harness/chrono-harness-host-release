@@ -51,6 +51,11 @@ verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_refresh_requires_the_existing_component_set_and_digests() {
+    use policy::component_pin::workflow_source;
+    expect_recipe(workflow_source(false,false));
+    expect_recipe(workflow_source(true,true));
+    expect_recipe(!workflow_source(true,false));
+
     use policy::component_pin::{select_update, platform_status, Update, PlatformStatus};
     expect_recipe(select_update(false, false, false, false) matches Update::Publish);
     expect_recipe(select_update(true, false, false, false) matches Update::Retain);

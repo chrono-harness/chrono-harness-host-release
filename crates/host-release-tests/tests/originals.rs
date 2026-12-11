@@ -2568,3 +2568,62 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
             .contains("missing published platform linux-arm64")
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_workflow_binds_pushes_and_only_refreshes_on_requested_dispatch() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::component_pin::host::workflow_request;
+    use std::collections::BTreeMap;
+    struct Refs;
+    impl Commands for Refs {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/owner/tool/git/ref/tags/v1.2.3"
+                ]
+            );
+            Ok(Reply{exit:0,stdout:br#"{"object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#.to_vec()})
+        }
+    }
+    let mut env: BTreeMap<String, String> = [
+        ("GITHUB_REPOSITORY", "owner/tool"),
+        ("GITHUB_EVENT_NAME", "push"),
+        ("TAG", "v1.2.3"),
+        ("GITHUB_SHA", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ("COMPANION", ""),
+        ("BINARY", "chrono-tool"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    let read = |env: &BTreeMap<String, String>, refresh| {
+        workflow_request(&mut Refs, env, "fixed/setup-component.yml".into(), refresh)
+    };
+    assert!(
+        read(&env, true)
+            .err()
+            .unwrap()
+            .contains("differs from the push")
+    );
+    env.insert("GITHUB_SHA".into(), "a".repeat(40));
+    let request = read(&env, true).unwrap();
+    assert_eq!(request.companion, None);
+    assert!(!request.refresh);
+    env.insert("GITHUB_EVENT_NAME".into(), "workflow_dispatch".into());
+    env.insert("COMPANION".into(), "chrono-helper".into());
+    let request = read(&env, true).unwrap();
+    assert_eq!(request.companion.as_deref(), Some("chrono-helper"));
+    assert!(request.refresh);
+    assert!(!read(&env, false).unwrap().refresh);
+    env.insert("TAG".into(), "v1.2.3-alpha.1".into());
+    assert!(read(&env, true).is_err());
+}
