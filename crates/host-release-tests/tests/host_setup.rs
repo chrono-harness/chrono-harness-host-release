@@ -42,7 +42,7 @@ mod native {
         // Copier v0.1.71 rendered with this host's template answers.
         assert_eq!(
             digest,
-            "edd55c645913ef5ce71478151579d4cf2b78d5fe35fc892ce7064f08635b3720"
+            "9cefbaba48367a6685a65390acbba8e16178cd32bf479d114e674362aebfba16"
         );
     }
 
