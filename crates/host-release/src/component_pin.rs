@@ -104,7 +104,11 @@ pub mod host {
         at: &str,
     ) -> Result<String, String> {
         let doc = read_api(commands, format!("{base}contents/{path}?ref={at}"))?;
-        let content: String = field(&doc, "content")?
+        decode_contents(&doc)
+    }
+
+    pub(crate) fn decode_contents(doc: &Value) -> Result<String, String> {
+        let content: String = field(doc, "content")?
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();

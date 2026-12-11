@@ -70,6 +70,9 @@ pub mod process;
 #[path = "template_run.rs"]
 pub mod template_run;
 
+#[path = "template_publish.rs"]
+pub mod template_publish;
+
 #[path = "version_order.rs"]
 pub mod version_order;
 
