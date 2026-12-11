@@ -3100,7 +3100,8 @@ mod dependency_landing {
                         "--disable".into(),
                         "--silent".into(),
                         "--show-error".into(),
-                        "--fail".into(),
+                        "--write-out".into(),
+                        "\n%{http_code}".into(),
                         "--location".into(),
                         "--max-time".into(),
                         "30".into(),
@@ -3113,7 +3114,11 @@ mod dependency_landing {
                 args,
                 Reply {
                     exit: 0,
-                    stdout: serde_json::to_vec(value).unwrap(),
+                    stdout: if authenticated {
+                        serde_json::to_vec(value).unwrap()
+                    } else {
+                        format!("{value}\n200").into_bytes()
+                    },
                 },
             ));
         }
@@ -3164,6 +3169,23 @@ mod dependency_landing {
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("fixtures/landed-dependency.json")).unwrap()
+    }
+
+    #[test]
+    fn anonymous_rate_limit_reports_the_http_failure() {
+        use chrono_host_release::verified_recipe::template_plan::host::LandingApi;
+        let mut replay = Replay::new();
+        replay.read(false, "pulls/108".into(), &json!({}));
+        replay.calls.front_mut().unwrap().2.stdout =
+            b"{\"message\":\"API rate limit exceeded\"}\n403".to_vec();
+        let error = EventSource {
+            commands: &mut replay,
+            authenticated: false,
+        }
+        .get(REPO, "pulls/108")
+        .unwrap_err();
+        assert_eq!(error, "HTTP Error 403: API rate limit exceeded");
+        replay.drained();
     }
 
     #[test]

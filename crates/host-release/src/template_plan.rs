@@ -854,7 +854,8 @@ pub mod host {
                     "--disable".into(),
                     "--silent".into(),
                     "--show-error".into(),
-                    "--fail".into(),
+                    "--write-out".into(),
+                    "\n%{http_code}".into(),
                     "--location".into(),
                     "--max-time".into(),
                     "30".into(),
@@ -865,7 +866,25 @@ pub mod host {
                 reply.exit == 0,
                 &format!("GitHub GET {path} exited {}", reply.exit),
             )?;
-            codec::json(&reply.stdout)
+            let end = reply
+                .stdout
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .ok_or("missing GitHub HTTP status")?;
+            let (body, status) = reply.stdout.split_at(end);
+            let code = std::str::from_utf8(&status[1..])
+                .map_err(|e| e.to_string())?
+                .parse::<u16>()
+                .map_err(|e| e.to_string())?;
+            if !(200..300).contains(&code) {
+                let error = codec::json(body).ok();
+                let reason = error
+                    .as_ref()
+                    .and_then(|v| v["message"].as_str())
+                    .unwrap_or("request failed");
+                return Err(format!("HTTP Error {code}: {reason}"));
+            }
+            codec::json(body)
         }
         fn merge(&mut self, repo: &str, number: u64, head: &str) -> Result<Option<String>, String> {
             check(self.authenticated, "missing GH_TOKEN")?;
