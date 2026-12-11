@@ -2377,3 +2377,194 @@ mod github_roadmap {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_assets() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::component_pin::host::{Request, publish};
+
+    const REPO: &str = "owner/chrono-tool";
+    const SHA: &str = "ffffffffff0000000000ffffffffff0000000000";
+    const PARENT: &str = "aa00000000aa00000000aa00000000aa00000000";
+    struct Github {
+        body: Value,
+        previous: Option<String>,
+        action: String,
+        commands: Vec<(String, String, Value)>,
+        release: Value,
+        conflict: bool,
+    }
+    impl Commands for Github {
+        fn body(&mut self, data: &Value) -> Result<String, String> {
+            self.body = data.clone();
+            Ok("request.json".into())
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            assert_eq!(&args[..2], ["api", "--method"]);
+            let method = args[2].as_str();
+            let path = args[3].strip_prefix("repos/owner/chrono-tool/").unwrap();
+            let body = if method == "GET" {
+                Value::Null
+            } else {
+                self.body.clone()
+            };
+            self.commands
+                .push((method.to_owned(), path.to_owned(), body.clone()));
+            let record = |data: Value, exit: i32| {
+                Ok(Reply {
+                    exit,
+                    stdout: serde_json::to_vec(&data).unwrap(),
+                })
+            };
+            match (method, path) {
+                ("GET", "git/ref/tags/v1.2.1") => {
+                    record(json!({"object":{"type":"commit","sha":SHA}}), 0)
+                }
+                ("GET", "releases/tags/v1.2.1") => record(self.release.clone(), 0),
+                ("GET", "git/ref/heads/component-actions/stable") if self.previous.is_none() => {
+                    record(json!({"status":"404","message":"Not Found"}), 1)
+                }
+                ("GET", "git/ref/heads/component-actions/stable") => {
+                    record(json!({"object":{"sha":PARENT}}), 0)
+                }
+                ("GET", p)
+                    if p.starts_with("contents/mise.toml?ref=")
+                        || p.starts_with("contents/action.yml?ref=") =>
+                {
+                    assert!(p.ends_with(PARENT));
+                    let data = if p.starts_with("contents/mise.toml") {
+                        self.previous.as_ref().unwrap()
+                    } else {
+                        &self.action
+                    };
+                    // GitHub content addresses are base64 and may include embedded newlines.
+                    record(json!({"content":encode_content(data.as_bytes())}), 0)
+                }
+                ("POST", "git/trees") => record(json!({"sha":"tree"}), 0),
+                ("POST", "git/commits") => {
+                    assert_eq!(body["tree"], "tree");
+                    assert_eq!(
+                        body["parents"],
+                        if self.previous.is_some() {
+                            json!([PARENT])
+                        } else {
+                            json!([])
+                        }
+                    );
+                    record(json!({"sha":PARENT}), 0)
+                }
+                ("POST", "git/refs") => {
+                    assert_eq!(
+                        body,
+                        json!({"ref":"refs/heads/component-actions/stable","sha":PARENT})
+                    );
+                    record(json!({}), 0)
+                }
+                ("PATCH", "git/refs/heads/component-actions/stable") => {
+                    assert_eq!(body, json!({"force":false,"sha":PARENT}));
+                    if self.conflict {
+                        record(json!({"status":"422","message":"not a fast forward"}), 1)
+                    } else {
+                        record(json!({}), 0)
+                    }
+                }
+                _ => panic!("unexpected {method} {path}"),
+            }
+        }
+    }
+
+    fn encode_content(bytes: &[u8]) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        STANDARD.encode(bytes)
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let template = directory.path().join("setup-component.yml");
+    fs::write(&template, "install COMPONENT_NAME\n").unwrap();
+    let mut request = Request {
+        repository: REPO.into(),
+        source: SHA.into(),
+        tag: "v1.2.1".into(),
+        binary: Some("chrono-tool".into()),
+        companion: None,
+        action_template: template.clone(),
+        refresh: false,
+    };
+    let asset = |name: &str| json!({"name":name,"state":"uploaded","browser_download_url":format!("https://github.com/{REPO}/releases/download/v1.2.1/{name}"),"digest":format!("sha256:{}","d".repeat(64))});
+    let mut github = Github {
+        body: Value::Null,
+        previous: None,
+        action: "install chrono-tool\n".into(),
+        commands: vec![],
+        conflict: false,
+        release: json!({"tag_name":"v1.2.1","draft":false,"prerelease":false,"published_at":"2026-12-11T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/v1.2.1"),"assets":[asset("chrono-tool-linux-x86_64"),asset("chrono-tool-macos-aarch64")]}),
+    };
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    let tree = github
+        .commands
+        .iter()
+        .find(|(_, p, _)| p == "git/trees")
+        .unwrap()
+        .2["tree"]
+        .clone();
+    assert_eq!(tree[0]["path"], "mise.toml");
+    assert_eq!(tree[1]["content"], "install chrono-tool\n");
+    let original = tree[0]["content"].as_str().unwrap().to_owned();
+    assert!(original.contains("[tools.\"http:chrono-tool\".platforms]"));
+    github.previous = Some(original.clone());
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    assert!(github.commands.iter().all(|(m, _, _)| m == "GET"));
+    request.refresh = true;
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    assert!(github.commands.iter().all(|(m, _, _)| m == "GET"));
+    fs::write(&template, "changed COMPONENT_NAME\n").unwrap();
+    github.conflict = true;
+    assert!(publish(&mut github, &request).is_err());
+    assert_eq!(github.commands.last().unwrap().0, "PATCH");
+    github.conflict = false;
+    github.previous = Some(original.replace("1.2.1", "1.2.2"));
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    assert!(github.commands.iter().all(|(m, _, _)| m == "GET"));
+    github.previous = Some(original.clone());
+    github.release["assets"][0]["digest"] = json!(format!("sha256:{}", "e".repeat(64)));
+    assert!(
+        publish(&mut github, &request)
+            .unwrap_err()
+            .contains("digests changed")
+    );
+    github.release["assets"][0] = asset("chrono-tool-linux-x86_64");
+    request.companion = Some("chrono-tool-profile".into());
+    assert!(
+        publish(&mut github, &request)
+            .unwrap_err()
+            .contains("missing asset")
+    );
+    request.companion = None;
+    github.release["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(asset("chrono-tool-linux-aarch64"));
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    let tree = github
+        .commands
+        .iter()
+        .find(|(_, p, _)| p == "git/trees")
+        .unwrap()
+        .2["tree"]
+        .clone();
+    let with_arm = tree[0]["content"].as_str().unwrap().to_owned();
+    assert!(with_arm.contains("linux-arm64 =") && with_arm.contains("chrono-tool-linux-aarch64"));
+    github.previous = Some(with_arm);
+    github.release["assets"].as_array_mut().unwrap().pop();
+    assert!(
+        publish(&mut github, &request)
+            .unwrap_err()
+            .contains("missing published platform linux-arm64")
+    );
+}

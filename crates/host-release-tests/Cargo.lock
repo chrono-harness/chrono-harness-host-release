@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -33,6 +39,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chrono-host-release"
 version = "0.1.16"
 dependencies = [
+ "base64",
  "httpdate",
  "litrs",
  "semver",
@@ -43,14 +50,17 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "toml",
  "verus_builtin_macros",
  "vstd",
+ "wait-timeout",
 ]
 
 [[package]]
 name = "chrono-host-release-tests"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono-host-release",
  "serde",
  "serde_json",
@@ -549,6 +559,15 @@ dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
  "verus_state_machines_macros",
+]
+
+[[package]]
+name = "wait-timeout"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
