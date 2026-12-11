@@ -8,6 +8,12 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn roadmap_english(lang: Option<&str>) -> (english: bool)
+    ensures english == (lang.is_some() && lang.unwrap()@ == "en"@),
+{
+    match lang { Some(code) => same_text(code, "en"), None => false }
+}
+
 pub fn template_run_command(args: &[String]) -> (selected: bool)
     ensures selected == (args.len() == 1 && args@[0]@ == "template-run-v1"@),
 {
@@ -187,14 +193,17 @@ fn run() -> Result<i32, String> {
     }
     match args.as_slice() {
         [cmd, repo, plan, tag] if cmd == "sync-roadmap" => {
-            chrono_host_release::verified_recipe::roadmap::run_reconcile(repo,Path::new(plan),Some(tag),std::env::var("CHRONO_ROADMAP_LANGUAGE").as_deref()==Ok("en"))?;
+            let english = roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref());
+            chrono_host_release::verified_recipe::roadmap::run_reconcile(
+                repo, Path::new(plan), Some(tag), english,
+            )?;
             Ok(0)
         }
         [cmd, repo, run] if cmd == "sync-release-issue" => {
             let commands = &mut chrono_host_release::publication::content::roadmap_commands()?;
             chrono_host_release::verified_recipe::roadmap::sync_release_issue(
                 commands, repo, run.parse().map_err(|_| "invalid workflow run ID")?,
-                std::env::var("CHRONO_ROADMAP_LANGUAGE").as_deref() == Ok("en"),
+                roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref()),
             )?;
             Ok(0)
         }
