@@ -3893,7 +3893,7 @@ mod injected_roadmap {
             frames,
             vec![
                 json!({"namespace":"repos","method":"listReleases","params":{"per_page":100},"paginate":true}),
-                json!({"namespace":"issues","method":"listMilestones","params":{"state":"all","per_page":100},"paginate":true}),
+                json!({"namespace":"issues","method":"listMilestones","params":{"state":"all","per_page":100},"paginate":true,"result_ref":"milestones"}),
                 json!({"namespace":"issues","method":"listForRepo","params":{"state":"open","milestone":"none","per_page":100},"paginate":true}),
                 json!({"done":true}),
             ]
@@ -3902,7 +3902,43 @@ mod injected_roadmap {
             json!({"operation":"sync-roadmap","plan":{"version":"bad"}}),
         ]);
         assert!(result.unwrap_err().contains("Expected version"));
-        assert_eq!(frames, [json!({"failed_command":"roadmap-v1"})]);
+        assert_eq!(
+            frames,
+            [
+                json!({"failed_command":"roadmap-v1","error":{"message":"Command failed: chrono-host-release roadmap-v1","status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null}})
+            ]
+        );
+    }
+
+    #[test]
+    fn creation_requests_append_the_original_object_to_the_callers_list() {
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","plan":{"version":"1.0.0"}}),
+            json!({"data":[]}),
+            json!({"data":[]}),
+            json!({"data":[]}),
+            json!({"data":{"number":4,"title":"v1.0.0"}}),
+        ]);
+        assert_eq!(result, Ok(0));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.get("result_ref").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.get("append_result_to").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(frames[1]["result_ref"], "milestones");
+        assert_eq!(
+            frames[3],
+            json!({"namespace":"issues","method":"createMilestone","paginate":false,"params":{"title":"v1.0.0"},"append_result_to":"milestones"})
+        );
     }
 
     #[test]
@@ -3919,7 +3955,7 @@ mod injected_roadmap {
         assert_eq!(frames[1]["method"], "listMilestones");
         assert_eq!(
             frames[2],
-            json!({"failed_command":"template-latest-stable-v1"})
+            json!({"failed_command":"template-latest-stable-v1","error":{"message":"Command failed: chrono-host-release template-latest-stable-v1","status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null}})
         );
     }
 
