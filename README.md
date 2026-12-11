@@ -72,6 +72,8 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 运行 `chrono-host-release sync-roadmap OWNER/REPO PLAN_FILE EVENT_TAG` 可直接将里程碑与当前发布计划对齐。未提供发行事件的工作流传入空的 EVENT_TAG，缺少计划文件的宿主采用已公开发行。该命令读取仓库所有页的发行、里程碑和符合条件的事项，用宿主的 issue 写权限执行指派及里程碑更新。调用方保留原有并发组，`CHRONO_ROADMAP_LANGUAGE=en` 选择英文发布说明。成功退出 0，读取或写入失败退出 2。
 
+从原 Node 路线图模块传入 GitHub 客户端时，模块启动 `chrono-host-release roadmap-client-v1`。stdin 和 stdout 每行是一条 JSON。首行包含 `operation`、`repo` 以及同步里程碑所用的 `plan`、`event_tag`，或发行事项所用的 `run_id`。Rust 逐次输出 `namespace`、`method`、`params` 和 `paginate`。`result_ref` 要求保存本次调用返回的原对象，`append_result_to` 要求将本次结果追加到已保存的数组。调用方回传 `{"data":...}`，拒绝时回传 `{"error":{"status":...}}` 并保留原异常。收到 `{"done":true}` 且退出 0 表示完成。收到 `{"rejected":true}` 且退出 2 时重抛原异常。原判定命令失败时收到 `failed_command` 和 `error`，其中包含原错误消息、状态和输出字段，诊断写入 stderr 并退出 2。
+
 可选的 GitHub issue-roadmap 工作流用 `chrono-host-release roadmap-v1` 判定哪些 GitHub 对象需要更新。标准输入和输出各为一个 JSON 值。无效输入退出 2，调用方应停止写入。工作流自行分页读取 GitHub 原件并按返回结果调用原 API。
 
 | 输入中的 `operation` | 其余输入 | 输出 |

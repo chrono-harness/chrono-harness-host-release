@@ -445,7 +445,7 @@ struct Release {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct MilestoneRelease {
     tag_name: String,
     draft: bool,
@@ -712,7 +712,7 @@ pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct WorkflowRun {
     status: String,
     conclusion: Option<String>,
@@ -723,37 +723,24 @@ struct WorkflowRun {
     head_sha: String,
 }
 
+#[path = "roadmap_client.rs"]
+pub mod client;
 #[cfg(not(verus_keep_ghost))]
-fn ensure_failure_label(
-    commands: &mut impl crate::publication::Commands,
-    repo: &str,
-) -> Result<(), String> {
-    use serde_json::json;
-    let label = format!("repos/{repo}/labels/release-failure");
+use client::{Client, Gh, Method};
+
+#[cfg(not(verus_keep_ghost))]
+fn ensure_failure_label(client: &mut impl Client) -> Result<(), String> {
     let mut step = LabelStep::Lookup;
     loop {
-        let mut args = vec!["api".into(), "--include".into(), "--method".into()];
-        if matches!(step, LabelStep::Post) {
-            let body = commands.body(&json!({"name":"release-failure","color":"b60205","description":"Failed product release run"}))?;
-            args.extend([
-                "POST".into(),
-                format!("repos/{repo}/labels"),
-                "--input".into(),
-                body,
-            ]);
-        } else {
-            args.extend(["GET".into(), label.clone()]);
-        }
-        let reply = commands.execute("gh", &args)?;
-        let (status, _, _) = super::release_document::split(&reply.stdout)?;
-        match label_response(step, reply.exit, status) {
+        let (exit, status) = client.label(step)?;
+        match label_response(step, exit, status) {
             LabelResponse::Present => return Ok(()),
             LabelResponse::Create => step = LabelStep::Post,
             LabelResponse::ReadAgain => step = LabelStep::Recheck,
             _ => {
                 return Err(format!(
                     "release-failure label request returned HTTP {status}, exit {}",
-                    reply.exit
+                    exit
                 ));
             }
         }
@@ -767,8 +754,6 @@ pub fn sync_release_issue(
     id: u64,
     english: bool,
 ) -> Result<(), String> {
-    use crate::publication::{api, read_api};
-    use serde_json::json;
     let (owner, project) = repo.split_once('/').ok_or("expected OWNER/REPO")?;
     if !super::delivery::name(owner.as_bytes())
         || !super::delivery::name(project.as_bytes())
@@ -776,39 +761,30 @@ pub fn sync_release_issue(
     {
         return Err("invalid GitHub repository or workflow run ID".into());
     }
-    let run: WorkflowRun = serde_json::from_value(read_api(
-        commands,
-        format!("repos/{repo}/actions/runs/{id}"),
-    )?)
-    .map_err(|err| err.to_string())?;
-    let conclusion = run.conclusion.as_deref().unwrap_or("");
-    if matches!(
-        release_result(&run.status, conclusion),
-        ReleaseResult::Unrelated
-    ) {
+    let mut client = Gh { commands, repo };
+    sync_issue_with(&mut client, id, english)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn sync_issue_with(client: &mut impl Client, id: u64, english: bool) -> Result<(), String> {
+    use serde_json::json;
+    let run = client.call(Method::Run(id), None)?;
+    let status = run["status"].as_str().unwrap_or("");
+    let conclusion = run["conclusion"].as_str().unwrap_or("");
+    if matches!(release_result(status, conclusion), ReleaseResult::Unrelated) {
         return Ok(());
     }
-    let issues = format!("repos/{repo}/issues");
-    let reply = commands.execute(
-        "gh",
-        &[
-            "api".into(),
-            "--paginate".into(),
-            "--slurp".into(),
-            format!("{issues}?labels=release-failure&state=all&per_page=100"),
-        ],
-    )?;
-    if reply.exit != 0 {
-        return Err(format!("GitHub issue history exited {}", reply.exit));
-    }
-    let history: Vec<Vec<Issue>> =
-        serde_json::from_slice(&reply.stdout).map_err(|err| err.to_string())?;
+    let history: Vec<Issue> = serde_json::from_value(client.call(Method::History, None)?)
+        .map_err(|err| err.to_string())?;
     let marker = format!("<!-- chrono-harness release-run {id} -->");
-    let issue = history.iter().find_map(|page| owned_issue(page, &marker));
-    let url = format!("{}/attempts/{}", run.html_url, run.run_attempt);
-    let attempt = run.run_attempt;
+    let issue = owned_issue(&history, &marker);
+    let attempt = &run["run_attempt"];
+    let url = format!(
+        "{}/attempts/{attempt}",
+        run["html_url"].as_str().unwrap_or("undefined")
+    );
     let action = release_issue(
-        &run.status,
+        status,
         conclusion,
         issue.map(|i| i.state.as_str()),
         issue.and_then(|i| i.state_reason.as_deref()).unwrap_or(""),
@@ -831,17 +807,11 @@ pub fn sync_release_issue(
             } else {
                 json!({"state":"open"})
             };
-            api(
-                commands,
-                "PATCH",
-                format!("{issues}/{}", issue.number),
-                Some(update),
-                false,
-            )?;
+            client.call(Method::UpdateIssue(issue.number), Some(update))?;
         }
         IssueAction::Create => {
-            ensure_failure_label(commands, repo)?;
-            let sha = run.head_sha;
+            ensure_failure_label(client)?;
+            let sha = run["head_sha"].as_str().unwrap_or("undefined");
             let title = format!(
                 "{} · {} #{}",
                 if english {
@@ -849,8 +819,8 @@ pub fn sync_release_issue(
                 } else {
                     "发行失败"
                 },
-                run.name,
-                run.run_number
+                run["name"].as_str().unwrap_or("undefined"),
+                run["run_number"]
             );
             let body = if english {
                 format!(
@@ -861,12 +831,9 @@ pub fn sync_release_issue(
                     "{marker}\n\n工作流在第 {attempt} 次尝试返回 `{conclusion}`。提交为 `{sha}`。同一次运行重试成功会关闭本事项。通过后续版本修复时，从修复事项或 PR 引用此处并保留原始运行。\n\n[查看发布作业]({url})"
                 )
             };
-            api(
-                commands,
-                "POST",
-                issues,
+            client.call(
+                Method::CreateIssue,
                 Some(json!({"labels":["release-failure"],"title":title,"body":body})),
-                false,
             )?;
         }
     }
@@ -877,59 +844,31 @@ pub fn sync_release_issue(
 #[derive(Deserialize)]
 struct Milestone {
     title: String,
-    number: u64,
+    number: Option<u64>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn ensure_milestone(
-    commands: &mut impl crate::publication::Commands,
-    path: &str,
+    client: &mut impl Client,
     milestones: &mut Vec<Milestone>,
     title: &str,
 ) -> Result<u64, String> {
     use serde_json::json;
     let titles: Vec<_> = milestones.iter().map(|m| m.title.as_str()).collect();
     if let Some(index) = existing_milestone(&titles, title) {
-        return Ok(milestones[index].number);
+        return milestones[index]
+            .number
+            .ok_or_else(|| "missing milestone number".into());
     }
-    let row = crate::publication::api(
-        commands,
-        "POST",
-        path.into(),
-        Some(json!({"title":title})),
-        false,
-    )?
-    .ok_or("missing created milestone")?;
+    let row = client.call(Method::CreateMilestone, Some(json!({"title":title})))?;
     let created: Milestone = serde_json::from_value(row).map_err(|err| err.to_string())?;
-    let number = created.number;
+    let number = created.number.ok_or("missing created milestone number")?;
     milestones.push(created);
     Ok(number)
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn paginated<T: serde::de::DeserializeOwned>(
-    commands: &mut impl crate::publication::Commands,
-    path: String,
-) -> Result<Vec<T>, String> {
-    let reply = commands.execute(
-        "gh",
-        &[
-            "api".into(),
-            "--paginate".into(),
-            "--slurp".into(),
-            path.clone(),
-        ],
-    )?;
-    if reply.exit != 0 {
-        return Err(format!("GitHub {path} exited {}", reply.exit));
-    }
-    let pages: Vec<Vec<T>> =
-        serde_json::from_slice(&reply.stdout).map_err(|err| err.to_string())?;
-    Ok(pages.into_iter().flatten().collect())
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct LinkedRelease {
     #[serde(flatten)]
     release: MilestoneRelease,
@@ -944,81 +883,82 @@ pub fn reconcile(
     event_tag: Option<&str>,
     english: bool,
 ) -> Result<(), String> {
-    use crate::{
-        publication::{api, read_api},
-        template_run,
-    };
-    use serde_json::json;
     let (owner, project) = repo.split_once('/').ok_or("expected OWNER/REPO")?;
     if !super::delivery::name(owner.as_bytes()) || !super::delivery::name(project.as_bytes()) {
         return Err("invalid GitHub repository".into());
     }
-    let rolling = rolling_plan(plan)?;
-    let repo_path = format!("repos/{repo}");
-    let milestones_path = format!("{repo_path}/milestones");
-    let releases: Vec<LinkedRelease> =
-        paginated(commands, format!("{repo_path}/releases?per_page=100"))?;
-    let mut milestones: Vec<Milestone> = paginated(
-        commands,
-        format!("{milestones_path}?state=all&per_page=100"),
+    reconcile_with(&mut Gh { commands, repo }, plan, event_tag, english)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn reconcile_with(
+    client: &mut impl Client,
+    plan: Option<&serde_json::Value>,
+    event_tag: Option<&str>,
+    english: bool,
+) -> Result<(), String> {
+    use crate::template_run;
+    use serde_json::json;
+    let rolling = client.decision("roadmap-v1", rolling_plan(plan))?;
+    let raw_releases = client.call(Method::Releases, None)?;
+    let raw_milestones = client.call(Method::Milestones, None)?;
+    let target = match plan.and_then(|p| p["version"].as_str()) {
+        Some(floor) if rolling => {
+            let latest = client.decision(
+                "template-latest-stable-v1",
+                template_run::latest_stable_rows(&raw_releases),
+            )?;
+            let latest = latest.as_deref().and_then(|tag| tag.strip_prefix('v'));
+            let next = client.decision(
+                "template-next-version-v1",
+                template_run::next_version_from(floor.to_owned(), latest),
+            )?;
+            Some(format!("v{next}"))
+        }
+        Some(explicit) => Some(format!("v{explicit}")),
+        None => None,
+    };
+    let releases: Vec<LinkedRelease> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(raw_releases).map_err(|e| e.to_string()),
+    )?;
+    let mut milestones: Vec<Milestone> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(raw_milestones).map_err(|e| e.to_string()),
     )?;
     let (facts, links): (Vec<_>, Vec<_>) = releases
         .into_iter()
         .map(|r| (r.release, r.html_url))
         .unzip();
-    let target = match plan.and_then(|p| p["version"].as_str()) {
-        Some(floor) if rolling => {
-            let latest = template_run::latest_stable_from(facts.iter().map(|row| {
-                (
-                    row.tag_name.as_str(),
-                    row.draft,
-                    row.prerelease,
-                    row.published_at.as_deref(),
-                )
-            }))
-            .and_then(|tag| tag.strip_prefix('v'));
-            Some(format!(
-                "v{}",
-                template_run::next_version_from(floor.to_owned(), latest)?
-            ))
-        }
-        Some(explicit) => Some(format!("v{explicit}")),
-        None => None,
-    };
     let titles: Vec<_> = milestones.iter().map(|m| m.title.clone()).collect();
     let selection = select_milestones(&facts, event_tag, target.as_deref(), &titles);
-    let unassigned: Vec<Issue> = paginated(
-        commands,
-        format!("{repo_path}/issues?state=open&milestone=none&per_page=100"),
+    let rows = client.call(Method::OpenIssues, None)?;
+    let unassigned: Vec<Issue> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(rows).map_err(|e| e.to_string()),
     )?;
     for issue in unassigned
         .into_iter()
         .filter(|i| unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some()))
     {
-        let number = ensure_milestone(
-            commands,
-            &milestones_path,
-            &mut milestones,
-            selection.destination,
-        )?;
-        api(
-            commands,
-            "PATCH",
-            format!("{repo_path}/issues/{}", issue.number),
+        let number = ensure_milestone(client, &mut milestones, selection.destination)?;
+        client.call(
+            Method::UpdateIssue(issue.number),
             Some(json!({"milestone":number})),
-            false,
         )?;
     }
     for title in &selection.ensure {
-        ensure_milestone(commands, &milestones_path, &mut milestones, title)?;
+        ensure_milestone(client, &mut milestones, title)?;
     }
     let refresh = selection.refresh();
     for known in milestones {
         let Some(indices) = refresh.get(known.title.as_str()) else {
             continue;
         };
-        let endpoint = format!("{milestones_path}/{}", known.number);
-        let current = read_api(commands, endpoint.clone())?;
+        let current = client.call(
+            Method::GetMilestone(known.number.ok_or("missing milestone number")?),
+            None,
+        )?;
         let mut lines = Vec::new();
         for (idx, label) in [
             (
@@ -1042,19 +982,17 @@ pub fn reconcile(
             .as_u64()
             .ok_or("missing milestone number")?;
         let original = current["description"].as_str().unwrap_or("");
-        let description = release_description(number, original, &lines)?;
+        let description =
+            client.decision("roadmap-v1", release_description(number, original, &lines))?;
         let open = current["open_issues"]
             .as_u64()
             .ok_or("missing milestone open_issues")?;
         let desired = milestone_state(indices.final_release.is_some(), open);
         let state = current["state"].as_str().ok_or("missing milestone state")?;
         if changed_milestone(original, &description, state, desired) {
-            api(
-                commands,
-                "PATCH",
-                format!("{milestones_path}/{number}"),
+            client.call(
+                Method::UpdateMilestone(number),
                 Some(json!({"state":desired,"description":description})),
-                false,
             )?;
         }
     }

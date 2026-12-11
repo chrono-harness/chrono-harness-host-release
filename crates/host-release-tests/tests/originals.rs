@@ -2236,6 +2236,35 @@ mod github_roadmap {
         assert!(gh.bodies.is_empty());
     }
     #[test]
+    fn gh_cli_refuses_milestone_without_number_before_listing_issues() {
+        let mut gh = Github::default();
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/releases?per_page=100",
+            ],
+            json!([[]]),
+        );
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/milestones?state=all&per_page=100",
+            ],
+            json!([[{"title":"v1.0.0"}]]),
+        );
+        let error = chrono_host_release::verified_recipe::roadmap::reconcile(
+            &mut gh, "a/b", None, None, false,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing field `number`"), "{error}");
+        assert!(gh.expected.is_empty());
+    }
+
+    #[test]
     fn reconciliation_assigns_after_pagination_and_refreshes_the_original_milestone() {
         use chrono_host_release::verified_recipe::roadmap::reconcile;
         let mut gh = Github::default();
@@ -2726,6 +2755,19 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         writes: vec![],
         body: Value::Null,
     };
+    let mut adapter = Github {
+        repo: "component/template",
+        commands: &mut state,
+    };
+    let no_token = chrono_host_release::verified_recipe::template_publish::host::publish_script(
+        &mut adapter,
+        &env,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(no_token.to_string(), "KeyError: 'GH_TOKEN'");
+    assert!(state.writes.is_empty());
+
     let run = |state: &mut State| {
         publish(
             &mut Github {
@@ -2751,6 +2793,22 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     );
     assert_eq!(state.main, BEFORE);
     assert_eq!(state.draft.as_ref().unwrap()["draft"], true);
+    let error = chrono_host_release::verified_recipe::template_publish::host::publish_script(
+        &mut Github {
+            repo: "component/template",
+            commands: &mut state,
+        },
+        &env,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        concat!(
+            "urllib.error.HTTPError: HTTP Error 422: Unprocessable Entity (PATCH git/refs/heads/main): ",
+            r#"'{"message":"not a fast-forward","status":"422"}'"#,
+        )
+    );
     state.fail_update = false;
     state.writes.clear();
     assert_eq!(run(&mut state).unwrap(), None);
@@ -3509,6 +3567,65 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn both_release_scripts_report_the_fixed_config_readers_command_and_exit() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::{template_plan, template_publish};
+    use std::collections::BTreeMap;
+    const SHA: &str = "0000000000000000000000000000000000000000";
+    struct Rejected(usize);
+    impl Commands for Rejected {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            self.0 += 1;
+            assert_eq!(program, "gh");
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    &format!("repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}")
+                ]
+            );
+            Ok(Reply {
+                exit: 13,
+                stdout: vec![],
+            })
+        }
+    }
+    let mut gh = Rejected(0);
+    let repo = "owner/repo";
+    let message = format!(
+        "subprocess.CalledProcessError: Command '['gh', 'api', 'repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}']' returned non-zero exit status 13."
+    );
+    let event = json!({"repository":{"full_name":repo},"ref":"refs/heads/dev"});
+    let plan = template_plan::host::Github { commands: &mut gh }.plan_script(
+        repo,
+        &event,
+        "workflow_dispatch",
+        SHA,
+    );
+    assert_eq!(plan.err().unwrap().to_string(), message);
+    let env = template_publish::host::Env(BTreeMap::from([
+        ("MODE".into(), "preview".into()),
+        ("TAG".into(), "v1.2.3".into()),
+        ("SOURCE_SHA".into(), SHA.into()),
+    ]));
+    let mut publisher = template_publish::host::Github {
+        commands: &mut gh,
+        repo,
+    };
+    assert_eq!(
+        template_publish::host::publish_component(&mut publisher, &env)
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+    assert_eq!(gh.0, 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
     let exe = std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -3767,5 +3884,171 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
         ),
     ] {
         assert_eq!(parse_words(input).err().unwrap(), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod injected_roadmap {
+    use super::*;
+    use chrono_host_release::verified_recipe::roadmap::client::run;
+
+    fn exchange(lines: Vec<Value>) -> (Result<i32, String>, Vec<Value>) {
+        let input = lines
+            .into_iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let mut output = Vec::new();
+        let result = run(input.as_bytes(), &mut output, false);
+        let frames = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<Vec<Value>, _>>()
+            .unwrap();
+        (result, frames)
+    }
+
+    #[test]
+    fn reads_all_original_lists_with_caller_parameters_and_large_title_only_results() {
+        let milestones: Vec<_> = (0..100)
+            .map(|i| json!({"title":format!("v1.0.{i}")}))
+            .collect();
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","repo":{},"plan":null}),
+            json!({"data":[]}),
+            json!({"data":milestones}),
+            json!({"data":[]}),
+        ]);
+        assert_eq!(result, Ok(0));
+        assert_eq!(
+            frames,
+            vec![
+                json!({"namespace":"repos","method":"listReleases","params":{"per_page":100},"paginate":true}),
+                json!({"namespace":"issues","method":"listMilestones","params":{"state":"all","per_page":100},"paginate":true,"result_ref":"milestones"}),
+                json!({"namespace":"issues","method":"listForRepo","params":{"state":"open","milestone":"none","per_page":100},"paginate":true}),
+                json!({"done":true}),
+            ]
+        );
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","plan":{"version":"bad"}}),
+        ]);
+        assert!(result.unwrap_err().contains("Expected version"));
+        assert_eq!(
+            frames,
+            [
+                json!({"failed_command":"roadmap-v1","error":{"message":"Command failed: chrono-host-release roadmap-v1","status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null}})
+            ]
+        );
+    }
+
+    #[test]
+    fn creation_requests_append_the_original_object_to_the_callers_list() {
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","plan":{"version":"1.0.0"}}),
+            json!({"data":[]}),
+            json!({"data":[]}),
+            json!({"data":[]}),
+            json!({"data":{"number":4,"title":"v1.0.0"}}),
+        ]);
+        assert_eq!(result, Ok(0));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.get("result_ref").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.get("append_result_to").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(frames[1]["result_ref"], "milestones");
+        assert_eq!(
+            frames[3],
+            json!({"namespace":"issues","method":"createMilestone","paginate":false,"params":{"title":"v1.0.0"},"append_result_to":"milestones"})
+        );
+    }
+
+    #[test]
+    fn invalid_rolling_release_reports_the_original_version_command() {
+        let start = json!({"operation":"sync-roadmap","repo":{},"plan":{"version":"1.0.0","kind":"copier","version_policy":"next_patch"}});
+        let (result, frames) = exchange(vec![
+            start,
+            json!({"data":[{"tag_name":"v1.0.0","draft":false,"published_at":"2025-01-01"}]}),
+            json!({"data":[]}),
+        ]);
+        assert!(result.unwrap_err().contains("missing field `prerelease`"));
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["method"], "listReleases");
+        assert_eq!(frames[1]["method"], "listMilestones");
+        assert_eq!(
+            frames[2],
+            json!({"failed_command":"template-latest-stable-v1","error":{"message":"Command failed: chrono-host-release template-latest-stable-v1","status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null}})
+        );
+    }
+
+    #[test]
+    fn caller_label_race_recovers_and_create_issue_rejection_stops_the_driver() {
+        let first =
+            json!({"operation":"sync-release-issue","repo":{"owner":"a","repo":"b"},"run_id":123});
+        let run = json!({"data":{"status":"completed","conclusion":"failure","name":"Publish","run_number":7,"run_attempt":1,"html_url":"https://example/run","head_sha":"abc"}});
+        let (result, frames) = exchange(vec![
+            first,
+            run,
+            json!({"data":[]}),
+            json!({"error":{"status":404}}),
+            json!({"error":{"status":422}}),
+            json!({"data":null}),
+            json!({"error":{"status":null}}),
+        ]);
+        assert_eq!(result, Ok(2));
+        let methods: Vec<_> = frames
+            .iter()
+            .filter_map(|row| row["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "getWorkflowRun",
+                "listForRepo",
+                "getLabel",
+                "createLabel",
+                "getLabel",
+                "create"
+            ]
+        );
+        assert_eq!(
+            frames[0]["params"],
+            json!({"owner":"a","repo":"b","run_id":123})
+        );
+        assert_eq!(
+            frames[1]["params"],
+            json!({"owner":"a","repo":"b","labels":"release-failure","state":"all","per_page":100})
+        );
+        assert_eq!(frames[5]["params"]["title"], "发行失败 · Publish #7");
+        assert_eq!(frames.last(), Some(&json!({"rejected":true})));
+    }
+
+    #[test]
+    fn recovery_uses_latest_attempt_and_propagates_the_update_rejection() {
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-release-issue","repo":{"owner":"a","repo":"b"},"run_id":123}),
+            json!({"data":{"status":"completed","conclusion":"success","run_attempt":2,"html_url":"https://example/run"}}),
+            json!({"data":[{"number":17,"state":"open","user":{"login":"github-actions[bot]"},"body":"<!-- chrono-harness release-run 123 -->\noriginal"}]}),
+            json!({"error":{"status":403}}),
+        ]);
+        assert_eq!(result, Ok(2));
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[2]["method"], "update");
+        assert_eq!(frames[2]["params"]["issue_number"], 17);
+        assert_eq!(frames[2]["params"]["state"], "closed");
+        assert!(
+            frames[2]["params"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("https://example/run/attempts/2")
+        );
+        assert_eq!(frames[3], json!({"rejected":true}));
     }
 }

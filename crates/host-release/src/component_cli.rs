@@ -105,6 +105,35 @@ pub mod host {
             }
         }
 
+        pub(crate) fn http(
+            status: u16,
+            reason: &str,
+            method: &str,
+            path: &str,
+            detail: &str,
+            native: String,
+        ) -> Self {
+            Self {
+                class: "urllib.error.HTTPError",
+                reason: format!(
+                    "HTTP Error {status}: {reason} ({method} {path}): {}",
+                    quoted(detail)
+                ),
+                native: Some(native),
+            }
+        }
+
+        pub(crate) fn gh_exit(args: &[String], exit: i32, native: Option<String>) -> Self {
+            Self {
+                class: "subprocess.CalledProcessError",
+                reason: format!(
+                    "Command '{}' returned non-zero exit status {exit}.",
+                    command_text(args)
+                ),
+                native,
+            }
+        }
+
         pub(crate) fn runtime(reason: impl Into<String>) -> Self {
             Self::typed("RuntimeError", reason)
         }
@@ -349,14 +378,7 @@ pub mod host {
                 ApiOutcome::Json => json_input(stdout).map(Some),
                 ApiOutcome::Patched => Ok(Some(Value::Null)),
                 ApiOutcome::Absent => Ok(None),
-                ApiOutcome::Rejected if patch => Err(Failure::typed(
-                    "subprocess.CalledProcessError",
-                    format!(
-                        "Command '{}' returned non-zero exit status {}.",
-                        command_text(&args),
-                        out.exit
-                    ),
-                )),
+                ApiOutcome::Rejected if patch => Err(Failure::gh_exit(&args, out.exit, None)),
                 ApiOutcome::Rejected => Err(Failure::runtime(format!(
                     "GitHub rejected {endpoint}: {}",
                     stderr.trim()

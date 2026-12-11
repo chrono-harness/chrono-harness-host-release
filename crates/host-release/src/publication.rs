@@ -780,6 +780,7 @@ pub mod content {
         github: Github,
         seconds: u64,
         http_only: bool,
+        quiet_http: bool,
     }
 
     pub fn component_commands() -> Result<TimedCommands, String> {
@@ -787,6 +788,7 @@ pub mod content {
             github: Github(tempfile::tempdir().map_err(error)?),
             seconds: 60,
             http_only: false,
+            quiet_http: false,
         })
     }
 
@@ -795,14 +797,20 @@ pub mod content {
             github: Github(tempfile::tempdir().map_err(error)?),
             seconds: 30,
             http_only: false,
+            quiet_http: false,
         })
     }
 
     pub fn template_commands() -> Result<impl Commands, String> {
+        template_commands_for(false)
+    }
+
+    pub fn template_commands_for(quiet_http: bool) -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
             seconds: 45,
             http_only: true,
+            quiet_http,
         })
     }
 
@@ -835,7 +843,11 @@ pub mod content {
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(capture.try_clone().map_err(error)?)
-                .stderr(Stdio::inherit())
+                .stderr(if self.quiet_http {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
                 .spawn()
                 .map_err(error)?;
             let status = wait_for_child(&mut child, std::time::Duration::from_secs(self.seconds))
