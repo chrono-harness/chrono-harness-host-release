@@ -50,6 +50,16 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn copier_publisher_argument_boundaries() {
+    use policy::component_cli::{option_value, OptionValue};
+    expect_recipe(matches!(option_value(true,true,false), OptionValue::TakeInline));
+    expect_recipe(matches!(option_value(true,false,true), OptionValue::TakeNext));
+    expect_recipe(matches!(option_value(true,false,false), OptionValue::Missing));
+    expect_recipe(matches!(option_value(false,false,true), OptionValue::Flag));
+    expect_recipe(matches!(option_value(false,true,false), OptionValue::Unexpected));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn cargo_build_stops_on_the_first_failed_command() {
     use policy::template_build::CargoStep::{Compile, Exercise, Copy, Finished};
     use policy::template_build::after_cargo_step;
