@@ -776,6 +776,52 @@ pub mod content {
 
     struct Github(tempfile::TempDir);
 
+    /// The existing component publisher bounds each individual GitHub call at 60 seconds.
+    pub struct ComponentCommands(Github);
+
+    pub fn component_commands() -> Result<ComponentCommands, String> {
+        Ok(ComponentCommands(Github(
+            tempfile::tempdir().map_err(error)?,
+        )))
+    }
+
+    impl Commands for ComponentCommands {
+        fn body(&mut self, value: &Value) -> Result<String, String> {
+            self.0.body(value)
+        }
+
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            use std::io::{Read, Seek};
+            use wait_timeout::ChildExt;
+            let mut capture = tempfile::tempfile_in(self.0.0.path()).map_err(error)?;
+            let mut child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(capture.try_clone().map_err(error)?)
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(error)?;
+            let status = match child.wait_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Some(status)) => status,
+                observed => {
+                    let _ = child.kill();
+                    child.wait().map_err(error)?;
+                    return Err(match observed {
+                        Err(e) => error(e),
+                        _ => error("GitHub command timed out after 60 seconds"),
+                    });
+                }
+            };
+            capture.rewind().map_err(error)?;
+            let mut stdout = Vec::new();
+            capture.read_to_end(&mut stdout).map_err(error)?;
+            Ok(Reply {
+                exit: status.code().unwrap_or(-1),
+                stdout,
+            })
+        }
+    }
+
     pub fn roadmap_commands() -> Result<impl Commands, String> {
         Ok(Github(tempfile::tempdir().map_err(error)?))
     }
