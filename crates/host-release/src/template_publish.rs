@@ -372,7 +372,7 @@ pub mod host {
                 .map_err(|_| format!("invalid {key}"))
         }
     }
-    fn origins<C: Commands>(
+    pub fn origins<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
         config: &Value,
