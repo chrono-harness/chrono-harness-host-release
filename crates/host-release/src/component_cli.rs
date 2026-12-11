@@ -26,6 +26,7 @@ pub fn option_value(takes_value: bool, inline: bool, following_operand: bool) ->
     } else {
         OptionValue::Missing
     }
+}
 
 pub fn help_indent(width: usize) -> (indent: usize)
     ensures 4 <= indent <= 24,
@@ -33,8 +34,6 @@ pub fn help_indent(width: usize) -> (indent: usize)
 {
     if width <= 24 { 4 } else if width >= 44 { 24 } else { width - 20 }
 }
-}
-
 }
 
 #[cfg(not(verus_keep_ghost))]
