@@ -22,7 +22,21 @@ pub enum Method {
 }
 
 
+pub enum ResultReference { None, Retain, Append }
+
 impl Method {
+    pub fn result_reference(self) -> (reference: ResultReference)
+        ensures (reference is Retain) == (self is Milestones),
+            (reference is Append) == (self is CreateMilestone),
+            (reference is None) == (!(self is Milestones) && !(self is CreateMilestone)),
+    {
+        match self {
+            Self::Milestones => ResultReference::Retain,
+            Self::CreateMilestone => ResultReference::Append,
+            _ => ResultReference::None,
+        }
+    }
+
     pub fn paginated(self) -> (pages: bool)
         ensures pages == (self is Releases || self is Milestones || self is OpenIssues || self is History),
     {
@@ -50,7 +64,7 @@ pub(super) use native::{Client, Gh};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{LabelStep, WorkflowRun, reconcile_with, sync_issue_with};
-    use super::{Completion, Method, completion};
+    use super::{Completion, Method, ResultReference, completion};
     use crate::publication::{Commands, api};
     use serde::Deserialize;
     use serde_json::{Map, Value, json};
@@ -275,10 +289,13 @@ mod native {
                     params.extend(fields);
                 }
             }
-            send(
-                self.output,
-                &json!({"namespace":namespace,"method":name,"paginate":method.paginated(),"params":params}),
-            )?;
+            let mut request = json!({"namespace":namespace,"method":name,"paginate":method.paginated(),"params":params});
+            match method.result_reference() {
+                ResultReference::Retain => request["result_ref"] = json!("milestones"),
+                ResultReference::Append => request["append_result_to"] = json!("milestones"),
+                ResultReference::None => (),
+            }
+            send(self.output, &request)?;
             let response = read(self.input)?;
             self.rejected = matches!(response, Response::Error { .. });
             Ok(response)
@@ -292,7 +309,13 @@ mod native {
             result: Result<T, String>,
         ) -> Result<T, String> {
             if result.is_err() {
-                send(self.output, &json!({"failed_command":command}))?;
+                send(
+                    self.output,
+                    &json!({"failed_command":command,"error":{
+                        "message":format!("Command failed: chrono-host-release {command}"),
+                        "status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null
+                    }}),
+                )?;
             }
             result
         }
