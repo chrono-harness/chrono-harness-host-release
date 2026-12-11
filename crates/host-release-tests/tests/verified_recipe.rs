@@ -901,6 +901,16 @@ fn first_release_block_keeps_surrounding_bytes_and_rejects_a_reversed_pair() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn release_failure_label_race_permits_one_readback() {
+    use policy::roadmap::{label_response, LabelStep, LabelResponse};
+    expect_recipe(matches!(label_response(LabelStep::Lookup, 1, 404), LabelResponse::Create));
+    expect_recipe(matches!(label_response(LabelStep::Post, 1, 422), LabelResponse::ReadAgain));
+    expect_recipe(matches!(label_response(LabelStep::Recheck, 0, 200), LabelResponse::Present));
+    expect_recipe(matches!(label_response(LabelStep::Recheck, 1, 404), LabelResponse::Fail));
+    expect_recipe(matches!(label_response(LabelStep::Lookup, 1, 403), LabelResponse::Fail));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn roadmap_updates_only_its_own_original_issue_across_release_attempts() {
     use policy::roadmap::{IssueAction,owns_failure,release_issue};
     broadcast use vstd::array::group_array_axioms;

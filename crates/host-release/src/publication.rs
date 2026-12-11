@@ -144,7 +144,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn api(
+pub(crate) fn api(
     commands: &mut impl Commands,
     method: &str,
     endpoint: String,
@@ -775,6 +775,10 @@ pub mod content {
     }
 
     struct Github(tempfile::TempDir);
+
+    pub fn roadmap_commands() -> Result<impl Commands, String> {
+        Ok(Github(tempfile::tempdir().map_err(error)?))
+    }
 
     impl Commands for Github {
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {

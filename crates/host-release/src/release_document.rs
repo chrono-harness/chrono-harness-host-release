@@ -89,7 +89,7 @@ mod native {
         ))
     }
 
-    fn split(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>, &[u8]), String> {
+    pub(crate) fn split(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>, &[u8]), String> {
         let mut lines = raw.split_inclusive(|&b| b == b'\n');
         let first = std::str::from_utf8(lines.next().ok_or("missing GitHub response")?)
             .map_err(|e| e.to_string())?;
@@ -227,3 +227,6 @@ mod native {
 
 #[cfg(not(verus_keep_ghost))]
 pub use native::run;
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::split;

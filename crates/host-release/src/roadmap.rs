@@ -303,6 +303,24 @@ pub enum IssueAction { None, Close, Reopen, Create }
 
 pub enum ReleaseResult { Success, Failure, Unrelated }
 
+#[derive(Clone, Copy)]
+pub enum LabelStep { Lookup, Post, Recheck }
+
+pub enum LabelResponse { Present, Create, ReadAgain, Fail }
+
+pub fn label_response(step: LabelStep, exit: i32, http: u16) -> (response: LabelResponse)
+    ensures
+        (response is Present) == (exit == 0 && 200 <= http < 300),
+        (response is Create) == ((step is Lookup) && exit == 1 && http == 404),
+        (response is ReadAgain) == ((step is Post) && exit == 1 && http == 422),
+        (response is Fail) == !(response is Present || response is Create || response is ReadAgain),
+{
+    if exit == 0 && 200 <= http && http < 300 { LabelResponse::Present }
+    else if matches!(step, LabelStep::Lookup) && exit == 1 && http == 404 { LabelResponse::Create }
+    else if matches!(step, LabelStep::Post) && exit == 1 && http == 422 { LabelResponse::ReadAgain }
+    else { LabelResponse::Fail }
+}
+
 pub fn release_result(status: &str, conclusion: &str) -> (result: ReleaseResult)
     ensures
         (result is Success) == (status@ == "completed"@ && conclusion@ == "success"@),
@@ -445,6 +463,18 @@ struct Issue {
     milestone: Option<serde_json::Value>,
     user: Option<User>,
     body: Option<String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn owned_issue<'a>(issues: &'a [Issue], marker: &str) -> Option<&'a Issue> {
+    issues.iter().find(|i| {
+        owns_failure(
+            i.pull_request.is_some(),
+            i.user.as_ref().map_or("", |u| u.login.as_str()),
+            i.body.as_deref().unwrap_or("").as_bytes(),
+            marker.as_bytes(),
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -619,14 +649,7 @@ pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32
             issues,
         } => {
             let marker = format!("<!-- chrono-harness release-run {run_id} -->");
-            let issue = issues.iter().find(|i| {
-                owns_failure(
-                    i.pull_request.is_some(),
-                    i.user.as_ref().map_or("", |u| u.login.as_str()),
-                    i.body.as_deref().unwrap_or("").as_bytes(),
-                    marker.as_bytes(),
-                )
-            });
+            let issue = owned_issue(&issues, &marker);
             let action = release_issue(
                 &status,
                 &conclusion,
@@ -638,4 +661,166 @@ pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32
     };
     to_writer(output, &result).map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+struct WorkflowRun {
+    status: String,
+    conclusion: Option<String>,
+    name: String,
+    run_number: u64,
+    run_attempt: u64,
+    html_url: String,
+    head_sha: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn ensure_failure_label(
+    commands: &mut impl crate::publication::Commands,
+    repo: &str,
+) -> Result<(), String> {
+    use serde_json::json;
+    let label = format!("repos/{repo}/labels/release-failure");
+    let mut step = LabelStep::Lookup;
+    loop {
+        let mut args = vec!["api".into(), "--include".into(), "--method".into()];
+        if matches!(step, LabelStep::Post) {
+            let body = commands.body(&json!({"name":"release-failure","color":"b60205","description":"Failed product release run"}))?;
+            args.extend([
+                "POST".into(),
+                format!("repos/{repo}/labels"),
+                "--input".into(),
+                body,
+            ]);
+        } else {
+            args.extend(["GET".into(), label.clone()]);
+        }
+        let reply = commands.execute("gh", &args)?;
+        let (status, _, _) = super::release_document::split(&reply.stdout)?;
+        match label_response(step, reply.exit, status) {
+            LabelResponse::Present => return Ok(()),
+            LabelResponse::Create => step = LabelStep::Post,
+            LabelResponse::ReadAgain => step = LabelStep::Recheck,
+            _ => {
+                return Err(format!(
+                    "release-failure label request returned HTTP {status}, exit {}",
+                    reply.exit
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn sync_release_issue(
+    commands: &mut impl crate::publication::Commands,
+    repo: &str,
+    id: u64,
+    english: bool,
+) -> Result<(), String> {
+    use crate::publication::{api, read_api};
+    use serde_json::json;
+    let (owner, project) = repo.split_once('/').ok_or("expected OWNER/REPO")?;
+    if !super::delivery::name(owner.as_bytes())
+        || !super::delivery::name(project.as_bytes())
+        || id == 0
+    {
+        return Err("invalid GitHub repository or workflow run ID".into());
+    }
+    let run: WorkflowRun = serde_json::from_value(read_api(
+        commands,
+        format!("repos/{repo}/actions/runs/{id}"),
+    )?)
+    .map_err(|err| err.to_string())?;
+    let conclusion = run.conclusion.as_deref().unwrap_or("");
+    if matches!(
+        release_result(&run.status, conclusion),
+        ReleaseResult::Unrelated
+    ) {
+        return Ok(());
+    }
+    let issues = format!("repos/{repo}/issues");
+    let reply = commands.execute(
+        "gh",
+        &[
+            "api".into(),
+            "--paginate".into(),
+            "--slurp".into(),
+            format!("{issues}?labels=release-failure&state=all&per_page=100"),
+        ],
+    )?;
+    if reply.exit != 0 {
+        return Err(format!("GitHub issue history exited {}", reply.exit));
+    }
+    let history: Vec<Vec<Issue>> =
+        serde_json::from_slice(&reply.stdout).map_err(|err| err.to_string())?;
+    let marker = format!("<!-- chrono-harness release-run {id} -->");
+    let issue = history.iter().find_map(|page| owned_issue(page, &marker));
+    let url = format!("{}/attempts/{}", run.html_url, run.run_attempt);
+    let attempt = run.run_attempt;
+    let action = release_issue(
+        &run.status,
+        conclusion,
+        issue.map(|i| i.state.as_str()),
+        issue.and_then(|i| i.state_reason.as_deref()).unwrap_or(""),
+    );
+    match action {
+        IssueAction::None => (),
+        IssueAction::Close | IssueAction::Reopen => {
+            let issue = issue.ok_or("missing release failure issue")?;
+            let update = if matches!(action, IssueAction::Close) {
+                let recovery = if english {
+                    format!("This run recovered. [Successful attempt {attempt}]({url})")
+                } else {
+                    format!("同次运行已恢复。[成功的第 {attempt} 次尝试]({url})")
+                };
+                let original = issue.body.as_deref().unwrap_or("");
+                let body =
+                    String::from_utf8(recovery_body(original.as_bytes(), recovery.as_bytes()))
+                        .map_err(|err| err.to_string())?;
+                json!({"state":"closed","body":body})
+            } else {
+                json!({"state":"open"})
+            };
+            api(
+                commands,
+                "PATCH",
+                format!("{issues}/{}", issue.number),
+                Some(update),
+                false,
+            )?;
+        }
+        IssueAction::Create => {
+            ensure_failure_label(commands, repo)?;
+            let sha = run.head_sha;
+            let title = format!(
+                "{} · {} #{}",
+                if english {
+                    "Release failed"
+                } else {
+                    "发行失败"
+                },
+                run.name,
+                run.run_number
+            );
+            let body = if english {
+                format!(
+                    "{marker}\n\nAttempt {attempt} finished with `{conclusion}` at commit `{sha}`. A successful retry of this run closes the issue. If a later release fixes it, link this issue from the fix and retain the original run.\n\n[View release run]({url})"
+                )
+            } else {
+                format!(
+                    "{marker}\n\n工作流在第 {attempt} 次尝试返回 `{conclusion}`。提交为 `{sha}`。同一次运行重试成功会关闭本事项。通过后续版本修复时，从修复事项或 PR 引用此处并保留原始运行。\n\n[查看发布作业]({url})"
+                )
+            };
+            api(
+                commands,
+                "POST",
+                issues,
+                Some(json!({"labels":["release-failure"],"title":title,"body":body})),
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }
