@@ -1846,7 +1846,7 @@ esac
 }
 
 #[cfg(not(verus_keep_ghost))]
-mod release_issue_sync {
+mod github_roadmap {
     use chrono_host_release::{
         publication::{Commands, Reply},
         verified_recipe::roadmap::sync_release_issue,
@@ -2053,5 +2053,146 @@ mod release_issue_sync {
         );
         assert!(gh.sync(false).unwrap_err().contains("history exited 1"));
         assert!(gh.bodies.is_empty());
+    }
+    #[test]
+    fn reconciliation_assigns_after_pagination_and_refreshes_the_original_milestone() {
+        use chrono_host_release::verified_recipe::roadmap::reconcile;
+        let mut gh = Github::default();
+        let release = |tag: &str, preview: bool| json!({"tag_name":tag,"html_url":format!("https://example/{tag}"),"draft":false,"prerelease":preview,"published_at":"2026-12-10"});
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/releases?per_page=100",
+            ],
+            json!([[release("v1.0.0-a", true)], [release("v1.0.0", false)]]),
+        );
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/milestones?state=all&per_page=100",
+            ],
+            json!([[{"title":"v1.0.0","number":3}]]),
+        );
+        gh.json(&["api","--paginate","--slurp","repos/a/b/issues?state=open&milestone=none&per_page=100"],
+            json!([[{"number":1,"state":"open","pull_request":{}}],[{"number":2,"state":"open"},{"number":4,"state":"open"}]]));
+        gh.json(
+            &[
+                "api",
+                "--method",
+                "POST",
+                "repos/a/b/milestones",
+                "--input",
+                "request",
+            ],
+            json!({"title":"Backlog","number":8}),
+        );
+        for number in [2, 4] {
+            gh.json(
+                &[
+                    "api",
+                    "--method",
+                    "PATCH",
+                    &format!("repos/a/b/issues/{number}"),
+                    "--input",
+                    "request",
+                ],
+                json!({}),
+            );
+        }
+        gh.json(
+            &["api", "--method", "GET", "repos/a/b/milestones/3"],
+            json!({"number":3,"open_issues":0,"state":"open","description":"user text"}),
+        );
+        gh.json(
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                "repos/a/b/milestones/3",
+                "--input",
+                "request",
+            ],
+            json!({}),
+        );
+        reconcile(&mut gh, "a/b", None, Some("v1.0.0"), true).unwrap();
+        assert!(gh.expected.is_empty());
+        assert_eq!(gh.bodies[0], json!({"title":"Backlog"}));
+        assert_eq!(
+            gh.bodies[1..3],
+            [json!({"milestone":8}), json!({"milestone":8})]
+        );
+        assert_eq!(gh.bodies[3]["state"], "closed");
+        let desc = gh.bodies[3]["description"].as_str().unwrap();
+        assert!(
+            desc.starts_with("user text")
+                && desc.contains("Prerelease [v1.0.0-a]")
+                && desc.contains("Stable release [v1.0.0]")
+        );
+    }
+
+    #[test]
+    fn explicit_plan_reuses_a_milestone_and_creates_exactly_once_when_missing() {
+        use chrono_host_release::verified_recipe::roadmap::reconcile;
+        for existing in [true, false] {
+            let mut gh = Github::default();
+            gh.json(
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/a/b/releases?per_page=100",
+                ],
+                json!([[]]),
+            );
+            gh.json(
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/a/b/milestones?state=all&per_page=100",
+                ],
+                if existing {
+                    json!([[{"number":2,"title":"v2.1.0"}]])
+                } else {
+                    json!([[]])
+                },
+            );
+            gh.json(
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/a/b/issues?state=open&milestone=none&per_page=100",
+                ],
+                json!([[]]),
+            );
+            if !existing {
+                gh.json(
+                    &[
+                        "api",
+                        "--method",
+                        "POST",
+                        "repos/a/b/milestones",
+                        "--input",
+                        "request",
+                    ],
+                    json!({"number":2,"title":"v2.1.0"}),
+                );
+            }
+            reconcile(
+                &mut gh,
+                "a/b",
+                Some(&json!({"version":"2.1.0"})),
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(gh.expected.is_empty());
+            assert_eq!(gh.bodies.len(), usize::from(!existing));
+        }
     }
 }

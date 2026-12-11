@@ -68,6 +68,8 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 发行完成事件可运行 `chrono-host-release sync-release-issue OWNER/REPO RUN_ID`，传入 `workflow_run.id` 并向 gh 提供该仓 actions:read 和 issues:write 的令牌。工具读取该次运行的最新尝试，按所有页的带标签事项创建、重开或恢复关闭对应故障单。保持工作流按 run ID 的并发组。默认正文为中文，`CHRONO_ROADMAP_LANGUAGE=en` 时为英文。成功退出 0，错误写入 stderr 并退出 2。
 
+运行 `chrono-host-release sync-roadmap OWNER/REPO PLAN_FILE EVENT_TAG` 可直接将里程碑与当前发布计划对齐。未提供发行事件的工作流传入空的 EVENT_TAG，缺少计划文件的宿主采用已公开发行。该命令读取仓库所有页的发行、里程碑和符合条件的事项，用宿主的 issue 写权限执行指派及里程碑更新。调用方保留原有并发组，`CHRONO_ROADMAP_LANGUAGE=en` 选择英文发布说明。成功退出 0，读取或写入失败退出 2。
+
 可选的 GitHub issue-roadmap 工作流用 `chrono-host-release roadmap-v1` 判定哪些 GitHub 对象需要更新。标准输入和输出各为一个 JSON 值。无效输入退出 2，调用方应停止写入。工作流自行分页读取 GitHub 原件并按返回结果调用原 API。
 
 | 输入中的 `operation` | 其余输入 | 输出 |

@@ -901,6 +901,31 @@ fn first_release_block_keeps_surrounding_bytes_and_rejects_a_reversed_pair() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn milestone_lookup_keeps_the_first_equal_title() {
+    use policy::roadmap::existing_milestone;
+    broadcast use vstd::array::group_array_axioms;
+    let titles=["a","b","b"];
+    proof {
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("c");
+        assert("a"@[0] != "b"@[0]); assert("a"@[0] != "c"@[0]); assert("b"@[0] != "c"@[0]);
+    }
+    let b = existing_milestone(&titles,"b");
+    assert(titles@[1]@ == "b"@);
+    assert(titles@[0]@ != "b"@);
+    assert(b.is_some());
+    assert(b.unwrap() <= 1);
+    expect_recipe(b == Some(1));
+    let c = existing_milestone(&titles,"c");
+    assert forall|i:int| 0 <= i < titles.len() implies titles@[i]@ != "c"@ by {
+        assert(i == 0 || i == 1 || i == 2);
+        if i == 0 { assert(titles@[0]@ == "a"@); }
+        else if i == 1 { assert(titles@[1]@ == "b"@); }
+        else { assert(titles@[2]@ == "b"@); }
+    }
+    expect_recipe(c.is_none());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn release_failure_label_race_permits_one_readback() {
     use policy::roadmap::{label_response, LabelStep, LabelResponse};
     expect_recipe(matches!(label_response(LabelStep::Lookup, 1, 404), LabelResponse::Create));

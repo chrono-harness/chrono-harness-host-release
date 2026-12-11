@@ -367,15 +367,23 @@ fn components(core: &str) -> Result<[&[u8]; 3], String> {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn next_version(input: impl Read) -> Result<String, String> {
-    use crate::verified_recipe::version_order;
     let request: VersionPlan = read(input)?;
-    let floor = components(&request.floor)?;
-    let Some(version) = request.latest else {
-        return Ok(request.floor);
+    next_version_from(request.floor, request.latest.as_deref())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn next_version_from(
+    floor_text: String,
+    latest: Option<&str>,
+) -> Result<String, String> {
+    use crate::verified_recipe::version_order;
+    let floor = components(&floor_text)?;
+    let Some(version) = latest else {
+        return Ok(floor_text);
     };
-    let latest = components(&version)?;
+    let latest = components(version)?;
     if version_order::above(floor, latest) {
-        return Ok(request.floor);
+        return Ok(floor_text);
     }
     let digits = version_order::increment(latest[2]);
     let patch = std::str::from_utf8(&digits).map_err(|e| e.to_string())?;
@@ -443,27 +451,33 @@ struct ReleaseRow {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn latest_stable(input: impl Read) -> Result<Option<String>, String> {
-    use crate::verified_recipe::version_order;
     let rows: Vec<ReleaseRow> = read(input)?;
-    let keys: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            let parts: Vec<_> = row
-                .tag_name
-                .strip_prefix('v')
-                .unwrap_or("")
-                .split('.')
-                .collect();
-            version_order::stable_key(
-                &row.tag_name,
-                &parts,
-                row.draft,
-                row.prerelease,
-                row.published_at.as_deref().unwrap_or(""),
+    Ok(latest_stable_from(rows.iter().map(|row| {
+        (
+            row.tag_name.as_str(),
+            row.draft,
+            row.prerelease,
+            row.published_at.as_deref(),
+        )
+    }))
+    .map(str::to_owned))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn latest_stable_from<'a>(
+    rows: impl Iterator<Item = (&'a str, bool, bool, Option<&'a str>)>,
+) -> Option<&'a str> {
+    use crate::verified_recipe::version_order;
+    let (tags, keys): (Vec<_>, Vec<_>) = rows
+        .map(|(tag, draft, prerelease, date)| {
+            let parts: Vec<_> = tag.strip_prefix('v').unwrap_or("").split('.').collect();
+            (
+                tag,
+                version_order::stable_key(tag, &parts, draft, prerelease, date.unwrap_or("")),
             )
         })
-        .collect();
-    Ok(version_order::latest_stable(&keys).map(|index| rows[index].tag_name.clone()))
+        .unzip();
+    version_order::latest_stable(&keys).map(|index| tags[index])
 }
 
 #[cfg(not(verus_keep_ghost))]
