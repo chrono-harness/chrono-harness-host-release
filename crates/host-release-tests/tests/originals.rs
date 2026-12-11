@@ -3391,16 +3391,22 @@ fn binary_template_build_and_receipt_use_the_original_artifact() {
         r#"{"build":"release/test program","binary":"chrono-pr"}"#,
     )
     .unwrap();
-    let result = build(&config, &dist, "linux-x86_64", &mut |cmd, args, capture| {
-        assert_eq!(cmd, "./release/test program");
-        assert_eq!(args, ["linux-x86_64", dist.to_str().unwrap()]);
-        assert!(!capture && dist.is_dir());
-        Ok((41, vec![]))
-    })
+    let result = build(
+        &config,
+        &dist,
+        "linux-x86_64",
+        None,
+        &mut |cmd, args, capture| {
+            assert_eq!(cmd, "./release/test program");
+            assert_eq!(args, ["linux-x86_64", dist.to_str().unwrap()]);
+            assert!(!capture && dist.is_dir());
+            Ok((41, vec![]))
+        },
+    )
     .unwrap();
     assert_eq!(result, 41);
     assert_eq!(
-        build(&config, &dist, "linux-x86_64", &mut |_, _, _| panic!(
+        build(&config, &dist, "linux-x86_64", None, &mut |_, _, _| panic!(
             "existing directory invoked build"
         ))
         .unwrap_err()
@@ -3430,4 +3436,73 @@ fn binary_template_build_and_receipt_use_the_original_artifact() {
             "\"file\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"run\":\"5\",\"attempt\":\"2\"}\n"
         )
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
+    use chrono_host_release::verified_recipe::template_build::host::build;
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("release.json");
+    fs::write(
+        &config,
+        r#"{"binary":"chrono-pr","build":{"cargo_manifest":"crates/my pr/Cargo.toml"}}"#,
+    )
+    .unwrap();
+    let target = "/build target";
+    let exe = "/build target/release/chrono-pr";
+    for failure in 0..=3 {
+        let dist = root.path().join(format!("dist {failure}"));
+        let artifact = dist.join("chrono-pr-linux-x86_64");
+        let expected = [
+            (
+                "cargo",
+                vec![
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--manifest-path",
+                    "crates/my pr/Cargo.toml",
+                ],
+            ),
+            (exe, vec!["--help"]),
+            ("cp", vec![exe, artifact.to_str().unwrap()]),
+        ];
+        let mut count = 0;
+        let result = build(
+            &config,
+            &dist,
+            "linux-x86_64",
+            Some(target),
+            &mut |program, args, capture| {
+                assert!(!capture);
+                assert_eq!(program, expected[count].0);
+                assert_eq!(args, expected[count].1);
+                count += 1;
+                Ok((if count == failure { 73 } else { 0 }, vec![]))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (result, count),
+            if failure == 0 { (0, 3) } else { (73, failure) }
+        );
+    }
+    let mut count = 0;
+    let error = build(
+        &config,
+        &root.path().join("no target"),
+        "macos-aarch64",
+        None,
+        &mut |program, _, _| {
+            assert_eq!(program, "cargo");
+            count += 1;
+            Ok((0, vec![]))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(count, 1);
+    assert_eq!(error.0, 1);
+    assert!(error.1.contains("CARGO_TARGET_DIR"));
 }
