@@ -3126,3 +3126,220 @@ fn component_workflow_binds_pushes_and_only_refreshes_on_requested_dispatch() {
     env.insert("TAG".into(), "v1.2.3-alpha.1".into());
     assert!(read(&env, true).is_err());
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod dependency_landing {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_plan::host::{EventSource, select_event};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+
+    const REPO: &str = "chrono-harness/chrono-harness-copier";
+
+    struct Replay {
+        calls: VecDeque<(String, Vec<String>, Reply)>,
+        body: Option<Value>,
+    }
+
+    impl Replay {
+        fn new() -> Self {
+            Self {
+                calls: VecDeque::new(),
+                body: None,
+            }
+        }
+
+        fn read(&mut self, authenticated: bool, path: String, value: &Value) {
+            let (command, args) = if authenticated {
+                ("gh", vec!["api".into(), format!("repos/{REPO}/{path}")])
+            } else {
+                (
+                    "curl",
+                    vec![
+                        "--disable".into(),
+                        "--silent".into(),
+                        "--show-error".into(),
+                        "--write-out".into(),
+                        "\n%{http_code}".into(),
+                        "--location".into(),
+                        "--max-time".into(),
+                        "30".into(),
+                        format!("https://api.github.com/repos/{REPO}/{path}"),
+                    ],
+                )
+            };
+            self.calls.push_back((
+                command.into(),
+                args,
+                Reply {
+                    exit: 0,
+                    stdout: if authenticated {
+                        serde_json::to_vec(value).unwrap()
+                    } else {
+                        format!("{value}\n200").into_bytes()
+                    },
+                },
+            ));
+        }
+
+        fn put(&mut self, head: &str, status: u16, response: Value) {
+            self.body = Some(json!({"sha": head, "merge_method": "merge"}));
+            let args = vec![
+                "api".into(),
+                "--method".into(),
+                "PUT".into(),
+                format!("repos/{REPO}/pulls/108/merge"),
+                "--include".into(),
+                "--input".into(),
+                "mock-request".into(),
+            ];
+            self.calls.push_back((
+                "gh".into(),
+                args,
+                Reply {
+                    exit: i32::from(status >= 400),
+                    stdout: format!(
+                        "HTTP/2 {status}\r\nContent-Type: application/json\r\n\r\n{response}"
+                    )
+                    .into_bytes(),
+                },
+            ));
+        }
+
+        fn drained(&self) {
+            assert!(self.calls.is_empty());
+            assert!(self.body.is_none());
+        }
+    }
+
+    impl Commands for Replay {
+        fn execute(&mut self, command: &str, args: &[String]) -> Result<Reply, String> {
+            let (expected_command, expected_args, reply) =
+                self.calls.pop_front().expect("unexpected command");
+            assert_eq!(command, expected_command);
+            assert_eq!(args, expected_args);
+            Ok(reply)
+        }
+        fn body(&mut self, value: &Value) -> Result<String, String> {
+            assert_eq!(self.body.take().as_ref(), Some(value));
+            Ok("mock-request".into())
+        }
+    }
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!("fixtures/landed-dependency.json")).unwrap()
+    }
+
+    #[test]
+    fn anonymous_rate_limit_reports_the_http_failure() {
+        use chrono_host_release::verified_recipe::template_plan::host::LandingApi;
+        let mut replay = Replay::new();
+        replay.read(false, "pulls/108".into(), &json!({}));
+        replay.calls.front_mut().unwrap().2.stdout =
+            b"{\"message\":\"API rate limit exceeded\"}\n403".to_vec();
+        let error = EventSource {
+            commands: &mut replay,
+            authenticated: false,
+        }
+        .get(REPO, "pulls/108")
+        .unwrap_err();
+        assert_eq!(error, "HTTP Error 403: API rate limit exceeded");
+        replay.drained();
+    }
+
+    #[test]
+    fn fixed_codeql_event_and_manual_attempt_select_the_same_parents() {
+        let data = fixture();
+        let run = &data["run"];
+        let sha = run["head_sha"].as_str().unwrap();
+        for (name, auth) in [("workflow_run", true), ("workflow_dispatch", false)] {
+            let mut replay = Replay::new();
+            let event = if name == "workflow_dispatch" {
+                replay.read(
+                    auth,
+                    format!("actions/runs/{}/attempts/{}", run["id"], run["run_attempt"]),
+                    run,
+                );
+                json!({"inputs": {"codeql_attempt": format!("{}/{}", run["id"], run["run_attempt"])}})
+            } else {
+                json!({"workflow_run":run})
+            };
+            replay.read(
+                auth,
+                format!("commits/{sha}/pulls?per_page=100&page=1"),
+                &data["associated"],
+            );
+            replay.read(auth, "pulls/108".into(), &data["pull"]);
+            replay.read(auth, format!("git/commits/{sha}"), &data["commit"]);
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: auth,
+                },
+                REPO,
+                name,
+                &event,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                result,
+                json!({"pr":108,"base": data["commit"]["parents"][0]["sha"],
+                "head": data["pull"]["head"]["sha"], "sha":sha,
+                "codeql_run": run["id"], "codeql_attempt": run["run_attempt"]})
+            );
+            replay.drained();
+        }
+    }
+
+    #[test]
+    fn one_protected_write_then_readback_for_success_and_conflict() {
+        let data = fixture();
+        let mut merged = data["pull"].clone();
+        merged["head"]["ref"] = json!("dependabot/tool");
+        let head = merged["head"]["sha"].as_str().unwrap().to_string();
+        let sha = merged["merge_commit_sha"].as_str().unwrap();
+        let mut open = merged.clone();
+        open["state"] = json!("open");
+        open["merged"] = json!(false);
+        open["auto_merge"]["merge_method"] = json!("merge");
+        let workflow = ".github/workflows/check.yml";
+        let run = json!({"head_sha":head,"head_branch":"dependabot/tool","event":"pull_request",
+            "path":workflow,"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+            "status":"completed","conclusion":"success","actor":{"login":"dependabot[bot]"},"id":30,"run_attempt":2});
+        for status in [200, 405, 409, 403] {
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &json!([open]),
+            );
+            replay.read(true, "pulls/108".into(), &open);
+            replay.put(&head, status, json!({"merged":true,"sha":sha}));
+            if status != 403 {
+                replay.read(true, "pulls/108".into(), &merged);
+                replay.read(true, format!("git/commits/{sha}"), &data["commit"]);
+            }
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                "workflow_run",
+                &json!({"workflow_run":run}),
+                Some(workflow),
+            );
+            if status == 403 {
+                assert!(result.unwrap_err().contains("HTTP 403"));
+            } else {
+                let value = result.unwrap().unwrap();
+                assert_eq!(value["sha"], sha);
+                assert_eq!(value["pr_check_run"], 30);
+                assert_eq!(value["pr_check_attempt"], 2);
+            }
+            replay.drained();
+        }
+    }
+}

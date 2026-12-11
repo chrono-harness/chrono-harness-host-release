@@ -88,6 +88,46 @@ pub mod host {
         Ok(())
     }
 
+    pub(crate) fn http_parts<'a>(
+        reply: &'a crate::publication::Reply,
+        method: &str,
+        tail: &str,
+    ) -> Result<(u16, &'a str, &'a [u8]), String> {
+        let separator = reply
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|n| (n, 4))
+            .or_else(|| {
+                reply
+                    .stdout
+                    .windows(2)
+                    .position(|w| w == b"\n\n")
+                    .map(|n| (n, 2))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "gh api {method} {tail} exited {} without an HTTP response",
+                    reply.exit
+                )
+            })?;
+        let header =
+            std::str::from_utf8(&reply.stdout[..separator.0]).map_err(|e| e.to_string())?;
+        let status_line = header.lines().next().ok_or("missing HTTP status")?;
+        let mut words = status_line.split_ascii_whitespace();
+        require(
+            words.next().is_some_and(|v| v.starts_with("HTTP/")),
+            "invalid HTTP status line",
+        )?;
+        let status = words
+            .next()
+            .ok_or("missing HTTP status")?
+            .parse::<u16>()
+            .map_err(|e| e.to_string())?;
+        let body = &reply.stdout[separator.0 + separator.1..];
+        Ok((status, status_line, body))
+    }
+
     pub struct Github<'a, C> {
         pub commands: &'a mut C,
         pub repo: &'a str,
@@ -115,38 +155,7 @@ pub mod host {
             }
             let reply = self.commands.execute("gh", &args)?;
             // gh includes the transport status even for an HTTP error without a JSON body.
-            let separator = reply
-                .stdout
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|n| (n, 4))
-                .or_else(|| {
-                    reply
-                        .stdout
-                        .windows(2)
-                        .position(|w| w == b"\n\n")
-                        .map(|n| (n, 2))
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "gh api {method} {tail} exited {} without an HTTP response",
-                        reply.exit
-                    )
-                })?;
-            let header =
-                std::str::from_utf8(&reply.stdout[..separator.0]).map_err(|e| e.to_string())?;
-            let status_line = header.lines().next().ok_or("missing HTTP status")?;
-            let mut words = status_line.split_ascii_whitespace();
-            require(
-                words.next().is_some_and(|v| v.starts_with("HTTP/")),
-                "invalid HTTP status line",
-            )?;
-            let status = words
-                .next()
-                .ok_or("missing HTTP status")?
-                .parse::<u16>()
-                .map_err(|e| e.to_string())?;
-            let body = &reply.stdout[separator.0 + separator.1..];
+            let (status, status_line, body) = http_parts(&reply, method, tail)?;
             let action = super::response_action(status, reply.exit == 0, optional);
             if action == super::HttpReply::Missing {
                 return Ok(Value::Null);

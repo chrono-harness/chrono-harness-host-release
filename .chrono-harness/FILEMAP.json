@@ -694,6 +694,22 @@
       ]
     },
     {
+      "path": "crates/host-release-tests/tests/fixtures/landed-dependency.json",
+      "owner": "host-release-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-release-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "crates/host-release-tests/tests/originals.rs",
       "owner": "host-release-tests",
       "surface": "test",
