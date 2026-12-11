@@ -1410,7 +1410,7 @@
       }
     },
     {
-      "path": "crates/host-release/src/template_publish.rs",
+      "path": "crates/host-release/src/component_pin.rs",
       "owner": "host-release",
       "surface": "product",
       "cost": "unmeasured",
@@ -1667,6 +1667,31 @@
           "to": "test:host-release-tests"
         }
       ]
+    },
+    {
+      "path": "crates/host-release/src/template_publish.rs",
+      "owner": "host-release",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-release-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-release/src/verified_recipe.rs",
+            "operation": "verify.release-recipe"
+          },
+          {
+            "path": "crates/host-release-tests/tests/verified_recipe.rs",
+            "operation": "verify.release-recipe-tests"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [

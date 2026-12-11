@@ -76,6 +76,9 @@ pub mod template_publish;
 #[path = "version_order.rs"]
 pub mod version_order;
 
+#[path = "component_pin.rs"]
+pub mod component_pin;
+
 #[path = "roadmap.rs"]
 pub mod roadmap;
 

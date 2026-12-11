@@ -62,6 +62,21 @@ fn only_a_public_sibling_preview_for_the_same_source_recovers_a_landing() {
     expect_recipe(next_page(100));
 }
 
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn component_refresh_requires_the_existing_component_set_and_digests() {
+    use policy::component_pin::{select_update, platform_status, Update, PlatformStatus};
+    expect_recipe(select_update(false, false, false, false) matches Update::Publish);
+    expect_recipe(select_update(true, false, false, false) matches Update::Retain);
+    expect_recipe(select_update(true, true, false, true) matches Update::ChangedComponentSet);
+    expect_recipe(select_update(true, true, true, true) matches Update::CompareAction);
+    expect_recipe(select_update(true, true, true, false) matches Update::Publish);
+    expect_recipe(platform_status(false, false, true) matches PlatformStatus::Missing);
+    expect_recipe(platform_status(true, true, false) matches PlatformStatus::Changed);
+    expect_recipe(platform_status(true, false, false) matches PlatformStatus::Accept);
+    expect_recipe(platform_status(true, true, true) matches PlatformStatus::Accept);
+}
+
 #[test]
 fn exact_tag_claims_require_the_advertised_object() {
     use policy::source_history::{source_tag, SourceTag};
