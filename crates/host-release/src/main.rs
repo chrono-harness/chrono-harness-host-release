@@ -131,6 +131,22 @@ fn run() -> Result<i32, String> {
             return Ok(chrono_host_release::verified_recipe::template_build::host::run(command));
         }
     }
+    if let [command, adapter] = args.as_slice() {
+        if adapter == "--copier-cli" {
+            use chrono_host_release::verified_recipe::{
+                component_cli, template_plan, template_publish,
+            };
+            match command.as_str() {
+                "plan-template-release" => {
+                    return Ok(component_cli::host::finish(template_plan::host::run()));
+                }
+                "publish-template-release" => {
+                    return Ok(component_cli::host::finish(template_publish::host::run()));
+                }
+                _ => {}
+            }
+        }
+    }
     if args.as_slice() == ["plan-template-release"] {
         chrono_host_release::verified_recipe::template_plan::host::run()?;
         return Ok(0);

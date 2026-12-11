@@ -3509,6 +3509,74 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
+    let exe = std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing");
+    let event = directory.path().join("event");
+    fs::write(&event, "{}").unwrap();
+    let invoke = |command: &str, variables: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([command, "--copier-cli"]);
+        for key in [
+            "GITHUB_REPOSITORY",
+            "GITHUB_EVENT_PATH",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_SHA",
+            "GITHUB_OUTPUT",
+            "MODE",
+            "TAG",
+            "SOURCE_SHA",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd.envs(variables.iter().copied()).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for command in ["plan-template-release", "publish-template-release"] {
+        assert_eq!(invoke(command, &[]), "KeyError: 'GITHUB_REPOSITORY'\n");
+    }
+    let repo = ("GITHUB_REPOSITORY", "owner/repo");
+    let path = ("GITHUB_EVENT_PATH", event.to_str().unwrap());
+    assert_eq!(
+        invoke("plan-template-release", &[repo]),
+        "KeyError: 'GITHUB_EVENT_PATH'\n"
+    );
+    assert_eq!(
+        invoke("plan-template-release", &[repo, path]),
+        "KeyError: 'GITHUB_EVENT_NAME'\n"
+    );
+    assert_eq!(
+        invoke(
+            "plan-template-release",
+            &[repo, ("GITHUB_EVENT_PATH", missing.to_str().unwrap())]
+        ),
+        format!(
+            "FileNotFoundError: [Errno 2] No such file or directory: '{}'\n",
+            missing.display()
+        )
+    );
+    assert_eq!(
+        invoke("publish-template-release", &[repo]),
+        "KeyError: 'MODE'\n"
+    );
+    assert_eq!(
+        invoke("publish-template-release", &[repo, ("MODE", "preview")]),
+        "KeyError: 'TAG'\n"
+    );
+    assert_eq!(
+        invoke(
+            "publish-template-release",
+            &[repo, ("MODE", "preview"), ("TAG", "v1.0.0")]
+        ),
+        "KeyError: 'SOURCE_SHA'\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn copier_failure_reports_the_python_class_and_reason_before_any_write() {
     use chrono_host_release::verified_recipe::component_cli::host::{CopierApi, Output};
     use chrono_host_release::verified_recipe::component_pin::host::{
