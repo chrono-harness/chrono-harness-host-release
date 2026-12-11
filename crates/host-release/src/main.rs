@@ -91,6 +91,16 @@ fn run() -> Result<i32, String> {
         .first()
         .is_some_and(|cmd| cmd == "publish-component-action")
     {
+        if let [_, mode, launcher, rest @ ..] = args.as_slice()
+            && mode == "--copier-cli"
+        {
+            return Ok(
+                chrono_host_release::verified_recipe::component_cli::host::run(
+                    Path::new(launcher),
+                    rest,
+                ),
+            );
+        }
         let commit = chrono_host_release::verified_recipe::component_pin::host::run(&args[1..])?;
         println!("{commit}");
         return Ok(0);
