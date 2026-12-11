@@ -809,6 +809,187 @@ fn incomplete_output_keeps_observed_bytes_and_prevents_a_successful_unit() {
     assert_eq!(child.exit_code(), 2);
 }
 
+#[test]
+fn downloaded_install_pages_feed_the_existing_release_resolver() {
+    use chrono_host_release::template_run::resolve_mise_tool;
+    let tmp = tempfile::tempdir().unwrap();
+    let checksum = format!("sha256:{}", "f".repeat(64));
+    let tag = "v5.4.3-beta.2";
+    let prefix = format!("https://github.com/x/y/releases/download/{tag}");
+    let assets = ["one","two"].map(|asset| json!({"name":asset,"browser_download_url":format!("{prefix}/{asset}"),"state":"uploaded","digest":checksum}));
+    let raw = json!([{"tag_name":tag,"draft":false,"prerelease":true,"published_at":"2026-02-10","assets":assets}]);
+    let original = tmp.path().join("original.json");
+    fs::write(&original, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let actual = resolve_mise_tool(
+        "tool",
+        "x/y",
+        "preview",
+        "one",
+        "two",
+        &[original.to_str().unwrap().to_owned()],
+    )
+    .unwrap();
+    // A short page can have a next link, and a full page can be the last.
+    // Selection must consume the same original rows in either case.
+    for count in [0usize, 100] {
+        let directory = tmp.path().join(format!("series-{count}"));
+        let mut n = 0;
+        let mut final_page = raw.as_array().unwrap().clone();
+        final_page.extend((1..100).map(|_| json!({"draft":true})));
+        let status = chrono_host_release::template_run::download_install_pages(
+            "x/y",
+            &directory,
+            None,
+            |command, _| {
+                let args: Vec<_> = command.get_args().collect();
+                let headers = args.iter().position(|a| a == &"-D").unwrap() + 1;
+                let body = args.iter().position(|a| a == &"-o").unwrap() + 1;
+                n += 1;
+                let (links, rows) = if n == 1 {
+                    (
+                        "Link: <url>; rel=\"next\"\n",
+                        vec![json!({"draft":true}); count],
+                    )
+                } else {
+                    ("", final_page.clone())
+                };
+                std::fs::write(args[headers], format!("HTTP/2 200\n{links}\n")).unwrap();
+                std::fs::write(args[body], serde_json::to_vec(&rows).unwrap()).unwrap();
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert_eq!((status, n), (0, 2));
+        let downloaded = [1, 2].map(|i| {
+            directory
+                .join(format!("{i:020}.json"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        });
+        assert_eq!(
+            resolve_mise_tool("tool", "x/y", "preview", "one", "two", &downloaded).unwrap(),
+            actual
+        );
+        assert!(resolve_mise_tool("tool", "x/y", "stable", "one", "two", &downloaded).is_err());
+    }
+}
+
+#[test]
+fn install_page_series_publishes_numbered_pages_only_after_the_final_response() {
+    use chrono_host_release::template_run::download_install_pages;
+    use std::{ffi::OsStr, fs, path::Path};
+
+    let temp = tempfile::tempdir().unwrap();
+    let series = temp.path().join("pages");
+    let mut seen = 0;
+    let status =
+        download_install_pages("sample/tool", &series, Some("example"), |command, input| {
+            seen += 1;
+            assert!(!series.exists());
+            assert_eq!(command.get_program(), "curl");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                &args[..8],
+                [
+                    "--disable",
+                    "--proto",
+                    "=https",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "-H",
+                    "@-"
+                ]
+            );
+            assert_eq!(args[8], "-D");
+            assert_eq!(args[10], "-o");
+            assert_eq!(args.len(), 13);
+            assert_eq!(
+                args[12],
+                OsStr::new(&format!(
+                    "https://api.github.com/repos/sample/tool/releases?per_page=100&page={seen}"
+                ))
+            );
+            assert_eq!(input, b"Authorization: Bearer example\n");
+            let stem = format!("{seen:020}");
+            assert_eq!(
+                Path::new(args[9]).file_name().unwrap(),
+                format!("{stem}.headers").as_str()
+            );
+            assert_eq!(
+                Path::new(args[11]).file_name().unwrap(),
+                format!("{stem}.json").as_str()
+            );
+            let headers = if seen == 1 {
+                "HTTP/2 200\r\nLink: <url>; rel=\"next\"\r\n\r\n"
+            } else {
+                "HTTP/2 200\r\n\r\n"
+            };
+            fs::write(args[9], headers).unwrap();
+            fs::write(args[11], format!("[{seen}]")).unwrap();
+            Ok(0)
+        })
+        .unwrap();
+    assert_eq!((status, seen), (0, 2));
+    for i in 1..=seen {
+        assert_eq!(
+            fs::read_to_string(series.join(format!("{i:020}.json"))).unwrap(),
+            format!("[{i}]")
+        );
+        assert!(series.join(format!("{i:020}.headers")).is_file());
+    }
+    assert!(
+        download_install_pages("sample/tool", &series, None, |_, _| panic!(
+            "already exists"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn incomplete_install_page_series_keeps_the_original_failure() {
+    use chrono_host_release::template_run::download_install_pages;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let series = temp.path().join("pages");
+    for fault in ["http", "headers"] {
+        let mut page = 0;
+        let result = download_install_pages("sample/tool", &series, None, |command, input| {
+            page += 1;
+            let args: Vec<_> = command.get_args().collect();
+            assert!(input.is_empty());
+            assert!(!args.iter().any(|a| a == &"-H"));
+            let header = args.iter().position(|a| a == &"-D").unwrap() + 1;
+            let body = args.iter().position(|a| a == &"-o").unwrap() + 1;
+            if page == 1 {
+                fs::write(args[header], "HTTP/2 200\nLink: <url>; rel=\"next\"\n\n").unwrap();
+                fs::write(args[body], "[]").unwrap();
+                Ok(0)
+            } else if fault == "http" {
+                Ok(22)
+            } else {
+                fs::write(args[header], "HTTP/2 200\n").unwrap();
+                Ok(0)
+            }
+        });
+        assert_eq!(page, 2);
+        if fault == "http" {
+            assert_eq!(result, Ok(22));
+        } else {
+            assert_eq!(result, Err("incomplete GitHub response headers".into()));
+        }
+        assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+    }
+    for repo in ["sample", "../tool", "sample/tool?x"] {
+        assert!(
+            download_install_pages(repo, &series, None, |_, _| panic!("invalid repository"))
+                .is_err()
+        );
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn only_the_first_local_call_acquires_the_output_directory() {
