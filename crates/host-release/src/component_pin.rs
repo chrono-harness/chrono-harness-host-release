@@ -52,8 +52,12 @@ pub fn platform_status(available: bool, same_version: bool, same_release_bytes: 
 pub mod host {
     use super::{PlatformStatus, Update, platform_status, select_update};
     use crate::publication::{Commands, api, read_api};
+    use crate::verified_recipe::component_cli::host::{Failure, json_input, utf8};
     use crate::verified_recipe::{delivery, version_order};
-    use base64::{Engine, engine::general_purpose::STANDARD};
+    use base64::{
+        Engine, alphabet,
+        engine::general_purpose::{GeneralPurpose, NO_PAD},
+    };
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::PathBuf};
 
@@ -74,11 +78,51 @@ pub mod host {
         pub refresh: bool,
     }
 
-    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
-        row[key].as_str().ok_or_else(|| format!("missing {key}"))
+    /// Keep the native workflow and the public Copier command on the same publication decisions.
+    pub trait ComponentApi {
+        fn request(
+            &mut self,
+            method: &str,
+            endpoint: String,
+            body: Option<Value>,
+            optional: bool,
+        ) -> Result<Option<Value>, Failure>;
+
+        fn required(
+            &mut self,
+            method: &str,
+            endpoint: String,
+            body: Option<Value>,
+        ) -> Result<Value, Failure> {
+            self.request(method, endpoint, body, false)?
+                .ok_or_else(|| Failure::runtime("missing GitHub result"))
+        }
     }
 
-    fn version(value: &str) -> Result<[&[u8]; 3], String> {
+    struct NativeApi<'a, C>(&'a mut C);
+    impl<C: Commands> ComponentApi for NativeApi<'_, C> {
+        fn request(
+            &mut self,
+            method: &str,
+            endpoint: String,
+            body: Option<Value>,
+            optional: bool,
+        ) -> Result<Option<Value>, Failure> {
+            api(self.0, method, endpoint, body, optional).map_err(Failure::runtime)
+        }
+    }
+
+    fn item<'a>(row: &'a Value, key: &str) -> Result<&'a Value, Failure> {
+        row.get(key).ok_or_else(|| Failure::key(key))
+    }
+
+    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, Failure> {
+        item(row, key)?
+            .as_str()
+            .ok_or_else(|| Failure::typed("TypeError", format!("{key} must be a string")))
+    }
+
+    fn version(value: &str) -> Result<[&[u8]; 3], Failure> {
         let parts: Vec<_> = value.split('.').collect();
         if !delivery::version_numbers(&parts) {
             return Err("expected an exact stable release version".into());
@@ -102,22 +146,61 @@ pub mod host {
     }
 
     fn contents(
-        commands: &mut impl Commands,
+        commands: &mut impl ComponentApi,
         base: &str,
         path: &str,
         at: &str,
-    ) -> Result<String, String> {
-        let doc = read_api(commands, format!("{base}contents/{path}?ref={at}"))?;
-        decode_contents(&doc)
+    ) -> Result<String, Failure> {
+        let doc = commands.required("GET", format!("{base}contents/{path}?ref={at}"), None)?;
+        decode(&doc)
     }
 
     pub(crate) fn decode_contents(doc: &Value) -> Result<String, String> {
-        let content: String = field(doc, "content")?
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        String::from_utf8(STANDARD.decode(content).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        decode(doc).map_err(|err| err.native())
+    }
+
+    fn decode(doc: &Value) -> Result<String, Failure> {
+        let content = field(doc, "content")?;
+        if !content.is_ascii() {
+            return Err("string argument should contain only ASCII characters".into());
+        }
+        // Non-strict b64decode ignores unrelated ASCII and stops at a complete padded quartet.
+        let mut digits = Vec::new();
+        let mut padding = 0;
+        for byte in content.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') {
+                padding = 0;
+                digits.push(byte);
+            } else if byte == b'=' && digits.len() % 4 >= 2 {
+                padding += 1;
+                if digits.len() % 4 + padding == 4 {
+                    break;
+                }
+            }
+        }
+        let len = digits.len();
+        match len % 4 {
+            1 => {
+                return Err(Failure::typed(
+                    "binascii.Error",
+                    format!(
+                        "Invalid base64-encoded string: number of data characters ({len}) cannot be 1 more than a multiple of 4"
+                    ),
+                ));
+            }
+            2 | 3 if padding + len % 4 < 4 => {
+                return Err(Failure::typed("binascii.Error", "Incorrect padding"));
+            }
+            _ => {}
+        }
+        let decoder = GeneralPurpose::new(
+            &alphabet::STANDARD,
+            NO_PAD.with_decode_allow_trailing_bits(true),
+        );
+        let bytes = decoder
+            .decode(&digits)
+            .map_err(|e| Failure::typed("binascii.Error", e.to_string()))?;
+        Ok(utf8(&bytes)?.to_owned())
     }
 
     fn resolved(
@@ -126,9 +209,10 @@ pub mod host {
         tag: &str,
         release: &Value,
         arm: bool,
-    ) -> Result<Value, String> {
-        if release["prerelease"] != false
-            || release["html_url"] != format!("https://github.com/{repo}/releases/tag/{tag}")
+    ) -> Result<Value, Failure> {
+        if item(release, "prerelease")? != false
+            || item(release, "html_url")?
+                != &format!("https://github.com/{repo}/releases/tag/{tag}")
         {
             return Err("expected the public stable release from the component repository".into());
         }
@@ -144,14 +228,14 @@ pub mod host {
         Ok(json!({"version":chosen["version"],"bin":name,"platforms":chosen["platforms"]}))
     }
 
-    fn installed<'a>(config: &'a Value, repo: &str, name: &str) -> Result<&'a Value, String> {
+    fn installed<'a>(config: &'a Value, repo: &str, name: &str) -> Result<&'a Value, Failure> {
         let tool = &config["tools"][format!("http:{name}")];
         if tool["bin"] != name {
             return Err("invalid component recipe".into());
         }
         let value = field(tool, "version")?;
         version(value)?;
-        let rows = tool["platforms"]
+        let rows = item(tool, "platforms")?
             .as_object()
             .ok_or("missing component platforms")?;
         if !rows.contains_key("linux-x64") || !rows.contains_key("macos-arm64") {
@@ -165,17 +249,19 @@ pub mod host {
             let url =
                 format!("https://github.com/{repo}/releases/download/v{value}/{name}-{suffix}");
             if row["url"] != url
-                || !field(row, "checksum")?
+                || !row["checksum"]
+                    .as_str()
+                    .unwrap_or("")
                     .strip_prefix("sha256:")
                     .is_some_and(delivery::valid_digest)
             {
-                return Err(format!("invalid release asset or digest for {platform}"));
+                return Err(format!("invalid release asset or digest for {platform}").into());
             }
         }
         Ok(tool)
     }
 
-    fn render(name: &str, tool: &Value) -> Result<String, String> {
+    fn render(name: &str, tool: &Value) -> Result<String, Failure> {
         let key = format!("tools.\"http:{name}\"");
         let mut out = format!(
             "[{key}]\nversion = \"{}\"\nbin = \"{name}\"\n[{key}.platforms]\n",
@@ -193,7 +279,7 @@ pub mod host {
         Ok(out)
     }
     fn previous_recipe(
-        commands: &mut impl Commands,
+        commands: &mut impl ComponentApi,
         request: &Request,
         parent: &str,
         base: &str,
@@ -201,14 +287,14 @@ pub mod host {
         target: &BTreeMap<&str, Value>,
         action: &str,
         recipe: &mut String,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Failure> {
         let previous = contents(commands, base, "mise.toml", parent)?;
-        let config: Value =
-            toml::from_str(&previous).map_err(|e| format!("invalid component TOML: {e}"))?;
+        let config: Value = toml::from_str(&previous)
+            .map_err(|e| Failure::typed("tomllib.TOMLDecodeError", e.to_string()))?;
         let old: BTreeMap<_, _> = names
             .iter()
             .map(|&cmd| Ok((cmd, installed(&config, &request.repository, cmd)?)))
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, Failure>>()?;
         let old_version = field(old[names[0]], "version")?;
         let wanted = &request.tag[1..];
         if version_order::above(version(old_version)?, version(wanted)?) {
@@ -237,12 +323,14 @@ pub mod host {
                     return Err(format!(
                         "{cmd}: release is missing published platform {}",
                         missing.join(", ")
-                    ));
+                    )
+                    .into());
                 }
                 PlatformStatus::Changed => {
                     return Err(format!(
                         "{cmd}: published digests changed for an existing version"
-                    ));
+                    )
+                    .into());
                 }
                 PlatformStatus::Accept => {}
             }
@@ -267,6 +355,13 @@ pub mod host {
     }
 
     pub fn publish(commands: &mut impl Commands, request: &Request) -> Result<String, String> {
+        publish_component(&mut NativeApi(commands), request).map_err(|error| error.native())
+    }
+
+    pub fn publish_component(
+        commands: &mut impl ComponentApi,
+        request: &Request,
+    ) -> Result<String, Failure> {
         let repo = request.repository.as_str();
         let tag = request.tag.as_str();
         let sha = request.source.as_str();
@@ -285,15 +380,16 @@ pub mod host {
                 .ok_or("expected an exact stable release tag")?,
         )?;
         let base = format!("repos/{repo}/");
-        let tagged = read_api(commands, format!("{base}git/ref/tags/{tag}"))?;
-        if tagged["object"]["sha"] != sha || tagged["object"]["type"] != "commit" {
+        let tagged = commands.required("GET", format!("{base}git/ref/tags/{tag}"), None)?;
+        let reference = item(&tagged, "object")?;
+        if item(reference, "sha")? != sha || item(reference, "type")? != "commit" {
             return Err("release tag does not point to the requested source".into());
         }
         let name = match &request.binary {
             Some(name) => name.clone(),
             None => {
                 let text = contents(commands, &base, ".chrono-harness/release.json", sha)?;
-                let plan = crate::codec::json(text.as_bytes())?;
+                let plan = json_input(&text)?;
                 if plan["kind"] != "binary" {
                     return Err("expected a binary release configuration".into());
                 }
@@ -307,18 +403,26 @@ pub mod host {
         if names.iter().any(|s| !component(s)) || request.companion.as_ref() == Some(&name) {
             return Err("invalid registered component command".into());
         }
-        let release = read_api(commands, format!("{base}releases/tags/{tag}"))?;
-        if release["draft"] != false || release["tag_name"] != tag {
+        let release = commands.required("GET", format!("{base}releases/tags/{tag}"), None)?;
+        if item(&release, "draft")? != false || item(&release, "tag_name")? != tag {
             return Err("expected the public release for the exact tag".into());
         }
-        let assets = release["assets"]
-            .as_array()
-            .ok_or("missing release assets array")?;
-        let arm = names.iter().all(|n| {
-            assets
-                .iter()
-                .any(|a| a["name"] == format!("{n}-linux-aarch64"))
-        });
+        let assets = release
+            .get("assets")
+            .map(|value| {
+                value
+                    .as_array()
+                    .ok_or_else(|| Failure::typed("TypeError", "release assets must be iterable"))
+            })
+            .transpose()?;
+        let asset_names = assets
+            .into_iter()
+            .flatten()
+            .map(|row| field(row, "name"))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let arm = names
+            .iter()
+            .all(|n| asset_names.contains(format!("{n}-linux-aarch64").as_str()));
         let mut target = BTreeMap::new();
         let mut rendered = Vec::new();
         for &cmd in &names {
@@ -327,19 +431,18 @@ pub mod host {
             target.insert(cmd, tool);
         }
         let mut recipe = rendered.join("\n");
-        let action = std::fs::read_to_string(&request.action_template)
-            .map_err(|e| e.to_string())?
+        let action_bytes = std::fs::read(&request.action_template)
+            .map_err(|e| Failure::io(e, &request.action_template))?;
+        let action = utf8(&action_bytes)?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
             .replace("COMPONENT_NAME", &name);
-        let current = api(
-            commands,
-            "GET",
-            format!("{base}git/ref/heads/{BRANCH}"),
-            None,
-            true,
-        )?;
+        let current =
+            commands.request("GET", format!("{base}git/ref/heads/{BRANCH}"), None, true)?;
         let parent = current
             .as_ref()
-            .map(|c| field(&c["object"], "sha"))
+            .filter(|c| c.as_object().is_none_or(|o| !o.is_empty()))
+            .map(|c| field(item(c, "object")?, "sha"))
             .transpose()?;
         if let Some(parent) = parent {
             if previous_recipe(
@@ -355,39 +458,31 @@ pub mod host {
                 return Ok(parent.to_owned());
             }
         }
-        let send = |commands: &mut _, method: &str, path: &str, data: Value| {
-            api(commands, method, format!("{base}{path}"), Some(data), false)?
-                .ok_or_else(|| "missing GitHub result".to_string())
-        };
-        let tree = send(
-            commands,
+        let tree = commands.required(
             "POST",
-            "git/trees",
-            json!({"tree":[
+            format!("{base}git/trees"),
+            Some(json!({"tree":[
             {"path":"mise.toml","mode":"100644","type":"blob","content":recipe},
-            {"path":"action.yml","mode":"100644","type":"blob","content":action}]}),
+            {"path":"action.yml","mode":"100644","type":"blob","content":action}]})),
         )?;
         let parents: Vec<_> = parent.into_iter().collect();
-        let commit = send(
-            commands,
+        let commit = commands.required(
             "POST",
-            "git/commits",
-            json!({"message":format!("Pin {name} {tag}"),"tree":field(&tree,"sha")?,"parents":parents}),
+            format!("{base}git/commits"),
+            Some(json!({"message":format!("Pin {name} {tag}"),"tree":field(&tree,"sha")?,"parents":parents})),
         )?;
         let oid = field(&commit, "sha")?;
         if parent.is_some() {
-            send(
-                commands,
+            commands.required(
                 "PATCH",
-                &format!("git/refs/heads/{BRANCH}"),
-                json!({"sha":oid,"force":false}),
+                format!("{base}git/refs/heads/{BRANCH}"),
+                Some(json!({"sha":oid,"force":false})),
             )?;
         } else {
-            send(
-                commands,
+            commands.required(
                 "POST",
-                "git/refs",
-                json!({"sha":oid,"ref":format!("refs/heads/{BRANCH}")}),
+                format!("{base}git/refs"),
+                Some(json!({"sha":oid,"ref":format!("refs/heads/{BRANCH}")})),
             )?;
         }
         Ok(oid.to_owned())
@@ -411,10 +506,11 @@ pub mod host {
         version(
             tag.strip_prefix('v')
                 .ok_or("expected an exact stable release tag")?,
-        )?;
+        )
+        .map_err(Failure::native)?;
         let event = read("GITHUB_EVENT_NAME")?;
         let tagged = read_api(commands, format!("repos/{repository}/git/ref/tags/{tag}"))?;
-        let source = field(&tagged["object"], "sha")?;
+        let source = field(&tagged["object"], "sha").map_err(Failure::native)?;
         if !super::workflow_source(
             event == "push",
             env.get("GITHUB_SHA").is_some_and(|s| s == source),

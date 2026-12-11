@@ -3509,6 +3509,132 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn copier_failure_reports_the_python_class_and_reason_before_any_write() {
+    use chrono_host_release::verified_recipe::component_cli::host::{CopierApi, Output};
+    use chrono_host_release::verified_recipe::component_pin::host::{
+        ComponentApi, Request, publish_component,
+    };
+    let sha = "1".repeat(40);
+    let tag_ref = format!("repos/owner/repo/git/ref/tags/v1.0.0");
+    let plan_path = format!("repos/owner/repo/contents/.chrono-harness/release.json?ref={sha}");
+    let request = Request {
+        repository: "owner/repo".into(),
+        source: sha.clone(),
+        tag: "v1.0.0".into(),
+        binary: None,
+        companion: None,
+        refresh: false,
+        action_template: "unused".into(),
+    };
+    let tagged = json!({"object":{"sha":sha,"type":"commit"}}).to_string();
+    for (input, diagnostic, plan) in [
+        (
+            "",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+            false,
+        ),
+        (
+            "{bad",
+            "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+            false,
+        ),
+        ("{}", "KeyError: 'object'", false),
+        (
+            r#"{"content":"a"}"#,
+            "binascii.Error: Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4",
+            true,
+        ),
+        (
+            r#"{"content":"/w=="}"#,
+            "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+            true,
+        ),
+        (
+            r#"{"content":"eyJraW5kIjoiYmluYXJ5In0="}"#,
+            "KeyError: 'binary'",
+            true,
+        ),
+    ] {
+        let mut refs = 0;
+        let mut api = CopierApi(|args: &[String], body: Option<&Value>, patch: bool| {
+            assert!(!patch && body.is_none());
+            let reply = if refs == 0 {
+                assert_eq!(args, ["api", &tag_ref]);
+                refs += 1;
+                if plan { &tagged } else { input }
+            } else {
+                assert_eq!(args, ["api", &plan_path]);
+                refs += 1;
+                input
+            };
+            Ok(Output {
+                exit: 0,
+                stdout: reply.as_bytes().to_vec(),
+                stderr: vec![],
+            })
+        });
+        assert_eq!(
+            publish_component(&mut api, &request)
+                .unwrap_err()
+                .to_string(),
+            diagnostic
+        );
+        assert_eq!(refs, if plan { 2 } else { 1 });
+    }
+    let mut api = CopierApi(|args: &[String], _: Option<&Value>, patch: bool| {
+        assert!(!patch);
+        assert_eq!(args, ["api", "repos/x/y"]);
+        Ok(Output {
+            exit: 1,
+            stdout: vec![],
+            stderr: b"gh: Not Found (HTTP 404)\n".to_vec(),
+        })
+    });
+    assert_eq!(
+        api.request("GET", "repos/x/y".into(), None, true).unwrap(),
+        None
+    );
+    assert_eq!(
+        api.required("GET", "repos/x/y".into(), None)
+            .unwrap_err()
+            .to_string(),
+        "RuntimeError: GitHub rejected repos/x/y: gh: Not Found (HTTP 404)"
+    );
+    let mut api = CopierApi(|args: &[String], body: Option<&Value>, patch: bool| {
+        assert!(patch && body.is_none());
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "PATCH",
+                "repos/x/y",
+                "-f",
+                "sha=abc",
+                "-F",
+                "force=false"
+            ]
+        );
+        Ok(Output {
+            exit: 7,
+            stdout: vec![],
+            stderr: vec![],
+        })
+    });
+    assert_eq!(
+        api.required(
+            "PATCH",
+            "repos/x/y".into(),
+            Some(json!({"sha":"abc","force":false}))
+        )
+        .unwrap_err()
+        .to_string(),
+        "subprocess.CalledProcessError: Command '['gh', 'api', '--method', 'PATCH', 'repos/x/y', '-f', 'sha=abc', '-F', 'force=false']' returned non-zero exit status 7."
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn copier_publisher_accepts_the_existing_recovery_command() {
     use chrono_host_release::verified_recipe::component_cli::host::parse;
     use std::path::Path;

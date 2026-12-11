@@ -28,6 +28,21 @@ pub fn option_value(takes_value: bool, inline: bool, following_operand: bool) ->
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApiOutcome { Json, Patched, Absent, Rejected }
+
+pub fn api_outcome(success: bool, patch: bool, optional: bool, http_404: bool) -> (out: ApiOutcome)
+    ensures
+        (out is Json) == (success && !patch),
+        (out is Patched) == (success && patch),
+        (out is Absent) == (!success && !patch && optional && http_404),
+        (out is Rejected) == (!success && (patch || !optional || !http_404)),
+{
+    if success {
+        if patch { ApiOutcome::Patched } else { ApiOutcome::Json }
+    } else if !patch && optional && http_404 { ApiOutcome::Absent } else { ApiOutcome::Rejected }
+}
+
 pub fn help_indent(width: usize) -> (indent: usize)
     ensures 4 <= indent <= 24,
         indent == if width <= 24 { 4usize } else if width >= 44 { 24usize } else { (width - 20) as usize },
@@ -38,9 +53,335 @@ pub fn help_indent(width: usize) -> (indent: usize)
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
-    use super::super::component_pin::host::Request;
+    use super::super::component_pin::host::{ComponentApi, Request, publish_component};
+    use super::{ApiOutcome, api_outcome};
     use super::{OptionValue, help_indent, option_value};
+    use serde_json::Value;
     use std::path::Path;
+    use std::{
+        io::{self, Read, Seek, Write},
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    #[derive(Debug)]
+    pub struct Failure {
+        class: &'static str,
+        reason: String,
+        native: Option<String>,
+    }
+
+    impl Failure {
+        pub(crate) fn typed(class: &'static str, reason: impl Into<String>) -> Self {
+            Self {
+                class,
+                reason: reason.into(),
+                native: None,
+            }
+        }
+
+        pub(crate) fn runtime(reason: impl Into<String>) -> Self {
+            Self::typed("RuntimeError", reason)
+        }
+
+        pub(crate) fn key(key: &str) -> Self {
+            Self {
+                class: "KeyError",
+                reason: format!("'{key}'"),
+                native: Some(format!("missing {key}")),
+            }
+        }
+
+        pub(crate) fn io(error: io::Error, path: &Path) -> Self {
+            let class = match error.kind() {
+                io::ErrorKind::NotFound => "FileNotFoundError",
+                io::ErrorKind::PermissionDenied => "PermissionError",
+                io::ErrorKind::IsADirectory => "IsADirectoryError",
+                io::ErrorKind::NotADirectory => "NotADirectoryError",
+                _ => "OSError",
+            };
+            let native = error.to_string();
+            let reason = match error.raw_os_error() {
+                Some(code) => {
+                    let suffix = format!(" (os error {code})");
+                    let message = native.strip_suffix(&suffix).unwrap_or(&native);
+                    format!(
+                        "[Errno {code}] {message}: {}",
+                        quoted(&path.to_string_lossy())
+                    )
+                }
+                None => native.clone(),
+            };
+            Self {
+                class,
+                reason,
+                native: Some(native),
+            }
+        }
+
+        pub(crate) fn native(self) -> String {
+            self.native.unwrap_or(self.reason)
+        }
+    }
+    impl From<String> for Failure {
+        fn from(reason: String) -> Self {
+            Self::typed("ValueError", reason)
+        }
+    }
+    impl From<&str> for Failure {
+        fn from(reason: &str) -> Self {
+            Self::typed("ValueError", reason)
+        }
+    }
+    impl std::fmt::Display for Failure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}: {}", self.class, self.reason)
+        }
+    }
+
+    pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Failure> {
+        std::str::from_utf8(bytes).map_err(|error| {
+            let start = error.valid_up_to();
+            let len = error.error_len().unwrap_or(bytes.len() - start);
+            let reason = if error.error_len().is_none() {
+                "unexpected end of data"
+            } else if (0xc2..=0xf4).contains(&bytes[start]) {
+                "invalid continuation byte"
+            } else {
+                "invalid start byte"
+            };
+            let range = if len == 1 {
+                format!("byte 0x{:02x} in position {start}", bytes[start])
+            } else {
+                format!("bytes in position {start}-{}", start + len - 1)
+            };
+            Failure::typed(
+                "UnicodeDecodeError",
+                format!("'utf-8' codec can't decode {range}: {reason}"),
+            )
+        })
+    }
+
+    pub(crate) fn json_input(text: &str) -> Result<Value, Failure> {
+        serde_json::from_str(text).map_err(|error| {
+            // serde_json columns count bytes. Python reports a character column and offset.
+            let native = error.to_string();
+            let diagnostic = native
+                .rsplit_once(" at line ")
+                .map_or(native.as_str(), |(desc, _)| desc);
+            let start = text
+                .split_inclusive('\n')
+                .take(error.line().saturating_sub(1))
+                .map(str::len)
+                .sum::<usize>();
+            let offset = if error.is_eof() {
+                text.len()
+            } else {
+                start
+                    .saturating_add(error.column().saturating_sub(1))
+                    .min(text.len())
+            };
+            let prefix = &text[..text.floor_char_boundary(offset)];
+            let line = prefix.bytes().filter(|c| *c == b'\n').count() + 1;
+            let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            let reason = match diagnostic {
+                "expected value" | "EOF while parsing a value" => "Expecting value",
+                "key must be a string" => "Expecting property name enclosed in double quotes",
+                "EOF while parsing an object" if prefix.trim_end().ends_with(['{', ',']) => {
+                    "Expecting property name enclosed in double quotes"
+                }
+                "expected `:`" => "Expecting ':' delimiter",
+                "expected `,` or `}`"
+                | "expected `,` or `]`"
+                | "EOF while parsing a list"
+                | "EOF while parsing an object" => "Expecting ',' delimiter",
+                "trailing characters" => "Extra data",
+                _ => diagnostic,
+            };
+            Failure {
+                class: "json.decoder.JSONDecodeError",
+                native: Some(native.clone()),
+                reason: format!(
+                    "{reason}: line {line} column {col} (char {})",
+                    prefix.chars().count()
+                ),
+            }
+        })
+    }
+
+    fn quoted(value: &str) -> String {
+        let quote = if value.contains('\'') && !value.contains('"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut result = String::from(quote);
+        for ch in value.chars() {
+            match ch {
+                '\\' => result.push_str("\\\\"),
+                '\n' => result.push_str("\\n"),
+                '\r' => result.push_str("\\r"),
+                '\t' => result.push_str("\\t"),
+                c if c == quote => {
+                    result.push('\\');
+                    result.push(c);
+                }
+                _ => result.push(ch),
+            }
+        }
+        result.push(quote);
+        result
+    }
+
+    fn command_text(args: &[String]) -> String {
+        let words = std::iter::once("gh")
+            .chain(args.iter().map(String::as_str))
+            .map(quoted)
+            .collect::<Vec<_>>();
+        format!("[{}]", words.join(", "))
+    }
+
+    pub struct CopierApi<F>(pub F);
+
+    pub struct Output {
+        pub exit: i32,
+        pub stdout: Vec<u8>,
+        pub stderr: Vec<u8>,
+    }
+
+    impl<F> ComponentApi for CopierApi<F>
+    where
+        F: FnMut(&[String], Option<&Value>, bool) -> Result<Output, Failure>,
+    {
+        fn request(
+            &mut self,
+            method: &str,
+            endpoint: String,
+            body: Option<Value>,
+            optional: bool,
+        ) -> Result<Option<Value>, Failure> {
+            let patch = method == "PATCH";
+            let mut args = vec!["api".to_owned()];
+            let stdin = if patch {
+                let sha = body
+                    .as_ref()
+                    .and_then(|b| b["sha"].as_str())
+                    .ok_or_else(|| Failure::key("sha"))?;
+                args.extend([
+                    "--method".into(),
+                    "PATCH".into(),
+                    endpoint.clone(),
+                    "-f".into(),
+                    format!("sha={sha}"),
+                    "-F".into(),
+                    "force=false".into(),
+                ]);
+                None
+            } else {
+                args.push(endpoint.clone());
+                if body.is_some() {
+                    args.extend([
+                        "--method".into(),
+                        "POST".into(),
+                        "--input".into(),
+                        "-".into(),
+                    ]);
+                }
+                body.as_ref()
+            };
+            let out = (self.0)(&args, stdin, patch)?;
+            let stdout = utf8(&out.stdout)?;
+            let stderr = utf8(&out.stderr)?;
+            match api_outcome(
+                out.exit == 0,
+                patch,
+                optional,
+                stderr.contains("(HTTP 404)"),
+            ) {
+                ApiOutcome::Json => json_input(stdout).map(Some),
+                ApiOutcome::Patched => Ok(Some(Value::Null)),
+                ApiOutcome::Absent => Ok(None),
+                ApiOutcome::Rejected if patch => Err(Failure::typed(
+                    "subprocess.CalledProcessError",
+                    format!(
+                        "Command '{}' returned non-zero exit status {}.",
+                        command_text(&args),
+                        out.exit
+                    ),
+                )),
+                ApiOutcome::Rejected => Err(Failure::runtime(format!(
+                    "GitHub rejected {endpoint}: {}",
+                    stderr.trim()
+                ))),
+            }
+        }
+    }
+
+    fn execute(args: &[String], body: Option<&Value>, patch: bool) -> Result<Output, Failure> {
+        // File-backed pipes keep the 60-second deadline independent of buffer size.
+        let temporary = |error| Failure::io(error, &std::env::temp_dir());
+        let stdin = match body {
+            Some(body) => {
+                let mut file = tempfile::tempfile().map_err(temporary)?;
+                file.write_all(body.to_string().as_bytes())
+                    .map_err(temporary)?;
+                file.rewind().map_err(temporary)?;
+                Stdio::from(file)
+            }
+            None if patch => Stdio::inherit(),
+            None => Stdio::null(),
+        };
+        let capture = || -> Result<_, Failure> {
+            let file = tempfile::tempfile().map_err(temporary)?;
+            let child = Stdio::from(file.try_clone().map_err(temporary)?);
+            Ok((file, child))
+        };
+        let (mut stdout, child_stdout) = capture()?;
+        let (mut stderr, child_stderr) = capture()?;
+        let mut child = Command::new("gh")
+            .args(args)
+            .stdin(stdin)
+            .stdout(if patch { Stdio::null() } else { child_stdout })
+            .stderr(if patch {
+                Stdio::inherit()
+            } else {
+                child_stderr
+            })
+            .spawn()
+            .map_err(|e| Failure::io(e, Path::new("gh")))?;
+        let status =
+            crate::publication::content::wait_for_child(&mut child, Duration::from_secs(60))
+                .map_err(|e| Failure::io(e, Path::new("gh")))?
+                .ok_or_else(|| {
+                    Failure::typed(
+                        "subprocess.TimeoutExpired",
+                        format!(
+                            "Command '{}' timed out after 60 seconds",
+                            command_text(args)
+                        ),
+                    )
+                })?;
+        let read = |file: &mut std::fs::File| -> Result<Vec<u8>, Failure> {
+            file.rewind().map_err(temporary)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(temporary)?;
+            Ok(bytes)
+        };
+        #[cfg(unix)]
+        let exit = {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .unwrap_or_else(|| -status.signal().unwrap_or(1))
+        };
+        #[cfg(not(unix))]
+        let exit = status.code().unwrap_or(1);
+        Ok(Output {
+            exit,
+            stdout: read(&mut stdout)?,
+            stderr: read(&mut stderr)?,
+        })
+    }
 
     const FLAGS: [&str; 7] = [
         "--repository",
@@ -291,10 +632,7 @@ pub mod host {
                 2
             }
             Ok(Some(request)) => {
-                let result =
-                    crate::publication::content::component_commands().and_then(|mut commands| {
-                        super::super::component_pin::host::publish(&mut commands, &request)
-                    });
+                let result = publish_component(&mut CopierApi(execute), &request);
                 match result {
                     Ok(commit) => {
                         println!("{commit}");
