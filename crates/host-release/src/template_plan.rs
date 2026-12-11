@@ -11,8 +11,8 @@ pub fn landing_workflow(copier: bool, enabled: bool, selected_workflow: bool, re
 { copier && enabled && selected_workflow && repositories && completed && success }
 
 pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
-    ensures accepted == (merger || automatic),
-{ merger || automatic }
+    ensures accepted == (merger && automatic),
+{ merger && automatic }
 
 pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: bool, same_repo: bool, head: bool) -> (valid: bool)
     ensures valid == (same_commit && two_parents && valid_ids && same_repo && head),

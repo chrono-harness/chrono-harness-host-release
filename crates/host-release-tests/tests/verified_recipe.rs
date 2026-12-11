@@ -55,7 +55,9 @@ fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
     expect_recipe(landing_workflow(true,true,true,true,true,true));
     expect_recipe(!landing_workflow(true,true,false,true,true,true));
     expect_recipe(!landing_workflow(true,true,true,true,true,false));
-    expect_recipe(actions_merged(false,true));
+    expect_recipe(actions_merged(true,true));
+    expect_recipe(!actions_merged(false,true));
+    expect_recipe(!actions_merged(true,false));
     expect_recipe(!actions_merged(false,false));
     expect_recipe(merge_parent_matches(true,true,true,true,true));
     expect_recipe(!merge_parent_matches(true,true,true,true,false));
