@@ -48,6 +48,20 @@ mod staging_fixture;
 mod tool_fixture;
 
 verus! {
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn only_a_public_sibling_preview_for_the_same_source_recovers_a_landing() {
+    use policy::template_publish::{Existing, landing_preview, next_page};
+    expect_recipe(landing_preview(true, true, true, true, true) matches Existing::Verify);
+    expect_recipe(landing_preview(true, true, true, true, false) matches Existing::Unfinished);
+    expect_recipe(landing_preview(false, true, true, true, false) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, false, true, true, true) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, true, false, true, true) matches Existing::Unrelated);
+    expect_recipe(landing_preview(true, true, true, false, true) matches Existing::Unrelated);
+    expect_recipe(!next_page(99));
+    expect_recipe(next_page(100));
+}
+
 #[test]
 fn exact_tag_claims_require_the_advertised_object() {
     use policy::source_history::{source_tag, SourceTag};

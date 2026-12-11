@@ -207,6 +207,10 @@ fn run() -> Result<i32, String> {
             )?;
             Ok(0)
         }
+        [command] if command == "publish-template-release" => {
+            chrono_host_release::verified_recipe::template_publish::host::run()?;
+            Ok(0)
+        },
         [command] if command == "template-promotion-v1" => {
             let decision = chrono_host_release::template_run::promotion(std::io::stdin().lock())?;
             println!("{}", decision);
