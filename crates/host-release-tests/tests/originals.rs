@@ -3343,6 +3343,7 @@ mod dependency_landing {
         }
     }
 }
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
     use chrono_host_release::verified_recipe::template_build::host::bind;
@@ -3376,6 +3377,7 @@ fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
     assert_eq!(bind(&sha, &mut |_, _, _| Ok((0, b"wrong\n".to_vec()))), 1);
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn binary_template_build_and_receipt_use_the_original_artifact() {
     use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};

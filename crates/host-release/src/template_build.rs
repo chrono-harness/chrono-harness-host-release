@@ -13,7 +13,7 @@ pub fn workflow_oid(bytes: &[u8]) -> (valid: bool)
 }
 
 pub fn bound_status(same_head: bool) -> (result: i32)
-    ensures result == if same_head { 0 } else { 1 },
+    ensures result == if same_head { 0i32 } else { 1i32 },
 {
     // The shell's final test compares command substitution stdout, even on a failing rev-parse.
     if same_head { 0 } else { 1 }
