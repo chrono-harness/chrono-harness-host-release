@@ -3556,7 +3556,7 @@ fn copier_failure_reports_the_python_class_and_reason_before_any_write() {
         ),
     ] {
         let mut refs = 0;
-        let mut api = CopierApi(|args: &[String], body: Option<&Value>, patch| {
+        let mut api = CopierApi(|args: &[String], body: Option<&Value>, patch: bool| {
             assert!(!patch && body.is_none());
             let reply = if refs == 0 {
                 assert_eq!(args, ["api", &tag_ref]);
