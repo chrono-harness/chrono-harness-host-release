@@ -26,6 +26,13 @@ pub fn option_value(takes_value: bool, inline: bool, following_operand: bool) ->
     } else {
         OptionValue::Missing
     }
+
+pub fn help_indent(width: usize) -> (indent: usize)
+    ensures 4 <= indent <= 24,
+        indent == if width <= 24 { 4usize } else if width >= 44 { 24usize } else { (width - 20) as usize },
+{
+    if width <= 24 { 4 } else if width >= 44 { 24 } else { width - 20 }
+}
 }
 
 }
@@ -33,7 +40,7 @@ pub fn option_value(takes_value: bool, inline: bool, following_operand: bool) ->
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
     use super::super::component_pin::host::Request;
-    use super::{OptionValue, option_value};
+    use super::{OptionValue, help_indent, option_value};
     use std::path::Path;
 
     const FLAGS: [&str; 7] = [
@@ -45,8 +52,108 @@ pub mod host {
         "--refresh-action",
         "--help",
     ];
-    const USAGE: &str = "usage: publish_pin.py [-h] --repository REPOSITORY --source-sha SOURCE_SHA\n                      --tag TAG [--binary BINARY] [--companion COMPANION]\n                      [--refresh-action]";
-    const OPTIONS: &str = "Publish a fixed mise recipe in the component's own repository.\n\noptions:\n  -h, --help            show this help message and exit\n  --repository REPOSITORY\n  --source-sha SOURCE_SHA\n  --tag TAG\n  --binary BINARY       command registered by a publisher that does not use a\n                        Copier release plan\n  --companion COMPANION\n                        second command published as part of the same release\n  --refresh-action      refresh the current version's installation Action";
+    // Python's original ArgumentParser treated each usage fragment as indivisible.
+    const USAGE_PARTS: [&str; 7] = [
+        "[-h]",
+        "--repository REPOSITORY",
+        "--source-sha SOURCE_SHA",
+        "--tag TAG",
+        "[--binary BINARY]",
+        "[--companion COMPANION]",
+        "[--refresh-action]",
+    ];
+    const ACTIONS: [(&str, &str); 7] = [
+        ("-h, --help", "show this help message and exit"),
+        ("--repository REPOSITORY", ""),
+        ("--source-sha SOURCE_SHA", ""),
+        ("--tag TAG", ""),
+        (
+            "--binary BINARY",
+            "command registered by a publisher that does not use a Copier release plan",
+        ),
+        (
+            "--companion COMPANION",
+            "second command published as part of the same release",
+        ),
+        (
+            "--refresh-action",
+            "refresh the current version's installation Action",
+        ),
+    ];
+
+    pub fn usage(program: &str, width: usize) -> String {
+        let mut out = format!("usage: {program}");
+        let own_line = out.len() > width.saturating_mul(3) / 4;
+        let indent = if own_line { 7 } else { out.len() + 1 };
+        let mut line_len = out.len();
+        for (index, part) in USAGE_PARTS.iter().enumerate() {
+            if (index == 0 && own_line) || line_len + 1 + part.len() > width {
+                out.push('\n');
+                out.push_str(&" ".repeat(indent));
+                line_len = indent;
+            } else {
+                out.push(' ');
+                line_len += 1;
+            }
+            out.push_str(part);
+            line_len += part.len();
+        }
+        out
+    }
+
+    // All help text is fixed ASCII. Break long words only when the word itself exceeds the column width.
+    fn prose(text: &str, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for mut word in text.split_whitespace() {
+            if !line.is_empty() && line.len() + 1 + word.len() > width && word.len() <= width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() && line.len() < width {
+                line.push(' ');
+            }
+            while line.len() + word.len() > width {
+                let (part, tail) = word.split_at(width - line.len());
+                line.push_str(part);
+                lines.push(std::mem::take(&mut line));
+                word = tail;
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+
+    pub fn help(program: &str, width: usize) -> String {
+        let mut lines = vec![usage(program, width), String::new()];
+        lines.extend(prose(
+            "Publish a fixed mise recipe in the component's own repository.",
+            width.max(11),
+        ));
+        lines.extend([String::new(), "options:".to_owned()]);
+        let position = help_indent(width);
+        let action_width = position - 4;
+        let prefix = " ".repeat(position);
+        for (name, description) in ACTIONS {
+            if description.is_empty() {
+                lines.push(format!("  {name}"));
+                continue;
+            }
+            let mut words = prose(description, width.saturating_sub(position).max(11)).into_iter();
+            if name.len() <= action_width {
+                lines.push(format!(
+                    "  {name:<action_width$}  {}",
+                    words.next().unwrap()
+                ));
+            } else {
+                lines.push(format!("  {name}"));
+            }
+            lines.extend(words.map(|line| format!("{prefix}{line}")));
+        }
+        lines.join("\n")
+    }
 
     enum Token<'a> {
         Operand,
@@ -169,14 +276,19 @@ pub mod host {
         }))
     }
 
-    pub fn run(path: &Path, args: &[String]) -> i32 {
+    pub fn run(path: &Path, columns: usize, args: &[String]) -> i32 {
+        let program = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("publish_pin.py");
+        let width = columns.saturating_sub(2);
         match parse(path, args) {
             Ok(None) => {
-                println!("{USAGE}\n\n{OPTIONS}");
+                println!("{}", help(program, width));
                 0
             }
             Err(reason) => {
-                eprintln!("{USAGE}\npublish_pin.py: error: {reason}");
+                eprintln!("{}\n{program}: error: {reason}", usage(program, width));
                 2
             }
             Ok(Some(request)) => {

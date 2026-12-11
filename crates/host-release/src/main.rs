@@ -93,10 +93,15 @@ fn run() -> Result<i32, String> {
     {
         if args.get(1).is_some_and(|mode| mode == "--copier-cli") {
             let launcher = args.get(2).ok_or("missing Copier launcher path")?;
+            let columns = args
+                .get(3)
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or("missing Copier terminal columns")?;
             return Ok(
                 chrono_host_release::verified_recipe::component_cli::host::run(
                     Path::new(launcher),
-                    &args[3..],
+                    columns,
+                    &args[4..],
                 ),
             );
         }
