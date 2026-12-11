@@ -806,6 +806,19 @@ pub mod content {
         })
     }
 
+    pub(crate) fn wait_for_child(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use wait_timeout::ChildExt;
+        let result = child.wait_timeout(timeout);
+        if !matches!(result, Ok(Some(_))) {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        result
+    }
+
     impl Commands for TimedCommands {
         fn body(&mut self, value: &Value) -> Result<String, String> {
             self.github.body(value)
@@ -816,7 +829,7 @@ pub mod content {
                 return self.github.execute(program, args);
             }
             use std::io::{Read, Seek};
-            use wait_timeout::ChildExt;
+
             let mut capture = tempfile::tempfile_in(self.github.0.path()).map_err(error)?;
             let mut child = Command::new(program)
                 .args(args)
@@ -825,20 +838,14 @@ pub mod content {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(error)?;
-            let status = match child.wait_timeout(std::time::Duration::from_secs(self.seconds)) {
-                Ok(Some(status)) => status,
-                observed => {
-                    let _ = child.kill();
-                    child.wait().map_err(error)?;
-                    return Err(match observed {
-                        Err(e) => error(e),
-                        _ => error(format!(
-                            "GitHub command timed out after {} seconds",
-                            self.seconds
-                        )),
-                    });
-                }
-            };
+            let status = wait_for_child(&mut child, std::time::Duration::from_secs(self.seconds))
+                .map_err(error)?
+                .ok_or_else(|| {
+                    error(format!(
+                        "GitHub command timed out after {} seconds",
+                        self.seconds
+                    ))
+                })?;
             capture.rewind().map_err(error)?;
             let mut stdout = Vec::new();
             capture.read_to_end(&mut stdout).map_err(error)?;
