@@ -65,7 +65,7 @@ pub fn short_help_value(tail: &[u8]) -> (at: Option<usize>)
 }
 
 pub fn public_result(success: bool) -> (code: i32)
-    ensures code == if success { 0 } else { 1 },
+    ensures code == if success { 0i32 } else { 1i32 },
 { if success { 0 } else { 1 } }
 
 pub fn help_indent(width: usize) -> (indent: usize)
