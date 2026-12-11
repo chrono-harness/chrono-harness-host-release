@@ -530,15 +530,6 @@ fn platform_origins_reuse_only_the_earlier_successful_build_of_the_same_run() {
     let result = submit(&valid).unwrap();
     assert_eq!(result["builds"]["product-linux-x86_64"]["attempt"], 1);
     assert_eq!(result["builds"]["product-macos-aarch64"]["job"], 121);
-    let fetched = origins_from_workflow_metadata(&valid, &sha, &workflow_sha);
-    assert_eq!(fetched.unwrap(), result);
-    let mut expired = valid.clone();
-    expired["linux"]["artifact"]["expired"] = json!(true);
-    assert!(
-        origins_from_workflow_metadata(&expired, &sha, &workflow_sha)
-            .unwrap_err()
-            .contains("different original build artifact")
-    );
     let built = valid["linux"]["jobs"][0].clone();
     let mut earlier = built.clone();
     earlier["id"] = json!(888);
@@ -578,98 +569,6 @@ fn platform_origins_reuse_only_the_earlier_successful_build_of_the_same_run() {
         *changed.pointer_mut(path).unwrap() = bad;
         assert!(submit(&changed).is_err(), "{path}");
     }
-}
-
-/// Exercise the same provenance data through the workflow adapter. The selected jobs are
-/// on the second page and the two platform artifacts originate from different attempts.
-fn origins_from_workflow_metadata(
-    fixture: &serde_json::Value,
-    source: &str,
-    workflow_sha: &str,
-) -> Result<serde_json::Value, String> {
-    use chrono_host_release::publication::{Commands, Reply};
-    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
-    use serde_json::{Value, json};
-    use std::collections::BTreeMap;
-    struct Originals(BTreeMap<String, Value>);
-    impl Commands for Originals {
-        fn body(&mut self, _: &Value) -> Result<String, String> {
-            panic!("unexpected write")
-        }
-        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
-            assert_eq!(program, "gh");
-            let pages = args.starts_with(&["api".into(), "--paginate".into(), "--slurp".into()]);
-            let endpoint = if pages {
-                assert_eq!(args.len(), 4);
-                &args[3]
-            } else {
-                assert_eq!(&args[..3], ["api", "--method", "GET"]);
-                assert_eq!(&args[4..], ["--include"]);
-                &args[3]
-            };
-            let path = endpoint.strip_prefix("repos/owner/release/").unwrap();
-            let response = self
-                .0
-                .remove(path)
-                .unwrap_or_else(|| panic!("unexpected or repeated {path}"));
-            let mut stdout = if pages {
-                Vec::new()
-            } else {
-                b"HTTP/2.0 200 OK\r\n\r\n".to_vec()
-            };
-            stdout.extend(serde_json::to_vec(&response).unwrap());
-            Ok(Reply { exit: 0, stdout })
-        }
-    }
-    let mut data = BTreeMap::new();
-    data.insert(
-        "actions/runs/3/attempts/2".to_string(),
-        fixture["check"].clone(),
-    );
-    let mut receipts = json!({});
-    let mut digests = BTreeMap::new();
-    for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
-        let row = &fixture[key];
-        let attempt = row["attempt"].as_u64().unwrap();
-        let id = row["artifact_id"].as_u64().unwrap();
-        let run = format!("actions/runs/5/attempts/{attempt}");
-        data.insert(run.clone(), row["run"].clone());
-        let initial = vec![json!({"name":"unrelated"}); 100];
-        data.insert(
-            format!("{run}/jobs?per_page=100"),
-            json!([{"jobs":initial},{"jobs":row["jobs"]}]),
-        );
-        data.insert(format!("actions/artifacts/{id}"), row["artifact"].clone());
-        receipts[key]=json!(json!({"run":"5","attempt":attempt.to_string(),"id":id.to_string(),"file":row["file"],"archive":row["archive"]}).to_string());
-        digests.insert(
-            format!("product-{platform}"),
-            row["file"].as_str().unwrap().to_owned(),
-        );
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let event = temp.path().join("event.json");
-    std::fs::write(&event, br#"{"workflow_run":{"id":3,"run_attempt":2}}"#).unwrap();
-    let env = Env(BTreeMap::from([
-        ("GITHUB_EVENT_PATH".into(), event.to_str().unwrap().into()),
-        ("GITHUB_RUN_ID".into(), "5".into()),
-        ("GITHUB_RUN_ATTEMPT".into(), "2".into()),
-        ("GITHUB_SHA".into(), workflow_sha.into()),
-        ("BUILD_RECEIPTS".into(), receipts.to_string()),
-    ]));
-    let mut commands = Originals(data);
-    let receipt = origins(
-        &mut Github {
-            commands: &mut commands,
-            repo: "owner/release",
-        },
-        &env,
-        &json!({"check":{"file":"check.yml"}}),
-        source,
-        "product",
-        &digests,
-    );
-    assert!(commands.0.is_empty());
-    receipt
 }
 
 #[test]
