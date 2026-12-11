@@ -169,6 +169,21 @@ pub fn ensure_released<'a>(valid: bool, released: &'a str, planned: Option<&str>
     Some(released)
 }
 
+/// Assign a GitHub issue to the returned milestone. An existing title skips creation.
+pub fn existing_milestone(titles: &[&str], title: &str) -> (index: Option<usize>)
+    ensures
+        index.is_some() ==> index.unwrap() < titles.len() && titles@[index.unwrap() as int]@ == title@,
+        index.is_some() ==> forall|i:int| 0 <= i < index.unwrap() ==> titles@[i]@ != title@,
+        index.is_none() ==> forall|i:int| 0 <= i < titles.len() ==> titles@[i]@ != title@,
+{
+    for i in 0..titles.len()
+        invariant forall|j:int| 0 <= j < i ==> titles@[j]@ != title@,
+    {
+        if super::same_text(titles[i], title) { return Some(i); }
+    }
+    None
+}
+
 pub fn milestone_state(final_release: bool, open_issues: u64) -> (state: &'static str)
     ensures state@ == (if final_release && open_issues == 0 { "closed"@ } else { "open"@ }),
 { if final_release && open_issues == 0 { "closed" } else { "open" } }
@@ -527,6 +542,72 @@ fn rolling_plan(plan: Option<&serde_json::Value>) -> Result<bool, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct RoadmapSelection<'a> {
+    destination: &'a str,
+    tag: Option<&'a str>,
+    ensure: Vec<&'a str>,
+    milestones: std::collections::BTreeMap<&'a str, ReleaseIndices>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a> RoadmapSelection<'a> {
+    fn refresh(&self) -> std::collections::BTreeMap<&'a str, &ReleaseIndices> {
+        self.milestones
+            .iter()
+            .filter_map(|(&title, idx)| {
+                refresh_milestone(canonical_title(title), idx.final_release, idx.preview)
+                    .then_some((title, idx))
+            })
+            .collect()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn select_milestones<'a>(
+    releases: &'a [MilestoneRelease],
+    event_tag: Option<&'a str>,
+    target: Option<&'a str>,
+    milestones: &'a [String],
+) -> RoadmapSelection<'a> {
+    let rows: Vec<_> = releases
+        .iter()
+        .map(|r| ReleaseFacts {
+            tag: r.tag_name.as_bytes(),
+            date: r.published_at.as_deref().unwrap_or("").as_bytes(),
+            draft: r.draft,
+            preview: r.prerelease,
+        })
+        .collect();
+    let newest = select_release(&rows, Selection::Newest).map(|i| releases[i].tag_name.as_str());
+    let tag = event_or_newest(event_tag, newest);
+    let mut selected = std::collections::BTreeMap::new();
+    // The release event can create its milestone during this reconciliation.
+    let released_milestone = tag.and_then(|value| value.split('-').next());
+    for milestone in milestones
+        .iter()
+        .map(String::as_str)
+        .chain(released_milestone)
+        .chain(target)
+    {
+        selected.entry(milestone).or_insert_with(|| ReleaseIndices {
+            final_release: select_release(&rows, Selection::Final(milestone.as_bytes())),
+            preview: select_release(&rows, Selection::Preview(milestone.as_bytes())),
+        });
+    }
+    let final_index = target.and_then(|planned| selected[planned].final_release);
+    let destination = issue_destination(target, final_index);
+
+    let released =
+        released_milestone.and_then(|title| ensure_released(canonical_title(title), title, target));
+    RoadmapSelection {
+        destination,
+        tag,
+        ensure: target.into_iter().chain(released).collect(),
+        milestones: selected,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32, String> {
     use serde_json::{json, to_writer};
     let query: Query = serde_json::from_reader(input).map_err(|e| e.to_string())?;
@@ -548,49 +629,16 @@ pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32
             milestones,
             reconcile,
         } => {
-            let rows: Vec<_> = releases
-                .iter()
-                .map(|r| ReleaseFacts {
-                    tag: r.tag_name.as_bytes(),
-                    date: r.published_at.as_deref().unwrap_or("").as_bytes(),
-                    draft: r.draft,
-                    preview: r.prerelease,
-                })
-                .collect();
-            let newest =
-                select_release(&rows, Selection::Newest).map(|i| releases[i].tag_name.as_str());
-            let tag = event_or_newest(event_tag.as_deref(), newest);
-            let target = target.as_deref();
-            let mut selected = std::collections::BTreeMap::new();
-            // The release event can create its milestone during this reconciliation.
-            let released_milestone = tag.and_then(|value| value.split('-').next());
-            for milestone in milestones
-                .iter()
-                .map(String::as_str)
-                .chain(released_milestone)
-                .chain(target)
-            {
-                selected.entry(milestone).or_insert_with(|| ReleaseIndices {
-                    final_release: select_release(&rows, Selection::Final(milestone.as_bytes())),
-                    preview: select_release(&rows, Selection::Preview(milestone.as_bytes())),
-                });
-            }
-            let final_index = target.and_then(|planned| selected[planned].final_release);
-            let destination = issue_destination(target, final_index);
+            let selection = select_milestones(
+                &releases,
+                event_tag.as_deref(),
+                target.as_deref(),
+                &milestones,
+            );
             if reconcile {
-                let released = released_milestone
-                    .and_then(|title| ensure_released(canonical_title(title), title, target));
-                let ensure: Vec<_> = target.into_iter().chain(released).collect();
-                selected.retain(|title, indices| {
-                    refresh_milestone(
-                        canonical_title(title),
-                        indices.final_release,
-                        indices.preview,
-                    )
-                });
-                json!({"ensure":ensure, "refresh":selected, "destination":destination})
+                json!({"ensure":selection.ensure, "refresh":selection.refresh(), "destination":selection.destination})
             } else {
-                json!({"tag":tag,"milestones":selected,"destination":destination})
+                json!({"tag":selection.tag,"milestones":selection.milestones,"destination":selection.destination})
             }
         }
         Query::Unassigned { issues } => json!(
@@ -823,4 +871,213 @@ pub fn sync_release_issue(
         }
     }
     Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+struct Milestone {
+    title: String,
+    number: u64,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn ensure_milestone(
+    commands: &mut impl crate::publication::Commands,
+    path: &str,
+    milestones: &mut Vec<Milestone>,
+    title: &str,
+) -> Result<u64, String> {
+    use serde_json::json;
+    let titles: Vec<_> = milestones.iter().map(|m| m.title.as_str()).collect();
+    if let Some(index) = existing_milestone(&titles, title) {
+        return Ok(milestones[index].number);
+    }
+    let row = crate::publication::api(
+        commands,
+        "POST",
+        path.into(),
+        Some(json!({"title":title})),
+        false,
+    )?
+    .ok_or("missing created milestone")?;
+    let created: Milestone = serde_json::from_value(row).map_err(|err| err.to_string())?;
+    let number = created.number;
+    milestones.push(created);
+    Ok(number)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn paginated<T: serde::de::DeserializeOwned>(
+    commands: &mut impl crate::publication::Commands,
+    path: String,
+) -> Result<Vec<T>, String> {
+    let reply = commands.execute(
+        "gh",
+        &[
+            "api".into(),
+            "--paginate".into(),
+            "--slurp".into(),
+            path.clone(),
+        ],
+    )?;
+    if reply.exit != 0 {
+        return Err(format!("GitHub {path} exited {}", reply.exit));
+    }
+    let pages: Vec<Vec<T>> =
+        serde_json::from_slice(&reply.stdout).map_err(|err| err.to_string())?;
+    Ok(pages.into_iter().flatten().collect())
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+struct LinkedRelease {
+    #[serde(flatten)]
+    release: MilestoneRelease,
+    html_url: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn reconcile(
+    commands: &mut impl crate::publication::Commands,
+    repo: &str,
+    plan: Option<&serde_json::Value>,
+    event_tag: Option<&str>,
+    english: bool,
+) -> Result<(), String> {
+    use crate::{
+        publication::{api, read_api},
+        template_run,
+    };
+    use serde_json::json;
+    let (owner, project) = repo.split_once('/').ok_or("expected OWNER/REPO")?;
+    if !super::delivery::name(owner.as_bytes()) || !super::delivery::name(project.as_bytes()) {
+        return Err("invalid GitHub repository".into());
+    }
+    let rolling = rolling_plan(plan)?;
+    let repo_path = format!("repos/{repo}");
+    let milestones_path = format!("{repo_path}/milestones");
+    let releases: Vec<LinkedRelease> =
+        paginated(commands, format!("{repo_path}/releases?per_page=100"))?;
+    let mut milestones: Vec<Milestone> = paginated(
+        commands,
+        format!("{milestones_path}?state=all&per_page=100"),
+    )?;
+    let (facts, links): (Vec<_>, Vec<_>) = releases
+        .into_iter()
+        .map(|r| (r.release, r.html_url))
+        .unzip();
+    let target = match plan.and_then(|p| p["version"].as_str()) {
+        Some(floor) if rolling => {
+            let latest = template_run::latest_stable_from(facts.iter().map(|row| {
+                (
+                    row.tag_name.as_str(),
+                    row.draft,
+                    row.prerelease,
+                    row.published_at.as_deref(),
+                )
+            }))
+            .and_then(|tag| tag.strip_prefix('v'));
+            Some(format!(
+                "v{}",
+                template_run::next_version_from(floor.to_owned(), latest)?
+            ))
+        }
+        Some(explicit) => Some(format!("v{explicit}")),
+        None => None,
+    };
+    let titles: Vec<_> = milestones.iter().map(|m| m.title.clone()).collect();
+    let selection = select_milestones(&facts, event_tag, target.as_deref(), &titles);
+    let unassigned: Vec<Issue> = paginated(
+        commands,
+        format!("{repo_path}/issues?state=open&milestone=none&per_page=100"),
+    )?;
+    for issue in unassigned
+        .into_iter()
+        .filter(|i| unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some()))
+    {
+        let number = ensure_milestone(
+            commands,
+            &milestones_path,
+            &mut milestones,
+            selection.destination,
+        )?;
+        api(
+            commands,
+            "PATCH",
+            format!("{repo_path}/issues/{}", issue.number),
+            Some(json!({"milestone":number})),
+            false,
+        )?;
+    }
+    for title in &selection.ensure {
+        ensure_milestone(commands, &milestones_path, &mut milestones, title)?;
+    }
+    let refresh = selection.refresh();
+    for known in milestones {
+        let Some(indices) = refresh.get(known.title.as_str()) else {
+            continue;
+        };
+        let endpoint = format!("{milestones_path}/{}", known.number);
+        let current = read_api(commands, endpoint.clone())?;
+        let mut lines = Vec::new();
+        for (idx, label) in [
+            (
+                indices.preview,
+                if english { "Prerelease" } else { "测试版" },
+            ),
+            (
+                indices.final_release,
+                if english {
+                    "Stable release"
+                } else {
+                    "正式版"
+                },
+            ),
+        ] {
+            if let Some(i) = idx {
+                lines.push(format!("{label} [{}]({})", facts[i].tag_name, links[i]));
+            }
+        }
+        let number = current["number"]
+            .as_u64()
+            .ok_or("missing milestone number")?;
+        let original = current["description"].as_str().unwrap_or("");
+        let description = release_description(number, original, &lines)?;
+        let open = current["open_issues"]
+            .as_u64()
+            .ok_or("missing milestone open_issues")?;
+        let desired = milestone_state(indices.final_release.is_some(), open);
+        let state = current["state"].as_str().ok_or("missing milestone state")?;
+        if changed_milestone(original, &description, state, desired) {
+            api(
+                commands,
+                "PATCH",
+                format!("{milestones_path}/{number}"),
+                Some(json!({"state":desired,"description":description})),
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn run_reconcile(
+    repo: &str,
+    plan: &std::path::Path,
+    event_tag: Option<&str>,
+    english: bool,
+) -> Result<(), String> {
+    let plan = match std::fs::File::open(plan) {
+        Ok(file) => serde_json::from_reader(file).map_err(|err| err.to_string())?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.to_string()),
+    };
+    reconcile(
+        &mut crate::publication::content::roadmap_commands()?,
+        repo,
+        plan.as_ref(),
+        event_tag,
+        english,
+    )
 }
