@@ -82,6 +82,9 @@ pub mod template_publish;
 #[path = "version_order.rs"]
 pub mod version_order;
 
+#[path = "component_cli.rs"]
+pub mod component_cli;
+
 #[path = "component_pin.rs"]
 pub mod component_pin;
 

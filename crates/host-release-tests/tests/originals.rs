@@ -3506,3 +3506,60 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
     assert_eq!(error.0, 1);
     assert!(error.1.contains("CARGO_TARGET_DIR"));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn copier_publisher_accepts_the_existing_recovery_command() {
+    use chrono_host_release::verified_recipe::component_cli::host::parse;
+    use std::path::Path;
+    let file = Path::new("checkout with spaces/.github/release/publish_pin.py");
+    let parse_words = |text: &str| {
+        parse(
+            file,
+            &text
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(parse_words("--help").unwrap().is_none());
+    let parsed = parse_words("--repo=old --repos owner/product --source=x --tag=v1.2.3 --b chrono-main --c chrono-other --refresh-a").unwrap().unwrap();
+    assert_eq!(parsed.repository, "owner/product");
+    assert_eq!(parsed.source, "x");
+    assert_eq!(parsed.tag, "v1.2.3");
+    assert_eq!(parsed.binary.as_deref(), Some("chrono-main"));
+    assert_eq!(parsed.companion.as_deref(), Some("chrono-other"));
+    assert!(parsed.refresh);
+    assert_eq!(
+        parsed.action_template,
+        file.with_file_name("setup-component.yml")
+    );
+    for (input, expected) in [
+        (
+            "",
+            "the following arguments are required: --repository, --source-sha, --tag",
+        ),
+        (
+            "--repo=x --bogus",
+            "the following arguments are required: --source-sha, --tag",
+        ),
+        (
+            "--r",
+            "ambiguous option: --r could match --repository, --refresh-action",
+        ),
+        (
+            "--binary --tag=v",
+            "argument --binary: expected one argument",
+        ),
+        (
+            "--refresh-action=yes",
+            "argument --refresh-action: ignored explicit argument 'yes'",
+        ),
+        (
+            "--repo=x --source=y --tag=z extra --unknown",
+            "unrecognized arguments: extra --unknown",
+        ),
+    ] {
+        assert_eq!(parse_words(input).err().unwrap(), expected);
+    }
+}

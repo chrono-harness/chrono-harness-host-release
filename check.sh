@@ -40,7 +40,7 @@ stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$
 chrono-host-bootstrap check-compiler-sources native "$stem" \
   src/lib.rs src/bootstrap.rs src/files.rs src/verified_recipe.rs src/codec.rs src/identity.rs src/verified_delivery.rs src/version_order.rs src/recipe.rs src/registrations.rs \
   src/local.rs src/frontend.rs src/evidence.rs src/execution.rs src/receipt.rs src/preview.rs \
-  src/process.rs src/source_history.rs src/release_document.rs src/transport.rs src/staging.rs src/delivery.rs src/publication.rs src/template_run.rs src/template_build.rs src/template_plan.rs src/template_publish.rs src/roadmap.rs src/component_pin.rs ||
+  src/process.rs src/source_history.rs src/release_document.rs src/transport.rs src/staging.rs src/delivery.rs src/publication.rs src/template_run.rs src/template_build.rs src/template_plan.rs src/template_publish.rs src/roadmap.rs src/component_pin.rs src/component_cli.rs ||
   coverage_failure "native library differs from required sources"
 
 src=crates/host-release/src
@@ -52,13 +52,13 @@ chrono-host-bootstrap check-compiler-sources proof .chrono-harness/state/release
   "$src/receipt.rs" "$src/recipe.rs" \
   "$src/preview.rs" "$src/registrations.rs" "$src/release_document.rs" "$src/source_history.rs" "$src/staging.rs" "$src/transport.rs" \
   "$src/delivery.rs" "$src/publication.rs" \
-  "$src/observed.rs" "$src/process.rs" "$src/template_run.rs" "$src/template_build.rs" "$src/template_plan.rs" "$src/template_publish.rs" "$src/version_order.rs" "$src/component_pin.rs" "$src/roadmap.rs" "$src/verified_delivery.rs" "$src/identity.rs"
+  "$src/observed.rs" "$src/process.rs" "$src/template_run.rs" "$src/template_build.rs" "$src/template_plan.rs" "$src/template_publish.rs" "$src/version_order.rs" "$src/component_cli.rs" "$src/component_pin.rs" "$src/roadmap.rs" "$src/verified_delivery.rs" "$src/identity.rs"
 chrono-host-bootstrap check-compiler-sources proof .chrono-harness/state/release-proofs/verify.release-recipe-tests.rlib "$tests/verified_recipe.rs" "$included/verified_recipe.rs" "$included/bootstrap.rs" "$included/codec.rs" \
   "$included/main.rs" "$included/committed.rs" "$included/evidence.rs" "$included/execution.rs" \
   "$included/files.rs" "$included/frontend.rs" "$included/local.rs" "$included/receipt.rs" \
   "$included/recipe.rs" "$included/preview.rs" "$included/registrations.rs" \
   "$included/release_document.rs" "$included/source_history.rs" "$included/staging.rs" "$included/transport.rs" "$included/delivery.rs" \
-  "$included/publication.rs" "$included/observed.rs" "$included/process.rs" "$included/template_run.rs" "$included/template_build.rs" "$included/template_plan.rs" "$included/template_publish.rs" "$included/version_order.rs" "$included/component_pin.rs" "$included/roadmap.rs" "$included/verified_delivery.rs" "$included/identity.rs" \
+  "$included/publication.rs" "$included/observed.rs" "$included/process.rs" "$included/template_run.rs" "$included/template_build.rs" "$included/template_plan.rs" "$included/template_publish.rs" "$included/version_order.rs" "$included/component_cli.rs" "$included/component_pin.rs" "$included/roadmap.rs" "$included/verified_delivery.rs" "$included/identity.rs" \
   "$tests/originals.rs" "$tests/query_tool.rs" \
   "$tests/proof_support/host-release/publication.rs" "$tests/proof_support/host-release/recipe.rs" \
   "$tests/proof_support/host-release/support/execution.rs" "$tests/proof_support/host-release/support/failure_case.rs" \
