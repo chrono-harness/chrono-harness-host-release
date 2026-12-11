@@ -43,6 +43,27 @@ pub fn api_outcome(success: bool, patch: bool, optional: bool, http_404: bool) -
     } else if !patch && optional && http_404 { ApiOutcome::Absent } else { ApiOutcome::Rejected }
 }
 
+/// Python consumes repeated short help flags; a following dash starts an explicit
+/// value and is rejected before any of the queued flags can print help.
+pub fn short_help_value(tail: &[u8]) -> (at: Option<usize>)
+    ensures
+        at == Some(1usize) || at is None || at.unwrap() < tail.len(),
+        tail.len() > 0 && tail@[0] == 61u8 ==> at == Some(1usize),
+        forall|i:int| 0 <= i < tail.len() && tail@[i] == 45u8
+            && (forall|j:int| 0 <= j < i ==> tail@[j] == 104u8) ==> at == Some(i as usize),
+        at is Some ==> (tail.len() > 0 && tail@[0] == 61u8) ||
+            (at.unwrap() < tail.len() && tail@[at.unwrap() as int] == 45u8 &&
+             forall|j:int| 0 <= j < at.unwrap() ==> tail@[j] == 104u8),
+{
+    if tail.len() > 0 && tail[0] == b'=' { return Some(1); }
+    let mut i = 0;
+    while i < tail.len() && tail[i] == b'h'
+        invariant i <= tail.len(), forall|j:int| 0 <= j < i ==> tail@[j] == 104u8,
+        decreases tail.len() - i,
+    { i += 1; }
+    if i < tail.len() && tail[i] == b'-' { Some(i) } else { None }
+}
+
 pub fn help_indent(width: usize) -> (indent: usize)
     ensures 4 <= indent <= 24,
         indent == if width <= 24 { 4usize } else if width >= 44 { 24usize } else { (width - 20) as usize },
@@ -508,7 +529,10 @@ pub mod host {
             return Token::End;
         }
         if let Some(tail) = arg.strip_prefix("-h") {
-            return Token::Option(6, tail.strip_prefix('='));
+            return Token::Option(
+                6,
+                super::short_help_value(tail.as_bytes()).map(|i| &tail[i..]),
+            );
         }
         if !arg.starts_with("--") {
             let negative_number = arg.strip_prefix('-').is_some_and(|number| {
@@ -582,8 +606,8 @@ pub mod host {
                 }
                 OptionValue::Unexpected => {
                     return Err(format!(
-                        "argument {name}: ignored explicit argument '{}'",
-                        inline.unwrap_or_default()
+                        "argument {name}: ignored explicit argument {}",
+                        quoted(inline.unwrap_or_default())
                     ));
                 }
                 OptionValue::Flag if index == 6 => return Ok(None),

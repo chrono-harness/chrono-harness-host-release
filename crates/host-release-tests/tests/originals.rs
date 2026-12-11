@@ -3682,6 +3682,18 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
             "argument --refresh-action: ignored explicit argument 'yes'",
         ),
         (
+            "-h--foo",
+            "argument -h/--help: ignored explicit argument '--foo'",
+        ),
+        (
+            "-hhh-x",
+            "argument -h/--help: ignored explicit argument '-x'",
+        ),
+        (
+            "--help=it's",
+            "argument -h/--help: ignored explicit argument \"it's\"",
+        ),
+        (
             "--repo=x --source=y --tag=z extra --unknown",
             "unrecognized arguments: extra --unknown",
         ),
