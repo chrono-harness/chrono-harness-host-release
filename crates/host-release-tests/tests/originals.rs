@@ -1844,3 +1844,214 @@ esac
         );
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+mod release_issue_sync {
+    use chrono_host_release::{
+        publication::{Commands, Reply},
+        verified_recipe::roadmap::sync_release_issue,
+    };
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Github {
+        expected: VecDeque<(Vec<String>, Reply)>,
+        bodies: Vec<Value>,
+    }
+    impl Github {
+        fn responds(&mut self, args: &[&str], exit: i32, raw: Vec<u8>) {
+            self.expected.push_back((
+                args.iter().map(|s| s.to_string()).collect(),
+                Reply { exit, stdout: raw },
+            ));
+        }
+        fn json(&mut self, args: &[&str], value: Value) {
+            self.responds(args, 0, serde_json::to_vec(&value).unwrap());
+        }
+        fn run(conclusion: &str) -> Self {
+            let mut gh = Self::default();
+            gh.json(&["api","--method","GET","repos/a/b/actions/runs/3"],json!({
+                "status":"completed","conclusion":conclusion,"name":"Release","run_number":7,"run_attempt":2,
+                "html_url":"https://github.com/a/b/actions/runs/3","head_sha":"abc"
+            }));
+            gh
+        }
+        fn history(&mut self, pages: Value) {
+            self.json(
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/a/b/issues?labels=release-failure&state=all&per_page=100",
+                ],
+                pages,
+            );
+        }
+        fn label(&mut self, create: bool, status: u16) {
+            let args: &[&str] = if create {
+                &[
+                    "api",
+                    "--include",
+                    "--method",
+                    "POST",
+                    "repos/a/b/labels",
+                    "--input",
+                    "request",
+                ]
+            } else {
+                &[
+                    "api",
+                    "--include",
+                    "--method",
+                    "GET",
+                    "repos/a/b/labels/release-failure",
+                ]
+            };
+            self.responds(
+                args,
+                if status < 300 { 0 } else { 1 },
+                format!("HTTP/2.0 {status}\r\n\r\n{{}}").into_bytes(),
+            );
+        }
+        fn sync(&mut self, english: bool) -> Result<(), String> {
+            let result = sync_release_issue(self, "a/b", 3, english);
+            assert!(self.expected.is_empty());
+            result
+        }
+    }
+    impl Commands for Github {
+        fn execute(&mut self, tool: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(tool, "gh");
+            let (expected, reply) = self.expected.pop_front().expect("unexpected API request");
+            assert_eq!(args, expected);
+            Ok(reply)
+        }
+        fn body(&mut self, body: &Value) -> Result<String, String> {
+            self.bodies.push(body.clone());
+            Ok("request".to_owned())
+        }
+    }
+    const MARKER: &str = "<!-- chrono-harness release-run 3 -->";
+    fn issue(state: &str) -> Value {
+        json!({"number":5,"state":state,"user":{"login":"github-actions[bot]"},"body":format!("{MARKER}\n\noriginal")})
+    }
+    #[test]
+    fn failure_creates_a_localized_issue_even_after_racing_label_creation() {
+        for english in [false, true] {
+            let mut gh = Github::run("failure");
+            gh.history(json!([[], []]));
+            gh.label(false, 404);
+            gh.label(true, 422);
+            gh.label(false, 200);
+            gh.json(
+                &[
+                    "api",
+                    "--method",
+                    "POST",
+                    "repos/a/b/issues",
+                    "--input",
+                    "request",
+                ],
+                json!({"number":8}),
+            );
+            gh.sync(english).unwrap();
+            assert_eq!(
+                gh.bodies[0],
+                json!({"name":"release-failure","color":"b60205","description":"Failed product release run"})
+            );
+            let expected = if english {
+                "Release failed · Release #7"
+            } else {
+                "发行失败 · Release #7"
+            };
+            assert_eq!(gh.bodies[1]["title"], expected);
+            assert_eq!(gh.bodies[1]["labels"], json!(["release-failure"]));
+            let body = gh.bodies[1]["body"].as_str().unwrap();
+            assert!(
+                body.starts_with(MARKER) && body.contains("`failure`") && body.contains("`abc`")
+            );
+            assert!(body.ends_with("(https://github.com/a/b/actions/runs/3/attempts/2)"));
+        }
+    }
+    #[test]
+    fn success_closes_only_the_owned_issue_from_later_pages_and_preserves_its_body() {
+        let mut gh = Github::run("success");
+        let mut wrong = issue("open");
+        wrong["user"]["login"] = json!("reporter");
+        gh.history(json!([[wrong], [issue("open")]]));
+        gh.json(
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                "repos/a/b/issues/5",
+                "--input",
+                "request",
+            ],
+            json!({}),
+        );
+        gh.sync(true).unwrap();
+        assert_eq!(
+            gh.bodies,
+            [
+                json!({"state":"closed","body":format!("{MARKER}\n\noriginal\n\nThis run recovered. [Successful attempt 2](https://github.com/a/b/actions/runs/3/attempts/2)")})
+            ]
+        );
+    }
+    #[test]
+    fn repeated_failure_reopens_only_a_planned_issue() {
+        for reason in ["completed", "not_planned"] {
+            let mut gh = Github::run("timed_out");
+            let mut row = issue("closed");
+            row["state_reason"] = json!(reason);
+            gh.history(json!([[row]]));
+            if reason == "completed" {
+                gh.json(
+                    &[
+                        "api",
+                        "--method",
+                        "PATCH",
+                        "repos/a/b/issues/5",
+                        "--input",
+                        "request",
+                    ],
+                    json!({}),
+                );
+            }
+            gh.sync(false).unwrap();
+            assert_eq!(
+                gh.bodies,
+                if reason == "completed" {
+                    vec![json!({"state":"open"})]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+    #[test]
+    fn cancelled_run_skips_history_and_label_failure_stops_before_writing_the_issue() {
+        Github::run("cancelled").sync(false).unwrap();
+        let mut gh = Github::run("failure");
+        gh.history(json!([[]]));
+        gh.label(false, 404);
+        gh.label(true, 422);
+        gh.label(false, 404);
+        assert!(gh.sync(false).unwrap_err().contains("HTTP 404"));
+        assert_eq!(gh.bodies.len(), 1);
+        let mut gh = Github::run("success");
+        gh.responds(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/issues?labels=release-failure&state=all&per_page=100",
+            ],
+            1,
+            Vec::new(),
+        );
+        assert!(gh.sync(false).unwrap_err().contains("history exited 1"));
+        assert!(gh.bodies.is_empty());
+    }
+}
