@@ -20,6 +20,20 @@ pub fn landing_preview(different_tag: bool, same_series: bool, commit: bool, sam
     else if published { Existing::Verify } else { Existing::Unfinished }
 }
 
+#[derive(PartialEq, Eq, Debug)]
+pub enum HttpReply { Read, Missing, Error }
+
+pub fn response_action(code: u16, successful: bool, optional: bool) -> (action: HttpReply)
+    ensures
+        (action is Missing) == (code == 404 && optional),
+        (action is Read) == (200 <= code < 300 && successful),
+        (action is Error) == (!(code == 404 && optional) && !(200 <= code < 300 && successful)),
+{
+    if code == 404 && optional { HttpReply::Missing }
+    else if code >= 200 && code < 300 && successful { HttpReply::Read }
+    else { HttpReply::Error }
+}
+
 pub fn next_page(found: usize) -> (more: bool)
     ensures more == (found >= 100),
 { found >= 100 }
@@ -28,7 +42,7 @@ pub fn next_page(found: usize) -> (more: bool)
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
     use super::{Existing, landing_preview, next_page};
-    use crate::publication::{Commands, api, read_api};
+    use crate::publication::Commands;
     use crate::{codec, files, template_run};
     use serde_json::{Value, json};
     use std::{
@@ -82,21 +96,88 @@ pub mod host {
         fn path(&self, tail: &str) -> String {
             format!("repos/{}/{tail}", self.repo)
         }
+        fn request(
+            &mut self,
+            method: &str,
+            tail: &str,
+            data: Option<Value>,
+            optional: bool,
+        ) -> Result<Value, String> {
+            let mut args = vec![
+                "api".into(),
+                "--method".into(),
+                method.into(),
+                self.path(tail),
+                "--include".into(),
+            ];
+            if let Some(data) = data {
+                args.extend(["--input".into(), self.commands.body(&data)?]);
+            }
+            let reply = self.commands.execute("gh", &args)?;
+            // gh includes the transport status even for an HTTP error without a JSON body.
+            let separator = reply
+                .stdout
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|n| (n, 4))
+                .or_else(|| {
+                    reply
+                        .stdout
+                        .windows(2)
+                        .position(|w| w == b"\n\n")
+                        .map(|n| (n, 2))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "gh api {method} {tail} exited {} without an HTTP response",
+                        reply.exit
+                    )
+                })?;
+            let header =
+                std::str::from_utf8(&reply.stdout[..separator.0]).map_err(|e| e.to_string())?;
+            let status_line = header.lines().next().ok_or("missing HTTP status")?;
+            let mut words = status_line.split_ascii_whitespace();
+            require(
+                words.next().is_some_and(|v| v.starts_with("HTTP/")),
+                "invalid HTTP status line",
+            )?;
+            let status = words
+                .next()
+                .ok_or("missing HTTP status")?
+                .parse::<u16>()
+                .map_err(|e| e.to_string())?;
+            let body = &reply.stdout[separator.0 + separator.1..];
+            let action = super::response_action(status, reply.exit == 0, optional);
+            if action == super::HttpReply::Missing {
+                return Ok(Value::Null);
+            }
+            if action == super::HttpReply::Error {
+                return Err(format!(
+                    "{status_line} ({method} {tail}): {:?}",
+                    String::from_utf8_lossy(&body[..body.len().min(4096)])
+                ));
+            }
+            codec::json(body)
+        }
         fn get(&mut self, tail: &str) -> Result<Value, String> {
-            read_api(self.commands, self.path(tail))
+            self.request("GET", tail, None, false)
         }
         fn optional(&mut self, tail: &str) -> Result<Value, String> {
-            Ok(api(self.commands, "GET", self.path(tail), None, true)?.unwrap_or(Value::Null))
+            self.request("GET", tail, None, true)
         }
         fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, String> {
-            api(self.commands, method, self.path(tail), Some(data), false)?
-                .ok_or_else(|| "missing GitHub write result".into())
+            self.request(method, tail, Some(data), false)
         }
         fn release_command(&mut self, args: &[String]) -> Result<(), String> {
             let mut argv = vec!["release".to_owned()];
             argv.extend_from_slice(args);
             argv.extend(["--repo".to_owned(), self.repo.to_owned()]);
             let reply = self.commands.execute("gh", &argv)?;
+            use std::io::Write;
+            std::io::stdout()
+                .lock()
+                .write_all(&reply.stdout)
+                .map_err(|e| e.to_string())?;
             require(
                 reply.exit == 0,
                 &format!("gh release exited {}", reply.exit),
@@ -110,18 +191,16 @@ pub mod host {
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                 "release config requires a commit SHA",
             )?;
-            let argv = vec![
-                "api".into(),
-                "-H".into(),
-                "Accept: application/vnd.github.raw+json".into(),
-                self.path(&format!("contents/.chrono-harness/release.json?ref={sha}")),
-            ];
-            let reply = self.commands.execute("gh", &argv)?;
+            let path = self.path(&format!("contents/.chrono-harness/release.json?ref={sha}"));
+            let reply = self.commands.execute("gh", &["api".into(), path])?;
             require(
                 reply.exit == 0,
                 "cannot read release config at fixed source",
             )?;
-            codec::json(&reply.stdout)
+            let contents = crate::verified_recipe::component_pin::host::decode_contents(
+                &codec::json(&reply.stdout)?,
+            )?;
+            codec::json(contents.as_bytes())
         }
         fn jobs(&mut self, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             let argv = vec![
@@ -246,7 +325,7 @@ pub mod host {
             .map(|(key, digest)| (key.clone(), format!("sha256:{digest}")))
             .collect()
     }
-    fn notes_json(value: &Value, pretty: bool) -> Result<String, String> {
+    pub fn notes_json(value: &Value, pretty: bool) -> Result<String, String> {
         let raw = if pretty {
             serde_json::to_string_pretty(value)
         } else {
@@ -257,7 +336,7 @@ pub mod host {
         let mut in_string = false;
         let mut escaped = false;
         for ch in raw.chars() {
-            if !ch.is_ascii() {
+            if !ch.is_ascii() || ch == '\x7f' {
                 use std::fmt::Write;
                 for word in ch.encode_utf16(&mut [0; 2]) {
                     write!(text, "\\u{word:04x}").unwrap();
@@ -530,7 +609,7 @@ pub mod host {
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect());
         let repo = std::env::var("GITHUB_REPOSITORY").map_err(|e| e.to_string())?;
-        let mut commands = crate::publication::content::roadmap_commands()?;
+        let mut commands = crate::publication::content::template_commands()?;
         if let Some(line) = publish(
             &mut Github {
                 commands: &mut commands,

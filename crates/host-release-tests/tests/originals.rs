@@ -2599,20 +2599,21 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         }
         fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
             assert_eq!(p, "gh");
-            let raw = args.get(1).is_some_and(|flag| flag == "-H");
-            let method = if raw { "GET" } else { args[2].as_str() };
-            let path = args[3].strip_prefix("repos/component/template/").unwrap();
-            if raw {
-                assert_eq!(args[2], "Accept: application/vnd.github.raw+json");
+            if args.len() == 2 {
+                assert_eq!(args[0], "api");
                 assert_eq!(
-                    path,
-                    format!("contents/.chrono-harness/release.json?ref={SHA}")
+                    args[1],
+                    format!(
+                        "repos/component/template/contents/.chrono-harness/release.json?ref={SHA}"
+                    )
                 );
                 return Ok(Reply {
                     exit: 0,
-                    stdout: br#"{"kind":"copier"}"#.to_vec(),
+                    stdout: br#"{"content":"eyJraW5kIjoiY29waWVyIn0="}"#.to_vec(),
                 });
             }
+            let method = args[2].as_str();
+            let path = args[3].strip_prefix("repos/component/template/").unwrap();
             if method != "GET" {
                 self.writes.push(format!("{method} {path}"));
             }
@@ -2694,10 +2695,18 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                 }
                 _ => panic!("unexpected {method} {path}"),
             };
-            Ok(Reply {
-                exit: code,
-                stdout: serde_json::to_vec(&data).unwrap(),
-            })
+            assert!(args.iter().any(|arg| arg == "--include"));
+            let status = if code == 0 {
+                "200 OK"
+            } else if data["status"] == "404" {
+                "404 Not Found"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            let mut stdout =
+                format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n").into_bytes();
+            stdout.extend(serde_json::to_vec(&data).unwrap());
+            Ok(Reply { exit: code, stdout })
         }
     }
     let temp = tempfile::tempdir().unwrap();
@@ -2734,7 +2743,9 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     assert!(run(&mut state).unwrap_err().contains("ambiguous"));
     assert!(state.writes.is_empty());
     state.duplicate = false;
-    assert!(run(&mut state).is_err());
+    let error = run(&mut state).unwrap_err();
+    assert!(error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"));
+    assert!(error.contains("not a fast-forward"));
     assert_eq!(
         state.writes,
         [
@@ -2755,4 +2766,27 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     state.writes.clear();
     assert_eq!(run(&mut state).unwrap(), None);
     assert!(state.writes.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn landing_and_build_notes_keep_the_published_python_json_spelling() {
+    use chrono_host_release::verified_recipe::template_publish::host::notes_json;
+    let receipt = json!({"z": ["中😀", "\u{7f}\n\t\u{1}", "\"a,b:c\\", true], "a": null});
+    assert_eq!(
+        notes_json(&receipt, false).unwrap(),
+        r#"{"a": null, "z": ["\u4e2d\ud83d\ude00", "\u007f\n\t\u0001", "\"a,b:c\\", true]}"#
+    );
+    assert_eq!(
+        notes_json(&receipt, true).unwrap(),
+        r#"{
+  "a": null,
+  "z": [
+    "\u4e2d\ud83d\ude00",
+    "\u007f\n\t\u0001",
+    "\"a,b:c\\",
+    true
+  ]
+}"#
+    );
 }
