@@ -50,6 +50,19 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn cargo_build_stops_on_the_first_failed_command() {
+    use policy::template_build::CargoStep::{Compile, Exercise, Copy, Finished};
+    use policy::template_build::after_cargo_step;
+    expect_recipe(matches!(after_cargo_step(Compile, 0), Exercise));
+    expect_recipe(matches!(after_cargo_step(Exercise, 0), Copy));
+    expect_recipe(matches!(after_cargo_step(Copy, 0), Finished(0)));
+    expect_recipe(matches!(after_cargo_step(Compile, 101), Finished(101)));
+    expect_recipe(matches!(after_cargo_step(Exercise, 17), Finished(17)));
+    expect_recipe(matches!(after_cargo_step(Copy, 1), Finished(1)));
+    expect_recipe(matches!(after_cargo_step(Finished(17), 0), Finished(17)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn binary_template_source_and_receipt() {
     use policy::template_build::{workflow_oid, bound_status, receipt_fields};
     let short = [65u8, 66u8, 67u8, 68u8];

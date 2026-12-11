@@ -18,6 +18,26 @@ pub fn bound_status(same_head: bool) -> (result: i32)
     // The shell's final test compares command substitution stdout, even on a failing rev-parse.
     if same_head { 0 } else { 1 }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CargoStep { Compile, Exercise, Copy, Finished(i32) }
+
+pub fn after_cargo_step(current: CargoStep, status: i32) -> (next: CargoStep)
+    ensures next == match current {
+        CargoStep::Finished(code) => CargoStep::Finished(code),
+        CargoStep::Compile if status == 0 => CargoStep::Exercise,
+        CargoStep::Exercise if status == 0 => CargoStep::Copy,
+        _ => CargoStep::Finished(status),
+    },
+{
+    match current {
+        CargoStep::Finished(code) => CargoStep::Finished(code),
+        _ if status != 0 => CargoStep::Finished(status),
+        CargoStep::Compile => CargoStep::Exercise,
+        CargoStep::Exercise => CargoStep::Copy,
+        CargoStep::Copy => CargoStep::Finished(0),
+    }
+}
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
 pub struct Receipt<'a> { pub id: &'a str, pub archive: &'a str, pub file: &'a str, pub run: &'a str, pub attempt: &'a str }
 
@@ -30,6 +50,7 @@ pub fn receipt_fields<'a>(id: &'a str, archive: &'a str, file: &'a str, run: &'a
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
+    use super::{CargoStep, after_cargo_step};
     use crate::{codec, files};
     use serde_json::Value;
     use std::{
@@ -105,9 +126,12 @@ pub mod host {
         super::bound_status(head == source.as_bytes())
     }
 
-    fn field(config: &Path, name: &str) -> Result<String, (i32, String)> {
+    fn read_config(config: &Path) -> Result<Value, (i32, String)> {
         let bytes = fs::read(config).map_err(|e| (2, e.to_string()))?;
-        let value = codec::json(&bytes).map_err(|e| (5, e))?;
+        codec::json(&bytes).map_err(|e| (5, e))
+    }
+
+    fn field(value: &Value, name: &str) -> Result<String, (i32, String)> {
         match &value[name] {
             Value::Null | Value::Bool(false) => Err((1, String::new())),
             Value::String(text) => Ok(text.trim_end_matches('\n').to_owned()),
@@ -119,13 +143,56 @@ pub mod host {
         config: &Path,
         dist: &Path,
         platform: &str,
+        cargo_target: Option<&str>,
         invoke: &mut Invoke<'_>,
     ) -> Result<i32, (i32, String)> {
         fs::create_dir(dist).map_err(|e| (1, e.to_string()))?;
-        let build = field(config, "build")?;
+        let config = read_config(config)?;
         let destination = dist
             .to_str()
             .ok_or_else(|| (1, "non-UTF-8 distribution path".into()))?;
+        if let Some(manifest) = config["build"].get("cargo_manifest") {
+            let manifest = manifest
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| (2, "build.cargo_manifest must name a Cargo manifest".into()))?;
+            let binary = config["binary"]
+                .as_str()
+                .filter(|v| Path::new(v).file_name().and_then(|s| s.to_str()) == Some(*v))
+                .ok_or_else(|| (2, "binary must be an executable filename".into()))?;
+            let executable = cargo_target.map(|target| format!("{target}/release/{binary}"));
+            let exercised = || {
+                executable
+                    .as_deref()
+                    .ok_or_else(|| (1, "CARGO_TARGET_DIR: unbound variable".into()))
+            };
+            let artifact = format!("{destination}/{binary}-{platform}");
+            let mut step = CargoStep::Compile;
+            loop {
+                let status = match step {
+                    CargoStep::Compile => {
+                        execute(
+                            invoke,
+                            "cargo",
+                            &[
+                                "build",
+                                "--release",
+                                "--locked",
+                                "--manifest-path",
+                                manifest,
+                            ],
+                            false,
+                        )
+                        .0
+                    }
+                    CargoStep::Exercise => execute(invoke, exercised()?, &["--help"], false).0,
+                    CargoStep::Copy => execute(invoke, "cp", &[exercised()?, &artifact], false).0,
+                    CargoStep::Finished(status) => return Ok(status),
+                };
+                step = after_cargo_step(step, status);
+            }
+        }
+        let build = field(&config, "build")?;
         Ok(execute(
             invoke,
             &format!("./{build}"),
@@ -150,7 +217,7 @@ pub mod host {
         output: &Path,
         producer: Producer<'_>,
     ) -> Result<(), (i32, String)> {
-        let binary = field(config, "binary")?;
+        let binary = field(&read_config(config)?, "binary")?;
         let (file, _) = files::file_identity(&dist.join(format!("{binary}-{}", producer.platform)))
             .map_err(|e| (1, e))?;
         let row = super::receipt_fields(
@@ -178,7 +245,13 @@ pub mod host {
         let config = Path::new(".chrono-harness/release.json");
         let platform = env("PLATFORM")?;
         if operation == "build-template-binary" {
-            return build(config, &dist, &platform, &mut invoke);
+            return build(
+                config,
+                &dist,
+                &platform,
+                env::var("CARGO_TARGET_DIR").ok().as_deref(),
+                &mut invoke,
+            );
         }
         receipt(
             config,
