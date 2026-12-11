@@ -256,6 +256,9 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
     match args.as_slice() {
+        [cmd] if cmd == "roadmap-client-v1" => {
+            chrono_host_release::verified_recipe::roadmap::client::run(std::io::stdin().lock(),std::io::stdout().lock(),roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref()))
+        }
         [cmd, repo, plan, tag] if cmd == "sync-roadmap" => {
             let english = roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref());
             chrono_host_release::verified_recipe::roadmap::run_reconcile(

@@ -3828,3 +3828,115 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
         assert_eq!(parse_words(input).err().unwrap(), expected);
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+mod injected_roadmap {
+    use super::*;
+    use chrono_host_release::verified_recipe::roadmap::client::run;
+
+    fn exchange(lines: Vec<Value>) -> (Result<i32, String>, Vec<Value>) {
+        let input = lines
+            .into_iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let mut output = Vec::new();
+        let result = run(input.as_bytes(), &mut output, false);
+        let frames = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<Vec<Value>, _>>()
+            .unwrap();
+        (result, frames)
+    }
+
+    #[test]
+    fn reads_all_original_lists_with_caller_parameters_and_large_title_only_results() {
+        let milestones: Vec<_> = (0..100)
+            .map(|i| json!({"title":format!("v1.0.{i}")}))
+            .collect();
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","repo":{},"plan":null}),
+            json!({"data":[]}),
+            json!({"data":milestones}),
+            json!({"data":[]}),
+        ]);
+        assert_eq!(result, Ok(0));
+        assert_eq!(
+            frames,
+            vec![
+                json!({"namespace":"repos","method":"listReleases","params":{"per_page":100},"paginate":true}),
+                json!({"namespace":"issues","method":"listMilestones","params":{"state":"all","per_page":100},"paginate":true}),
+                json!({"namespace":"issues","method":"listForRepo","params":{"state":"open","milestone":"none","per_page":100},"paginate":true}),
+                json!({"done":true}),
+            ]
+        );
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-roadmap","plan":{"version":"bad"}}),
+        ]);
+        assert!(result.unwrap_err().contains("Expected version"));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn caller_label_race_recovers_and_create_issue_rejection_stops_the_driver() {
+        let first =
+            json!({"operation":"sync-release-issue","repo":{"owner":"a","repo":"b"},"run_id":123});
+        let run = json!({"data":{"status":"completed","conclusion":"failure","name":"Publish","run_number":7,"run_attempt":1,"html_url":"https://example/run","head_sha":"abc"}});
+        let (result, frames) = exchange(vec![
+            first,
+            run,
+            json!({"data":[]}),
+            json!({"error":{"status":404}}),
+            json!({"error":{"status":422}}),
+            json!({"data":null}),
+            json!({"error":{"status":null}}),
+        ]);
+        assert_eq!(result, Ok(2));
+        let methods: Vec<_> = frames
+            .iter()
+            .filter_map(|row| row["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "getWorkflowRun",
+                "listForRepo",
+                "getLabel",
+                "createLabel",
+                "getLabel",
+                "create"
+            ]
+        );
+        assert_eq!(
+            frames[0]["params"],
+            json!({"owner":"a","repo":"b","run_id":123})
+        );
+        assert_eq!(
+            frames[1]["params"],
+            json!({"owner":"a","repo":"b","labels":"release-failure","state":"all","per_page":100})
+        );
+        assert_eq!(frames[5]["params"]["title"], "发行失败 · Publish #7");
+        assert_eq!(frames.last(), Some(&json!({"rejected":true})));
+    }
+
+    #[test]
+    fn recovery_uses_latest_attempt_and_propagates_the_update_rejection() {
+        let (result, frames) = exchange(vec![
+            json!({"operation":"sync-release-issue","repo":{"owner":"a","repo":"b"},"run_id":123}),
+            json!({"data":{"status":"completed","conclusion":"success","run_attempt":2,"html_url":"https://example/run"}}),
+            json!({"data":[{"number":17,"state":"open","user":{"login":"github-actions[bot]"},"body":"<!-- chrono-harness release-run 123 -->\noriginal"}]}),
+            json!({"error":{"status":403}}),
+        ]);
+        assert_eq!(result, Ok(2));
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[2]["method"], "update");
+        assert_eq!(frames[2]["params"]["issue_number"], 17);
+        assert_eq!(frames[2]["params"]["state"], "closed");
+        assert!(
+            frames[2]["params"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("https://example/run/attempts/2")
+        );
+        assert_eq!(frames[3], json!({"rejected":true}));
+    }
+}
