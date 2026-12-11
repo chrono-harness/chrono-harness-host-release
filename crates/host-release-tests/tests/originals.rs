@@ -2568,3 +2568,225 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
             .contains("missing published platform linux-arm64")
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+    use std::collections::BTreeMap;
+
+    const SHA: &str = "1111111111111111111111111111111111111111";
+    const BEFORE: &str = "2222222222222222222222222222222222222222";
+    const PREVIEW: &str = "v0.1.75-alpha.441";
+    const TAG: &str = "v0.1.75";
+    struct State {
+        main: String,
+        tag: bool,
+        draft: Option<Value>,
+        fail_update: bool,
+        duplicate: bool,
+        writes: Vec<String>,
+        body: Value,
+    }
+    fn reference(name: &str, sha: &str) -> Value {
+        json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":sha}})
+    }
+    impl Commands for State {
+        fn body(&mut self, data: &Value) -> Result<String, String> {
+            self.body = data.clone();
+            Ok("request.json".into())
+        }
+        fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(p, "gh");
+            if args.len() == 2 {
+                assert_eq!(args[0], "api");
+                assert_eq!(
+                    args[1],
+                    format!(
+                        "repos/component/template/contents/.chrono-harness/release.json?ref={SHA}"
+                    )
+                );
+                return Ok(Reply {
+                    exit: 0,
+                    stdout: br#"{"content":"eyJraW5kIjoiY29waWVyIn0="}"#.to_vec(),
+                });
+            }
+            let method = args[2].as_str();
+            let path = args[3].strip_prefix("repos/component/template/").unwrap();
+            if method != "GET" {
+                self.writes.push(format!("{method} {path}"));
+            }
+            let mut code = 0;
+            let data = match (method, path) {
+                ("GET", p) if p == format!("git/ref/tags/{PREVIEW}") => {
+                    reference(&format!("tags/{PREVIEW}"), SHA)
+                }
+                ("GET", p) if p == format!("releases/tags/{PREVIEW}") => {
+                    json!({"id":9,"tag_name":PREVIEW,"prerelease":true,"draft":false,"assets":[]})
+                }
+                ("GET", p)
+                    if p == format!("releases/tags/{TAG}")
+                        && self.draft.as_ref().is_some_and(|v| v["draft"] == false) =>
+                {
+                    self.draft.clone().unwrap()
+                }
+                ("GET", p) if p == format!("releases/tags/{TAG}") => {
+                    code = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
+                ("GET", "releases?per_page=100&page=1") if self.duplicate => {
+                    let mut entries = vec![json!({"tag_name":"other"}); 99];
+                    entries.push(json!({"tag_name":TAG}));
+                    json!(entries)
+                }
+                ("GET", "releases?per_page=100&page=2") if self.duplicate => {
+                    json!([{"tag_name":TAG}])
+                }
+                ("GET", "releases?per_page=100&page=1") => {
+                    json!(self.draft.iter().collect::<Vec<_>>())
+                }
+                ("GET", p) if p == format!("git/ref/tags/{TAG}") && self.tag => {
+                    reference(&format!("tags/{TAG}"), SHA)
+                }
+                ("GET", p) if p == format!("git/ref/tags/{TAG}") => {
+                    code = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
+                ("GET", "git/ref/heads/main") => reference("heads/main", &self.main),
+                ("GET", "releases/10") => self.draft.clone().unwrap(),
+                ("POST", "git/refs") => {
+                    assert_eq!(
+                        self.body,
+                        json!({"ref":format!("refs/tags/{TAG}"),"sha":SHA})
+                    );
+                    self.tag = true;
+                    reference(&format!("tags/{TAG}"), SHA)
+                }
+                ("POST", "releases") => {
+                    assert_eq!(
+                        self.body["body"],
+                        format!(
+                            "Verified preview {PREVIEW}\nConsumer acceptance: https://example.test/run"
+                        )
+                    );
+                    let mut pending = self.body.clone();
+                    pending["assets"] = json!([]);
+                    pending["id"] = json!(10);
+                    self.draft = Some(pending.clone());
+                    pending
+                }
+                ("PATCH", "git/refs/heads/main") => {
+                    assert_eq!(self.body, json!({"sha":SHA,"force":false}));
+                    if self.fail_update {
+                        code = 1;
+                        json!({"message":"not a fast-forward","status":"422"})
+                    } else {
+                        self.main = SHA.to_string();
+                        reference("heads/main", SHA)
+                    }
+                }
+                ("PATCH", "releases/10") => {
+                    assert_eq!(self.main, SHA);
+                    assert_eq!(self.body, json!({"draft":false}));
+                    let pending = self.draft.as_mut().unwrap();
+                    pending["draft"] = json!(false);
+                    pending.clone()
+                }
+                _ => panic!("unexpected {method} {path}"),
+            };
+            assert!(args.iter().any(|arg| arg == "--include"));
+            let status = if code == 0 {
+                "200 OK"
+            } else if data["status"] == "404" {
+                "404 Not Found"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            let mut stdout =
+                format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n").into_bytes();
+            stdout.extend(serde_json::to_vec(&data).unwrap());
+            Ok(Reply { exit: code, stdout })
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let values = [
+        ("MODE", "stable"),
+        ("TAG", TAG),
+        ("SOURCE_SHA", SHA),
+        ("PREVIEW", PREVIEW),
+        ("PROOF", "https://example.test/run"),
+        ("DIST", temp.path().to_str().unwrap()),
+    ];
+    let env = Env(values
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect::<BTreeMap<_, _>>());
+    let mut state = State {
+        main: BEFORE.into(),
+        tag: false,
+        draft: None,
+        fail_update: true,
+        duplicate: true,
+        writes: vec![],
+        body: Value::Null,
+    };
+    let run = |state: &mut State| {
+        publish(
+            &mut Github {
+                repo: "component/template",
+                commands: state,
+            },
+            &env,
+        )
+    };
+    assert!(run(&mut state).unwrap_err().contains("ambiguous"));
+    assert!(state.writes.is_empty());
+    state.duplicate = false;
+    let error = run(&mut state).unwrap_err();
+    assert!(error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"));
+    assert!(error.contains("not a fast-forward"));
+    assert_eq!(
+        state.writes,
+        [
+            "POST git/refs",
+            "POST releases",
+            "PATCH git/refs/heads/main"
+        ]
+    );
+    assert_eq!(state.main, BEFORE);
+    assert_eq!(state.draft.as_ref().unwrap()["draft"], true);
+    state.fail_update = false;
+    state.writes.clear();
+    assert_eq!(run(&mut state).unwrap(), None);
+    assert_eq!(
+        state.writes,
+        ["PATCH git/refs/heads/main", "PATCH releases/10"]
+    );
+    state.writes.clear();
+    assert_eq!(run(&mut state).unwrap(), None);
+    assert!(state.writes.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn landing_and_build_notes_keep_the_published_python_json_spelling() {
+    use chrono_host_release::verified_recipe::template_publish::host::notes_json;
+    let receipt = json!({"z": ["中😀", "\u{7f}\n\t\u{1}", "\"a,b:c\\", true], "a": null});
+    assert_eq!(
+        notes_json(&receipt, false).unwrap(),
+        r#"{"a": null, "z": ["\u4e2d\ud83d\ude00", "\u007f\n\t\u0001", "\"a,b:c\\", true]}"#
+    );
+    assert_eq!(
+        notes_json(&receipt, true).unwrap(),
+        r#"{
+  "a": null,
+  "z": [
+    "\u4e2d\ud83d\ude00",
+    "\u007f\n\t\u0001",
+    "\"a,b:c\\",
+    true
+  ]
+}"#
+    );
+}
