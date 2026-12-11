@@ -2571,6 +2571,363 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+    use std::collections::BTreeMap;
+
+    const SHA: &str = "1111111111111111111111111111111111111111";
+    const BEFORE: &str = "2222222222222222222222222222222222222222";
+    const PREVIEW: &str = "v0.1.75-alpha.441";
+    const TAG: &str = "v0.1.75";
+    struct State {
+        main: String,
+        tag: bool,
+        draft: Option<Value>,
+        fail_update: bool,
+        duplicate: bool,
+        writes: Vec<String>,
+        body: Value,
+    }
+    fn reference(name: &str, sha: &str) -> Value {
+        json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":sha}})
+    }
+    impl Commands for State {
+        fn body(&mut self, data: &Value) -> Result<String, String> {
+            self.body = data.clone();
+            Ok("request.json".into())
+        }
+        fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(p, "gh");
+            if args.len() == 2 {
+                assert_eq!(args[0], "api");
+                assert_eq!(
+                    args[1],
+                    format!(
+                        "repos/component/template/contents/.chrono-harness/release.json?ref={SHA}"
+                    )
+                );
+                return Ok(Reply {
+                    exit: 0,
+                    stdout: br#"{"content":"eyJraW5kIjoiY29waWVyIn0="}"#.to_vec(),
+                });
+            }
+            let method = args[2].as_str();
+            let path = args[3].strip_prefix("repos/component/template/").unwrap();
+            if method != "GET" {
+                self.writes.push(format!("{method} {path}"));
+            }
+            let mut code = 0;
+            let data = match (method, path) {
+                ("GET", p) if p == format!("git/ref/tags/{PREVIEW}") => {
+                    reference(&format!("tags/{PREVIEW}"), SHA)
+                }
+                ("GET", p) if p == format!("releases/tags/{PREVIEW}") => {
+                    json!({"id":9,"tag_name":PREVIEW,"prerelease":true,"draft":false,"assets":[]})
+                }
+                ("GET", p)
+                    if p == format!("releases/tags/{TAG}")
+                        && self.draft.as_ref().is_some_and(|v| v["draft"] == false) =>
+                {
+                    self.draft.clone().unwrap()
+                }
+                ("GET", p) if p == format!("releases/tags/{TAG}") => {
+                    code = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
+                ("GET", "releases?per_page=100&page=1") if self.duplicate => {
+                    let mut entries = vec![json!({"tag_name":"other"}); 99];
+                    entries.push(json!({"tag_name":TAG}));
+                    json!(entries)
+                }
+                ("GET", "releases?per_page=100&page=2") if self.duplicate => {
+                    json!([{"tag_name":TAG}])
+                }
+                ("GET", "releases?per_page=100&page=1") => {
+                    json!(self.draft.iter().collect::<Vec<_>>())
+                }
+                ("GET", p) if p == format!("git/ref/tags/{TAG}") && self.tag => {
+                    reference(&format!("tags/{TAG}"), SHA)
+                }
+                ("GET", p) if p == format!("git/ref/tags/{TAG}") => {
+                    code = 1;
+                    json!({"status":"404","message":"Not Found"})
+                }
+                ("GET", "git/ref/heads/main") => reference("heads/main", &self.main),
+                ("GET", "releases/10") => self.draft.clone().unwrap(),
+                ("POST", "git/refs") => {
+                    assert_eq!(
+                        self.body,
+                        json!({"ref":format!("refs/tags/{TAG}"),"sha":SHA})
+                    );
+                    self.tag = true;
+                    reference(&format!("tags/{TAG}"), SHA)
+                }
+                ("POST", "releases") => {
+                    assert_eq!(
+                        self.body["body"],
+                        format!(
+                            "Verified preview {PREVIEW}\nConsumer acceptance: https://example.test/run"
+                        )
+                    );
+                    let mut pending = self.body.clone();
+                    pending["assets"] = json!([]);
+                    pending["id"] = json!(10);
+                    self.draft = Some(pending.clone());
+                    pending
+                }
+                ("PATCH", "git/refs/heads/main") => {
+                    assert_eq!(self.body, json!({"sha":SHA,"force":false}));
+                    if self.fail_update {
+                        code = 1;
+                        json!({"message":"not a fast-forward","status":"422"})
+                    } else {
+                        self.main = SHA.to_string();
+                        reference("heads/main", SHA)
+                    }
+                }
+                ("PATCH", "releases/10") => {
+                    assert_eq!(self.main, SHA);
+                    assert_eq!(self.body, json!({"draft":false}));
+                    let pending = self.draft.as_mut().unwrap();
+                    pending["draft"] = json!(false);
+                    pending.clone()
+                }
+                _ => panic!("unexpected {method} {path}"),
+            };
+            assert!(args.iter().any(|arg| arg == "--include"));
+            let status = if code == 0 {
+                "200 OK"
+            } else if data["status"] == "404" {
+                "404 Not Found"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            let mut stdout =
+                format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n").into_bytes();
+            stdout.extend(serde_json::to_vec(&data).unwrap());
+            Ok(Reply { exit: code, stdout })
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let values = [
+        ("MODE", "stable"),
+        ("TAG", TAG),
+        ("SOURCE_SHA", SHA),
+        ("PREVIEW", PREVIEW),
+        ("PROOF", "https://example.test/run"),
+        ("DIST", temp.path().to_str().unwrap()),
+    ];
+    let env = Env(values
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect::<BTreeMap<_, _>>());
+    let mut state = State {
+        main: BEFORE.into(),
+        tag: false,
+        draft: None,
+        fail_update: true,
+        duplicate: true,
+        writes: vec![],
+        body: Value::Null,
+    };
+    let run = |state: &mut State| {
+        publish(
+            &mut Github {
+                repo: "component/template",
+                commands: state,
+            },
+            &env,
+        )
+    };
+    assert!(run(&mut state).unwrap_err().contains("ambiguous"));
+    assert!(state.writes.is_empty());
+    state.duplicate = false;
+    let error = run(&mut state).unwrap_err();
+    assert!(error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"));
+    assert!(error.contains("not a fast-forward"));
+    assert_eq!(
+        state.writes,
+        [
+            "POST git/refs",
+            "POST releases",
+            "PATCH git/refs/heads/main"
+        ]
+    );
+    assert_eq!(state.main, BEFORE);
+    assert_eq!(state.draft.as_ref().unwrap()["draft"], true);
+    state.fail_update = false;
+    state.writes.clear();
+    assert_eq!(run(&mut state).unwrap(), None);
+    assert_eq!(
+        state.writes,
+        ["PATCH git/refs/heads/main", "PATCH releases/10"]
+    );
+    state.writes.clear();
+    assert_eq!(run(&mut state).unwrap(), None);
+    assert!(state.writes.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn landing_and_build_notes_keep_the_published_python_json_spelling() {
+    use chrono_host_release::verified_recipe::template_publish::host::notes_json;
+    let receipt = json!({"z": ["中😀", "\u{7f}\n\t\u{1}", "\"a,b:c\\", true], "a": null});
+    assert_eq!(
+        notes_json(&receipt, false).unwrap(),
+        r#"{"a": null, "z": ["\u4e2d\ud83d\ude00", "\u007f\n\t\u0001", "\"a,b:c\\", true]}"#
+    );
+    assert_eq!(
+        notes_json(&receipt, true).unwrap(),
+        r#"{
+  "a": null,
+  "z": [
+    "\u4e2d\ud83d\ude00",
+    "\u007f\n\t\u0001",
+    "\"a,b:c\\",
+    true
+  ]
+}"#
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifacts() {
+    use serde_json::json;
+    let sha = "a".repeat(40);
+    let workflow_sha = "b".repeat(40);
+    let repo = "owner/release";
+    let build = |platform: &str, attempt: u64, id: u64| {
+        let file = "c".repeat(64);
+        let archive = "d".repeat(64);
+        json!({
+            "selected_run":5,"attempt":attempt,"artifact_id":id,"archive":archive,
+            "file":file,"downloaded":file,
+            "run":{"id":5,"run_attempt":attempt,"repository":{"full_name":repo},
+                "head_repository":{"full_name":repo},"event":"workflow_run","path":".github/workflows/release.yml",
+                "head_branch":"dev","head_sha":workflow_sha},
+            "jobs":[{"id":id+100,"run_id":5,"run_attempt":attempt,"name":format!("Build {platform}"),
+                "conclusion":"success","head_sha":workflow_sha,"steps":[
+                    {"name":"Build and exercise the release binary","conclusion":"success"},
+                    {"name":"Upload the exercised binary","conclusion":"success"}]}],
+            "artifact":{"id":id,"expired":false,"size_in_bytes":1,"name":format!("{platform}-{sha}-{attempt}"),
+                "workflow_run":{"id":5,"head_sha":workflow_sha},"digest":format!("sha256:{archive}")}
+        })
+    };
+    let valid = json!({"repository":repo,"binary":"product","source":sha,"workflow":"check.yml",
+        "check_id":3,"check_attempt":2,"check":{"id":3,"run_attempt":2,"repository":{"full_name":repo},
+        "head_repository":{"full_name":repo},"head_branch":"dev","head_sha":sha,"event":"push",
+        "path":".github/workflows/check.yml","status":"completed","conclusion":"success"},
+        "workflow_sha":workflow_sha,"run_id":5,"current_attempt":2,
+        "macos":build("macos-aarch64",2,21),"linux":build("linux-x86_64",1,20)});
+    let result = origins_from_workflow_metadata(&valid, &sha, &workflow_sha).unwrap();
+    assert_eq!(result["builds"]["product-linux-x86_64"]["attempt"], 1);
+    assert_eq!(result["builds"]["product-macos-aarch64"]["job"], 121);
+    let mut expired = valid.clone();
+    expired["linux"]["artifact"]["expired"] = json!(true);
+    assert!(
+        origins_from_workflow_metadata(&expired, &sha, &workflow_sha)
+            .unwrap_err()
+            .contains("different original build artifact")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+/// Exercise the same provenance data through the workflow adapter. The selected jobs are
+/// on the second page and the two platform artifacts originate from different attempts.
+fn origins_from_workflow_metadata(
+    fixture: &serde_json::Value,
+    source: &str,
+    workflow_sha: &str,
+) -> Result<serde_json::Value, String> {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    struct Originals(BTreeMap<String, Value>);
+    impl Commands for Originals {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            let pages = args.starts_with(&["api".into(), "--paginate".into(), "--slurp".into()]);
+            let endpoint = if pages {
+                assert_eq!(args.len(), 4);
+                &args[3]
+            } else {
+                assert_eq!(&args[..3], ["api", "--method", "GET"]);
+                assert_eq!(&args[4..], ["--include"]);
+                &args[3]
+            };
+            let path = endpoint.strip_prefix("repos/owner/release/").unwrap();
+            let response = self
+                .0
+                .remove(path)
+                .unwrap_or_else(|| panic!("unexpected or repeated {path}"));
+            let mut stdout = if pages {
+                Vec::new()
+            } else {
+                b"HTTP/2.0 200 OK\r\n\r\n".to_vec()
+            };
+            stdout.extend(serde_json::to_vec(&response).unwrap());
+            Ok(Reply { exit: 0, stdout })
+        }
+    }
+    let mut data = BTreeMap::new();
+    data.insert(
+        "actions/runs/3/attempts/2".to_string(),
+        fixture["check"].clone(),
+    );
+    let mut receipts = json!({});
+    let mut digests = BTreeMap::new();
+    for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
+        let row = &fixture[key];
+        let attempt = row["attempt"].as_u64().unwrap();
+        let id = row["artifact_id"].as_u64().unwrap();
+        let run = format!("actions/runs/5/attempts/{attempt}");
+        data.insert(run.clone(), row["run"].clone());
+        let initial = vec![json!({"name":"unrelated"}); 100];
+        data.insert(
+            format!("{run}/jobs?per_page=100"),
+            json!([{"jobs":initial},{"jobs":row["jobs"]}]),
+        );
+        data.insert(format!("actions/artifacts/{id}"), row["artifact"].clone());
+        receipts[key]=json!(json!({"run":"5","attempt":attempt.to_string(),"id":id.to_string(),"file":row["file"],"archive":row["archive"]}).to_string());
+        digests.insert(
+            format!("product-{platform}"),
+            row["file"].as_str().unwrap().to_owned(),
+        );
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let event = temp.path().join("event.json");
+    std::fs::write(&event, br#"{"workflow_run":{"id":3,"run_attempt":2}}"#).unwrap();
+    let env = Env(BTreeMap::from([
+        ("GITHUB_EVENT_PATH".into(), event.to_str().unwrap().into()),
+        ("GITHUB_RUN_ID".into(), "5".into()),
+        ("GITHUB_RUN_ATTEMPT".into(), "2".into()),
+        ("GITHUB_SHA".into(), workflow_sha.into()),
+        ("BUILD_RECEIPTS".into(), receipts.to_string()),
+    ]));
+    let mut commands = Originals(data);
+    let receipt = origins(
+        &mut Github {
+            commands: &mut commands,
+            repo: "owner/release",
+        },
+        &env,
+        &json!({"check":{"file":"check.yml"}}),
+        source,
+        "product",
+        &digests,
+    );
+    assert!(commands.0.is_empty());
+    receipt
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_workflow_binds_pushes_and_only_refreshes_on_requested_dispatch() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::component_pin::host::workflow_request;
