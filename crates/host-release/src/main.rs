@@ -87,7 +87,10 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if args.first().is_some_and(|cmd| cmd == "publish-component-action") {
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "publish-component-action")
+    {
         let commit = chrono_host_release::verified_recipe::component_pin::host::run(&args[1..])?;
         println!("{commit}");
         return Ok(0);
