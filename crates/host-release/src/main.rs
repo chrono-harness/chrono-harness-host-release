@@ -91,13 +91,12 @@ fn run() -> Result<i32, String> {
         .first()
         .is_some_and(|cmd| cmd == "publish-component-action")
     {
-        if let [_, mode, launcher, rest @ ..] = args.as_slice()
-            && mode == "--copier-cli"
-        {
+        if args.get(1).is_some_and(|mode| mode == "--copier-cli") {
+            let launcher = args.get(2).ok_or("missing Copier launcher path")?;
             return Ok(
                 chrono_host_release::verified_recipe::component_cli::host::run(
                     Path::new(launcher),
-                    rest,
+                    &args[3..],
                 ),
             );
         }

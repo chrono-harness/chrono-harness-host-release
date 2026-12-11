@@ -61,17 +61,19 @@ pub mod host {
             return Token::End;
         }
         if let Some(tail) = arg.strip_prefix("-h") {
-            return Token::Option(
-                6,
-                (!tail.is_empty()).then(|| tail.strip_prefix('=').unwrap_or(tail)),
-            );
+            return Token::Option(6, tail.strip_prefix('='));
         }
         if !arg.starts_with("--") {
-            return if !arg.starts_with('-')
-                || arg == "-"
-                || arg.contains(' ')
-                || arg.parse::<f64>().is_ok()
-            {
+            let negative_number = arg.strip_prefix('-').is_some_and(|number| {
+                let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+                match number.split_once('.') {
+                    Some((whole, decimal)) => {
+                        digits(whole) && !decimal.is_empty() && digits(decimal)
+                    }
+                    None => !number.is_empty() && digits(number),
+                }
+            });
+            return if !arg.starts_with('-') || arg == "-" || arg.contains(' ') || negative_number {
                 Token::Operand
             } else {
                 Token::Unknown
