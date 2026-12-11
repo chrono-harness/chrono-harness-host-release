@@ -445,7 +445,7 @@ struct Release {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct MilestoneRelease {
     tag_name: String,
     draft: bool,
@@ -868,7 +868,7 @@ fn ensure_milestone(
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct LinkedRelease {
     #[serde(flatten)]
     release: MilestoneRelease,
@@ -899,39 +899,44 @@ fn reconcile_with(
 ) -> Result<(), String> {
     use crate::template_run;
     use serde_json::json;
-    let rolling = rolling_plan(plan)?;
-    let releases: Vec<LinkedRelease> =
-        serde_json::from_value(client.call(Method::Releases, None)?).map_err(|e| e.to_string())?;
-    let mut milestones: Vec<Milestone> =
-        serde_json::from_value(client.call(Method::Milestones, None)?)
-            .map_err(|e| e.to_string())?;
-    let (facts, links): (Vec<_>, Vec<_>) = releases
-        .into_iter()
-        .map(|r| (r.release, r.html_url))
-        .unzip();
+    let rolling = client.decision("roadmap-v1", rolling_plan(plan))?;
+    let raw_releases = client.call(Method::Releases, None)?;
+    let raw_milestones = client.call(Method::Milestones, None)?;
     let target = match plan.and_then(|p| p["version"].as_str()) {
         Some(floor) if rolling => {
-            let latest = template_run::latest_stable_from(facts.iter().map(|row| {
-                (
-                    row.tag_name.as_str(),
-                    row.draft,
-                    row.prerelease,
-                    row.published_at.as_deref(),
-                )
-            }))
-            .and_then(|tag| tag.strip_prefix('v'));
-            Some(format!(
-                "v{}",
-                template_run::next_version_from(floor.to_owned(), latest)?
-            ))
+            let latest = client.decision(
+                "template-latest-stable-v1",
+                template_run::latest_stable_rows(&raw_releases),
+            )?;
+            let latest = latest.as_deref().and_then(|tag| tag.strip_prefix('v'));
+            let next = client.decision(
+                "template-next-version-v1",
+                template_run::next_version_from(floor.to_owned(), latest),
+            )?;
+            Some(format!("v{next}"))
         }
         Some(explicit) => Some(format!("v{explicit}")),
         None => None,
     };
+    let releases: Vec<LinkedRelease> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(raw_releases).map_err(|e| e.to_string()),
+    )?;
+    let mut milestones: Vec<Milestone> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(raw_milestones).map_err(|e| e.to_string()),
+    )?;
+    let (facts, links): (Vec<_>, Vec<_>) = releases
+        .into_iter()
+        .map(|r| (r.release, r.html_url))
+        .unzip();
     let titles: Vec<_> = milestones.iter().map(|m| m.title.clone()).collect();
     let selection = select_milestones(&facts, event_tag, target.as_deref(), &titles);
-    let unassigned: Vec<Issue> = serde_json::from_value(client.call(Method::OpenIssues, None)?)
-        .map_err(|e| e.to_string())?;
+    let rows = client.call(Method::OpenIssues, None)?;
+    let unassigned: Vec<Issue> = client.decision(
+        "roadmap-v1",
+        serde_json::from_value(rows).map_err(|e| e.to_string()),
+    )?;
     for issue in unassigned
         .into_iter()
         .filter(|i| unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some()))
@@ -977,7 +982,8 @@ fn reconcile_with(
             .as_u64()
             .ok_or("missing milestone number")?;
         let original = current["description"].as_str().unwrap_or("");
-        let description = release_description(number, original, &lines)?;
+        let description =
+            client.decision("roadmap-v1", release_description(number, original, &lines))?;
         let open = current["open_issues"]
             .as_u64()
             .ok_or("missing milestone open_issues")?;

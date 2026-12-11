@@ -115,6 +115,13 @@ mod native {
     }
 
     pub trait Client {
+        fn decision<T>(
+            &mut self,
+            _command: &'static str,
+            result: Result<T, String>,
+        ) -> Result<T, String> {
+            result
+        }
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String>;
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String>;
     }
@@ -158,6 +165,13 @@ mod native {
                         &endpoint
                     };
                     return Err(format!("GitHub {target} exited {}", reply.exit));
+                }
+                if matches!(method, Method::Releases) {
+                    // The CLI validates the full REST page before making another request.
+                    let pages: Vec<Vec<super::super::LinkedRelease>> =
+                        serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
+                    return serde_json::to_value(pages.into_iter().flatten().collect::<Vec<_>>())
+                        .map_err(|e| e.to_string());
                 }
                 if matches!(method, Method::Milestones) {
                     // gh supplies a full REST collection. Preserve its eager schema check
@@ -272,6 +286,16 @@ mod native {
     }
 
     impl<R: BufRead, W: Write> Client for Octokit<'_, R, W> {
+        fn decision<T>(
+            &mut self,
+            command: &'static str,
+            result: Result<T, String>,
+        ) -> Result<T, String> {
+            if result.is_err() {
+                send(self.output, &json!({"failed_command":command}))?;
+            }
+            result
+        }
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String> {
             match self.exchange(method, body)? {
                 Response::Data(value) => Ok(value),

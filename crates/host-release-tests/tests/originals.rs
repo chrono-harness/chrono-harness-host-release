@@ -3902,7 +3902,25 @@ mod injected_roadmap {
             json!({"operation":"sync-roadmap","plan":{"version":"bad"}}),
         ]);
         assert!(result.unwrap_err().contains("Expected version"));
-        assert!(frames.is_empty());
+        assert_eq!(frames, [json!({"failed_command":"roadmap-v1"})]);
+    }
+
+    #[test]
+    fn invalid_rolling_release_reports_the_original_version_command() {
+        let start = json!({"operation":"sync-roadmap","repo":{},"plan":{"version":"1.0.0","kind":"copier","version_policy":"next_patch"}});
+        let (result, frames) = exchange(vec![
+            start,
+            json!({"data":[{"tag_name":"v1.0.0","draft":false,"published_at":"2025-01-01"}]}),
+            json!({"data":[]}),
+        ]);
+        assert!(result.unwrap_err().contains("missing field `prerelease`"));
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["method"], "listReleases");
+        assert_eq!(frames[1]["method"], "listMilestones");
+        assert_eq!(
+            frames[2],
+            json!({"failed_command":"template-latest-stable-v1"})
+        );
     }
 
     #[test]
