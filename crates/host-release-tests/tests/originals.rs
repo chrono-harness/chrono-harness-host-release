@@ -3509,6 +3509,65 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn both_release_scripts_report_the_fixed_config_readers_command_and_exit() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::{template_plan, template_publish};
+    use std::collections::BTreeMap;
+    const SHA: &str = "0000000000000000000000000000000000000000";
+    struct Rejected(usize);
+    impl Commands for Rejected {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            self.0 += 1;
+            assert_eq!(program, "gh");
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    &format!("repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}")
+                ]
+            );
+            Ok(Reply {
+                exit: 13,
+                stdout: vec![],
+            })
+        }
+    }
+    let mut gh = Rejected(0);
+    let repo = "owner/repo";
+    let message = format!(
+        "subprocess.CalledProcessError: Command '['gh', 'api', 'repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}']' returned non-zero exit status 13."
+    );
+    let event = json!({"repository":{"full_name":repo},"ref":"refs/heads/dev"});
+    let plan = template_plan::host::Github { commands: &mut gh }.plan_script(
+        repo,
+        &event,
+        "workflow_dispatch",
+        SHA,
+    );
+    assert_eq!(plan.err().unwrap().to_string(), message);
+    let env = template_publish::host::Env(BTreeMap::from([
+        ("MODE".into(), "preview".into()),
+        ("TAG".into(), "v1.2.3".into()),
+        ("SOURCE_SHA".into(), SHA.into()),
+    ]));
+    let mut publisher = template_publish::host::Github {
+        commands: &mut gh,
+        repo,
+    };
+    assert_eq!(
+        template_publish::host::publish_component(&mut publisher, &env)
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+    assert_eq!(gh.0, 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
     let exe = std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap();
     let directory = tempfile::tempdir().unwrap();
