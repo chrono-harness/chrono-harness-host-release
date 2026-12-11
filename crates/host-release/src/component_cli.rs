@@ -55,13 +55,13 @@ pub fn short_help_value(tail: &[u8]) -> (at: Option<usize>)
             (at.unwrap() < tail.len() && tail@[at.unwrap() as int] == 45u8 &&
              forall|j:int| 0 <= j < at.unwrap() ==> tail@[j] == 104u8),
 {
-    if tail.len() > 0 && tail[0] == b'=' { return Some(1); }
+    if tail.len() > 0 && tail[0] == 61u8 { return Some(1); }
     let mut i = 0;
-    while i < tail.len() && tail[i] == b'h'
+    while i < tail.len() && tail[i] == 104u8
         invariant i <= tail.len(), forall|j:int| 0 <= j < i ==> tail@[j] == 104u8,
         decreases tail.len() - i,
     { i += 1; }
-    if i < tail.len() && tail[i] == b'-' { Some(i) } else { None }
+    if i < tail.len() && tail[i] == 45u8 { Some(i) } else { None }
 }
 
 pub fn help_indent(width: usize) -> (indent: usize)
