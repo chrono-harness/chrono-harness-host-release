@@ -1,0 +1,41 @@
+name: Exercise the fixed stable installation Action
+on:
+  push:
+    branches: [fixture/verify-v0.1.17-action]
+permissions:
+  contents: read
+jobs:
+  exercise:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            digest: 6a1d6abccd2d7b6a90a970ee5a8fca65d952b091eb0cc904f41ef490c7b7a02d
+          - os: macos-15
+            digest: a92880440d0f3999925c0ae4bd145a514a1aabe20b0005d35f749cedc91dd716
+          - os: ubuntu-24.04-arm
+            digest: a4d62d56a618a2cc70f8695d5feb8ecfe2bde5037a69cbccd2557193278e2099
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install the fixed component Action
+        uses: chrono-harness/chrono-harness-host-release@d9b8dafd88d838d21dab8b71cba8683db0098a8c
+        with:
+          add-to-path: 'true'
+      - name: Check the installed bytes and exercise the actual roadmap command
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.digest }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib,json,os,shutil,subprocess
+          path=shutil.which('chrono-host-release')
+          with open(path,'rb') as installed:
+              assert hashlib.sha256(installed.read()).hexdigest()==os.environ['EXPECTED']
+          input_line='{"operation":"sync-roadmap","repo":{},"plan":null}\n'+'{"data":[]}\n'*3
+          run=subprocess.run([path,'roadmap-client-v1'],input=input_line,text=True,capture_output=True,check=True)
+          replies=[json.loads(line) for line in run.stdout.splitlines()]
+          assert not run.stderr and [r.get('method') for r in replies[:-1]]==['listReleases','listMilestones','listForRepo']
+          assert replies[-1]=={'done':True}
+          print(path,os.environ['EXPECTED'])
+          PYTHON
