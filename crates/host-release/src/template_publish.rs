@@ -41,6 +41,7 @@ pub fn next_page(found: usize) -> (more: bool)
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
+    use super::super::component_cli::host::{Failure, json_input};
     use super::{Existing, landing_preview, next_page};
     use crate::publication::Commands;
     use crate::{codec, files, template_run};
@@ -366,14 +367,14 @@ pub mod host {
 
     pub struct Env(pub BTreeMap<String, String>);
     impl Env {
-        fn read(&self, key: &str) -> Result<&str, String> {
+        fn read(&self, key: &str) -> Result<&str, Failure> {
             self.0
                 .get(key)
                 .map(String::as_str)
-                .ok_or_else(|| format!("missing {key}"))
+                .ok_or_else(|| Failure::key(key))
         }
-        fn value(&self, key: &str) -> Result<Value, String> {
-            codec::json(self.read(key)?.as_bytes())
+        fn value(&self, key: &str) -> Result<Value, Failure> {
+            json_input(self.read(key)?)
         }
         fn integer(&self, key: &str) -> Result<u64, String> {
             self.read(key)?
@@ -437,6 +438,13 @@ pub mod host {
     }
 
     pub fn publish<C: Commands>(gh: &mut Github<C>, env: &Env) -> Result<Option<String>, String> {
+        publish_component(gh, env).map_err(Failure::native)
+    }
+
+    fn publish_component<C: Commands>(
+        gh: &mut Github<C>,
+        env: &Env,
+    ) -> Result<Option<String>, Failure> {
         let mode = env.read("MODE")?;
         let tag = env.read("TAG")?;
         let sha = env.read("SOURCE_SHA")?;
@@ -452,7 +460,7 @@ pub mod host {
         };
         let dist = PathBuf::from(env.read("DIST")?);
         if !dist.is_dir() {
-            fs::create_dir(&dist).map_err(|e| e.to_string())?;
+            fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
         }
         let stable = mode == "stable";
         let landing = !stable && env.0.get("LANDING").is_some_and(|s| !s.is_empty());
@@ -602,7 +610,7 @@ pub mod host {
         check_release(&published, tag, !stable, false, &assets)?;
         Ok(None)
     }
-    pub fn run() -> Result<(), String> {
+    pub fn run() -> Result<(), Failure> {
         let keys = [
             "MODE",
             "TAG",
@@ -621,9 +629,9 @@ pub mod host {
             .into_iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect());
-        let repo = std::env::var("GITHUB_REPOSITORY").map_err(|e| e.to_string())?;
+        let repo = super::super::component_cli::host::env("GITHUB_REPOSITORY")?;
         let mut commands = crate::publication::content::template_commands()?;
-        if let Some(line) = publish(
+        if let Some(line) = publish_component(
             &mut Github {
                 commands: &mut commands,
                 repo: &repo,

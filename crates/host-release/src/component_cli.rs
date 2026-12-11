@@ -64,6 +64,10 @@ pub fn short_help_value(tail: &[u8]) -> (at: Option<usize>)
     if i < tail.len() && tail[i] == 45u8 { Some(i) } else { None }
 }
 
+pub fn public_result(success: bool) -> (code: i32)
+    ensures code == if success { 0i32 } else { 1i32 },
+{ if success { 0 } else { 1 } }
+
 pub fn help_indent(width: usize) -> (indent: usize)
     ensures 4 <= indent <= 24,
         indent == if width <= 24 { 4usize } else if width >= 44 { 24usize } else { (width - 20) as usize },
@@ -144,6 +148,29 @@ pub mod host {
             self.native.unwrap_or(self.reason)
         }
     }
+    impl From<Failure> for String {
+        fn from(reason: Failure) -> Self {
+            reason.native()
+        }
+    }
+
+    pub(crate) fn env(key: &str) -> Result<String, Failure> {
+        std::env::var(key).map_err(|_| Failure::key(key))
+    }
+
+    pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
+        let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
+        json_input(utf8(&bytes)?)
+    }
+
+    pub fn finish(result: Result<(), Failure>) -> i32 {
+        let status = super::public_result(result.is_ok());
+        if let Err(error) = result {
+            eprintln!("{error}");
+        }
+        status
+    }
+
     impl From<String> for Failure {
         fn from(reason: String) -> Self {
             Self::typed("ValueError", reason)

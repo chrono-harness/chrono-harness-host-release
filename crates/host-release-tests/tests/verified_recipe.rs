@@ -51,6 +51,8 @@ verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn copier_publisher_argument_boundaries() {
+    expect_recipe(policy::component_cli::public_result(true) == 0);
+    expect_recipe(policy::component_cli::public_result(false) == 1);
     use policy::component_cli::{api_outcome, option_value, ApiOutcome, OptionValue};
     expect_recipe(matches!(api_outcome(true,false,false,false),ApiOutcome::Json));
     expect_recipe(matches!(api_outcome(true,true,false,false),ApiOutcome::Patched));

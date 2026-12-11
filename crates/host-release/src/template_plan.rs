@@ -30,6 +30,7 @@ pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: boo
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
+    use super::super::component_cli::host::{Failure, env, read_json};
     use crate::publication::Commands;
     use crate::verified_recipe::{component_pin, delivery};
     use crate::{codec, template_run};
@@ -573,7 +574,16 @@ pub mod host {
         fn ignored() -> Self {
             Self(vec![("mode", "complete".into())])
         }
-        pub fn write(&self, mut stdout: impl Write, output: &Path) -> Result<(), String> {
+        pub fn write(&self, stdout: impl Write, output: &Path) -> Result<(), String> {
+            self.write_to(stdout, || Ok(output.to_owned()))
+                .map_err(Failure::native)
+        }
+
+        fn write_to(
+            &self,
+            mut stdout: impl Write,
+            output: impl FnOnce() -> Result<std::path::PathBuf, Failure>,
+        ) -> Result<(), Failure> {
             let pairs = self
                 .0
                 .iter()
@@ -586,17 +596,18 @@ pub mod host {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             writeln!(stdout, "{{{}}}", pairs.join(", ")).map_err(|e| e.to_string())?;
+            let path = output()?;
             let mut output = BufWriter::new(
                 OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(output)
-                    .map_err(|e| e.to_string())?,
+                    .open(&path)
+                    .map_err(|e| Failure::io(e, &path))?,
             );
             for (key, value) in &self.0 {
                 writeln!(output, "{key}={value}").map_err(|e| e.to_string())?;
             }
-            output.flush().map_err(|e| e.to_string())
+            output.flush().map_err(|e| Failure::io(e, &path))
         }
     }
     fn sorted_json(value: &Value) -> Result<String, String> {
@@ -974,10 +985,9 @@ pub mod host {
         .map_err(|e| e.to_string())
     }
 
-    pub fn run() -> Result<(), String> {
-        let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
+    pub fn run() -> Result<(), Failure> {
         let repository = env("GITHUB_REPOSITORY")?;
-        let event = codec::json(&fs::read(env("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?)?;
+        let event = read_json(Path::new(&env("GITHUB_EVENT_PATH")?))?;
         let mut commands = crate::publication::content::roadmap_commands()?;
         let result = Github {
             commands: &mut commands,
@@ -988,6 +998,8 @@ pub mod host {
             &env("GITHUB_EVENT_NAME")?,
             &env("GITHUB_SHA")?,
         )?;
-        result.write(std::io::stdout().lock(), Path::new(&env("GITHUB_OUTPUT")?))
+        result.write_to(std::io::stdout().lock(), || {
+            env("GITHUB_OUTPUT").map(Into::into)
+        })
     }
 }
