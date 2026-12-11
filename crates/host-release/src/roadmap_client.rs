@@ -159,6 +159,19 @@ mod native {
                     };
                     return Err(format!("GitHub {target} exited {}", reply.exit));
                 }
+                if matches!(method, Method::Milestones) {
+                    // gh supplies a full REST collection. Preserve its eager schema check
+                    // even if no milestone needs refreshing in the current release plan.
+                    #[derive(Deserialize, serde::Serialize)]
+                    struct NumberedMilestone {
+                        title: String,
+                        number: u64,
+                    }
+                    let pages: Vec<Vec<NumberedMilestone>> =
+                        serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
+                    return serde_json::to_value(pages.into_iter().flatten().collect::<Vec<_>>())
+                        .map_err(|e| e.to_string());
+                }
                 let pages: Vec<Vec<Value>> =
                     serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
                 return Ok(Value::Array(pages.into_iter().flatten().collect()));

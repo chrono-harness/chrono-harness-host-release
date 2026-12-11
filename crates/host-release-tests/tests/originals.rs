@@ -2236,6 +2236,35 @@ mod github_roadmap {
         assert!(gh.bodies.is_empty());
     }
     #[test]
+    fn gh_cli_refuses_milestone_without_number_before_listing_issues() {
+        let mut gh = Github::default();
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/releases?per_page=100",
+            ],
+            json!([[]]),
+        );
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/milestones?state=all&per_page=100",
+            ],
+            json!([[{"title":"v1.0.0"}]]),
+        );
+        let error = chrono_host_release::verified_recipe::roadmap::reconcile(
+            &mut gh, "a/b", None, None, false,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing field `number`"), "{error}");
+        assert!(gh.expected.is_empty());
+    }
+
+    #[test]
     fn reconciliation_assigns_after_pagination_and_refreshes_the_original_milestone() {
         use chrono_host_release::verified_recipe::roadmap::reconcile;
         let mut gh = Github::default();
