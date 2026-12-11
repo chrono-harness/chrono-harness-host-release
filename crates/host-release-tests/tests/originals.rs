@@ -2755,6 +2755,19 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         writes: vec![],
         body: Value::Null,
     };
+    let mut adapter = Github {
+        repo: "component/template",
+        commands: &mut state,
+    };
+    let no_token = chrono_host_release::verified_recipe::template_publish::host::publish_script(
+        &mut adapter,
+        &env,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(no_token.to_string(), "KeyError: 'GH_TOKEN'");
+    assert!(state.writes.is_empty());
+
     let run = |state: &mut State| {
         publish(
             &mut Github {
@@ -2780,6 +2793,22 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     );
     assert_eq!(state.main, BEFORE);
     assert_eq!(state.draft.as_ref().unwrap()["draft"], true);
+    let error = chrono_host_release::verified_recipe::template_publish::host::publish_script(
+        &mut Github {
+            repo: "component/template",
+            commands: &mut state,
+        },
+        &env,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        concat!(
+            "urllib.error.HTTPError: HTTP Error 422: Unprocessable Entity (PATCH git/refs/heads/main): ",
+            r#"'{"message":"not a fast-forward","status":"422"}'"#,
+        )
+    );
     state.fail_update = false;
     state.writes.clear();
     assert_eq!(run(&mut state).unwrap(), None);

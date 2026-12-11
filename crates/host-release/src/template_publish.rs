@@ -34,6 +34,10 @@ pub fn response_action(code: u16, successful: bool, optional: bool) -> (action: 
     else { HttpReply::Error }
 }
 
+pub fn missing_request_token(copier_cli: bool, token_present: bool) -> (missing: bool)
+    ensures missing == (copier_cli && !token_present),
+{ copier_cli && !token_present }
+
 pub fn next_page(found: usize) -> (more: bool)
     ensures more == (found >= 100),
 { found >= 100 }
@@ -143,7 +147,7 @@ pub mod host {
             tail: &str,
             data: Option<Value>,
             optional: bool,
-        ) -> Result<Value, String> {
+        ) -> Result<Value, Failure> {
             let mut args = vec![
                 "api".into(),
                 "--method".into(),
@@ -162,20 +166,20 @@ pub mod host {
                 return Ok(Value::Null);
             }
             if action == super::HttpReply::Error {
-                return Err(format!(
-                    "{status_line} ({method} {tail}): {:?}",
-                    String::from_utf8_lossy(&body[..body.len().min(4096)])
-                ));
+                let detail = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+                let reason = status_line.splitn(3, ' ').nth(2).unwrap_or("");
+                let native = format!("{status_line} ({method} {tail}): {detail:?}");
+                return Err(Failure::http(status, reason, method, tail, &detail, native));
             }
-            codec::json(body)
+            Ok(codec::json(body)?)
         }
-        fn get(&mut self, tail: &str) -> Result<Value, String> {
+        fn get(&mut self, tail: &str) -> Result<Value, Failure> {
             self.request("GET", tail, None, false)
         }
-        fn optional(&mut self, tail: &str) -> Result<Value, String> {
+        fn optional(&mut self, tail: &str) -> Result<Value, Failure> {
             self.request("GET", tail, None, true)
         }
-        fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, String> {
+        fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, Failure> {
             self.request(method, tail, Some(data), false)
         }
         fn release_command(&mut self, args: &[String]) -> Result<(), String> {
@@ -221,7 +225,7 @@ pub mod host {
             }
             Ok(jobs)
         }
-        fn tagged(&mut self, tag: &str) -> Result<Value, String> {
+        fn tagged(&mut self, tag: &str) -> Result<Value, Failure> {
             let public = self.optional(&format!("releases/tags/{tag}"))?;
             if !public.is_null() {
                 return Ok(public);
@@ -243,7 +247,7 @@ pub mod host {
                 page += 1;
             }
         }
-        fn existing_landing(&mut self, tag: &str, sha: &str) -> Result<Option<String>, String> {
+        fn existing_landing(&mut self, tag: &str, sha: &str) -> Result<Option<String>, Failure> {
             let series = format!(
                 "{}.",
                 tag.rsplit_once('.').map_or(tag, |(prefix, _)| prefix)
@@ -277,7 +281,8 @@ pub mod host {
                 }
                 return Err(format!(
                     "unfinished preview {name} already refers to the selected landing"
-                ));
+                )
+                .into());
             }
             Ok(None)
         }
@@ -380,6 +385,17 @@ pub mod host {
         binary: &str,
         digests: &BTreeMap<String, String>,
     ) -> Result<Value, String> {
+        origins_component(gh, env, config, sha, binary, digests).map_err(Failure::native)
+    }
+
+    fn origins_component<C: Commands>(
+        gh: &mut Github<C>,
+        env: &Env,
+        config: &Value,
+        sha: &str,
+        binary: &str,
+        digests: &BTreeMap<String, String>,
+    ) -> Result<Value, Failure> {
         let data = fs::read(env.read("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?;
         let event = codec::json(&data)?;
         let check_id = number(&event["workflow_run"], "id")?;
@@ -405,7 +421,7 @@ pub mod host {
                 "archive":selected["archive"],"file":selected["file"],"downloaded":digests.get(&format!("{binary}-{platform}")).ok_or("missing build digest")?,
                 "run":run,"jobs":jobs,"artifact":gh.get(&format!("actions/artifacts/{artifact}"))?});
         }
-        template_run::binary_origins(query.to_string().as_bytes())
+        Ok(template_run::binary_origins(query.to_string().as_bytes())?)
     }
     fn draft_notes(release: &Value, expected: &str, verify: bool) -> Result<bool, String> {
         publication(json!({"kind":"draft","release":release,"origins":true,"verify":verify,"expected":expected}))?
@@ -435,6 +451,14 @@ pub mod host {
         gh: &mut Github<C>,
         env: &Env,
     ) -> Result<Option<String>, Failure> {
+        publish_script(gh, env, true)
+    }
+
+    pub fn publish_script<C: Commands>(
+        gh: &mut Github<C>,
+        env: &Env,
+        request_token_available: bool,
+    ) -> Result<Option<String>, Failure> {
         let mode = env.read("MODE")?;
         let tag = env.read("TAG")?;
         let sha = env.read("SOURCE_SHA")?;
@@ -451,6 +475,9 @@ pub mod host {
         let dist = PathBuf::from(env.read("DIST")?);
         if !dist.is_dir() {
             fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
+        }
+        if !request_token_available {
+            return Err(Failure::key("GH_TOKEN"));
         }
         let stable = mode == "stable";
         let landing = !stable && env.0.get("LANDING").is_some_and(|s| !s.is_empty());
@@ -487,7 +514,7 @@ pub mod host {
         let assets = release_assets(&digests);
         let origins = if !stable {
             binary
-                .map(|bin| origins(gh, env, &config, sha, bin, &digests))
+                .map(|bin| origins_component(gh, env, &config, sha, bin, &digests))
                 .transpose()?
         } else {
             None
@@ -601,6 +628,10 @@ pub mod host {
         Ok(None)
     }
     pub fn run() -> Result<(), Failure> {
+        run_mode(false)
+    }
+
+    pub fn run_mode(copier_cli: bool) -> Result<(), Failure> {
         let keys = [
             "MODE",
             "TAG",
@@ -620,13 +651,14 @@ pub mod host {
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect());
         let repo = super::super::component_cli::host::env("GITHUB_REPOSITORY")?;
-        let mut commands = crate::publication::content::template_commands()?;
-        if let Some(line) = publish_component(
+        let mut commands = crate::publication::content::template_commands_for(copier_cli)?;
+        if let Some(line) = publish_script(
             &mut Github {
                 commands: &mut commands,
                 repo: &repo,
             },
             &env,
+            !super::missing_request_token(copier_cli, std::env::var_os("GH_TOKEN").is_some()),
         )? {
             println!("{line}");
         }
