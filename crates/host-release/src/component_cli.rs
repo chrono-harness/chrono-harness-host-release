@@ -96,6 +96,7 @@ pub mod host {
         native: Option<String>,
         frames: Vec<&'static str>,
         json_source: Option<String>,
+        child: Option<(i32, Vec<String>)>,
     }
 
     impl Failure {
@@ -106,6 +107,7 @@ pub mod host {
                 native: None,
                 frames: Vec::new(),
                 json_source: None,
+                child: None,
             }
         }
 
@@ -126,6 +128,7 @@ pub mod host {
                 native: Some(native),
                 frames: Vec::new(),
                 json_source: None,
+                child: None,
             }
         }
 
@@ -139,6 +142,12 @@ pub mod host {
                 native,
                 frames: Vec::new(),
                 json_source: None,
+                child: Some((
+                    exit,
+                    std::iter::once("gh".to_owned())
+                        .chain(args.iter().cloned())
+                        .collect(),
+                )),
             }
         }
 
@@ -153,6 +162,7 @@ pub mod host {
                 native: Some(format!("missing {key}")),
                 frames: Vec::new(),
                 json_source: None,
+                child: None,
             }
         }
 
@@ -182,6 +192,7 @@ pub mod host {
                 native: Some(native),
                 frames: Vec::new(),
                 json_source: None,
+                child: None,
             }
         }
 
@@ -203,6 +214,9 @@ pub mod host {
                 "frames": self.frames.iter().rev().collect::<Vec<_>>()});
             if let Some(text) = &self.json_source {
                 report["json_source"] = serde_json::Value::String(text.clone());
+            }
+            if let Some(child) = &self.child {
+                report["child"] = serde_json::json!(child);
             }
             report
         }
@@ -329,6 +343,7 @@ pub mod host {
                 native: Some(native.clone()),
                 frames: Vec::new(),
                 json_source: Some(text.to_owned()),
+                child: None,
                 reason: format!(
                     "{reason}: line {line} column {col} (char {})",
                     prefix.chars().count()
