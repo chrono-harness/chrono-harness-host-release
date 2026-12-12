@@ -2768,9 +2768,11 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     const BEFORE: &str = "2222222222222222222222222222222222222222";
     const PREVIEW: &str = "v0.1.75-alpha.441";
     const TAG: &str = "v0.1.75";
+    #[derive(Clone)]
     struct State {
         main: String,
         tag: bool,
+        creation_ref: Value,
         draft: Option<Value>,
         fail_update: bool,
         duplicate: bool,
@@ -2834,7 +2836,10 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                 ("GET", "releases?per_page=100&page=1") => {
                     json!(self.draft.iter().collect::<Vec<_>>())
                 }
-                ("GET", p) if p == format!("git/ref/tags/{TAG}") && self.tag => {
+                // The newly created reference becomes readable after the draft is created.
+                ("GET", p)
+                    if p == format!("git/ref/tags/{TAG}") && self.tag && self.draft.is_some() =>
+                {
                     reference(&format!("tags/{TAG}"), SHA)
                 }
                 ("GET", p) if p == format!("git/ref/tags/{TAG}") => {
@@ -2849,7 +2854,7 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                         json!({"ref":format!("refs/tags/{TAG}"),"sha":SHA})
                     );
                     self.tag = true;
-                    reference(&format!("tags/{TAG}"), SHA)
+                    self.creation_ref.clone()
                 }
                 ("POST", "releases") => {
                     assert_eq!(
@@ -2884,7 +2889,9 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                 _ => panic!("unexpected {method} {path}"),
             };
             assert!(args.iter().any(|arg| arg == "--include"));
-            let status = if code == 0 {
+            let status = if code == 0 && method == "POST" {
+                "201 Created"
+            } else if code == 0 {
                 "200 OK"
             } else if data["status"] == "404" {
                 "404 Not Found"
@@ -2913,6 +2920,7 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     let mut state = State {
         main: BEFORE.into(),
         tag: false,
+        creation_ref: reference(&format!("tags/{TAG}"), SHA),
         draft: None,
         fail_update: true,
         duplicate: true,
@@ -2944,8 +2952,12 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     assert!(run(&mut state).unwrap_err().contains("ambiguous"));
     assert!(state.writes.is_empty());
     state.duplicate = false;
+    let clean = state.clone();
     let error = run(&mut state).unwrap_err();
-    assert!(error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"));
+    assert!(
+        error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"),
+        "{error}"
+    );
     assert!(error.contains("not a fast-forward"));
     assert_eq!(
         state.writes,
@@ -2973,6 +2985,21 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
             r#"'{"message":"not a fast-forward","status":"422"}'"#,
         )
     );
+    for invalid in [
+        Value::Null,
+        reference("tags/other", SHA),
+        reference(&format!("tags/{TAG}"), BEFORE),
+        json!({"ref":format!("refs/tags/{TAG}"),"object":{"type":"tag","sha":SHA}}),
+    ] {
+        let mut rejected = clean.clone();
+        rejected.creation_ref = invalid;
+        let error = run(&mut rejected).unwrap_err();
+        assert!(
+            error.contains("does not identify the selected commit"),
+            "{error}"
+        );
+        assert_eq!(rejected.writes, ["POST git/refs"]);
+    }
     state.fail_update = false;
     state.writes.clear();
     assert_eq!(run(&mut state).unwrap(), None);
