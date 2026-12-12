@@ -50,6 +50,20 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn component_manifest_precedes_publication() {
+    use policy::template_build::publication_args;
+    let names = ["first", "second"];
+    let failure = publication_args("org/repo", "v1", false, &names, 73);
+    expect_recipe(matches!(failure, Err(73)));
+    let args = publication_args("org/repo", "v1", true, &names, 0).unwrap();
+    expect_recipe(args.len() == 13);
+    expect_recipe(policy::same_text(args[9], "--prerelease=true"));
+    expect_recipe(policy::same_text(args[10], "first"));
+    expect_recipe(policy::same_text(args[11], "second"));
+    expect_recipe(policy::same_text(args[12], "SHA256SUMS"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn copier_publisher_argument_boundaries() {
     expect_recipe(policy::component_cli::public_result(true) == 0);
     expect_recipe(policy::component_cli::public_result(false) == 1);

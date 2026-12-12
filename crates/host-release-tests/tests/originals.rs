@@ -4926,6 +4926,87 @@ fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn component_release_keeps_partial_checksums_and_forwards_exact_commands() {
+    use chrono_host_release::verified_recipe::template_build::host::publish_assets;
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("SHA256SUMS");
+    let names = [
+        "chrono-a-macos-aarch64",
+        "chrono-a-linux-x86_64",
+        "chrono-b-macos-aarch64",
+        "chrono-b-linux-x86_64",
+    ];
+    for n in [2, 3, 4] {
+        for (mode, checksum, gh) in [("false", 0, 0), ("true", 0, 19), ("true", 1, 0)] {
+            fs::write(&manifest, "stale").unwrap();
+            let mut sent = 0;
+            let code = publish_assets(
+                "org/project",
+                "v1",
+                mode,
+                &names[..n],
+                root,
+                &mut |args, mut output| {
+                    assert_eq!(args, &names[..n]);
+                    output.write_all(b"partial\n")?;
+                    Ok(checksum)
+                },
+                &mut |program, args, capture| {
+                    sent += 1;
+                    assert!(!capture);
+                    assert_eq!(program, "gh");
+                    assert_eq!(
+                        &args[..9],
+                        &[
+                            "release",
+                            "create",
+                            "v1",
+                            "--repo",
+                            "org/project",
+                            "--verify-tag",
+                            "--title",
+                            "v1",
+                            "--generate-notes"
+                        ]
+                    );
+                    assert_eq!(args[9], format!("--prerelease={mode}"));
+                    assert_eq!(&args[10..10 + n], &names[..n]);
+                    assert_eq!(&args[10 + n..], &["SHA256SUMS"]);
+                    Ok((gh, vec![]))
+                },
+            )
+            .unwrap();
+            assert_eq!(code, if checksum == 0 { gh } else { checksum });
+            assert_eq!(sent, usize::from(checksum == 0));
+            assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+        }
+    }
+    for assets in [
+        &[][..],
+        &["--help"][..],
+        &["../outside"][..],
+        &["SHA256SUMS"][..],
+    ] {
+        assert!(
+            publish_assets(
+                "org/project",
+                "v1",
+                "true",
+                assets,
+                root,
+                &mut |_, _| panic!(),
+                &mut |_, _, _| panic!()
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn binary_publisher_binds_legal_files_to_the_candidate_source() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};

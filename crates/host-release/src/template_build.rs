@@ -31,6 +31,36 @@ pub fn bound_status(same_head: bool) -> (result: i32)
     if same_head { 0 } else { 1 }
 }
 
+/// A failed checksum command leaves its partial output in place and stops the job.
+pub fn publication_args<'a>(repo: &'a str, tag: &'a str, preview: bool,
+    assets: &[&'a str], checksum: i32) -> (result: Result<Vec<&'a str>, i32>)
+    ensures match result {
+        Err(code) => checksum != 0 && code == checksum,
+        Ok(args) => checksum == 0 && args@ == seq!["release", "create", tag, "--repo",
+            repo, "--verify-tag", "--title", tag, "--generate-notes",
+            if preview { "--prerelease=true" } else { "--prerelease=false" }]
+            + assets@ + seq!["SHA256SUMS"],
+    },
+{
+    if checksum != 0 { return Err(checksum); }
+    let mode = if preview { "--prerelease=true" } else { "--prerelease=false" };
+    let mut args = vec!["release", "create", tag, "--repo", repo, "--verify-tag",
+        "--title", tag, "--generate-notes", mode];
+    let ghost prefix = args@;
+    let mut i = 0;
+    while i < assets.len()
+        invariant i <= assets.len(), args@ == prefix + assets@.take(i as int),
+        decreases assets.len() - i,
+    {
+        args.push(assets[i]);
+        assert(args@ =~= prefix + assets@.take(i + 1));
+        i += 1;
+    }
+    args.push("SHA256SUMS");
+    assert(args@ =~= prefix + assets@ + seq!["SHA256SUMS"]);
+    Ok(args)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CargoStep { Compile, Exercise, Copy, Finished(i32) }
 
@@ -202,22 +232,77 @@ pub mod host {
             names.push(asset);
         }
         sums.flush().map_err(|e| e.to_string())?;
-        let mode = format!("--prerelease={preview}");
-        let mut args = vec![
-            "release",
-            "create",
-            tag,
-            "--repo",
-            repo,
-            "--verify-tag",
-            "--title",
-            tag,
-            "--generate-notes",
-            &mode,
-        ];
-        args.extend(names);
-        args.push("SHA256SUMS");
-        Ok(execute(invoke, "gh", &args, false).0)
+        Ok(create_release(repo, tag, preview, &names, 0, invoke))
+    }
+
+    fn create_release(
+        repo: &str,
+        tag: &str,
+        preview: &str,
+        names: &[&str],
+        status: i32,
+        invoke: &mut Invoke<'_>,
+    ) -> i32 {
+        match super::publication_args(repo, tag, preview == "true", names, status) {
+            Err(code) => code,
+            Ok(args) => execute(invoke, "gh", &args, false).0,
+        }
+    }
+
+    pub fn publish_assets(
+        repo: &str,
+        tag: &str,
+        preview: &str,
+        names: &[&str],
+        dist: &Path,
+        checksum: &mut impl FnMut(&[&str], fs::File) -> io::Result<i32>,
+        invoke: &mut Invoke<'_>,
+    ) -> Result<i32, String> {
+        if !matches!(preview, "true" | "false") {
+            return Err("invalid source job prerelease output".into());
+        }
+        if names.is_empty()
+            || names.iter().any(|name| {
+                !name.starts_with("chrono-")
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return Err("expected component asset filenames".into());
+        }
+        let file =
+            fs::File::create(dist.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
+        let code = match checksum(names, file) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("sha256sum: {error}");
+                if error.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                }
+            }
+        };
+        Ok(create_release(repo, tag, preview, names, code, invoke))
+    }
+
+    pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
+        let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
+        publish_assets(
+            &env("GITHUB_REPOSITORY")?,
+            &env("GITHUB_REF_NAME")?,
+            &env("PRERELEASE")?,
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            Path::new("."),
+            &mut |args, file| {
+                let status = Command::new("sha256sum").args(args).stdout(file).status()?;
+                Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+            },
+            &mut invoke,
+        )
     }
 
     pub fn run_self_release(operation: &str) -> Result<i32, String> {
