@@ -18,26 +18,26 @@ runs:
       if: runner.os == 'Linux' && runner.arch == 'X64'
       uses: carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad
       with:
-        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.12/chrono-distribution-linux-x86_64
+        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.13/chrono-distribution-linux-x86_64
         file-name: chrono-distribution
         location: ${{ github.env }}.chrono-installer
-        sha256: '43864006d00bffad6baeb652a92b9712e87429785d3e8a776de31d0dd6b1e2c2'
+        sha256: 'cbae87e6ae05460bd9bcd57f2ef476f71c6c54204f7fea13989d8ee95ea23da2'
     - id: linux-arm64
       if: runner.os == 'Linux' && runner.arch == 'ARM64'
       uses: carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad
       with:
-        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.12/chrono-distribution-linux-aarch64
+        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.13/chrono-distribution-linux-aarch64
         file-name: chrono-distribution
         location: ${{ github.env }}.chrono-installer
-        sha256: 'fcb31d59931ccd79cf192dffca824fa3985d1370088595e62dec449a95a9f547'
+        sha256: '4cad990ea270097d42cbb2d35a5a5e3989253b6bc58655adfebdd85bac86b7cd'
     - id: macos-arm64
       if: runner.os == 'macOS' && runner.arch == 'ARM64'
       uses: carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad
       with:
-        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.12/chrono-distribution-macos-aarch64
+        file-url: https://github.com/chrono-harness/chrono-harness-distribution/releases/download/v0.1.13/chrono-distribution-macos-aarch64
         file-name: chrono-distribution
         location: ${{ github.env }}.chrono-installer
-        sha256: '78eb14e01a8163eda38d1e20439e3d505bf19b97378569991a75ece6b37988c5'
+        sha256: '524d9fa0e5c1d820db2e0c9bad5671c703c50e4fb7c95b111f812434bd1baca9'
     - name: Report an unsupported runner
       if: steps.linux-x64.outcome == 'skipped' && steps.linux-arm64.outcome == 'skipped' && steps.macos-arm64.outcome == 'skipped'
       shell: bash
