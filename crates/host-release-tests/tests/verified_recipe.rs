@@ -117,6 +117,21 @@ fn binary_template_source_and_receipt() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn verified_recovery_selects_one_action_and_requires_protected_parent() {
+    use policy::template_plan::{checkout_allowed, recovery_mode, Recovery, recovery_run, recovery_complete, recovery_source};
+    expect_recipe(matches!(recovery_mode(false, 0), Recovery::Identify));
+    expect_recipe(matches!(recovery_mode(true, 0), Recovery::Dispatch));
+    expect_recipe(matches!(recovery_mode(true, 1), Recovery::Existing));
+    expect_recipe(recovery_run(true, true, false) && recovery_run(true, false, true));
+    expect_recipe(!recovery_run(false, true, true));
+    expect_recipe(!recovery_complete(1, 2) && recovery_complete(2, 2));
+    expect_recipe(!recovery_source(true, false, true));
+    expect_recipe(!checkout_allowed(true, true, false) && !checkout_allowed(true, false, true));
+    expect_recipe(checkout_allowed(true, true, true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+
 fn dependency_landing_command_preserves_the_two_workflow_entrypoints() {
     use policy::template_plan::landing_rejection;
     expect_recipe(landing_rejection("expected a CodeQL run ID and attempt") == 176);

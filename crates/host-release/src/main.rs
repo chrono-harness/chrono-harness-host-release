@@ -93,6 +93,21 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    use chrono_host_release::verified_recipe::template_plan::host::{run_checkout, run_recovery};
+    let landing = match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "recover-dependency-landing" => Some(run_recovery(rest)),
+        [cmd] if cmd == "checkout-dependency-landing" => Some(run_checkout(None)),
+        [cmd, flag, script] if cmd == "checkout-dependency-landing" && flag == "--python-entry" => {
+            Some(run_checkout(Some(script)))
+        }
+        _ => None,
+    };
+    if let Some(result) = landing {
+        return Ok(result.unwrap_or_else(|error| {
+            eprintln!("{error}");
+            1
+        }));
+    }
     if args
         .first()
         .is_some_and(|cmd| cmd == "publish-component-action")
