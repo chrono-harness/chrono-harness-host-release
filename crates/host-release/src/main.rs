@@ -93,6 +93,11 @@ fn run() -> Result<i32, String> {
                 .map_err(|_| "non UTF-8 release argument".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    use chrono_host_release::verified_recipe::compatible_update;
+    if compatible_update::invoked(&args) {
+        compatible_update::host::run()?;
+        return Ok(0);
+    }
     use chrono_host_release::verified_recipe::template_plan::host::{run_checkout, run_recovery};
     let landing = match args.as_slice() {
         [cmd, rest @ ..] if cmd == "recover-dependency-landing" => Some(run_recovery(rest)),

@@ -1,4 +1,119 @@
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn compatible_update_binds_commit_and_exact_output() {
+    use chrono_host_release::{
+        publication::{Commands, Reply},
+        verified_recipe::compatible_update::host::{NOTICE, admit, classify},
+    };
+    struct Api(Result<Reply, String>);
+    impl Commands for Api {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("no write request")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            assert_eq!(args, ["api", "repos/o/r/commits/abcdef"]);
+            std::mem::replace(&mut self.0, Err("duplicate request".into()))
+        }
+    }
+    let pull = json!({"head":{"sha":"abcdef","ref":"dependabot/cargo/api/dev/foo-1.10.0"},
+        "commits":1, "base":{"ref":"dev"}, "changed_files":1});
+    let update = json!({"packageEcosystem":"cargo","dependencyGroup":"","maintainerChanges":false,
+        "dependencyType":"direct:production","prevVersion":"1.9.9","newVersion":"1.10.0",
+        "updateType":"version-update:semver-minor","targetBranch":"dev",
+        "dependencyName":"foo","directory":"/api/dev"});
+    let commit = json!({"sha":"abcdef","author":{"login":"dependabot[bot]"},
+        "commit":{"verification":{"verified":true},
+        "message":"Bumps [foo](https://example.org) from 1.9.9 to 1.10.0.\n- dependency-name: foo"},
+        "files":[{"status":"modified","filename":"api/Cargo.lock"}]});
+    let updates = json!([update]);
+    let api = || {
+        Api(Ok(Reply {
+            exit: 0,
+            stdout: serde_json::to_vec(&commit).unwrap(),
+        }))
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("output");
+    fs::write(&out, b"previous\n").unwrap();
+    let check = |data: &Value, mut cmd: Api| {
+        let mut stdout = Vec::new();
+        classify(
+            "o/r",
+            &pull,
+            data,
+            &mut cmd,
+            || Ok(out.clone()),
+            &mut stdout,
+        )
+        .map(|()| stdout)
+    };
+    assert_eq!(check(&updates, api()).unwrap(), b"");
+    assert_eq!(
+        check(&json!([]), api()).unwrap(),
+        format!("{NOTICE}\n").as_bytes()
+    );
+    assert!(
+        check(
+            &updates,
+            Api(Ok(Reply {
+                exit: 1,
+                stdout: vec![]
+            }))
+        )
+        .is_err()
+    );
+    assert_eq!(
+        check(&updates, Api(Err("timeout".into()))).unwrap_err(),
+        "timeout"
+    );
+    assert_eq!(fs::read(out).unwrap(), b"previous\neligible=true\n");
+    for (key, value) in [
+        ("sha", json!("stale")),
+        ("author", Value::Null),
+        (
+            "files",
+            json!([{"status":"modified","filename":"api/dev/Cargo.lock"}]),
+        ),
+        (
+            "files",
+            json!([{"status":"added","filename":"api/Cargo.toml"}]),
+        ),
+    ] {
+        let mut bad = commit.clone();
+        bad[key] = value;
+        assert!(!admit(&pull, &bad, &updates));
+    }
+    for msg in [
+        "Bumps bar from 1.9.9 to 1.10.0.",
+        "Bumps foo from 1.9.9 to 1.10.0.\nBumps x from 1 to 2.",
+        "Bumps foo from 1.9.9 to 1.10.0.\ndependency-group: test",
+    ] {
+        let mut bad = commit.clone();
+        bad["commit"]["message"] = json!(format!("{msg}\n- dependency-name: foo"));
+        assert!(!admit(&pull, &bad, &updates));
+    }
+    for (old, new, expected) in [
+        ("0.9.9", "0.10.0", false),
+        ("1.9.9", "1.09.10", false),
+        ("1.0.0", "2.0.0", false),
+        ("1.0.0", "1.0.1", false),
+        ("1.9.0", "1.8.0", false),
+        ("1.0.0", "1.2.0-beta", false),
+        ("1.9.0", "1.100000000000000000000.0", true),
+    ] {
+        let mut evidence = commit.clone();
+        evidence["commit"]["message"] = json!(format!(
+            "Bumps foo from {old} to {new}.\n- dependency-name: foo"
+        ));
+        let mut data = updates.clone();
+        data[0]["prevVersion"] = json!(old);
+        data[0]["newVersion"] = json!(new);
+        assert_eq!(admit(&pull, &evidence, &data), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_host_release::{bootstrap, committed::Committed, execution::Environment};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
