@@ -1660,10 +1660,21 @@ pub mod host {
 
     pub fn run_recovery(args: &[String]) -> Result<i32, String> {
         use crate::publication::content::component_commands;
+        let (title, args) = match args {
+            [flag, minor, rest @ ..] if flag == "--python-entry" => (
+                if minor.parse::<usize>().is_ok_and(|minor| minor < 10) {
+                    "optional arguments"
+                } else {
+                    "options"
+                },
+                rest,
+            ),
+            _ => ("options", args),
+        };
         let usage = "usage: recover_landing.py [-h] [--dispatch WORKFLOW] repository pr";
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!(
-                "{usage}\n\nRecover a deployed dependency landing workflow from a merged pull request.\n\npositional arguments:\n  repository           GitHub owner/repository\n  pr                   number of the merged dependency PR\n\noptions:\n  -h, --help           show this help message and exit\n  --dispatch WORKFLOW  recover using the host workflow filename"
+                "{usage}\n\nRecover a deployed dependency landing workflow from a merged pull request.\n\npositional arguments:\n  repository           GitHub owner/repository\n  pr                   number of the merged dependency PR\n\n{title}:\n  -h, --help           show this help message and exit\n  --dispatch WORKFLOW  recover using the host workflow filename"
             );
             return Ok(0);
         }
@@ -1685,14 +1696,23 @@ pub mod host {
         Ok(0)
     }
 
-    pub fn run_checkout() -> Result<i32, String> {
+    pub fn run_checkout(script: Option<&str>) -> Result<i32, String> {
         let candidate = std::env::var("CANDIDATE").map_err(|_| "missing CANDIDATE")?;
         let base = std::env::var("BASE").map_err(|_| "missing BASE")?;
         checkout(
             &mut crate::publication::content::component_commands()?,
             &candidate,
             &base,
-        )?;
+        ).map_err(|message|{
+            let Some(script)=script else {return message;};
+            let line=match message.as_str(){
+                "expected full commit IDs for the landed merge and first parent"=>9,
+                "landed merge first parent differs from the selected base"=>14,
+                "checkout did not reach the selected merge"=>17,
+                _=>return message,
+            };
+            format!("Traceback (most recent call last):\n  File \"{script}\", line 21, in <module>\n    checkout(os.environ[\"CANDIDATE\"], os.environ[\"BASE\"])\n  File \"{script}\", line {line}, in checkout\n    raise ValueError(\"{message}\")\nValueError: {message}")
+        })?;
         Ok(0)
     }
 

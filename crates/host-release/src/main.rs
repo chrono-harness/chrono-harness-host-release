@@ -96,7 +96,10 @@ fn run() -> Result<i32, String> {
     use chrono_host_release::verified_recipe::template_plan::host::{run_checkout, run_recovery};
     let landing = match args.as_slice() {
         [cmd, rest @ ..] if cmd == "recover-dependency-landing" => Some(run_recovery(rest)),
-        [cmd] if cmd == "checkout-dependency-landing" => Some(run_checkout()),
+        [cmd] if cmd == "checkout-dependency-landing" => Some(run_checkout(None)),
+        [cmd, flag, script] if cmd == "checkout-dependency-landing" && flag == "--python-entry" => {
+            Some(run_checkout(Some(script)))
+        }
         _ => None,
     };
     if let Some(result) = landing {
