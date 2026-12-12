@@ -99,31 +99,9 @@ jobs:
       always() && ((github.event_name == 'push' && needs.publish.result == 'success' &&
       needs.source.outputs.prerelease == 'false') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
-    runs-on: ubuntu-24.04
     permissions:
       contents: write
-    steps:
-      - name: Check out the installation Action template
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-copier
-          ref: 30c417cccb67b27ec878ef4665f0b79550aea341
-          path: copier
-          persist-credentials: false
-      - name: Install the verified component publisher
-        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
-        with:
-          version: 2026.11.12
-          cache: false
-          mise_toml: |
-            [tools."http:chrono-host-release"]
-            version = "0.1.17"
-            bin = "chrono-host-release"
-            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17/chrono-host-release-linux-x86_64"
-            checksum = "sha256:6a1d6abccd2d7b6a90a970ee5a8fca65d952b091eb0cc904f41ef490c7b7a02d"
-      - name: Publish the exact stable release as a fixed installation Action
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          BINARY: chrono-host-release
-        run: chrono-host-release publish-component-action --workflow copier/.github/release/setup-component.yml
+    uses: chrono-harness/chrono-harness-copier/.github/workflows/publish-component-action.yml@6c734af929a8a272294110e4d040e0eea9ad5470
+    with:
+      binary: chrono-host-release
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
