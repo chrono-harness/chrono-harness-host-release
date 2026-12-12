@@ -1562,6 +1562,22 @@ pub fn install_page_token(
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
+pub fn install_page_error(raw: &str) -> Option<&'static str> {
+    use crate::verified_recipe::release_document::split;
+    let start = raw.rfind("\nHTTP/").map_or(0, |i| i + 1);
+    let (status, headers, _) = split(raw[start..].as_bytes()).ok()?;
+    let limited = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    match status {
+        429 => Some("GitHub API rate limit reached."),
+        403 if limited => Some("GitHub API rate limit reached."),
+        401 | 403 => Some("GitHub API access denied."),
+        _ => None,
+    }
+}
+
 /// Collect the original response files in a fresh directory in the caller's private
 /// installation scratch. Only a complete, successfully parsed series is published.
 #[cfg(not(verus_keep_ghost))]
@@ -1629,6 +1645,12 @@ pub fn download_install_pages(
             ));
         let status = run_curl(curl, authorization.as_bytes()).map_err(Failure::Invalid)?;
         if status != 0 {
+            if status == 22
+                && let Ok(raw) = fs::read_to_string(&headers)
+                && let Some(message) = install_page_error(&raw)
+            {
+                eprintln!("{message}");
+            }
             eprintln!("Failed to read releases for {repository} (page {page}).");
             return Err(Failure::Transport(status));
         }
