@@ -1256,6 +1256,170 @@ mod content_assets {
         branch_ref: Option<Value>,
         ref_denied: bool,
     }
+    #[test]
+    fn temporary_qualification_uses_the_owned_public_asset_and_preserves_cleanup_after_failure() {
+        use chrono_host_release::publication::content::qualification_step;
+        use std::collections::VecDeque;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Mock {
+            calls: VecDeque<(String, Vec<String>, Reply)>,
+            payload: std::path::PathBuf,
+        }
+        impl Commands for Mock {
+            fn body(&mut self, _: &Value) -> Result<String, String> {
+                unreachable!()
+            }
+            fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+                let (expected, argv, reply) = self.calls.pop_front().expect("unexpected command");
+                assert_eq!(program, expected);
+                assert_eq!(args, argv);
+                if args.first().is_some_and(|value| value == "release") && reply.exit == 0 {
+                    fs::write(&self.payload, b"fixture").unwrap();
+                }
+                Ok(reply)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let payload = work.join("payload");
+        let fixture = payload.join("tool");
+        let envfile = work.join("github.env");
+        fs::write(&envfile, "").unwrap();
+        let pin = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d".to_owned();
+        let env = |key: &str| -> Result<String, String> {
+            Ok(match key {
+                "GITHUB_REPOSITORY" => "org/repo",
+                "ASSET" => "tool",
+                "PREFIX" => "test",
+                "VERSION" => "v1.0.0",
+                "SHA256" => &pin,
+                "GITHUB_RUN_ID" => "82",
+                "GITHUB_RUN_ATTEMPT" => "3",
+                "GITHUB_ENV" => envfile.to_str().unwrap(),
+                "TAG" => "test-82-3",
+                "TARGET_COMMIT" | "GITHUB_SHA" => OID,
+                other => panic!("unexpected environment {other}"),
+            }
+            .into())
+        };
+        let call = |program: &str, args: &[&str], exit: i32, stdout: Vec<u8>| {
+            (
+                program.to_owned(),
+                args.iter().map(|s| s.to_string()).collect(),
+                Reply { exit, stdout },
+            )
+        };
+        let mut mock = Mock {
+            calls: [call(
+                "gh",
+                &[
+                    "release",
+                    "download",
+                    "v1.0.0",
+                    "--repo",
+                    "org/repo",
+                    "--pattern",
+                    "tool",
+                    "--dir",
+                    payload.to_str().unwrap(),
+                ],
+                0,
+                vec![],
+            )]
+            .into(),
+            payload: fixture.clone(),
+        };
+        let mut output = vec![];
+        assert_eq!(
+            qualification_step("prepare", work, &env, &mut mock, &mut output).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&envfile).unwrap(), b"TAG=test-82-3\n");
+        assert_ne!(
+            fs::metadata(&fixture).unwrap().permissions().mode() & 0o100,
+            0
+        );
+        assert_eq!(output, b"payload/tool: OK\n");
+        let ownership = work.join("ownership.jsonl");
+        let events: String = [("draft-create-requested", None, None), ("draft-created", Some(7u64),None), ("tag-created", Some(7u64),Some(TAG_OID))].iter().map(|(event,release,reference)| format!("{}\n",json!({"repository":"org/repo","tag":"test-82-3","target_commit":OID,"event":event,"release_id":release,"ref_oid":reference}))).collect();
+        fs::write(&ownership, &events).unwrap();
+        let row = json!({"id":6,"name":"tool","state":"uploaded","size":7,"digest":format!("sha256:{pin}")});
+        let public = json!({"id":7,"tag_name":"test-82-3","draft":false,"assets":[row]});
+        let metadata = |value: &Value| {
+            call(
+                "gh",
+                &["api", "repos/org/repo/releases/7"],
+                0,
+                value.to_string().into_bytes(),
+            )
+        };
+        let download = |exit, bytes: &[u8]| {
+            call(
+                "gh",
+                &[
+                    "api",
+                    "-H",
+                    "Accept: application/octet-stream",
+                    "repos/org/repo/releases/assets/6",
+                ],
+                exit,
+                bytes.to_vec(),
+            )
+        };
+        for (exit, bytes, success) in [
+            (0, &b"fixture"[..], true),
+            (0, &b"corrupt"[..], false),
+            (7, &b"partial"[..], false),
+        ] {
+            mock.calls
+                .extend([metadata(&public), download(exit, bytes)]);
+            output.clear();
+            let result = qualification_step("readback", work, &env, &mut mock, &mut output);
+            if success {
+                assert_eq!(result.unwrap(), 0);
+                assert_eq!(
+                    String::from_utf8(output.clone()).unwrap(),
+                    format!("downloaded: OK\nasset_id=6 sha256={pin} consumer={OID}\n")
+                );
+            } else if exit != 0 {
+                assert_eq!(result.unwrap(), exit);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(fs::read(work.join("downloaded")).unwrap(), bytes);
+            assert!(mock.calls.is_empty());
+        }
+        for wrong in [
+            json!({"id":9,"tag_name":"test-82-3","draft":false,"assets":[row]}),
+            json!({"id":7,"tag_name":"test-82-3","draft":true,"assets":[row]}),
+            json!({"id":7,"tag_name":"test-82-3","draft":false,"assets":[row,row]}),
+        ] {
+            mock.calls.push_back(metadata(&wrong));
+            assert!(qualification_step("readback", work, &env, &mut mock, &mut output).is_err());
+            assert!(mock.calls.is_empty());
+        }
+        mock.calls.push_back(call(
+            fixture.to_str().unwrap(),
+            &[
+                "cleanup-created-assets",
+                ownership.to_str().unwrap(),
+                "org/repo",
+                "test",
+                OID,
+            ],
+            8,
+            b"cleanup result\n".to_vec(),
+        ));
+        output.clear();
+        assert_eq!(
+            qualification_step("cleanup", work, &env, &mut mock, &mut output).unwrap(),
+            8
+        );
+        assert_eq!(output, format!("{events}cleanup result\n").as_bytes());
+        assert!(mock.calls.is_empty());
+    }
+
     impl Github {
         fn record(&self) -> Value {
             json!({"id":7,"tag_name":"content-123","target_commitish":OID,"draft":self.draft,"body":self.declaration})
