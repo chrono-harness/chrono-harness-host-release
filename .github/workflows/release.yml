@@ -21,17 +21,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install the fixed release verifier
-        uses: chrono-harness/chrono-harness-host-release@d9b8dafd88d838d21dab8b71cba8683db0098a8c
+      - name: Install the fixed native release tool
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         with:
-          add-to-path: 'true'
+          version: 2026.11.12
+          cache: false
+          mise_toml: |
+            [tools."http:chrono-host-release"]
+            version = "0.1.18-alpha.4"
+            bin = "chrono-host-release"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.18-alpha.4/chrono-host-release-linux-x86_64"
+            checksum = "sha256:00c92bf59d4d3cf7f7be85b73094518795f501f7a9263ca0bb3296d2fe8e1095"
       - name: Verify release branch
         id: tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          prerelease=$(chrono-host-release check-pushed-tag "$GITHUB_REF_NAME" --prerelease)
-          printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
+        run: chrono-host-release check-pushed-tag "$GITHUB_REF_NAME" --github-output
   build:
     needs: source
     strategy:
@@ -73,18 +76,23 @@ jobs:
         with:
           path: ${{ runner.temp }}/dist
           merge-multiple: true
+      - name: Install the fixed native release tool
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          version: 2026.11.12
+          cache: false
+          mise_toml: |
+            [tools."http:chrono-host-release"]
+            version = "0.1.18-alpha.4"
+            bin = "chrono-host-release"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.18-alpha.4/chrono-host-release-linux-x86_64"
+            checksum = "sha256:00c92bf59d4d3cf7f7be85b73094518795f501f7a9263ca0bb3296d2fe8e1095"
       - name: Publish binaries and their checksums
         working-directory: ${{ runner.temp }}/dist
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.source.outputs.prerelease }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha256sum chrono-host-release-macos-aarch64 chrono-host-release-linux-x86_64 chrono-host-release-linux-aarch64 > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE" \
-            chrono-host-release-macos-aarch64 chrono-host-release-linux-x86_64 chrono-host-release-linux-aarch64 SHA256SUMS
+        run: chrono-host-release publish-self-release
   publish-install-action:
     needs: [source, publish]
     if: >-
