@@ -104,7 +104,9 @@ pub mod host {
             let native = native_failure
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), reply.exit));
-            return Err(Failure::gh_exit(&args, reply.exit, Some(native)));
+            return Err(Failure::gh_exit(&args, reply.exit, Some(native))
+                .at("api.check_output")
+                .at("config.api"));
         }
         let response = super::super::component_cli::host::json_input(
             super::super::component_cli::host::utf8(&reply.stdout)?,
@@ -660,7 +662,9 @@ pub mod host {
                     run["event"].as_str(),
                     Some("workflow_dispatch" | "workflow_run")
                 ) {
-                let pub_config = self.config(repo, workflow_sha)?;
+                let pub_config = self
+                    .config(repo, workflow_sha)
+                    .map_err(|e| e.at("event.workflow_config"))?;
                 let check_config = &pub_config["check"];
                 let selected = run["path"]
                     == format!(".github/workflows/{}", field(check_config, "file")?)
@@ -689,7 +693,13 @@ pub mod host {
                 None if route == "dispatch" => workflow_sha,
                 None => field(run, "head_sha")?,
             };
-            let source_config = self.config(repo, fixed)?;
+            let source_config = self.config(repo, fixed).map_err(|e| {
+                e.at(if landing.is_some() {
+                    "event.receipt_config"
+                } else {
+                    "event.source_config"
+                })
+            })?;
             let mut config = source_config.clone();
             check(
                 matches!(config["kind"].as_str(), Some("binary" | "copier")),
@@ -1015,8 +1025,9 @@ pub mod host {
     }
 
     pub fn run() -> Result<(), Failure> {
-        let repository = env("GITHUB_REPOSITORY")?;
-        let event = read_json(Path::new(&env("GITHUB_EVENT_PATH")?))?;
+        let repository = env("GITHUB_REPOSITORY").map_err(|e| e.at("plan.repository"))?;
+        let path = env("GITHUB_EVENT_PATH").map_err(|e| e.at("plan.event_path"))?;
+        let event = read_json(Path::new(&path)).map_err(|e| e.at("plan.read_event"))?;
         let mut commands = crate::publication::content::roadmap_commands()?;
         let result = Github {
             commands: &mut commands,
@@ -1024,11 +1035,14 @@ pub mod host {
         .plan_script(
             &repository,
             &event,
-            &env("GITHUB_EVENT_NAME")?,
-            &env("GITHUB_SHA")?,
-        )?;
+            &env("GITHUB_EVENT_NAME").map_err(|e| e.at("plan.event_name"))?,
+            &env("GITHUB_SHA").map_err(|e| e.at("plan.workflow_sha"))?,
+        )
+        .map_err(|e| e.at("plan.call"))?;
         result.write_to(std::io::stdout().lock(), || {
-            env("GITHUB_OUTPUT").map(Into::into)
+            env("GITHUB_OUTPUT")
+                .map(Into::into)
+                .map_err(|e| e.at("plan.output_variable"))
         })
     }
 }

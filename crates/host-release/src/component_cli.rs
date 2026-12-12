@@ -94,6 +94,7 @@ pub mod host {
         class: &'static str,
         reason: String,
         native: Option<String>,
+        frames: Vec<&'static str>,
     }
 
     impl Failure {
@@ -102,6 +103,7 @@ pub mod host {
                 class,
                 reason: reason.into(),
                 native: None,
+                frames: Vec::new(),
             }
         }
 
@@ -120,6 +122,7 @@ pub mod host {
                     quoted(detail)
                 ),
                 native: Some(native),
+                frames: Vec::new(),
             }
         }
 
@@ -131,6 +134,7 @@ pub mod host {
                     command_text(args)
                 ),
                 native,
+                frames: Vec::new(),
             }
         }
 
@@ -143,6 +147,7 @@ pub mod host {
                 class: "KeyError",
                 reason: format!("'{key}'"),
                 native: Some(format!("missing {key}")),
+                frames: Vec::new(),
             }
         }
 
@@ -170,7 +175,18 @@ pub mod host {
                 class,
                 reason,
                 native: Some(native),
+                frames: Vec::new(),
             }
+        }
+
+        pub(crate) fn at(mut self, frame: &'static str) -> Self {
+            self.frames.push(frame);
+            self
+        }
+
+        pub(crate) fn diagnostic(&self) -> serde_json::Value {
+            serde_json::json!({"class": self.class, "message": self.reason,
+                "frames": self.frames.iter().rev().collect::<Vec<_>>()})
         }
 
         pub(crate) fn native(self) -> String {
@@ -190,6 +206,21 @@ pub mod host {
     pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
         let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
         json_input(utf8(&bytes)?)
+    }
+
+    /// The caller owns the private output file. Business stdout and subprocess diagnostics
+    /// keep their original streams and each publication operation executes exactly once.
+    pub fn finish_diagnostic(result: Result<(), Failure>, output: &Path) -> Result<i32, String> {
+        let status = super::public_result(result.is_ok());
+        if let Err(error) = result {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(output)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_writer(file, &error.diagnostic()).map_err(|e| e.to_string())?;
+        }
+        Ok(status)
     }
 
     pub fn finish(result: Result<(), Failure>) -> i32 {
@@ -278,6 +309,7 @@ pub mod host {
             Failure {
                 class: "json.decoder.JSONDecodeError",
                 native: Some(native.clone()),
+                frames: Vec::new(),
                 reason: format!(
                     "{reason}: line {line} column {col} (char {})",
                     prefix.chars().count()

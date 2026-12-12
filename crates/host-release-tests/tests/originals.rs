@@ -3655,6 +3655,28 @@ fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
     for command in ["plan-template-release", "publish-template-release"] {
         assert_eq!(invoke(command, &[]), "KeyError: 'GITHUB_REPOSITORY'\n");
     }
+    for (command, site) in [
+        ("plan-template-release", "plan.repository"),
+        ("publish-template-release", "publish.repository"),
+    ] {
+        let destination = directory.path().join("diagnostic.json");
+        fs::write(&destination, "old diagnostic").unwrap();
+        let result = std::process::Command::new(&exe)
+            .arg(command)
+            .arg("--copier-diagnostic")
+            .arg(&destination)
+            .env_remove("GITHUB_REPOSITORY")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        let diagnostic: serde_json::Value =
+            serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(
+            diagnostic,
+            serde_json::json!({"class":"KeyError","message":"'GITHUB_REPOSITORY'","frames":[site]})
+        );
+    }
     let repo = ("GITHUB_REPOSITORY", "owner/repo");
     let path = ("GITHUB_EVENT_PATH", event.to_str().unwrap());
     assert_eq!(
