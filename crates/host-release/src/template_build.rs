@@ -50,6 +50,24 @@ pub fn after_cargo_step(current: CargoStep, status: i32) -> (next: CargoStep)
         CargoStep::Copy => CargoStep::Finished(0),
     }
 }
+/// The original build script's Cargo, exercise and copy commands occupy lines 5-7.
+pub fn script_spawn_error(step: CargoStep, missing: bool) -> (result: (u8, bool, i32))
+    ensures result == match step {
+        CargoStep::Compile => (5u8, missing, if missing { 127i32 } else { 126i32 }),
+        CargoStep::Exercise => (6u8, false, if missing { 127i32 } else { 126i32 }),
+        CargoStep::Copy => (7u8, missing, if missing { 127i32 } else { 126i32 }),
+        CargoStep::Finished(code) => (0u8, false, code),
+    },
+{
+    let status = if missing { 127 } else { 126 };
+    match step {
+        CargoStep::Compile => (5, missing, status),
+        CargoStep::Exercise => (6, false, status),
+        CargoStep::Copy => (7, missing, status),
+        CargoStep::Finished(code) => (0, false, code),
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
 pub struct Receipt<'a> { pub id: &'a str, pub archive: &'a str, pub file: &'a str, pub run: &'a str, pub attempt: &'a str }
 
@@ -66,7 +84,9 @@ pub mod host {
     use crate::{codec, files};
     use serde_json::Value;
     use std::{
-        env, fs,
+        env,
+        ffi::{OsStr, OsString},
+        fs,
         io::{self, Write},
         os::unix::process::ExitStatusExt,
         path::Path,
@@ -254,6 +274,127 @@ pub mod host {
         }
     }
 
+    /// Keep the shell's literal slash concatenation, including empty operands
+    /// and repeated separators observable by the compiler, executable and cp.
+    fn joined(parts: &[&OsStr]) -> OsString {
+        let mut result = OsString::new();
+        for part in parts {
+            result.push(part);
+        }
+        result
+    }
+
+    fn cargo_build(
+        manifest: &OsStr,
+        binary: &OsStr,
+        platform: &OsStr,
+        destination: &OsStr,
+        target: Option<&OsStr>,
+        mut command: impl FnMut(CargoStep, &OsStr, &[&OsStr]) -> Result<i32, (i32, String)>,
+    ) -> Result<i32, (i32, String)> {
+        let executable = target.map(|target| joined(&[target, OsStr::new("/release/"), binary]));
+        let exercised = || {
+            executable
+                .as_deref()
+                .ok_or_else(|| (1, "CARGO_TARGET_DIR: unbound variable".into()))
+        };
+        let artifact = joined(&[
+            destination,
+            OsStr::new("/"),
+            binary,
+            OsStr::new("-"),
+            platform,
+        ]);
+        let mut step = CargoStep::Compile;
+        loop {
+            let status = match step {
+                CargoStep::Compile => command(
+                    step,
+                    OsStr::new("cargo"),
+                    &[
+                        OsStr::new("build"),
+                        OsStr::new("--release"),
+                        OsStr::new("--locked"),
+                        OsStr::new("--manifest-path"),
+                        manifest,
+                    ],
+                )?,
+                CargoStep::Exercise => command(step, exercised()?, &[OsStr::new("--help")])?,
+                CargoStep::Copy => command(step, OsStr::new("cp"), &[exercised()?, &artifact])?,
+                CargoStep::Finished(status) => return Ok(status),
+            };
+            step = after_cargo_step(step, status);
+        }
+    }
+
+    pub fn script_build(
+        launcher: &OsStr,
+        manifest: &OsStr,
+        binary: &OsStr,
+        platform: &OsStr,
+        destination: &OsStr,
+        target: Option<&OsStr>,
+        invoke: &mut impl FnMut(&OsStr, &[&OsStr]) -> io::Result<i32>,
+        stderr: &mut impl Write,
+    ) -> i32 {
+        use std::os::unix::ffi::OsStrExt;
+        let result = cargo_build(
+            manifest,
+            binary,
+            platform,
+            destination,
+            target,
+            |step, program, argv| {
+                invoke(program, argv).or_else(|error| {
+                    let missing = error.kind() == io::ErrorKind::NotFound;
+                    let (line, missing_command, status) = super::script_spawn_error(step, missing);
+                    let reason = if missing_command {
+                        "command not found".to_owned()
+                    } else {
+                        let message = error.to_string();
+                        match error.raw_os_error() {
+                            Some(code) => message
+                                .trim_end_matches(&format!(" (os error {code})"))
+                                .to_owned(),
+                            None => message,
+                        }
+                    };
+                    let _ = stderr.write_all(launcher.as_bytes());
+                    let _ = write!(stderr, ": line {line}: ");
+                    let _ = stderr.write_all(program.as_bytes());
+                    let _ = writeln!(stderr, ": {reason}");
+                    Ok(status)
+                })
+            },
+        );
+        result.unwrap_or_else(|(code, message)| {
+            let _ = stderr.write_all(launcher.as_bytes());
+            let _ = writeln!(stderr, ": line 6: {message}");
+            code
+        })
+    }
+
+    pub fn run_script(args: &[OsString]) -> Result<i32, String> {
+        let [launcher, manifest, binary, platform, destination] = args else {
+            return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".into());
+        };
+        Ok(script_build(
+            launcher,
+            manifest,
+            binary,
+            platform,
+            destination,
+            env::var_os("CARGO_TARGET_DIR").as_deref(),
+            &mut |program, argv| {
+                let status = Command::new(program).args(argv).status()?;
+                Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+            },
+            &mut io::stderr().lock(),
+        ))
+    }
+
     pub fn build(
         config: &Path,
         dist: &Path,
@@ -275,37 +416,18 @@ pub mod host {
                 .as_str()
                 .filter(|v| Path::new(v).file_name().and_then(|s| s.to_str()) == Some(*v))
                 .ok_or_else(|| (2, "binary must be an executable filename".into()))?;
-            let executable = cargo_target.map(|target| format!("{target}/release/{binary}"));
-            let exercised = || {
-                executable
-                    .as_deref()
-                    .ok_or_else(|| (1, "CARGO_TARGET_DIR: unbound variable".into()))
-            };
-            let artifact = format!("{destination}/{binary}-{platform}");
-            let mut step = CargoStep::Compile;
-            loop {
-                let status = match step {
-                    CargoStep::Compile => {
-                        execute(
-                            invoke,
-                            "cargo",
-                            &[
-                                "build",
-                                "--release",
-                                "--locked",
-                                "--manifest-path",
-                                manifest,
-                            ],
-                            false,
-                        )
-                        .0
-                    }
-                    CargoStep::Exercise => execute(invoke, exercised()?, &["--help"], false).0,
-                    CargoStep::Copy => execute(invoke, "cp", &[exercised()?, &artifact], false).0,
-                    CargoStep::Finished(status) => return Ok(status),
-                };
-                step = after_cargo_step(step, status);
-            }
+            return cargo_build(
+                OsStr::new(manifest),
+                OsStr::new(binary),
+                OsStr::new(platform),
+                OsStr::new(destination),
+                cargo_target.map(OsStr::new),
+                |_, program, args| {
+                    // These values came from the UTF-8 release config and job environment.
+                    let argv: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+                    Ok(execute(invoke, program.to_str().unwrap(), &argv, false).0)
+                },
+            );
         }
         let build = field(&config, "build")?;
         Ok(execute(

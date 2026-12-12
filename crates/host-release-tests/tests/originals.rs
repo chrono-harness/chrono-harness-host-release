@@ -3727,6 +3727,95 @@ fn binary_template_build_and_receipt_use_the_original_artifact() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn script_build_leaves_destination_to_cp_and_preserves_raw_arguments() {
+    use chrono_host_release::verified_recipe::template_build::host::script_build;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("absent");
+    let existing = root.path().join("exists");
+    std::fs::create_dir(&existing).unwrap();
+    let script = OsStr::new(".chrono-harness/build-release.sh");
+    let manifest = OsStr::new("crates/pr/Cargo.toml");
+    let binary = OsStr::new("chrono-pr");
+    let platform = OsStr::from_bytes(b"platform-\xff");
+    let target = OsStr::from_bytes(b"./build-\xfe");
+    let exe = OsStr::from_bytes(b"./build-\xfe/release/chrono-pr");
+    for dest in [&existing, &missing] {
+        for (failure, expected) in [(0, 0), (1, 101), (2, 17), (3, 1)] {
+            let mut stderr = Vec::new();
+            let mut calls = 0;
+            let code = script_build(
+                script,
+                manifest,
+                binary,
+                platform,
+                dest.as_os_str(),
+                Some(target),
+                &mut |program, args| {
+                    calls += 1;
+                    match calls {
+                        1 => {
+                            assert_eq!(program, "cargo");
+                            let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                            assert_eq!(
+                                args,
+                                [
+                                    b"build".as_slice(),
+                                    b"--release",
+                                    b"--locked",
+                                    b"--manifest-path",
+                                    manifest.as_bytes()
+                                ]
+                            );
+                        }
+                        2 => {
+                            assert_eq!(program, exe);
+                            assert_eq!(args, ["--help"]);
+                        }
+                        3 => {
+                            assert_eq!(program, "cp");
+                            assert_eq!(args[0], exe);
+                            assert_eq!(
+                                args[1].as_bytes(),
+                                [dest.as_os_str().as_bytes(), b"/chrono-pr-platform-\xff"].concat()
+                            );
+                        }
+                        _ => panic!("unexpected command"),
+                    }
+                    Ok(if calls == failure { expected } else { 0 })
+                },
+                &mut stderr,
+            );
+            assert_eq!(code, expected);
+            assert_eq!(calls, if failure == 0 { 3 } else { failure });
+            assert!(stderr.is_empty());
+            assert!(!missing.exists());
+        }
+    }
+    let mut stderr = Vec::new();
+    let code = script_build(
+        script,
+        manifest,
+        binary,
+        platform,
+        missing.as_os_str(),
+        None,
+        &mut |program, _| {
+            assert_eq!(program, "cargo");
+            Ok(0)
+        },
+        &mut stderr,
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        b".chrono-harness/build-release.sh: line 6: CARGO_TARGET_DIR: unbound variable\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
     use chrono_host_release::verified_recipe::template_build::host::build;
     use std::fs;

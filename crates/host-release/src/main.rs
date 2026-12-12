@@ -80,8 +80,14 @@ use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
 fn run() -> Result<i32, String> {
-    let args = std::env::args_os()
-        .skip(1)
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, mode, rest @ ..] = arguments.as_slice() {
+        if command == "build-template-binary" && mode == "--script" {
+            return chrono_host_release::verified_recipe::template_build::host::run_script(rest);
+        }
+    }
+    let args = arguments
+        .into_iter()
         .map(|s| {
             s.into_string()
                 .map_err(|_| "non UTF-8 release argument".to_owned())
