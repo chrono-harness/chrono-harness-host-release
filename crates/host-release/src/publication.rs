@@ -1757,16 +1757,16 @@ pub mod content {
         let rows = release["assets"]
             .as_array()
             .ok_or_else(|| error("missing release assets"))?;
-        let mut matches = rows
-            .iter()
-            .filter(|row| row["name"].as_str() == Some(&asset));
-        let row = matches
-            .next()
-            .ok_or_else(|| error("missing qualification asset"))?;
+        let names: Vec<_> = rows.iter().map(|row| row["name"].as_str()).collect();
+        let row = match policy::installation_asset(&names, &asset) {
+            policy::NamedAsset::Found(index) => &rows[index],
+            policy::NamedAsset::Missing => return Err(error("missing qualification asset")),
+            policy::NamedAsset::Duplicate => return Err(error("duplicate qualification asset")),
+        };
         let id = row["id"]
             .as_u64()
-            .filter(|id| *id > 0 && matches.next().is_none())
-            .ok_or_else(|| error("ambiguous qualification asset"))?;
+            .filter(|id| policy::positive(Some(*id)))
+            .ok_or_else(|| error("invalid qualification asset ID"))?;
         let downloaded = work.join("downloaded");
         let reply = commands.execute(
             "gh",
