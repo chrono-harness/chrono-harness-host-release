@@ -3,8 +3,16 @@
 use vstd::prelude::*;
 
 verus! {
-pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("../../../.chrono-harness/ci/component.json")
+pub fn deployed_ci_installer() -> (&'static str, &'static str) {
+    (include_str!("../../../.chrono-harness/ci/install.sh"),
+     include_str!("../../../.chrono-harness/ci/component.json"))
+}
+
+/// The two platform launchers forward all arguments to the local seed with component.json.
+pub fn deployed_ci_entry(digest: &String) -> (accepted: bool)
+    ensures accepted == (digest@ == "59058a820d621fc7238383576ccaaa99f3c8fac378a1e61eb6baeae030d51c7c"@),
+{
+    *digest == "59058a820d621fc7238383576ccaaa99f3c8fac378a1e61eb6baeae030d51c7c".to_string()
 }
 
 /// A mise setup installs tools first and refreshes the rules only when selected.
@@ -145,7 +153,14 @@ mod native {
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn hosted_installer_selects_verified_component_paths() {
-    let installer: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+    use sha2::{Digest, Sha256};
+    let (launcher, request) = deployed_ci_installer();
+    let digest: String = Sha256::digest(launcher.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(deployed_ci_entry(&digest));
+    let installer: serde_json::Value = serde_json::from_str(request).unwrap();
     let tools = installer["tools"].as_array().unwrap();
     assert!(tools.iter().any(|item| item == "chrono-ci"));
     assert!(!tools.iter().any(|item| {
