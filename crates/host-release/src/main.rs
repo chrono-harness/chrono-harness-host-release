@@ -126,6 +126,20 @@ fn run() -> Result<i32, String> {
     if let [command] = args.as_slice() {
         if matches!(
             command.as_str(),
+            "stage-self-release" | "publish-self-release"
+        ) {
+            return Ok(
+                chrono_host_release::verified_recipe::template_build::host::run_self_release(
+                    command,
+                )
+                .unwrap_or_else(|message| {
+                    eprintln!("{message}");
+                    1
+                }),
+            );
+        }
+        if matches!(
+            command.as_str(),
             "bind-template-source" | "build-template-binary" | "record-template-artifact"
         ) {
             return Ok(chrono_host_release::verified_recipe::template_build::host::run(command));
@@ -250,7 +264,8 @@ fn run() -> Result<i32, String> {
         chrono_host_release::template_run::check(std::io::stdin().lock())?;
         return Ok(0);
     }
-    if let Some(requested) = pushed_tag_command(&args) {
+    let github_output = matches!(args.as_slice(), [cmd, _, flag] if cmd == "check-pushed-tag" && flag == "--github-output");
+    if let Some(requested) = pushed_tag_command(&args).or(github_output.then_some(true)) {
         use chrono_host_release::identity::{admitted_tag_branch, pushed_tag_output};
         use std::io::Write;
         let branch = admitted_tag_branch(&args[1], |args| {
@@ -264,10 +279,20 @@ fn run() -> Result<i32, String> {
                 String::from_utf8(output.stdout).map_err(|e| e.to_string())?,
             ))
         })?;
-        std::io::stdout()
-            .lock()
-            .write_all(pushed_tag_output(&branch, requested).as_bytes())
-            .map_err(|e| e.to_string())?;
+        let line = pushed_tag_output(&branch, requested);
+        if github_output {
+            let path = std::env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            write!(file, "prerelease={line}").map_err(|e| e.to_string())?;
+        } else {
+            std::io::stdout()
+                .lock()
+                .write_all(line.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
         return Ok(0);
     }
     if let Some(headers) = release_page_headers(&args) {
