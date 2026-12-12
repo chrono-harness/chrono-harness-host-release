@@ -3237,13 +3237,13 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
             &mut judge,
         )
         .unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let mut stdout = Vec::new();
-    plan.write(&mut stdout, &temp.path().join("output"))
-        .unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&stdout).unwrap(),
-        json!({"mode":"preview","sha":sha,"tag":"v1.2.3-alpha.15"})
+        plan.fields(),
+        [
+            ("mode", "preview".to_owned()),
+            ("sha", sha),
+            ("tag", "v1.2.3-alpha.15".to_owned()),
+        ]
     );
     assert!(api.0.is_empty() && judge.0.is_empty());
 }

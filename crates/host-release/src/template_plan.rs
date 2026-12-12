@@ -703,6 +703,11 @@ pub mod host {
     #[derive(Debug, PartialEq, Eq)]
     pub struct Plan(Vec<(&'static str, String)>);
     impl Plan {
+        /// The source selector returns its fields before a workflow writes any output.
+        pub fn fields(&self) -> &[(&'static str, String)] {
+            &self.0
+        }
+
         fn complete(tag: &str, sha: &str) -> Self {
             Self(vec![
                 ("mode", "complete".into()),
