@@ -102,8 +102,8 @@ tool_versions:
     chrono-judge-cost: v0.1.8
     chrono-judge-filemap: v0.1.18
     chrono-judge-mixed: v0.1.11
-    chrono-judge-projects: v0.1.19
-    chrono-judge-registration: v0.1.29
+    chrono-judge-projects: v0.1.25
+    chrono-judge-registration: v0.1.43
     chrono-judge-routes: v0.1.14
     chrono-judge-workflow: v0.1.16-alpha.1
     chrono-pr: v0.1.27
