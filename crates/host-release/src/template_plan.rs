@@ -1331,19 +1331,39 @@ pub mod host {
     }
 
     pub fn run() -> Result<(), Failure> {
-        run_source(&mut NativeJudge, PlanSource::Template)
+        run_source(
+            &mut NativeJudge,
+            PlanSource::Template,
+            crate::publication::content::roadmap_commands,
+        )
     }
 
     /// Execute the source distribution command, including its external release judges.
     pub fn run_script(judge: &mut impl PlanJudge) -> Result<(), Failure> {
-        run_source(judge, PlanSource::OriginalScript)
+        run_source(
+            judge,
+            PlanSource::OriginalScript,
+            crate::publication::content::roadmap_commands,
+        )
     }
 
-    fn run_source(judge: &mut impl PlanJudge, source: PlanSource) -> Result<(), Failure> {
+    /// A source invocation already has its caller's command boundary, including stderr and PATH.
+    pub fn run_original(
+        commands: impl Commands,
+        judge: &mut impl PlanJudge,
+    ) -> Result<(), Failure> {
+        run_source(judge, PlanSource::OriginalScript, || Ok(commands))
+    }
+
+    fn run_source<C: Commands>(
+        judge: &mut impl PlanJudge,
+        source: PlanSource,
+        commands: impl FnOnce() -> Result<C, String>,
+    ) -> Result<(), Failure> {
         let repository = env("GITHUB_REPOSITORY").map_err(|e| e.at("plan.repository"))?;
         let path = env("GITHUB_EVENT_PATH").map_err(|e| e.at("plan.event_path"))?;
         let event = read_json(Path::new(&path)).map_err(Failure::event_input)?;
-        let mut commands = crate::publication::content::roadmap_commands()?;
+        let mut commands = commands()?;
         let result = Github {
             commands: &mut commands,
         }
