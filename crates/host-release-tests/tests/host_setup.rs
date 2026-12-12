@@ -155,7 +155,10 @@ mod native {
 fn hosted_installer_selects_verified_component_paths() {
     use sha2::{Digest, Sha256};
     let (launcher, request) = deployed_ci_installer();
-    let digest = format!("{:x}", Sha256::digest(launcher.as_bytes()));
+    let digest: String = Sha256::digest(launcher.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert!(deployed_ci_entry(&digest));
     let installer: serde_json::Value = serde_json::from_str(request).unwrap();
     let tools = installer["tools"].as_array().unwrap();
