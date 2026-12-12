@@ -12,6 +12,19 @@ pub fn workflow_oid(bytes: &[u8]) -> (valid: bool)
     bytes.len() == 40 && delivery::hex_content(bytes).is_some()
 }
 
+pub fn self_asset(platform: &str) -> (asset: Option<&'static str>)
+    ensures
+        (asset == Some("chrono-host-release-macos-aarch64")) == (platform@ == "macos-aarch64"@),
+        (asset == Some("chrono-host-release-linux-x86_64")) == (platform@ == "linux-x86_64"@),
+        (asset == Some("chrono-host-release-linux-aarch64")) == (platform@ == "linux-aarch64"@),
+        asset.is_none() == (platform@ != "macos-aarch64"@ && platform@ != "linux-x86_64"@ && platform@ != "linux-aarch64"@),
+{
+    if super::same_text(platform, "macos-aarch64") { Some("chrono-host-release-macos-aarch64") }
+    else if super::same_text(platform, "linux-x86_64") { Some("chrono-host-release-linux-x86_64") }
+    else if super::same_text(platform, "linux-aarch64") { Some("chrono-host-release-linux-aarch64") }
+    else { None }
+}
+
 pub fn bound_status(same_head: bool) -> (result: i32)
     ensures result == if same_head { 0i32 } else { 1i32 },
 {
@@ -104,6 +117,109 @@ pub mod host {
                 )
             }
         }
+    }
+
+    pub fn stage_self_binary(
+        platform: &str,
+        target: &Path,
+        temp: &Path,
+        probe: &mut impl FnMut(&Path, &Path, &Path) -> io::Result<i32>,
+        invoke: &mut Invoke<'_>,
+    ) -> Result<i32, String> {
+        let asset = super::self_asset(platform).ok_or("unknown host-release platform")?;
+        let binary = target.join("release/chrono-host-release");
+        let stderr = temp.join("error");
+        let status = probe(&binary, &temp.join("out"), &stderr).map_err(|e| e.to_string())?;
+        let status = execute(
+            invoke,
+            "cargo",
+            &[
+                "run",
+                "--locked",
+                "--quiet",
+                "--manifest-path",
+                "crates/host-release-tests/Cargo.toml",
+                "--example",
+                "release_observation",
+                "--",
+                &status.to_string(),
+                stderr.to_str().ok_or("non-UTF-8 error path")?,
+            ],
+            false,
+        )
+        .0;
+        if status != 0 {
+            return Ok(status);
+        }
+        let dist = temp.join("dist");
+        fs::create_dir(&dist).map_err(|e| e.to_string())?;
+        fs::copy(binary, dist.join(asset)).map_err(|e| e.to_string())?;
+        Ok(0)
+    }
+
+    pub fn publish_self_release(
+        repo: &str,
+        tag: &str,
+        preview: &str,
+        dist: &Path,
+        invoke: &mut Invoke<'_>,
+    ) -> Result<i32, String> {
+        if !matches!(preview, "true" | "false") {
+            return Err("invalid source job prerelease output".into());
+        }
+        let mut names = Vec::new();
+        let mut sums = fs::File::create(dist.join("SHA256SUMS")).map_err(|e| e.to_string())?;
+        for platform in ["macos-aarch64", "linux-x86_64", "linux-aarch64"] {
+            let asset = super::self_asset(platform).ok_or("unknown host-release platform")?;
+            let (digest, _) = files::file_identity(&dist.join(asset))?;
+            writeln!(sums, "{digest}  {asset}").map_err(|e| e.to_string())?;
+            names.push(asset);
+        }
+        sums.flush().map_err(|e| e.to_string())?;
+        let mode = format!("--prerelease={preview}");
+        let mut args = vec![
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repo,
+            "--verify-tag",
+            "--title",
+            tag,
+            "--generate-notes",
+            &mode,
+        ];
+        args.extend(names);
+        args.push("SHA256SUMS");
+        Ok(execute(invoke, "gh", &args, false).0)
+    }
+
+    pub fn run_self_release(operation: &str) -> Result<i32, String> {
+        let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
+        if operation == "publish-self-release" {
+            return publish_self_release(
+                &env("GITHUB_REPOSITORY")?,
+                &env("GITHUB_REF_NAME")?,
+                &env("PRERELEASE")?,
+                Path::new("."),
+                &mut invoke,
+            );
+        }
+        stage_self_binary(
+            &env("PLATFORM")?,
+            Path::new(&env("CARGO_TARGET_DIR")?),
+            Path::new(&env("RUNNER_TEMP")?),
+            &mut |binary, stdout, stderr| {
+                let result = Command::new(binary)
+                    .stdout(fs::File::create(stdout)?)
+                    .stderr(fs::File::create(stderr)?)
+                    .status()?;
+                Ok(result
+                    .code()
+                    .unwrap_or_else(|| 128 + result.signal().unwrap_or(0)))
+            },
+            &mut invoke,
+        )
     }
 
     pub fn bind(source: &str, invoke: &mut Invoke<'_>) -> i32 {

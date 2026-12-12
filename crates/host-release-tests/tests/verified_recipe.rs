@@ -68,6 +68,11 @@ fn copier_publisher_argument_boundaries() {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn cargo_build_stops_on_the_first_failed_command() {
+    use policy::template_build::self_asset;
+    expect_recipe(self_asset("macos-aarch64") == Some("chrono-host-release-macos-aarch64"));
+    expect_recipe(self_asset("linux-x86_64") == Some("chrono-host-release-linux-x86_64"));
+    expect_recipe(self_asset("linux-aarch64") == Some("chrono-host-release-linux-aarch64"));
+    expect_recipe(self_asset("../linux-x86_64").is_none());
     use policy::template_build::CargoStep::{Compile, Exercise, Copy, Finished};
     use policy::template_build::after_cargo_step;
     expect_recipe(matches!(after_cargo_step(Compile, 0), Exercise));
