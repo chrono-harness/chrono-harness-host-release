@@ -3708,6 +3708,36 @@ mod dependency_landing {
     }
 
     #[test]
+    fn manual_dependency_recovery_preserves_the_original_attempt_diagnostics() {
+        let mut replay = Replay::new();
+        for (locator, message) in [
+            ("0/1", "expected a CodeQL run ID and attempt"),
+            ("01/1", "expected a CodeQL run ID and attempt"),
+            ("2/1", "unexpected CodeQL run or attempt"),
+        ] {
+            if locator == "2/1" {
+                replay.read(
+                    true,
+                    "actions/runs/2/attempts/1".into(),
+                    &json!({"id": 2, "run_attempt": 3}),
+                );
+            }
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                "workflow_dispatch",
+                &json!({"inputs": {"codeql_attempt": locator}}),
+                None,
+            );
+            assert_eq!(result.unwrap_err(), message);
+            replay.drained();
+        }
+    }
+
+    #[test]
     fn fixed_codeql_event_and_manual_attempt_select_the_same_parents() {
         let data = fixture();
         let run = &data["run"];
