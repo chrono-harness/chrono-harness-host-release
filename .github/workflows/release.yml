@@ -28,10 +28,10 @@ jobs:
           cache: false
           mise_toml: |
             [tools."http:chrono-host-release"]
-            version = "0.1.18-alpha.4"
+            version = "0.1.19"
             bin = "chrono-host-release"
-            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.18-alpha.4/chrono-host-release-linux-x86_64"
-            checksum = "sha256:00c92bf59d4d3cf7f7be85b73094518795f501f7a9263ca0bb3296d2fe8e1095"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.19/chrono-host-release-linux-x86_64"
+            checksum = "sha256:2f85aa96cb5bd706fd866c4fbf31b9bcb522f2cd53fac94c2be62cf2c40f2987"
       - name: Verify release branch
         id: tag
         run: chrono-host-release check-pushed-tag "$GITHUB_REF_NAME" --github-output
@@ -83,10 +83,10 @@ jobs:
           cache: false
           mise_toml: |
             [tools."http:chrono-host-release"]
-            version = "0.1.18-alpha.4"
+            version = "0.1.19"
             bin = "chrono-host-release"
-            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.18-alpha.4/chrono-host-release-linux-x86_64"
-            checksum = "sha256:00c92bf59d4d3cf7f7be85b73094518795f501f7a9263ca0bb3296d2fe8e1095"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.19/chrono-host-release-linux-x86_64"
+            checksum = "sha256:2f85aa96cb5bd706fd866c4fbf31b9bcb522f2cd53fac94c2be62cf2c40f2987"
       - name: Publish binaries and their checksums
         working-directory: ${{ runner.temp }}/dist
         env:
