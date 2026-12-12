@@ -3177,6 +3177,10 @@ fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() 
                 let config = json!({"kind":"copier","version":"0.1.0","check":{"file":"check.yml"},
                     "consumer":{"repository":DOWN,"branch":"dev","workflow":"copier.yml","pin":".chrono-harness/template-answers.yml","jobs":["copier"],"step":"render"}});
                 json!({"content":encode_content(config.to_string().as_bytes())})
+            } else if path == &format!("repos/{DOWN}/actions/runs/135/attempts/1") {
+                run(DOWN, ADOPTED, "copier.yml")
+            } else if path == &format!("repos/{DOWN}/compare/{ADOPTED}...dev") {
+                json!({"status":"ahead"})
             } else if path == &format!("repos/{DOWN}/git/ref/heads/dev") {
                 json!({"object":{"type":"commit","sha":ADOPTED}})
             } else if path == &format!("repos/{REPO}/git/ref/tags/{TAG}") {
@@ -3265,6 +3269,67 @@ fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() 
         format!(
             "{{\"mode\": \"stable\", \"sha\": \"{SOURCE}\", \"tag\": \"v0.1.0\", \"preview\": \"{TAG}\", \"consumer\": \"{DOWN}\", \"adopted\": \"{ADOPTED}\", \"proof\": \"https://github.com/{DOWN}/actions/runs/135\"}}\n"
         )
+    );
+    let observation = json!({"repository":DOWN,"workflow":"copier.yml","run":135,"attempt":1,
+        "commit":ADOPTED,"preview":TAG});
+    let with_receipt = |data: Value| {
+        json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev",
+        "inputs":{"adoption":data.to_string()}})
+    };
+    state.paths.clear();
+    let fixed_plan = Github {
+        commands: &mut state,
+    }
+    .plan(
+        REPO,
+        &with_receipt(observation.clone()),
+        "workflow_dispatch",
+        SOURCE,
+    )
+    .unwrap();
+    let mut fixed_output = Vec::new();
+    fixed_plan
+        .write(&mut fixed_output, &temp.path().join("fixed-outputs"))
+        .unwrap();
+    let fixed_json: Value = serde_json::from_slice(&fixed_output).unwrap();
+    assert_eq!(
+        fixed_json["proof"],
+        format!("https://github.com/{DOWN}/actions/runs/135/attempts/1")
+    );
+    assert!(
+        !state
+            .paths
+            .iter()
+            .any(|p| p == &format!("repos/{DOWN}/git/ref/heads/dev"))
+    );
+    for (key, replacement) in [
+        ("repository", json!(REPO)),
+        ("workflow", json!("wrong.yml")),
+        ("preview", json!("v0.1.0-alpha.99")),
+        ("attempt", json!(0)),
+    ] {
+        let mut wrong = observation.clone();
+        wrong[key] = replacement;
+        assert!(
+            Github {
+                commands: &mut state
+            }
+            .plan(REPO, &with_receipt(wrong), "workflow_dispatch", SOURCE)
+            .is_err()
+        );
+    }
+    state.skip = true;
+    assert!(
+        Github {
+            commands: &mut state
+        }
+        .plan(
+            REPO,
+            &with_receipt(observation),
+            "workflow_dispatch",
+            SOURCE
+        )
+        .is_err()
     );
     let preview = Github {
         commands: &mut state,

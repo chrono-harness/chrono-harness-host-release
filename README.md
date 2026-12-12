@@ -101,3 +101,7 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 `chrono-host-release source-tag-history OWNER/REPO BRANCH TAG_PREFIX` emits the newest matching release source on a protected branch’s first-parent chain. Each source is a lowercase Git SHA-1 from a lightweight tag named `TAG_PREFIX<SHA>` pointing to that commit. The reader examines the candidate and writes a newline to stdin to request the next older source. Closing stdin finishes discovery and releases the temporary Git repository. An empty result succeeds. Tag identity, branch protection and Git or API failures exit nonzero.
 
 `chrono-host-release release-document OWNER/REPO TAG BUDGET_MILLISECONDS` reads the original GitHub release JSON for a tag. HTTP 404 returns JSON null. It runs the installed `gh` with the host credentials through Chrono Harness and bounds each request by 120 seconds and the remaining total budget. Rate-limited 403 and 429 responses use Retry-After and exhausted quota reset headers. The reader makes at most eight attempts. A different tag, a permissions error, a transport failure or an exhausted budget exits nonzero.
+
+模板正式晋升的既有 workflow_dispatch 可通过字符串输入 `adoption` 重放采用事件。
+其 JSON 对象含 `repository`、`workflow`（登记文件名）、`run`、`attempt`、`commit` 和 `preview`。
+发布器读回指定 attempt、原 jobs 和指定提交中的采用版本，并核对它已经落到使用方登记分支。
