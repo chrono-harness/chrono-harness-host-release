@@ -3145,6 +3145,74 @@ fn origins_from_workflow_metadata(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn original_release_plan_stops_at_the_empty_push_list() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
+    use std::collections::VecDeque;
+
+    struct Api(VecDeque<(String, Value)>);
+    impl Commands for Api {
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            let (path, response) = self.0.pop_front().expect("unexpected API request");
+            assert_eq!(program, "gh");
+            assert_eq!(args, ["api", &path]);
+            Ok(Reply {
+                exit: 0,
+                stdout: serde_json::to_vec(&response).unwrap(),
+            })
+        }
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+    }
+    struct Judge;
+    impl PlanJudge for Judge {
+        fn promotion(&mut self, data: Value) -> Result<Value, String> {
+            Ok(match data["kind"].as_str().unwrap() {
+                "event" => json!("dispatch"),
+                "version-policy" => json!(false),
+                kind => panic!("unexpected judge {kind}"),
+            })
+        }
+        fn run(&mut self, _: Value) -> Result<(), String> {
+            panic!("no successful run")
+        }
+    }
+    let sha = "a".repeat(40);
+    let config = json!({"kind":"binary", "version":"1.2.3","check":{"file":"check.yml"},
+        "consumer":{"repository":"org/consumer","branch":"dev","workflow":"adopt.yml"}});
+    let mut api = Api(VecDeque::from([
+        (
+            "repos/org/consumer/git/ref/heads/dev".into(),
+            json!({"object":{"type":"commit","sha":sha}}),
+        ),
+        (
+            format!(
+                "repos/org/consumer/actions/workflows/adopt.yml/runs?event=push&branch=dev&head_sha={sha}&status=success&per_page=1"
+            ),
+            json!({"workflow_runs":[]}),
+        ),
+    ]));
+    // An unrelated input with this name was ignored by the source command.
+    let event = json!({"inputs":{"adoption":"not-json"}});
+    let failure = Github { commands: &mut api }
+        .original_plan(
+            "org/binary",
+            &event,
+            "workflow_dispatch",
+            &sha,
+            Some(&config),
+            &mut Judge,
+        )
+        .unwrap_err();
+    assert!(failure.to_string().contains(&format!(
+        "no successful adopt.yml push for org/consumer@{sha}"
+    )));
+    assert!(api.0.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};

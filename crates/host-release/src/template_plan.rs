@@ -83,6 +83,24 @@ pub mod host {
     pub trait PlanJudge {
         fn promotion(&mut self, request: Value) -> Result<Value, String>;
         fn run(&mut self, request: Value) -> Result<(), String>;
+        fn other(&mut self, command: &str, request: Value) -> Result<Value, String> {
+            let text = request.to_string();
+            let bytes = text.as_bytes();
+            match command {
+                "template-acceptance-v1" => template_run::acceptance(bytes).map(|()| Value::Null),
+                "template-release-v1" => template_run::release(bytes).map(|()| Value::Null),
+                "template-consumer-pin-v1" => template_run::consumer_pin(bytes),
+                "template-next-version-v1" => template_run::next_version(bytes).map(Value::String),
+                "template-latest-stable-v1" => template_run::latest_stable(bytes).map(|v| json!(v)),
+                _ => Err(format!("unknown release plan judge {command}")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PlanSource {
+        Template,
+        OriginalScript,
     }
 
     struct NativeJudge;
@@ -280,8 +298,15 @@ pub mod host {
         fn compare(&mut self, repo: &str, base: &str, head: &str) -> Result<Value, String> {
             self.get(repo, &format!("compare/{base}...{head}"))
         }
-        fn contains(&mut self, repo: &str, base: &str, head: &str) -> Result<(), String> {
-            promotion(json!({"kind":"contains","comparison":self.compare(repo,base,head)?}))?;
+        fn contains(
+            &mut self,
+            repo: &str,
+            base: &str,
+            head: &str,
+            judge: &mut impl PlanJudge,
+        ) -> Result<(), String> {
+            judge
+                .promotion(json!({"kind":"contains","comparison":self.compare(repo,base,head)?}))?;
             Ok(())
         }
         fn jobs(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
@@ -297,6 +322,7 @@ pub mod host {
             branch: &str,
             workflow: &str,
             revision: &str,
+            source: PlanSource,
         ) -> Result<Value, String> {
             let data=self.get(repo,&format!("actions/workflows/{workflow}/runs?event=push&branch={}&head_sha={revision}&status=success&per_page=1",query_value(branch)))?;
             if let Some(first) = data["workflow_runs"]
@@ -305,6 +331,11 @@ pub mod host {
                 .first()
             {
                 return Ok(first.clone());
+            }
+            if source == PlanSource::OriginalScript {
+                return Err(format!(
+                    "no successful {workflow} push for {repo}@{revision}"
+                ));
             }
             let runs = self.rows(
                 repo,
@@ -315,7 +346,11 @@ pub mod host {
                 .find(|run| checked_run(run, repo, branch, workflow, revision, None).is_ok())
                 .ok_or_else(|| format!("no successful {workflow} push for {repo}@{revision}"))
         }
-        fn latest(&mut self, repo: &str) -> Result<Option<(String, String)>, String> {
+        fn latest(
+            &mut self,
+            repo: &str,
+            judge: &mut impl PlanJudge,
+        ) -> Result<Option<(String, String)>, String> {
             let rows = self.all_pages(repo, "releases")?;
             let mut reduced = Vec::new();
             for row in &rows {
@@ -325,22 +360,23 @@ pub mod host {
                 }
                 reduced.push(item);
             }
-            let Some(tag) = template_run::latest_stable(json!(reduced).to_string().as_bytes())?
-            else {
+            let latest = judge.other("template-latest-stable-v1", json!(reduced))?;
+            let Some(tag) = latest.as_str() else {
                 return Ok(None);
             };
             let commit = self.reference(repo, &format!("tags/{tag}"))?;
-            self.contains(repo, &commit, "main")?;
-            Ok(Some((tag, commit)))
+            self.contains(repo, &commit, "main", judge)?;
+            Ok(Some((tag.to_owned(), commit)))
         }
         fn complete(
             &mut self,
             repo: &str,
             latest: &Option<(String, String)>,
             candidate: &str,
+            judge: &mut impl PlanJudge,
         ) -> Result<Option<Plan>, String> {
             if let Some((tag, commit)) = latest {
-                if promotion(
+                if judge.promotion(
                     json!({"kind":"candidate","comparison":self.compare(repo,commit,candidate)?}),
                 )? == true
                 {
@@ -354,6 +390,7 @@ pub mod host {
             repo: &str,
             tag: &str,
             checksums: &Value,
+            judge: &mut impl PlanJudge,
         ) -> Result<Value, String> {
             let release = self.get(repo, &format!("releases/tags/{tag}"))?;
             let mut assets = if checksums.is_null() {
@@ -364,7 +401,7 @@ pub mod host {
             if !checksums.is_null() {
                 assets["SHA256SUMS"] = Value::Null;
             }
-            template_run::release(json!({"release":release,"tag":tag,"prerelease":true,"draft":false,"assets":assets}).to_string().as_bytes())?;
+            judge.other("template-release-v1", json!({"release":release,"tag":tag,"prerelease":true,"draft":false,"assets":assets}))?;
             Ok(release)
         }
         fn consumer_pin(
@@ -373,6 +410,7 @@ pub mod host {
             repository: &str,
             adopted: &str,
             rolling: bool,
+            judge: &mut impl PlanJudge,
         ) -> Result<Value, String> {
             let consumer = &config["consumer"];
             let downstream = field(consumer, "repository")?;
@@ -385,7 +423,7 @@ pub mod host {
                 let parsed: Value = toml::from_str(&raw).map_err(|e| e.to_string())?;
                 json!({"kind":"binary","repository":repository,"binary":binary,"version":config["version"],"tool":parsed["tools"][format!("http:{binary}")]})
             };
-            template_run::consumer_pin(request.to_string().as_bytes())
+            judge.other("template-consumer-pin-v1", request)
         }
     }
 
@@ -607,7 +645,7 @@ pub mod host {
         fn landing(&mut self, repo: &str, run: &Value) -> Result<Option<Landing>, String> {
             let fixed = field(run, "head_sha")?;
             check(sha(fixed), "invalid landing workflow revision")?;
-            self.contains(repo, fixed, "dev")?;
+            self.contains(repo, fixed, "dev", &mut NativeJudge)?;
             let id = integer(run, "id")?;
             let attempt = integer(run, "run_attempt")?;
             let mut source = json!({"id":id,"attempt":attempt,"event":run["event"]});
@@ -675,7 +713,10 @@ pub mod host {
         ) -> Result<(Value, Option<Value>), String> {
             let body = release["body"].as_str().unwrap_or_default();
             if !body.contains("Dependency landing") {
-                return Ok((self.successful(repo, "dev", workflow, selected)?, None));
+                return Ok((
+                    self.successful(repo, "dev", workflow, selected, PlanSource::Template)?,
+                    None,
+                ));
             }
             let prefix = format!("Preview of {selected}\n\nDependency landing\n");
             let stored = codec::json(
@@ -796,6 +837,48 @@ pub mod host {
             config: Option<&Value>,
             judge: &mut impl PlanJudge,
         ) -> Result<Plan, Failure> {
+            self.select(
+                repo,
+                event,
+                event_name,
+                workflow_sha,
+                config,
+                judge,
+                PlanSource::Template,
+            )
+        }
+
+        /// Source commands used the first successful branch push and no landing or adoption fallback.
+        pub fn original_plan(
+            &mut self,
+            repo: &str,
+            event: &Value,
+            event_name: &str,
+            workflow_sha: &str,
+            config: Option<&Value>,
+            judge: &mut impl PlanJudge,
+        ) -> Result<Plan, Failure> {
+            self.select(
+                repo,
+                event,
+                event_name,
+                workflow_sha,
+                config,
+                judge,
+                PlanSource::OriginalScript,
+            )
+        }
+
+        fn select(
+            &mut self,
+            repo: &str,
+            event: &Value,
+            event_name: &str,
+            workflow_sha: &str,
+            config: Option<&Value>,
+            judge: &mut impl PlanJudge,
+            source: PlanSource,
+        ) -> Result<Plan, Failure> {
             // The original event_route reads both mappings before invoking the judge.
             fn require_mapping(value: &Value, frame: &'static str) -> Result<(), Failure> {
                 let kind = match value {
@@ -823,7 +906,8 @@ pub mod host {
                 json!({"kind":"event","repository":repo,"event_name":event_name,
                 "event":{"repository":event["repository"],"ref":event["ref"],"workflow_run":{"head_branch":run["head_branch"]}}}),
             ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
-            let landing = if route == "dev"
+            let landing = if source == PlanSource::Template
+                && route == "dev"
                 && matches!(
                     run["event"].as_str(),
                     Some("workflow_dispatch" | "workflow_run")
@@ -881,12 +965,16 @@ pub mod host {
             )?;
             let rolling =
                 judge.promotion(json!({"kind":"version-policy","config":config}))? == true;
-            let latest = if rolling { self.latest(repo)? } else { None };
+            let latest = if rolling {
+                self.latest(repo, judge)?
+            } else {
+                None
+            };
             if rolling {
-                config["version"] = json!(template_run::next_version_from(
-                    floor,
-                    latest.as_ref().map(|(tag, _)| &tag[1..])
-                )?);
+                config["version"] = judge.other(
+                    "template-next-version-v1",
+                    json!({"floor": floor, "latest": latest.as_ref().map(|(tag, _)| &tag[1..])}),
+                )?;
             }
             let version = field(&config, "version")?;
             let workflow = field(&config["check"], "file")?;
@@ -906,7 +994,7 @@ pub mod host {
                     fixed,
                     evidence,
                 ))?;
-                if let Some(done) = self.complete(repo, &latest, fixed)? {
+                if let Some(done) = self.complete(repo, &latest, fixed, judge)? {
                     return Ok(done);
                 }
                 if route == "dev" {
@@ -928,7 +1016,7 @@ pub mod host {
                             == true
                         {
                             let revision = self.reference(repo, &format!("tags/{tag}"))?;
-                            self.contains(repo, &revision, "main")?;
+                            self.contains(repo, &revision, "main", judge)?;
                             return Ok(Plan::complete(&tag, &revision));
                         }
                     }
@@ -954,7 +1042,11 @@ pub mod host {
             let downstream = field(consumer, "repository")?;
             let branch = field(consumer, "branch")?;
             let consumer_workflow = field(consumer, "workflow")?;
-            let observation = Adoption::from_event(event)?;
+            let observation = if source == PlanSource::Template {
+                Adoption::from_event(event)?
+            } else {
+                None
+            };
             let (adopted, accepted) = if let Some(fixed) = &observation {
                 check(
                     route == "dispatch"
@@ -966,28 +1058,29 @@ pub mod host {
                     "adoption does not identify the configured downstream workflow",
                 )?;
                 let run = self.attempts(downstream, fixed.run, fixed.attempt)?;
-                self.contains(downstream, &fixed.commit, branch)?;
+                self.contains(downstream, &fixed.commit, branch, judge)?;
                 (fixed.commit.clone(), run)
             } else {
                 let head = self.reference(downstream, &format!("heads/{branch}"))?;
-                let accepted = self.successful(downstream, branch, consumer_workflow, &head)?;
+                let accepted =
+                    self.successful(downstream, branch, consumer_workflow, &head, source)?;
                 (head, accepted)
             };
-            checked_run(
+            judge.run(run_request(
                 &accepted,
                 downstream,
                 branch,
                 consumer_workflow,
                 &adopted,
                 None,
-            )?;
+            ))?;
             let jobs = self.jobs(
                 downstream,
                 integer(&accepted, "id")?,
                 integer(&accepted, "run_attempt")?,
             )?;
-            template_run::acceptance(json!({"jobs":jobs,"sha":accepted["head_sha"],"required_jobs":consumer["jobs"],"step":consumer["step"]}).to_string().as_bytes())?;
-            let selection = self.consumer_pin(&config, repo, &adopted, rolling)?;
+            judge.other("template-acceptance-v1", json!({"jobs":jobs,"sha":accepted["head_sha"],"required_jobs":consumer["jobs"],"step":consumer["step"]}))?;
+            let selection = self.consumer_pin(&config, repo, &adopted, rolling, judge)?;
             let tag = selection[0].as_str().ok_or("invalid consumer tag")?;
             if let Some(fixed) = &observation {
                 check(
@@ -997,7 +1090,7 @@ pub mod host {
             }
             let mut checksums = selection[1].clone();
             let selected = self.reference(repo, &format!("tags/{tag}"))?;
-            if let Some(done) = self.complete(repo, &latest, &selected)? {
+            if let Some(done) = self.complete(repo, &latest, &selected, judge)? {
                 return Ok(done);
             }
             if route == "dispatch" {
@@ -1006,19 +1099,27 @@ pub mod host {
                     "adopted preview has a different release config",
                 )?;
             }
-            if config.get("release_files").is_some() {
+            if source == PlanSource::Template && config.get("release_files").is_some() {
                 for (name, bytes) in release_files(self.commands, repo, &selected, &config)? {
                     checksums[&name] = json!(format!("sha256:{}", crate::files::sha256(&bytes)));
                 }
             }
-            let landing_enabled =
-                config["kind"] == "copier" && config["check"]["dependency_landings"] == true;
+            let landing_enabled = source == PlanSource::Template
+                && config["kind"] == "copier"
+                && config["check"]["dependency_landings"] == true;
             let release = if landing_enabled {
-                self.public_preview(repo, tag, &checksums)?
+                self.public_preview(repo, tag, &checksums, judge)?
             } else {
                 Value::Null
             };
-            let (origin, evidence) = self.preview_origin(repo, workflow, &selected, &release)?;
+            let (origin, evidence) = if source == PlanSource::OriginalScript {
+                (
+                    self.successful(repo, "dev", workflow, &selected, source)?,
+                    None,
+                )
+            } else {
+                self.preview_origin(repo, workflow, &selected, &release)?
+            };
             let development = self.compare(repo, &selected, "dev")?;
             let main = self.compare(repo, "main", &selected)?;
             let mut request = json!({"kind":"adopted","checked_main":checked_main,"selected":selected,"tag":tag,"version":version,
@@ -1026,9 +1127,9 @@ pub mod host {
             if let Some(binding) = evidence {
                 request["landing"] = binding;
             }
-            promotion(request)?;
+            judge.promotion(request)?;
             if !landing_enabled {
-                self.public_preview(repo, tag, &checksums)?;
+                self.public_preview(repo, tag, &checksums, judge)?;
             }
             let url = field(&accepted, "html_url")?;
             let proof = match &observation {
@@ -1230,6 +1331,15 @@ pub mod host {
     }
 
     pub fn run() -> Result<(), Failure> {
+        run_source(&mut NativeJudge, PlanSource::Template)
+    }
+
+    /// Execute the source distribution command, including its external release judges.
+    pub fn run_script(judge: &mut impl PlanJudge) -> Result<(), Failure> {
+        run_source(judge, PlanSource::OriginalScript)
+    }
+
+    fn run_source(judge: &mut impl PlanJudge, source: PlanSource) -> Result<(), Failure> {
         let repository = env("GITHUB_REPOSITORY").map_err(|e| e.at("plan.repository"))?;
         let path = env("GITHUB_EVENT_PATH").map_err(|e| e.at("plan.event_path"))?;
         let event = read_json(Path::new(&path)).map_err(Failure::event_input)?;
@@ -1237,11 +1347,14 @@ pub mod host {
         let result = Github {
             commands: &mut commands,
         }
-        .plan_script(
+        .select(
             &repository,
             &event,
             &env("GITHUB_EVENT_NAME").map_err(|e| e.at("plan.event_name"))?,
             &env("GITHUB_SHA").map_err(|e| e.at("plan.workflow_sha"))?,
+            None,
+            judge,
+            source,
         )
         .map_err(|e| e.at("plan.call"))?;
         result.write_to(std::io::stdout().lock(), || {
