@@ -95,8 +95,11 @@ fn run() -> Result<i32, String> {
         .collect::<Result<Vec<_>, _>>()?;
     use chrono_host_release::verified_recipe::compatible_update;
     if compatible_update::invoked(&args) {
-        compatible_update::host::run()?;
-        return Ok(0);
+        let (code, diagnostic) = compatible_update::command_result(compatible_update::host::run());
+        if let Some(error) = diagnostic {
+            eprintln!("{error}");
+        }
+        return Ok(code);
     }
     use chrono_host_release::verified_recipe::template_plan::host::{run_checkout, run_recovery};
     let landing = match args.as_slice() {
