@@ -323,11 +323,24 @@ pub mod host {
             format!("{binary}-linux-x86_64"),
         ]
     }
-    fn checksums(dir: &Path, binary: &str) -> Result<BTreeMap<String, String>, String> {
+    fn checksums(
+        dir: &Path,
+        binary: &str,
+        source_files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut expected = BTreeMap::new();
         for name in binary_names(binary) {
             let (digest, _) = files::file_identity(&dir.join(&name))?;
             expected.insert(name, digest);
+        }
+        for (name, bytes) in source_files {
+            let digest = files::sha256(bytes);
+            let (actual, _) = files::file_identity(&dir.join(name))?;
+            require(
+                actual == digest,
+                &format!("release file differs from fixed source: {name}"),
+            )?;
+            expected.insert(name.clone(), digest);
         }
         let path = dir.join("SHA256SUMS");
         let manifest = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -523,11 +536,18 @@ pub mod host {
             )));
         }
         let mut release = gh.tagged(tag).map_err(|e| e.at("main.tag"))?;
+        let source_files =
+            super::super::template_plan::host::release_files(gh.commands, gh.repo, sha, &config)?;
         if let Some(bin) = binary.filter(|_| !stable) {
             let mut lines = String::new();
             for name in binary_names(bin) {
                 let (digest, _) = files::file_identity(&dist.join(&name))?;
                 lines.push_str(&format!("{digest}  {name}\n"));
+            }
+            for (name, bytes) in &source_files {
+                let path = files::prepare_publication(&dist, name)?;
+                fs::write(&path, bytes).map_err(|e| Failure::io(e, &path))?;
+                lines.push_str(&format!("{}  {name}\n", files::sha256(bytes)));
             }
             fs::write(dist.join("SHA256SUMS"), lines).map_err(|e| e.to_string())?;
         }
@@ -543,7 +563,7 @@ pub mod host {
             }
         }
         let digests = binary
-            .map(|bin| checksums(&dist, bin))
+            .map(|bin| checksums(&dist, bin, &source_files))
             .transpose()?
             .unwrap_or_default();
         let assets = release_assets(&digests);
@@ -575,7 +595,7 @@ pub mod host {
                     tag,
                     !stable,
                     false,
-                    &release_assets(&checksums(tmp.path(), bin)?),
+                    &release_assets(&checksums(tmp.path(), bin, &source_files)?),
                 )?;
             }
             if stable {

@@ -4371,3 +4371,113 @@ fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order()
         .is_err()
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn binary_publisher_binds_legal_files_to_the_candidate_source() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+    use std::collections::BTreeMap;
+
+    const SHA: &str = "1111111111111111111111111111111111111111";
+    struct Source {
+        plan: Value,
+        read: Vec<String>,
+    }
+    impl Commands for Source {
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            assert_eq!(program, "gh");
+            if args
+                == [
+                    "api",
+                    &format!("repos/org/tool/contents/.chrono-harness/release.json?ref={SHA}"),
+                ]
+            {
+                let data = json!({"content":STANDARD.encode(self.plan.to_string())});
+                return Ok(Reply {
+                    exit: 0,
+                    stdout: data.to_string().into_bytes(),
+                });
+            }
+            if args.len() == 4
+                && args[..3] == ["api", "-H", "Accept: application/vnd.github.raw+json"]
+            {
+                self.read.push(args[3].clone());
+                let ok = args[3] == format!("repos/org/tool/contents/docs/LICENSE.txt?ref={SHA}");
+                return Ok(Reply {
+                    exit: i32::from(!ok),
+                    stdout: b"license\r\n".to_vec(),
+                });
+            }
+            assert_eq!(args[..3], ["api", "--method", "GET"]);
+            let (exit, response) = match args[3].as_str() {
+                "repos/org/tool/releases/tags/v1.0.0-alpha.1" => {
+                    (1, "HTTP/2 404 Not Found\r\n\r\n{}")
+                }
+                "repos/org/tool/releases?per_page=100&page=1" => (0, "HTTP/2 200 OK\r\n\r\n[]"),
+                other => return Err(format!("unexpected GitHub read {other}")),
+            };
+            Ok(Reply {
+                exit,
+                stdout: response.as_bytes().to_vec(),
+            })
+        }
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("publication must wait for build origins");
+        }
+    }
+    for (paths, error) in [
+        (json!(["docs/LICENSE.txt"]), "GITHUB_EVENT_PATH"),
+        (json!(["docs/MISSING.txt"]), "cannot read release file"),
+        (
+            json!(["docs/LICENSE.txt", "other/LICENSE.txt"]),
+            "duplicate release asset",
+        ),
+        (json!(["docs/SHA256SUMS"]), "duplicate release asset"),
+        (json!(["../LICENSE.txt"]), "invalid relative path"),
+    ] {
+        let dist = tempfile::tempdir().unwrap();
+        for arch in ["macos-aarch64", "linux-x86_64"] {
+            std::fs::write(dist.path().join(format!("tool-{arch}")), b"program").unwrap();
+        }
+        let mut source = Source {
+            plan: json!({"kind":"binary","binary":"tool","release_files":paths}),
+            read: vec![],
+        };
+        let env = Env(BTreeMap::from([
+            ("MODE".into(), "preview".into()),
+            ("TAG".into(), "v1.0.0-alpha.1".into()),
+            ("SOURCE_SHA".into(), SHA.into()),
+            ("DIST".into(), dist.path().display().to_string()),
+        ]));
+        let result = publish(
+            &mut Github {
+                repo: "org/tool",
+                commands: &mut source,
+            },
+            &env,
+        )
+        .unwrap_err();
+        assert!(result.contains(error), "{paths}: {result}");
+        if paths == json!(["docs/LICENSE.txt"]) {
+            assert_eq!(
+                source.read,
+                [format!(
+                    "repos/org/tool/contents/docs/LICENSE.txt?ref={SHA}"
+                )]
+            );
+            assert_eq!(
+                std::fs::read(dist.path().join("LICENSE.txt")).unwrap(),
+                b"license\r\n"
+            );
+            let manifest = std::fs::read_to_string(dist.path().join("SHA256SUMS")).unwrap();
+            assert_eq!(manifest.lines().count(), 3);
+            assert!(manifest.lines().any(|line| line
+                == format!(
+                    "{}  LICENSE.txt",
+                    "85d51f02984a306b9ea32270742fb912be24cecb49e91126e8b337bfec30c4da"
+                )));
+        }
+    }
+}
