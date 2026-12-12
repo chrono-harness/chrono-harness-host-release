@@ -49,6 +49,17 @@ fn temporary_branch_target_requires_the_requested_ref_and_a_commit_oid(
 }
 
 #[cfg(verus_keep_ghost)]
+fn qualification_requires_its_public_release(tag: &str, other: &str)
+    requires tag@ != other@,
+{
+    let accepted = publication::qualification_release(9, Some(9), Some(false), Some(tag), tag);
+    let different = publication::qualification_release(9, Some(3), Some(false), Some(tag), tag);
+    let renamed = publication::qualification_release(9, Some(9), Some(false), Some(other), tag);
+    let draft = publication::qualification_release(9, Some(9), Some(true), Some(tag), tag);
+    assert(accepted && !different && !renamed && !draft);
+}
+
+#[cfg(verus_keep_ghost)]
 fn page_changes_require_a_public_exact_tag_and_preserve_current_pages(tag: &str, other: &str)
     requires tag@ != other@,
 {

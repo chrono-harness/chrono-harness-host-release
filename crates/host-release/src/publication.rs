@@ -52,6 +52,14 @@ pub fn public_page_id(id: Option<u64>, draft: Option<bool>, observed_tag: Option
     }
 }
 
+/// Qualification reads the public release created by this workflow attempt.
+pub fn qualification_release(owned: u64, actual: Option<u64>, draft: Option<bool>, observed_tag: Option<&str>, tag: &str) -> (valid: bool)
+    ensures valid == (owned > 0 && actual == Some(owned) && draft == Some(false)
+        && policy::text_pair((observed_tag, tag))),
+{
+    public_page_id(actual, draft, observed_tag, tag) == Some(owned)
+}
+
 pub enum PageChange { Current, Rename, Prepend }
 
 pub fn public_page_change(name: Option<&str>, title: &str, has_intro_line: bool) -> (change: PageChange)
@@ -1629,6 +1637,170 @@ pub mod content {
             release,
             ref_oid,
         }))
+    }
+
+    /// Runs inside the temporary publication job. The workflow supplies the fixed
+    /// asset and keeps the cleanup step eligible after a failed readback.
+    pub fn qualification_step(
+        step: &str,
+        work: &Path,
+        env: &impl Fn(&str) -> Result<String, String>,
+        commands: &mut impl Commands,
+        output: &mut impl std::io::Write,
+    ) -> Result<i32, String> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = env("GITHUB_REPOSITORY")?;
+        let asset = env("ASSET")?;
+        let prefix = env("PREFIX")?;
+        if !name(&asset) || !name(&prefix) {
+            return Err(error("invalid qualification asset or tag prefix"));
+        }
+        let payload = work.join("payload");
+        let binary = payload.join(&asset);
+        let ownership = work.join("ownership.jsonl");
+        if step == "prepare" {
+            let version = env("VERSION")?;
+            let expected = env("SHA256")?;
+            let run = env("GITHUB_RUN_ID")?.parse::<u64>().map_err(error)?;
+            let attempt = env("GITHUB_RUN_ATTEMPT")?.parse::<u64>().map_err(error)?;
+            if !publication_attempt(run, attempt) || !policy::valid_digest(&expected) {
+                return Err(error("invalid qualification attempt or digest"));
+            }
+            fs::create_dir(&payload).map_err(error)?;
+            let reply = commands.execute(
+                "gh",
+                &[
+                    "release".into(),
+                    "download".into(),
+                    version,
+                    "--repo".into(),
+                    repo,
+                    "--pattern".into(),
+                    asset.clone(),
+                    "--dir".into(),
+                    payload.to_string_lossy().into_owned(),
+                ],
+            )?;
+            output.write_all(&reply.stdout).map_err(error)?;
+            if reply.exit != 0 {
+                return Ok(reply.exit);
+            }
+            let (digest, _) = crate::files::file_identity(&binary)?;
+            if digest != expected {
+                return Err(error("downloaded qualification binary differs from SHA256"));
+            }
+            writeln!(output, "payload/{asset}: OK").map_err(error)?;
+            let mut permissions = fs::metadata(&binary).map_err(error)?.permissions();
+            permissions.set_mode(permissions.mode() | 0o111);
+            fs::set_permissions(binary, permissions).map_err(error)?;
+            let mut github_env = fs::OpenOptions::new()
+                .append(true)
+                .open(env("GITHUB_ENV")?)
+                .map_err(error)?;
+            writeln!(github_env, "TAG={prefix}-{run}-{attempt}").map_err(error)?;
+            return Ok(0);
+        }
+        let target = env("TARGET_COMMIT")?;
+        if step == "cleanup" {
+            let mut events = fs::File::open(&ownership).map_err(error)?;
+            std::io::copy(&mut events, output).map_err(error)?;
+            output.flush().map_err(error)?;
+            let reply = commands.execute(
+                binary
+                    .to_str()
+                    .ok_or_else(|| error("non-UTF-8 binary path"))?,
+                &[
+                    "cleanup-created-assets".into(),
+                    ownership.to_string_lossy().into_owned(),
+                    repo,
+                    prefix,
+                    target,
+                ],
+            )?;
+            output.write_all(&reply.stdout).map_err(error)?;
+            return Ok(reply.exit);
+        }
+        if step != "readback" {
+            return Err(error("unknown qualification step"));
+        }
+        let tag = env("TAG")?;
+        let pin = env("SHA256")?;
+        let consumer = env("GITHUB_SHA")?;
+        let owned = read_ownership(&ownership, &repo, &prefix, &target)?
+            .filter(|owned| owned.tag == tag && owned.ref_oid.is_some())
+            .ok_or_else(|| error("missing confirmed temporary release and tag"))?;
+        let response = commands.execute(
+            "gh",
+            &[
+                "api".into(),
+                format!("repos/{repo}/releases/{}", owned.release),
+            ],
+        )?;
+        fs::write(work.join("release.json"), &response.stdout).map_err(error)?;
+        if response.exit != 0 {
+            return Ok(response.exit);
+        }
+        let release = crate::codec::json(&response.stdout)?;
+        if !qualification_release(
+            owned.release,
+            release["id"].as_u64(),
+            release["draft"].as_bool(),
+            release["tag_name"].as_str(),
+            &tag,
+        ) {
+            return Err(error(
+                "temporary public release identity differs from ownership",
+            ));
+        }
+        let rows = release["assets"]
+            .as_array()
+            .ok_or_else(|| error("missing release assets"))?;
+        let mut matches = rows
+            .iter()
+            .filter(|row| row["name"].as_str() == Some(&asset));
+        let row = matches
+            .next()
+            .ok_or_else(|| error("missing qualification asset"))?;
+        let id = row["id"]
+            .as_u64()
+            .filter(|id| *id > 0 && matches.next().is_none())
+            .ok_or_else(|| error("ambiguous qualification asset"))?;
+        let downloaded = work.join("downloaded");
+        let reply = commands.execute(
+            "gh",
+            &[
+                "api".into(),
+                "-H".into(),
+                "Accept: application/octet-stream".into(),
+                format!("repos/{repo}/releases/assets/{id}"),
+            ],
+        )?;
+        fs::write(&downloaded, &reply.stdout).map_err(error)?;
+        if reply.exit != 0 {
+            return Ok(reply.exit);
+        }
+        let digest = verify_release_readback(
+            &[asset, pin, downloaded.to_string_lossy().into_owned()],
+            row.to_string().as_bytes(),
+        )?;
+        writeln!(
+            output,
+            "downloaded: OK\nasset_id={id} sha256={digest} consumer={consumer}"
+        )
+        .map_err(error)?;
+        Ok(0)
+    }
+
+    pub fn run_qualification(step: &str) -> Result<i32, String> {
+        qualification_step(
+            step,
+            Path::new("."),
+            &|key| std::env::var(key).map_err(error),
+            &mut Github(tempfile::tempdir().map_err(error)?),
+            &mut std::io::stdout().lock(),
+        )
     }
 
     pub fn run_cleanup(args: &[String]) -> Result<(), String> {
