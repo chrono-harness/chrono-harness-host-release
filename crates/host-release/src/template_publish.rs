@@ -77,8 +77,25 @@ pub mod host {
             Err(message.to_owned())
         }
     }
-    fn publication(data: Value) -> Result<Value, String> {
-        template_run::publication(data.to_string().as_bytes())
+    /// The original source command invokes these release judges through the caller's PATH.
+    pub trait PublishJudge {
+        fn judge(&mut self, command: &str, request: Value) -> Result<Value, String>;
+    }
+
+    struct TemplateJudge;
+
+    impl PublishJudge for TemplateJudge {
+        fn judge(&mut self, command: &str, request: Value) -> Result<Value, String> {
+            let text = request.to_string();
+            match command {
+                "template-publication-v1" => template_run::publication(text.as_bytes()),
+                "template-release-v1" => {
+                    template_run::release(text.as_bytes()).map(|()| Value::Null)
+                }
+                "template-binary-origins-v1" => template_run::binary_origins(text.as_bytes()),
+                _ => Err(format!("unknown publication judge {command}")),
+            }
+        }
     }
     fn check_release(
         release: &Value,
@@ -86,13 +103,20 @@ pub mod host {
         preview: bool,
         draft: bool,
         assets: &BTreeMap<String, String>,
+        judge: &mut impl PublishJudge,
     ) -> Result<(), String> {
         let data =
             json!({"release":release,"tag":tag,"prerelease":preview,"draft":draft,"assets":assets});
-        template_run::release(data.to_string().as_bytes())
+        judge.judge("template-release-v1", data).map(|_| ())
     }
-    fn check_ref(name: &str, sha: &str, reference: Value) -> Result<(), String> {
-        publication(
+    fn check_ref(
+        name: &str,
+        sha: &str,
+        reference: Value,
+        judge: &mut impl PublishJudge,
+    ) -> Result<(), String> {
+        judge.judge(
+            "template-publication-v1",
             json!({"kind":"ref","name":format!("refs/{name}"),"source":sha,"reference":reference}),
         )?;
         Ok(())
@@ -292,7 +316,14 @@ pub mod host {
                     landing_preview(facts.0, facts.1, facts.2, facts.3, prior["draft"] == false),
                     Existing::Verify
                 ) {
-                    check_release(&prior, name, true, false, &BTreeMap::new())?;
+                    check_release(
+                        &prior,
+                        name,
+                        true,
+                        false,
+                        &BTreeMap::new(),
+                        &mut TemplateJudge,
+                    )?;
                     return Ok(Some(name.to_string()));
                 }
                 return Err(format!(
@@ -309,9 +340,10 @@ pub mod host {
             preview: bool,
             digests: &BTreeMap<String, String>,
             release: &Value,
+            judge: &mut impl PublishJudge,
         ) -> Result<Value, String> {
             let reference = self.optional(&format!("git/ref/tags/{tag}"))?;
-            publication(
+            judge.judge("template-publication-v1",
                 json!({"kind":"state","source":sha,"tag":tag,"reference":reference,"prerelease":preview,"release":release,"assets":digests}),
             )
         }
@@ -327,6 +359,8 @@ pub mod host {
         dir: &Path,
         binary: &str,
         source_files: &BTreeMap<String, Vec<u8>>,
+        judge: &mut impl PublishJudge,
+        original: bool,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut expected = BTreeMap::new();
         for name in binary_names(binary) {
@@ -344,12 +378,23 @@ pub mod host {
         }
         let path = dir.join("SHA256SUMS");
         let manifest = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let lines = manifest.lines().map(str::to_owned).collect();
-        let rows: Vec<_> = expected
-            .iter()
-            .map(|(name, digest)| format!("{digest}  {name}"))
-            .collect();
-        template_run::verify_manifest_lines(rows, lines)?;
+        let lines: Vec<String> = manifest.lines().map(str::to_owned).collect();
+        if original {
+            let rows: Vec<_> = binary_names(binary)
+                .iter()
+                .map(|name| format!("{}  {name}", expected[name]))
+                .collect();
+            judge.judge(
+                "template-publication-v1",
+                json!({"kind":"checksums","lines":lines,"expected":rows}),
+            )?;
+        } else {
+            let rows = expected
+                .iter()
+                .map(|(name, digest)| format!("{digest}  {name}"))
+                .collect();
+            template_run::verify_manifest_lines(rows, lines)?;
+        }
         expected.insert("SHA256SUMS".into(), files::sha256(manifest.as_bytes()));
         Ok(expected)
     }
@@ -414,7 +459,8 @@ pub mod host {
         binary: &str,
         digests: &BTreeMap<String, String>,
     ) -> Result<Value, String> {
-        origins_component(gh, env, config, sha, binary, digests).map_err(Failure::native)
+        origins_component(gh, env, config, sha, binary, digests, &mut TemplateJudge)
+            .map_err(Failure::native)
     }
 
     fn origins_component<C: Commands>(
@@ -424,6 +470,7 @@ pub mod host {
         sha: &str,
         binary: &str,
         digests: &BTreeMap<String, String>,
+        judge: &mut impl PublishJudge,
     ) -> Result<Value, Failure> {
         let data = fs::read(env.read("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?;
         let event = codec::json(&data)?;
@@ -450,10 +497,15 @@ pub mod host {
                 "archive":selected["archive"],"file":selected["file"],"downloaded":digests.get(&format!("{binary}-{platform}")).ok_or("missing build digest")?,
                 "run":run,"jobs":jobs,"artifact":gh.get(&format!("actions/artifacts/{artifact}"))?});
         }
-        Ok(template_run::binary_origins(query.to_string().as_bytes())?)
+        Ok(judge.judge("template-binary-origins-v1", query)?)
     }
-    fn draft_notes(release: &Value, expected: &str, verify: bool) -> Result<bool, String> {
-        publication(json!({"kind":"draft","release":release,"origins":true,"verify":verify,"expected":expected}))?
+    fn draft_notes(
+        release: &Value,
+        expected: &str,
+        verify: bool,
+        judge: &mut impl PublishJudge,
+    ) -> Result<bool, String> {
+        judge.judge("template-publication-v1",json!({"kind":"draft","release":release,"origins":true,"verify":verify,"expected":expected}))?
             .as_bool().ok_or_else(||"invalid draft decision".into())
     }
     fn asset_command<C: Commands>(
@@ -488,6 +540,16 @@ pub mod host {
         env: &Env,
         request_token_available: bool,
     ) -> Result<Option<String>, Failure> {
+        publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
+    }
+
+    fn publish_from<C: Commands>(
+        gh: &mut Github<C>,
+        env: &Env,
+        request_token_available: bool,
+        judge: &mut impl PublishJudge,
+        original: bool,
+    ) -> Result<Option<String>, Failure> {
         let mode = env
             .read("MODE")
             .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
@@ -512,8 +574,8 @@ pub mod host {
             fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
         }
         let stable = mode == "stable";
-        let landing =
-            super::token_at_landing(stable, env.0.get("LANDING").is_some_and(|s| !s.is_empty()));
+        let landing = !original
+            && super::token_at_landing(stable, env.0.get("LANDING").is_some_and(|s| !s.is_empty()));
         if !request_token_available {
             let failure = Failure::key("GH_TOKEN").at("request.token");
             return Err(if landing {
@@ -536,8 +598,11 @@ pub mod host {
             )));
         }
         let mut release = gh.tagged(tag).map_err(|e| e.at("main.tag"))?;
-        let source_files =
-            super::super::template_plan::host::release_files(gh.commands, gh.repo, sha, &config)?;
+        let source_files = if original {
+            BTreeMap::new()
+        } else {
+            super::super::template_plan::host::release_files(gh.commands, gh.repo, sha, &config)?
+        };
         if let Some(bin) = binary.filter(|_| !stable) {
             let mut lines = String::new();
             for name in binary_names(bin) {
@@ -557,19 +622,19 @@ pub mod host {
             let reference = gh
                 .get(&format!("git/ref/{name}"))
                 .map_err(|e| e.at("main.preview_ref"))?;
-            check_ref(&name, sha, reference)?;
+            check_ref(&name, sha, reference, judge)?;
             if binary.is_some() {
                 asset_command(gh, parent, &dist)?;
             }
         }
         let digests = binary
-            .map(|bin| checksums(&dist, bin, &source_files))
+            .map(|bin| checksums(&dist, bin, &source_files, judge, original))
             .transpose()?
             .unwrap_or_default();
         let assets = release_assets(&digests);
         let origins = if !stable {
             binary
-                .map(|bin| origins_component(gh, env, &config, sha, bin, &digests))
+                .map(|bin| origins_component(gh, env, &config, sha, bin, &digests, judge))
                 .transpose()?
         } else {
             None
@@ -583,9 +648,10 @@ pub mod host {
                 true,
                 false,
                 &assets,
+                judge,
             )?;
         }
-        let decision = gh.state(tag, sha, !stable, &digests, &release)?;
+        let decision = gh.state(tag, sha, !stable, &digests, &release, judge)?;
         if decision["action"] == "replay" {
             if let Some(bin) = binary {
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -595,7 +661,8 @@ pub mod host {
                     tag,
                     !stable,
                     false,
-                    &release_assets(&checksums(tmp.path(), bin, &source_files)?),
+                    &release_assets(&checksums(tmp.path(), bin, &source_files, judge, original)?),
+                    judge,
                 )?;
             }
             if stable {
@@ -604,6 +671,7 @@ pub mod host {
                     sha,
                     gh.get("git/ref/heads/main")
                         .map_err(|e| e.at("main.replayed_head"))?,
+                    judge,
                 )?;
             }
             return Ok(None);
@@ -616,7 +684,7 @@ pub mod host {
             )?;
         }
         let name = format!("tags/{tag}");
-        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?)?;
+        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
         let mut notes = if stable {
             format!(
                 "Verified preview {}\nConsumer acceptance: {}",
@@ -652,10 +720,10 @@ pub mod host {
         }
         let address = format!("releases/{}", number(&release, "id")?);
         let current = gh.get(&address).map_err(|e| e.at("main.current"))?;
-        let decision = gh.state(tag, sha, !stable, &digests, &current)?;
+        let decision = gh.state(tag, sha, !stable, &digests, &current, judge)?;
         require(decision["action"] == "resume", "expected a verified draft")?;
         let has_origins = origins.is_some() || landing;
-        if has_origins && draft_notes(&current, &notes, false)? {
+        if has_origins && draft_notes(&current, &notes, false, judge)? {
             gh.write("PATCH", &address, json!({"body":notes}))?;
         }
         let missing = decision["missing"].as_array().ok_or("invalid upload set")?;
@@ -668,28 +736,32 @@ pub mod host {
             gh.release_command(&args)?;
         }
         let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
-        check_release(&draft, tag, !stable, true, &assets)?;
+        check_release(&draft, tag, !stable, true, &assets, judge)?;
         if has_origins {
-            draft_notes(&draft, &notes, true)?;
+            draft_notes(&draft, &notes, true, judge)?;
         }
-        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?)?;
+        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
         if stable {
             let mut main = gh
                 .get("git/ref/heads/main")
                 .map_err(|e| e.at("main.head"))?;
-            if publication(json!({"kind":"main","source":sha,"reference":main}))? == true {
+            if judge.judge(
+                "template-publication-v1",
+                json!({"kind":"main","source":sha,"reference":main}),
+            )? == true
+            {
                 main = gh.write(
                     "PATCH",
                     "git/refs/heads/main",
                     json!({"sha":sha,"force":false}),
                 )?;
             }
-            check_ref("heads/main", sha, main)?;
+            check_ref("heads/main", sha, main, judge)?;
         }
         let published = gh
             .write("PATCH", &address, json!({"draft":false}))
             .map_err(|e| e.at("main.publish"))?;
-        check_release(&published, tag, !stable, false, &assets)?;
+        check_release(&published, tag, !stable, false, &assets, judge)?;
         Ok(None)
     }
     pub fn run() -> Result<(), Failure> {
@@ -697,6 +769,24 @@ pub mod host {
     }
 
     pub fn run_mode(copier_cli: bool) -> Result<(), Failure> {
+        let mut commands = crate::publication::content::template_commands_for(copier_cli)?;
+        run_from(&mut commands, &mut TemplateJudge, copier_cli, false)
+    }
+
+    /// Use the original host's command and network implementations for each publication operation.
+    pub fn run_original(
+        commands: &mut impl Commands,
+        judge: &mut impl PublishJudge,
+    ) -> Result<(), Failure> {
+        run_from(commands, judge, true, true)
+    }
+
+    fn run_from(
+        commands: &mut impl Commands,
+        judge: &mut impl PublishJudge,
+        copier_cli: bool,
+        original: bool,
+    ) -> Result<(), Failure> {
         let keys = [
             "MODE",
             "TAG",
@@ -717,16 +807,17 @@ pub mod host {
             .collect());
         let repo = super::super::component_cli::host::env("GITHUB_REPOSITORY")
             .map_err(|e| e.at("publish.repository"))?;
-        let mut commands = crate::publication::content::template_commands_for(copier_cli)?;
-        if let Some(line) = publish_script(
+        if let Some(line) = publish_from(
             &mut Github {
-                commands: &mut commands,
+                commands,
                 repo: &repo,
             },
             &env,
             !super::missing_request_token(copier_cli, std::env::var_os("GH_TOKEN").is_some()),
+            judge,
+            original,
         )
-        .map_err(|e| e.at("publish.call"))?
+        .map_err(|e| (if original { e.source_request() } else { e }).at("publish.call"))?
         {
             println!("{line}");
         }
