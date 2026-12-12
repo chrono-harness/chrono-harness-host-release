@@ -73,6 +73,9 @@ pub mod template_run;
 #[path = "template_build.rs"]
 pub mod template_build;
 
+#[path = "compatible_update.rs"]
+pub mod compatible_update;
+
 #[path = "template_plan.rs"]
 pub mod template_plan;
 
