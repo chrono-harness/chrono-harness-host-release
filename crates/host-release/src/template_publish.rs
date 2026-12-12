@@ -38,6 +38,11 @@ pub fn missing_request_token(copier_cli: bool, token_present: bool) -> (missing:
     ensures missing == (copier_cli && !token_present),
 { copier_cli && !token_present }
 
+/// Which source-level request first consumes the token in the Python publication command.
+pub fn token_at_landing(stable: bool, has_landing: bool) -> (first_landing: bool)
+    ensures first_landing == (!stable && has_landing),
+{ !stable && has_landing }
+
 pub fn next_page(found: usize) -> (more: bool)
     ensures more == (found >= 100),
 { found >= 100 }
@@ -169,7 +174,9 @@ pub mod host {
                 let detail = String::from_utf8_lossy(&body[..body.len().min(4096)]);
                 let reason = status_line.splitn(3, ' ').nth(2).unwrap_or("");
                 let native = format!("{status_line} ({method} {tail}): {detail:?}");
-                return Err(Failure::http(status, reason, method, tail, &detail, native));
+                return Err(
+                    Failure::http(status, reason, method, tail, &detail, native).at("request.open")
+                );
             }
             Ok(codec::json(body)?)
         }
@@ -178,6 +185,7 @@ pub mod host {
         }
         fn optional(&mut self, tail: &str) -> Result<Value, Failure> {
             self.request("GET", tail, None, true)
+                .map_err(|e| e.at("optional.request"))
         }
         fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, Failure> {
             self.request(method, tail, Some(data), false)
@@ -226,14 +234,18 @@ pub mod host {
             Ok(jobs)
         }
         fn tagged(&mut self, tag: &str) -> Result<Value, Failure> {
-            let public = self.optional(&format!("releases/tags/{tag}"))?;
+            let public = self
+                .optional(&format!("releases/tags/{tag}"))
+                .map_err(|e| e.at("tag.optional"))?;
             if !public.is_null() {
                 return Ok(public);
             }
             let mut found = None;
             let mut page = 1;
             loop {
-                let list = self.get(&format!("releases?per_page=100&page={page}"))?;
+                let list = self
+                    .get(&format!("releases?per_page=100&page={page}"))
+                    .map_err(|e| e.at("tag.page"))?;
                 let rows = list.as_array().ok_or("expected release page")?;
                 for row in rows {
                     if row["tag_name"] == tag {
@@ -252,7 +264,9 @@ pub mod host {
                 "{}.",
                 tag.rsplit_once('.').map_or(tag, |(prefix, _)| prefix)
             );
-            let list = self.get(&format!("git/matching-refs/tags/{series}"))?;
+            let list = self
+                .get(&format!("git/matching-refs/tags/{series}"))
+                .map_err(|e| e.at("landing.refs"))?;
             for row in list.as_array().ok_or("invalid tag references")? {
                 let reference = field(row, "ref")?;
                 let name = reference.strip_prefix("refs/tags/").unwrap_or(reference);
@@ -271,7 +285,9 @@ pub mod host {
                 ) {
                     continue;
                 }
-                let prior = self.optional(&format!("releases/tags/{name}"))?;
+                let prior = self
+                    .optional(&format!("releases/tags/{name}"))
+                    .map_err(|e| e.at("landing.optional"))?;
                 if matches!(
                     landing_preview(facts.0, facts.1, facts.2, facts.3, prior["draft"] == false),
                     Existing::Verify
@@ -459,10 +475,16 @@ pub mod host {
         env: &Env,
         request_token_available: bool,
     ) -> Result<Option<String>, Failure> {
-        let mode = env.read("MODE")?;
-        let tag = env.read("TAG")?;
-        let sha = env.read("SOURCE_SHA")?;
-        let config = gh.config(sha)?;
+        let mode = env
+            .read("MODE")
+            .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
+        let tag = env
+            .read("TAG")
+            .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
+        let sha = env
+            .read("SOURCE_SHA")
+            .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
+        let config = gh.config(sha).map_err(|e| e.at("main.config"))?;
         require(
             matches!(mode, "preview" | "stable"),
             "unsupported publication mode",
@@ -472,17 +494,27 @@ pub mod host {
             "binary" => Some(field(&config, "binary")?),
             _ => return Err("unsupported product".into()),
         };
-        let dist = PathBuf::from(env.read("DIST")?);
+        let dist = PathBuf::from(env.read("DIST").map_err(|e| e.at("main.dist"))?);
         if !dist.is_dir() {
             fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
         }
-        if !request_token_available {
-            return Err(Failure::key("GH_TOKEN"));
-        }
         let stable = mode == "stable";
-        let landing = !stable && env.0.get("LANDING").is_some_and(|s| !s.is_empty());
+        let landing =
+            super::token_at_landing(stable, env.0.get("LANDING").is_some_and(|s| !s.is_empty()));
+        if !request_token_available {
+            let failure = Failure::key("GH_TOKEN").at("request.token");
+            return Err(if landing {
+                failure.at("landing.refs").at("main.landing")
+            } else {
+                failure
+                    .at("optional.request")
+                    .at("tag.optional")
+                    .at("main.tag")
+            });
+        }
         if let Some(existing) = if landing {
-            gh.existing_landing(tag, sha)?
+            gh.existing_landing(tag, sha)
+                .map_err(|e| e.at("main.landing"))?
         } else {
             None
         } {
@@ -490,7 +522,7 @@ pub mod host {
                 "Dependency landing {sha} already has preview {existing}"
             )));
         }
-        let mut release = gh.tagged(tag)?;
+        let mut release = gh.tagged(tag).map_err(|e| e.at("main.tag"))?;
         if let Some(bin) = binary.filter(|_| !stable) {
             let mut lines = String::new();
             for name in binary_names(bin) {
@@ -500,9 +532,12 @@ pub mod host {
             fs::write(dist.join("SHA256SUMS"), lines).map_err(|e| e.to_string())?;
         }
         if stable {
-            let parent = env.read("PREVIEW")?;
+            let parent = env.read("PREVIEW").map_err(|e| e.at("main.preview"))?;
             let name = format!("tags/{parent}");
-            check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?)?;
+            let reference = gh
+                .get(&format!("git/ref/{name}"))
+                .map_err(|e| e.at("main.preview_ref"))?;
+            check_ref(&name, sha, reference)?;
             if binary.is_some() {
                 asset_command(gh, parent, &dist)?;
             }
@@ -520,9 +555,10 @@ pub mod host {
             None
         };
         if stable {
-            let parent = env.read("PREVIEW")?;
+            let parent = env.read("PREVIEW").map_err(|e| e.at("main.preview"))?;
             check_release(
-                &gh.get(&format!("releases/tags/{parent}"))?,
+                &gh.get(&format!("releases/tags/{parent}"))
+                    .map_err(|e| e.at("main.preview_release"))?,
                 parent,
                 true,
                 false,
@@ -543,7 +579,12 @@ pub mod host {
                 )?;
             }
             if stable {
-                check_ref("heads/main", sha, gh.get("git/ref/heads/main")?)?;
+                check_ref(
+                    "heads/main",
+                    sha,
+                    gh.get("git/ref/heads/main")
+                        .map_err(|e| e.at("main.replayed_head"))?,
+                )?;
             }
             return Ok(None);
         }
@@ -590,7 +631,7 @@ pub mod host {
             release=gh.write("POST","releases",json!({"tag_name":tag,"target_commitish":sha,"name":tag,"body":notes,"draft":true,"prerelease":!stable}))?;
         }
         let address = format!("releases/{}", number(&release, "id")?);
-        let current = gh.get(&address)?;
+        let current = gh.get(&address).map_err(|e| e.at("main.current"))?;
         let decision = gh.state(tag, sha, !stable, &digests, &current)?;
         require(decision["action"] == "resume", "expected a verified draft")?;
         let has_origins = origins.is_some() || landing;
@@ -606,14 +647,16 @@ pub mod host {
             }
             gh.release_command(&args)?;
         }
-        let draft = gh.get(&address)?;
+        let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
         check_release(&draft, tag, !stable, true, &assets)?;
         if has_origins {
             draft_notes(&draft, &notes, true)?;
         }
         check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?)?;
         if stable {
-            let mut main = gh.get("git/ref/heads/main")?;
+            let mut main = gh
+                .get("git/ref/heads/main")
+                .map_err(|e| e.at("main.head"))?;
             if publication(json!({"kind":"main","source":sha,"reference":main}))? == true {
                 main = gh.write(
                     "PATCH",
@@ -623,7 +666,9 @@ pub mod host {
             }
             check_ref("heads/main", sha, main)?;
         }
-        let published = gh.write("PATCH", &address, json!({"draft":false}))?;
+        let published = gh
+            .write("PATCH", &address, json!({"draft":false}))
+            .map_err(|e| e.at("main.publish"))?;
         check_release(&published, tag, !stable, false, &assets)?;
         Ok(None)
     }
@@ -650,7 +695,8 @@ pub mod host {
             .into_iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect());
-        let repo = super::super::component_cli::host::env("GITHUB_REPOSITORY")?;
+        let repo = super::super::component_cli::host::env("GITHUB_REPOSITORY")
+            .map_err(|e| e.at("publish.repository"))?;
         let mut commands = crate::publication::content::template_commands_for(copier_cli)?;
         if let Some(line) = publish_script(
             &mut Github {
@@ -659,7 +705,9 @@ pub mod host {
             },
             &env,
             !super::missing_request_token(copier_cli, std::env::var_os("GH_TOKEN").is_some()),
-        )? {
+        )
+        .map_err(|e| e.at("publish.call"))?
+        {
             println!("{line}");
         }
         Ok(())

@@ -131,6 +131,17 @@ fn run() -> Result<i32, String> {
             return Ok(chrono_host_release::verified_recipe::template_build::host::run(command));
         }
     }
+    if args.len() == 3 && args[1] == "--copier-diagnostic" {
+        use chrono_host_release::verified_recipe::{
+            component_cli, template_plan, template_publish,
+        };
+        let result = match args[0].as_str() {
+            "plan-template-release" => template_plan::host::run(),
+            "publish-template-release" => template_publish::host::run_mode(true),
+            _ => return Err("unknown Copier release command".into()),
+        };
+        return component_cli::host::finish_diagnostic(result, Path::new(&args[2]));
+    }
     if let [command, adapter] = args.as_slice() {
         if adapter == "--copier-cli" {
             use chrono_host_release::verified_recipe::{
