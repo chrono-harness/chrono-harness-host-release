@@ -3826,6 +3826,159 @@ mod dependency_landing {
     }
 
     #[test]
+    fn workflow_git_checks_ancestry_before_export_and_rechecks_after_setup() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let (sha, base, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        for (stop, expected) in [(0, 0), (1, 37), (2, 37), (3, 1), (4, 37), (5, 37)] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("bindings");
+            let mut r = Replay::new();
+            let calls = [
+                (vec!["rev-parse".into(), "HEAD".into()], tip.as_str()),
+                (
+                    vec![
+                        "merge-base".into(),
+                        "--is-ancestor".into(),
+                        sha.clone(),
+                        tip.clone(),
+                    ],
+                    "",
+                ),
+                (
+                    vec!["rev-parse".to_string(), format!("{sha}^1")],
+                    if stop == 3 { &tip } else { base.as_str() },
+                ),
+                (
+                    vec!["show".to_string(), "commit:bindings.json".to_string()],
+                    "partial\n",
+                ),
+                (
+                    vec!["checkout".to_string(), "--detach".to_string(), sha.clone()],
+                    "",
+                ),
+            ];
+            for (i, (argv, out)) in calls.into_iter().enumerate() {
+                r.raw(
+                    "git",
+                    &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+                    if stop == i + 1 && stop != 3 { 37 } else { 0 },
+                    out,
+                );
+                if stop == i + 1 {
+                    break;
+                }
+            }
+            let status = workflow_git(
+                &mut r,
+                &sha,
+                &base,
+                WorkflowGit::Prepare(Some(("commit:bindings.json", &file))),
+            )
+            .unwrap();
+            assert_eq!(status, expected);
+            assert_eq!(file.exists(), stop == 0 || stop >= 4);
+            if file.exists() {
+                assert_eq!(std::fs::read(file).unwrap(), b"partial\n");
+            }
+            r.drained();
+        }
+        let mut r = Replay::new();
+        assert_eq!(
+            workflow_git(&mut r, "dev", &base, WorkflowGit::Prepare(None)).unwrap(),
+            1
+        );
+        for stop in 0..5 {
+            r.raw(
+                "git",
+                &["rev-parse", "HEAD"],
+                0,
+                if stop == 1 { &tip } else { &sha },
+            );
+            if stop != 1 {
+                r.raw(
+                    "git",
+                    &["rev-parse", "HEAD^1"],
+                    0,
+                    if stop == 2 { &tip } else { &base },
+                );
+            }
+            if stop == 0 || stop >= 3 {
+                r.raw(
+                    "git",
+                    &["update-ref", "refs/heads/dev", &base],
+                    if stop == 3 { 38 } else { 0 },
+                    "",
+                );
+                if stop != 3 {
+                    r.raw(
+                        "git",
+                        &["remote", "set-url", "origin", "/with space"],
+                        if stop == 4 { 38 } else { 0 },
+                        "",
+                    );
+                }
+            }
+            assert_eq!(
+                workflow_git(&mut r, &sha, &base, WorkflowGit::Bind("/with space")).unwrap(),
+                [0, 1, 1, 38, 38][stop]
+            );
+            r.drained();
+        }
+    }
+
+    #[test]
+    fn workflow_git_publishes_only_changed_unique_action_pins() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let (sha, base, pin) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let old = format!("  uses: owner/action@{base}\n");
+        let new = format!("\tuses: owner/action@{pin} \r\n");
+        let multiple = format!("{new}{new}");
+        let ignored = format!(
+            "- uses: owner/action@{pin}\n  uses: owner/action@{pin} # note\n  uses: owner/action@{}\n",
+            pin.to_uppercase()
+        );
+        for (prev, next, exit, publish) in [
+            (&old, &new, 0, true),
+            (&new, &new, 0, false),
+            (&old, &ignored, 0, false),
+            (&new, &multiple, 1, false),
+            (&multiple, &multiple, 0, false),
+            (&multiple, &old, 0, true),
+        ] {
+            let mut r = Replay::new();
+            r.raw("git", &["rev-parse", "HEAD"], 0, &sha);
+            r.raw("git", &["rev-parse", "HEAD^1"], 0, &base);
+            r.raw("git", &["show", "HEAD^1:file.yml"], 0, prev);
+            r.raw("git", &["show", "HEAD:file.yml"], 0, next);
+            let d = tempfile::tempdir().unwrap();
+            let file = d.path().join("out");
+            std::fs::write(&file, b"pre\n").unwrap();
+            let status = workflow_git(
+                &mut r,
+                &sha,
+                &base,
+                WorkflowGit::Pin("file.yml", "owner/action", &file),
+            )
+            .unwrap();
+            assert_eq!(status, exit);
+            let expected = if publish {
+                format!(
+                    "pre\nsha={sha}\naction={}\n",
+                    if next == &old { &base } else { &pin }
+                )
+            } else {
+                "pre\n".into()
+            };
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+            r.drained();
+        }
+    }
+
+    #[test]
     fn only_the_selected_parent_and_protected_ancestor_can_be_checked_out() {
         use chrono_host_release::verified_recipe::template_plan::host::checkout;
         let (sha, base, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));

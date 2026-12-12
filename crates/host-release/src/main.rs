@@ -100,6 +100,16 @@ fn run() -> Result<i32, String> {
         [cmd, flag, script] if cmd == "checkout-dependency-landing" && flag == "--python-entry" => {
             Some(run_checkout(Some(script)))
         }
+        [cmd, flag, ..]
+            if cmd == "checkout-dependency-landing"
+                && matches!(flag.as_str(), "--prepare" | "--bind" | "--pin" | "--head") =>
+        {
+            Some(
+                chrono_host_release::verified_recipe::template_plan::host::run_workflow_git(
+                    &args[1..],
+                ),
+            )
+        }
         _ => None,
     };
     if let Some(result) = landing {
