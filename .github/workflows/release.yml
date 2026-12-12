@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install the fixed release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: chrono-harness/chrono-harness-host-release@d9b8dafd88d838d21dab8b71cba8683db0098a8c
         with:
           add-to-path: 'true'
       - name: Verify release branch
@@ -105,7 +105,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: chrono-harness/chrono-harness-copier
-          ref: feacacf9d405d476299c1040529a9ad19dccd904
+          ref: 30c417cccb67b27ec878ef4665f0b79550aea341
           path: copier
           persist-credentials: false
       - name: Install the verified component publisher
@@ -115,10 +115,10 @@ jobs:
           cache: false
           mise_toml: |
             [tools."http:chrono-host-release"]
-            version = "0.1.17-alpha.5"
+            version = "0.1.17"
             bin = "chrono-host-release"
-            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17-alpha.5/chrono-host-release-linux-x86_64"
-            checksum = "sha256:2ea2cfc5c89b93e55527f59e7a1ff09e8df98055437d9ca5094f45cf30200091"
+            url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.17/chrono-host-release-linux-x86_64"
+            checksum = "sha256:6a1d6abccd2d7b6a90a970ee5a8fca65d952b091eb0cc904f41ef490c7b7a02d"
       - name: Publish the exact stable release as a fixed installation Action
         env:
           GH_TOKEN: ${{ github.token }}
