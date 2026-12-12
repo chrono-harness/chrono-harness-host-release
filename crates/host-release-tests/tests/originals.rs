@@ -3819,6 +3819,28 @@ fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
     for command in ["plan-template-release", "publish-template-release"] {
         assert_eq!(invoke(command, &[]), "KeyError: 'GITHUB_REPOSITORY'\n");
     }
+    for (command, site) in [
+        ("plan-template-release", "plan.repository"),
+        ("publish-template-release", "publish.repository"),
+    ] {
+        let destination = directory.path().join("diagnostic.json");
+        fs::write(&destination, "old diagnostic").unwrap();
+        let result = std::process::Command::new(&exe)
+            .arg(command)
+            .arg("--copier-diagnostic")
+            .arg(&destination)
+            .env_remove("GITHUB_REPOSITORY")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        let diagnostic: serde_json::Value =
+            serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(
+            diagnostic,
+            serde_json::json!({"class":"KeyError","message":"'GITHUB_REPOSITORY'","frames":[site]})
+        );
+    }
     let repo = ("GITHUB_REPOSITORY", "owner/repo");
     let path = ("GITHUB_EVENT_PATH", event.to_str().unwrap());
     assert_eq!(
@@ -4215,4 +4237,137 @@ mod injected_roadmap {
         );
         assert_eq!(frames[3], json!({"rejected":true}));
     }
+}
+
+#[test]
+fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order() {
+    use chrono_host_release::verified_recipe::template_build::host::{
+        publish_self_release, stage_self_binary,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path();
+    let target = work.join("target");
+    let release = target.join("release");
+    fs::create_dir_all(&release).unwrap();
+    let binary = release.join("chrono-host-release");
+    fs::write(&binary, b"fixture").unwrap();
+    let mut probe = |program: &Path, out: &Path, err: &Path| {
+        assert_eq!(program, binary);
+        assert_eq!(out, work.join("out"));
+        assert_eq!(err, work.join("error"));
+        Ok(2)
+    };
+    let mut observer = |program: &str, args: &[&str], capture: bool| {
+        assert_eq!(program, "cargo");
+        assert!(!capture);
+        assert_eq!(
+            &args[..9],
+            &[
+                "run",
+                "--locked",
+                "--quiet",
+                "--manifest-path",
+                "crates/host-release-tests/Cargo.toml",
+                "--example",
+                "release_observation",
+                "--",
+                "2"
+            ]
+        );
+        assert_eq!(Path::new(args[9]), work.join("error"));
+        Ok((0, Vec::new()))
+    };
+    assert_eq!(
+        stage_self_binary(
+            "linux-x86_64",
+            &target,
+            work,
+            &mut probe,
+            &mut |_, _, _| Ok((9, vec![]))
+        )
+        .unwrap(),
+        9
+    );
+    assert!(!work.join("dist").exists());
+    assert!(
+        stage_self_binary(
+            "../wrong",
+            &target,
+            work,
+            &mut |_, _, _| panic!(),
+            &mut observer
+        )
+        .is_err()
+    );
+    assert_eq!(
+        stage_self_binary("linux-x86_64", &target, work, &mut probe, &mut observer).unwrap(),
+        0
+    );
+    let dist = work.join("dist");
+    let linux = "chrono-host-release-linux-x86_64";
+    let macos = "chrono-host-release-macos-aarch64";
+    let arm = "chrono-host-release-linux-aarch64";
+    assert_eq!(fs::read(dist.join(linux)).unwrap(), b"fixture");
+    assert!(
+        publish_self_release(
+            "org/repo",
+            "v1.0.0",
+            "false",
+            &dist,
+            &mut |_, _, _| panic!()
+        )
+        .is_err()
+    );
+    for name in [macos, arm] {
+        fs::write(dist.join(name), b"fixture").unwrap();
+    }
+    let digest = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d";
+    for preview in ["true", "false"] {
+        let code = publish_self_release(
+            "org/repo",
+            "v1.0.0",
+            preview,
+            &dist,
+            &mut |program, args, capture| {
+                assert!(!capture);
+                assert_eq!(program, "gh");
+                assert_eq!(
+                    args,
+                    [
+                        "release",
+                        "create",
+                        "v1.0.0",
+                        "--repo",
+                        "org/repo",
+                        "--verify-tag",
+                        "--title",
+                        "v1.0.0",
+                        "--generate-notes",
+                        &format!("--prerelease={preview}"),
+                        macos,
+                        linux,
+                        arm,
+                        "SHA256SUMS"
+                    ]
+                );
+                Ok((19, vec![]))
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 19);
+        assert_eq!(
+            fs::read_to_string(dist.join("SHA256SUMS")).unwrap(),
+            format!("{digest}  {macos}\n{digest}  {linux}\n{digest}  {arm}\n")
+        );
+    }
+    assert!(
+        publish_self_release(
+            "org/repo",
+            "v1.0.0",
+            "invalid",
+            &dist,
+            &mut |_, _, _| panic!()
+        )
+        .is_err()
+    );
 }
