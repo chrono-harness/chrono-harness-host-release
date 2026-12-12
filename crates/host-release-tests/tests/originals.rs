@@ -3,7 +3,10 @@
 fn compatible_update_binds_commit_and_exact_output() {
     use chrono_host_release::{
         publication::{Commands, Reply},
-        verified_recipe::compatible_update::host::{NOTICE, admit, classify},
+        verified_recipe::compatible_update::{
+            command_result,
+            host::{NOTICE, admit, classify},
+        },
     };
     struct Api(Result<Reply, String>);
     impl Commands for Api {
@@ -53,19 +56,21 @@ fn compatible_update_binds_commit_and_exact_output() {
         check(&json!([]), api()).unwrap(),
         format!("{NOTICE}\n").as_bytes()
     );
-    assert!(
-        check(
-            &updates,
-            Api(Ok(Reply {
-                exit: 1,
-                stdout: vec![]
-            }))
-        )
-        .is_err()
+    assert_eq!(command_result(Ok(())), (0, None));
+    let failed = check(
+        &updates,
+        Api(Ok(Reply {
+            exit: 22,
+            stdout: vec![],
+        })),
     );
     assert_eq!(
-        check(&updates, Api(Err("timeout".into()))).unwrap_err(),
-        "timeout"
+        command_result(failed.map(drop)),
+        (1, Some("gh api exited with status 22".into()))
+    );
+    assert_eq!(
+        command_result(check(&updates, Api(Err("timeout".into()))).map(drop)),
+        (1, Some("timeout".into()))
     );
     assert_eq!(fs::read(out).unwrap(), b"previous\neligible=true\n");
     let mut literal = commit.clone();

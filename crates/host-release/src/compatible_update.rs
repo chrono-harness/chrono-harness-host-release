@@ -14,6 +14,19 @@ pub fn invoked(args: &[String]) -> (yes: bool)
     args.len() == 1 && super::same_text(args[0].as_str(), "classify-compatible-update")
 }
 
+/// Preserve the workflow's failure status and the original diagnostic.
+pub fn command_result(result: Result<(), String>) -> (out: (i32, Option<String>))
+    ensures match result {
+        Ok(()) => out.0 == 0 && out.1.is_none(),
+        Err(reason) => out.0 == 1 && out.1.is_some() && out.1.unwrap()@ == reason@,
+    },
+{
+    match result {
+        Ok(()) => (0, None),
+        Err(reason) => (1, Some(reason)),
+    }
+}
+
 pub fn metadata(eco: &str, group: &str, unchanged: bool, kind: &str) -> (valid: bool)
     ensures valid == ((eco@ == "cargo"@ || eco@ == "npm_and_yarn"@)
         && group@ == ""@ && unchanged
