@@ -93,6 +93,79 @@ pub fn checkout_allowed(valid: bool, ancestor: bool, first_parent: bool) -> (all
     ensures allowed == (valid && ancestor && first_parent),
 { valid && ancestor && first_parent }
 
+/// The caller supplies one whitespace-trimmed workflow line and the exact
+/// "uses: owner/repository@" marker. Never match a list item or inline comment.
+pub fn action_pin_line(line:&[u8], marker:&[u8]) -> (valid:bool)
+    ensures valid == (
+        line.len() == marker.len() + 40 &&
+        (forall|i:int| 0 <= i < marker.len() ==> line@[i] == marker@[i]) &&
+        super::delivery::lower_hex(line@.subrange(marker.len() as int,line.len() as int))),
+{
+    if line.len() < marker.len() || line.len()-marker.len()!=40 {return false;}
+    let mut i=0;
+    while i < marker.len()
+        invariant i<=marker.len(), marker.len()+40==line.len(),
+            forall|j:int| 0<=j<i ==> line@[j]==marker@[j],
+        decreases marker.len()-i,
+    {
+        if line[i]!=marker[i] {return false;}
+        i+=1;
+    }
+    let suffix=vstd::slice::slice_subrange(line,marker.len(),line.len());
+    super::component_pin::source_commit(suffix)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PinDecision { Skip, Reject, Emit }
+
+pub fn changed_action(same:bool,count:usize) -> (choice:PinDecision)
+    ensures
+        (choice is Skip)==(same || count==0),
+        (choice is Reject)==(!same && count>1),
+        (choice is Emit)==(!same && count==1),
+{
+    if same || count==0 {PinDecision::Skip}
+    else if count==1 {PinDecision::Emit}
+    else {PinDecision::Reject}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LandingStep { Tip, Ancestor, Parent, Export, Detach, Head, FirstParent, Update, Redirect, Old, New }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LandingMode { Prepare, Bind, Pin, Head }
+
+pub fn landing_steps(mode:LandingMode, export:bool)->(steps:Vec<LandingStep>)
+    ensures
+        mode is Prepare ==> (
+            steps.len()==(if export {5int} else {4int}) &&
+            steps[0] is Tip && steps[1] is Ancestor && steps[2] is Parent &&
+            (export ==> steps[3] is Export) &&
+            steps@.last() is Detach),
+        !(mode is Prepare) ==> steps[0] is Head,
+        mode is Bind ==> (steps.len()==4 && steps[1] is FirstParent &&
+            steps[2] is Update && steps[3] is Redirect),
+        mode is Pin ==> (steps.len()==4 && steps[1] is FirstParent &&
+            steps[2] is Old && steps[3] is New),
+        mode is Head ==> steps.len()==1,
+{
+    use self::LandingStep::*;
+    let mut steps=Vec::new();
+    match mode {
+        LandingMode::Prepare=>{
+            steps.push(Tip);
+            steps.push(Ancestor);
+            steps.push(Parent);
+            if export {steps.push(Export);}
+            steps.push(Detach);
+        }
+        LandingMode::Bind=>{steps.push(Head);steps.push(FirstParent);steps.push(Update);steps.push(Redirect);}
+        LandingMode::Pin=>{steps.push(Head);steps.push(FirstParent);steps.push(Old);steps.push(New);}
+        LandingMode::Head=>{steps.push(Head);}
+    }
+    steps
+}
+
 pub fn empty_landing_message(codeql_only: bool) -> (message: &'static str)
     ensures message@ == if codeql_only {
         "No Actions-merged dependency pull request at this CodeQL commit"@
@@ -1694,6 +1767,177 @@ pub mod host {
         )?;
         println!("{result}");
         Ok(0)
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum WorkflowGit<'a> {
+        Prepare(Option<(&'a str, &'a Path)>),
+        Bind(&'a str),
+        Pin(&'a str, &'a str, &'a Path),
+        Head,
+    }
+
+    // Bash command substitution drops all trailing line feeds but no spaces.
+    fn captured(bytes: &[u8]) -> &[u8] {
+        let last = bytes.iter().rposition(|b| *b != b'\n').map_or(0, |i| i + 1);
+        &bytes[..last]
+    }
+
+    fn workflow_pins(bytes: &[u8], action: &str) -> Vec<String> {
+        let marker = format!("uses: {action}@");
+        let mut pins = Vec::new();
+        for mut line in bytes.split(|b| *b == b'\n') {
+            let whitespace = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0x0b;
+            while line.first().is_some_and(whitespace) {
+                line = &line[1..];
+            }
+            while line.last().is_some_and(whitespace) {
+                line = &line[..line.len() - 1];
+            }
+            if super::action_pin_line(line, marker.as_bytes()) {
+                pins.push(String::from_utf8_lossy(&line[marker.len()..]).into_owned());
+            }
+        }
+        pins
+    }
+
+    pub fn workflow_git(
+        commands: &mut impl Commands,
+        candidate: &str,
+        base: &str,
+        operation: WorkflowGit<'_>,
+    ) -> Result<i32, String> {
+        use super::{LandingMode, LandingStep::*, PinDecision};
+        let mut git = |args: &[&str]| {
+            commands.execute(
+                "git",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let mode = match operation {
+            WorkflowGit::Prepare(_) => LandingMode::Prepare,
+            WorkflowGit::Bind(_) => LandingMode::Bind,
+            WorkflowGit::Pin(..) => LandingMode::Pin,
+            WorkflowGit::Head => LandingMode::Head,
+        };
+        let valid = sha(candidate) && sha(base);
+        if mode == LandingMode::Prepare && !valid {
+            return Ok(1);
+        }
+        let mut tip = String::new();
+        let mut protected = false;
+        let mut previous = Vec::new();
+        for step in super::landing_steps(mode, matches!(operation, WorkflowGit::Prepare(Some(_)))) {
+            let reply = match step {
+                Tip => git(&["rev-parse", "HEAD"])?,
+                Ancestor => git(&["merge-base", "--is-ancestor", candidate, &tip])?,
+                Parent => git(&["rev-parse", &format!("{candidate}^1")])?,
+                Export => {
+                    let WorkflowGit::Prepare(Some((source, path))) = operation else {
+                        unreachable!()
+                    };
+                    let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+                    let result = git(&["show", source])?;
+                    file.write_all(&result.stdout).map_err(|e| e.to_string())?;
+                    result
+                }
+                Detach => git(&["checkout", "--detach", candidate])?,
+                Head => git(&["rev-parse", "HEAD"])?,
+                FirstParent => git(&["rev-parse", "HEAD^1"])?,
+                Update => git(&["update-ref", "refs/heads/dev", base])?,
+                Redirect => {
+                    let WorkflowGit::Bind(pwd) = operation else {
+                        unreachable!()
+                    };
+                    git(&["remote", "set-url", "origin", pwd])?
+                }
+                Old | New => {
+                    let WorkflowGit::Pin(path, _, _) = operation else {
+                        unreachable!()
+                    };
+                    let rev = if step == Old { "HEAD^1" } else { "HEAD" };
+                    git(&["show", &format!("{rev}:{path}")])?
+                }
+            };
+            if matches!(step, Ancestor | Detach | Update | Redirect) {
+                std::io::stdout()
+                    .write_all(&reply.stdout)
+                    .map_err(|e| e.to_string())?;
+            }
+            // test "$(git rev-parse ...)" propagates the comparison status.
+            if !matches!(step, Parent | Head | FirstParent) && reply.exit != 0 {
+                return Ok(reply.exit);
+            }
+            let value = captured(&reply.stdout);
+            match step {
+                Tip => tip = String::from_utf8(value.to_vec()).map_err(|e| e.to_string())?,
+                Ancestor => protected = true,
+                Parent if !super::checkout_allowed(valid, protected, value == base.as_bytes()) => {
+                    return Ok(1);
+                }
+                Head if value != candidate.as_bytes() => return Ok(1),
+                FirstParent if value != base.as_bytes() => return Ok(1),
+                Old | New => {
+                    let WorkflowGit::Pin(_, action, output) = operation else {
+                        unreachable!()
+                    };
+                    let selected = workflow_pins(&reply.stdout, action);
+                    if step == Old {
+                        previous = selected;
+                        continue;
+                    }
+                    match super::changed_action(previous == selected, selected.len()) {
+                        PinDecision::Skip => (),
+                        PinDecision::Reject => return Ok(1),
+                        PinDecision::Emit => {
+                            let mut file = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(output)
+                                .map_err(|e| e.to_string())?;
+                            writeln!(file, "sha={candidate}\naction={}", selected[0])
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn run_workflow_git(args: &[String]) -> Result<i32, String> {
+        let variable = |key: &str| std::env::var(key).map_err(|_| format!("missing {key}"));
+        let candidate = variable("CANDIDATE")?;
+        let base = if matches!(args,[flag] if flag=="--head") {
+            String::new()
+        } else {
+            variable("BASE")?
+        };
+        let pwd;
+        let output;
+        let operation = match args {
+            [flag] if flag == "--prepare" => WorkflowGit::Prepare(None),
+            [flag, source, output] if flag == "--prepare" => {
+                WorkflowGit::Prepare(Some((source, Path::new(output))))
+            }
+            [flag] if flag == "--bind" => {
+                pwd = variable("PWD")?;
+                WorkflowGit::Bind(&pwd)
+            }
+            [flag, path, action] if flag == "--pin" => {
+                output = variable("GITHUB_OUTPUT")?;
+                WorkflowGit::Pin(path, action, Path::new(&output))
+            }
+            [flag] if flag == "--head" => WorkflowGit::Head,
+            _ => return Err("invalid dependency checkout arguments".into()),
+        };
+        workflow_git(
+            &mut crate::publication::content::template_commands()?,
+            &candidate,
+            &base,
+            operation,
+        )
     }
 
     pub fn run_checkout(script: Option<&str>) -> Result<i32, String> {
