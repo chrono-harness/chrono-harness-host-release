@@ -4,6 +4,8 @@ use super::{delivery, version_order};
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn invoked(args: &[String]) -> (yes: bool)
