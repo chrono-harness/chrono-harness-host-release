@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 verus! {
 pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("../../../.chrono-harness/ci/install.sh")
+    include_str!("../../../.chrono-harness/ci/component.json")
 }
 
 /// A mise setup installs tools first and refreshes the rules only when selected.
@@ -145,15 +145,18 @@ mod native {
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn hosted_installer_selects_verified_component_paths() {
-    let installer = deployed_ci_installer();
-    assert!(installer.split_whitespace().any(|word| word == "chrono-ci"));
-    assert!(installer.contains(r#""$manager" install "http:$tool""#));
-    assert!(!installer.contains("chrono-ci) executable="));
+    let installer: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+    let tools = installer["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|item| item == "chrono-ci"));
+    assert!(!tools.iter().any(|item| {
+        item.as_str()
+            .is_some_and(|name| name.starts_with("chrono-ci="))
+    }));
     assert!(
-        installer
-            .contains("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE:?missing fixed chrono-host-bootstrap")
+        tools
+            .iter()
+            .any(|item| item == "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE")
     );
-    assert!(
-        installer.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
-    );
+    assert_eq!(installer["fixed_components_switch"], false);
+    assert_eq!(installer["accept_tool_arguments"], false);
 }
