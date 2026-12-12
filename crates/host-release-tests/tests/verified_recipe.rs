@@ -117,6 +117,19 @@ fn binary_template_source_and_receipt() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn dependency_landing_command_preserves_the_two_workflow_entrypoints() {
+    use policy::template_plan::{LandingInvocation, landing_invocation, empty_landing_message};
+    expect_recipe(matches!(landing_invocation(0, "", "workflow_dispatch"), LandingInvocation::Codeql));
+    expect_recipe(matches!(landing_invocation(2, "--pr-check", "workflow_run"), LandingInvocation::PullCheck));
+    expect_recipe(matches!(landing_invocation(2, "--pr-check", "workflow_dispatch"), LandingInvocation::Invalid));
+    expect_recipe(matches!(landing_invocation(1, "--codeql-only", "workflow_run"), LandingInvocation::Invalid));
+    expect_recipe(policy::same_text(empty_landing_message(true),
+        "No Actions-merged dependency pull request at this CodeQL commit"));
+    expect_recipe(policy::same_text(empty_landing_message(false),
+        "No Actions-merged dependency pull request for this event"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
     use policy::template_plan::{actions_merged, competing_merge, landing_workflow, merge_allowed, merge_parent_matches};
     expect_recipe(merge_allowed(true, false, false, true, true));

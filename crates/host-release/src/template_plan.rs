@@ -5,6 +5,35 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum LandingInvocation { Codeql, PullCheck, Invalid }
+
+/// The installed Python command only accepts an empty argument list or
+/// --pr-check followed by the path on a workflow_run event.
+pub fn landing_invocation(count: usize, first: &str, event: &str) -> (mode: LandingInvocation)
+    ensures
+        (mode == LandingInvocation::Codeql) == (count == 0),
+        (mode == LandingInvocation::PullCheck) == (count == 2 && first@ == "--pr-check"@
+            && event@ == "workflow_run"@),
+        (mode == LandingInvocation::Invalid) == (count != 0 && !(count == 2
+            && first@ == "--pr-check"@ && event@ == "workflow_run"@)),
+{
+    if count == 0 { LandingInvocation::Codeql }
+    else if count == 2 && first == "--pr-check" && event == "workflow_run" {
+        LandingInvocation::PullCheck
+    } else { LandingInvocation::Invalid }
+}
+
+pub fn empty_landing_message(codeql_only: bool) -> (message: &'static str)
+    ensures message@ == if codeql_only {
+        "No Actions-merged dependency pull request at this CodeQL commit"@
+    } else {
+        "No Actions-merged dependency pull request for this event"@
+    },
+{
+    if codeql_only { "No Actions-merged dependency pull request at this CodeQL commit" }
+    else { "No Actions-merged dependency pull request for this event" }
+}
+
 pub fn landing_workflow(copier: bool, enabled: bool, selected_workflow: bool, repositories: bool,
                         completed: bool, success: bool) -> (valid: bool)
     ensures valid == (copier && enabled && selected_workflow && repositories && completed && success),
@@ -466,10 +495,19 @@ pub mod host {
             }
         }
         fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
+            self.checked_attempt(repo, run, attempt, "different run or attempt")
+        }
+        fn checked_attempt(
+            &mut self,
+            repo: &str,
+            run: u64,
+            attempt: u64,
+            mismatch: &str,
+        ) -> Result<Value, String> {
             let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
             check(
                 result["id"] == run && result["run_attempt"] == attempt,
-                "different run or attempt",
+                mismatch,
             )?;
             Ok(result)
         }
@@ -1173,8 +1211,10 @@ pub mod host {
         let run = match event_name {
             "workflow_run" => &event["workflow_run"],
             "workflow_dispatch" => {
-                let (run, attempt) = locator(field(&event["inputs"], "codeql_attempt")?, "")?;
-                recovered = api.attempts(repo, run, attempt)?;
+                let (run, attempt) = locator(field(&event["inputs"], "codeql_attempt")?, "")
+                    .map_err(|_| "expected a CodeQL run ID and attempt")?;
+                recovered =
+                    api.checked_attempt(repo, run, attempt, "unexpected CodeQL run or attempt")?;
                 &recovered
             }
             _ => return Err("unsupported landing event".into()),
@@ -1283,13 +1323,21 @@ pub mod host {
     }
 
     pub fn run_selector(args: &[String]) -> Result<(), String> {
-        let (workflow, codeql_only) = match args {
-            [] => (None, false),
-            [flag] if flag == "--codeql-only" => (None, true),
-            [flag, path] if flag == "--pr-check" => (Some(path.as_str()), false),
-            _ => return Err("expected a workflow_run for --pr-check WORKFLOW_PATH".into()),
+        let (args, codeql_only) = match args {
+            [flag, rest @ ..] if flag == "--workflow-entry" => (rest, false),
+            [flag] if flag == "--codeql-only" => (&args[..0], true),
+            _ => (args, false),
         };
         let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
+        let event_name = env("GITHUB_EVENT_NAME")?;
+        let first = args.first().map_or("", String::as_str);
+        let workflow = match super::landing_invocation(args.len(), first, &event_name) {
+            super::LandingInvocation::Codeql => None,
+            super::LandingInvocation::PullCheck => Some(args[1].as_str()),
+            super::LandingInvocation::Invalid => {
+                return Err("expected a workflow_run for --pr-check WORKFLOW_PATH".into());
+            }
+        };
         let mut commands = crate::publication::content::landing_commands()?;
         let mut source = EventSource {
             commands: &mut commands,
@@ -1300,19 +1348,12 @@ pub mod host {
         let selected = select_event(
             &mut source,
             &env("GITHUB_REPOSITORY")?,
-            &env("GITHUB_EVENT_NAME")?,
+            &event_name,
             &event,
             workflow,
         )?;
         let Some(value) = selected else {
-            println!(
-                "{}",
-                if codeql_only {
-                    "No Actions-merged dependency pull request at this CodeQL commit"
-                } else {
-                    "No Actions-merged dependency pull request for this event"
-                }
-            );
+            println!("{}", super::empty_landing_message(codeql_only));
             return Ok(());
         };
         println!("{}", sorted_json(&value)?);
