@@ -31,15 +31,19 @@ pub fn bound_status(same_head: bool) -> (result: i32)
     if same_head { 0 } else { 1 }
 }
 
-/// A failed checksum command leaves its partial output in place and stops the job.
+pub open spec fn release_argv<'a>(repo: &'a str, tag: &'a str, preview: bool,
+    assets: &[&'a str]) -> Seq<&'a str>
+{
+    seq!["release", "create", tag, "--repo", repo, "--verify-tag", "--title", tag,
+        "--generate-notes", if preview { "--prerelease=true" } else { "--prerelease=false" }]
+        + assets@ + seq!["SHA256SUMS"]
+}
+
 pub fn publication_args<'a>(repo: &'a str, tag: &'a str, preview: bool,
     assets: &[&'a str], checksum: i32) -> (result: Result<Vec<&'a str>, i32>)
     ensures match result {
         Err(code) => checksum != 0 && code == checksum,
-        Ok(args) => checksum == 0 && args@ == seq!["release", "create", tag, "--repo",
-            repo, "--verify-tag", "--title", tag, "--generate-notes",
-            if preview { "--prerelease=true" } else { "--prerelease=false" }]
-            + assets@ + seq!["SHA256SUMS"],
+        Ok(args) => checksum == 0 && args@ == release_argv(repo, tag, preview, assets),
     },
 {
     if checksum != 0 { return Err(checksum); }
@@ -59,6 +63,29 @@ pub fn publication_args<'a>(repo: &'a str, tag: &'a str, preview: bool,
     args.push("SHA256SUMS");
     assert(args@ =~= prefix + assets@ + seq!["SHA256SUMS"]);
     Ok(args)
+}
+
+/// Each adapter returns the observed process status. A checksum failure makes
+/// publication unreachable, even when the manifest was partially written.
+pub fn publish_checked<'a, 'b, C, P>(repo: &'a str, tag: &'a str, preview: bool,
+    assets: &'b [&'a str], checksum: C, publish: P) -> (status: i32)
+    where C: FnOnce(&'b [&'a str]) -> i32, P: FnOnce(Vec<&'a str>) -> i32,
+    requires
+        checksum.requires((assets,)),
+        forall|args: Vec<&'a str>| (checksum.ensures((assets,), 0i32)
+            && args@ == release_argv(repo, tag, preview, assets))
+            ==> #[trigger] publish.requires((args,)),
+    ensures
+        (status != 0 && checksum.ensures((assets,), status)) ||
+        (checksum.ensures((assets,), 0i32) &&
+            exists|args: Vec<&'a str>| args@ == release_argv(repo, tag, preview, assets)
+                && #[trigger] publish.ensures((args,), status)),
+{
+    let code = checksum(assets);
+    match publication_args(repo, tag, preview, assets, code) {
+        Err(error) => error,
+        Ok(args) => publish(args),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,21 +259,14 @@ pub mod host {
             names.push(asset);
         }
         sums.flush().map_err(|e| e.to_string())?;
-        Ok(create_release(repo, tag, preview, &names, 0, invoke))
-    }
-
-    fn create_release(
-        repo: &str,
-        tag: &str,
-        preview: &str,
-        names: &[&str],
-        status: i32,
-        invoke: &mut Invoke<'_>,
-    ) -> i32 {
-        match super::publication_args(repo, tag, preview == "true", names, status) {
-            Err(code) => code,
-            Ok(args) => execute(invoke, "gh", &args, false).0,
-        }
+        Ok(super::publish_checked(
+            repo,
+            tag,
+            preview == "true",
+            &names,
+            |_| 0,
+            |args| execute(invoke, "gh", &args, false).0,
+        ))
     }
 
     pub fn publish_assets(
@@ -273,7 +293,7 @@ pub mod host {
         }
         let file =
             fs::File::create(dist.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
-        let code = match checksum(names, file) {
+        let write_manifest = |args: &[&str]| match checksum(args, file) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("sha256sum: {error}");
@@ -284,7 +304,14 @@ pub mod host {
                 }
             }
         };
-        Ok(create_release(repo, tag, preview, names, code, invoke))
+        Ok(super::publish_checked(
+            repo,
+            tag,
+            preview == "true",
+            names,
+            write_manifest,
+            |args| execute(invoke, "gh", &args, false).0,
+        ))
     }
 
     pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
