@@ -98,12 +98,12 @@
       "baseline_tool_recipe": ".config/mise/conf.d/chrono-harness.toml",
       "baseline_unit_originals": {
         "release": {
-          "commit": "83d10bf5bb89051ae2d7eb84321c812a6bdc0af3",
+          "commit": "c51483f9ce9ad9a6e7f42fd445f22e88df077660",
           "branch": "dev",
-          "run": 48918452290,
+          "run": 48920507079,
           "attempt": 1,
-          "artifact_id": 16592447841,
-          "archive_sha256": "2e1619f025bd9083d9711f9e9500d3a5aa35bb9d1ecfe786709628af5b7aa2a6",
+          "artifact_id": 16593039966,
+          "archive_sha256": "e32ac506f6998fa256feb5743a73081ba2a7c973c149fb959e53cee8da409c32",
           "download_action": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
         }
       }
