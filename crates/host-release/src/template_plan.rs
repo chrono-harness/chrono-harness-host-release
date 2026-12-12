@@ -100,11 +100,11 @@ pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: boo
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
-    use super::super::component_cli::host::{env, read_json, Failure};
+    use super::super::component_cli::host::{Failure, env, read_json};
     use crate::publication::Commands;
     use crate::verified_recipe::{component_pin, delivery};
     use crate::{codec, template_run};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{BufWriter, Write};
     use std::path::Path;
@@ -116,11 +116,7 @@ pub mod host {
         doc[key].as_u64().ok_or_else(|| format!("invalid {key}"))
     }
     fn check(ok: bool, message: &str) -> Result<(), String> {
-        if ok {
-            Ok(())
-        } else {
-            Err(message.to_owned())
-        }
+        if ok { Ok(()) } else { Err(message.to_owned()) }
     }
     fn promotion(data: Value) -> Result<Value, String> {
         template_run::promotion(data.to_string().as_bytes())
