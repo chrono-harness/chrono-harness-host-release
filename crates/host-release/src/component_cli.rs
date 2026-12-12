@@ -97,6 +97,7 @@ pub mod host {
         frames: Vec<&'static str>,
         json_source: Option<String>,
         child: Option<(i32, Vec<String>)>,
+        undecodable: Option<Vec<u8>>,
     }
 
     impl Failure {
@@ -108,6 +109,7 @@ pub mod host {
                 frames: Vec::new(),
                 json_source: None,
                 child: None,
+                undecodable: None,
             }
         }
 
@@ -129,6 +131,7 @@ pub mod host {
                 frames: Vec::new(),
                 json_source: None,
                 child: None,
+                undecodable: None,
             }
         }
 
@@ -142,6 +145,7 @@ pub mod host {
                 native,
                 frames: Vec::new(),
                 json_source: None,
+                undecodable: None,
                 child: Some((
                     exit,
                     std::iter::once("gh".to_owned())
@@ -163,6 +167,7 @@ pub mod host {
                 frames: Vec::new(),
                 json_source: None,
                 child: None,
+                undecodable: None,
             }
         }
 
@@ -193,6 +198,7 @@ pub mod host {
                 frames: Vec::new(),
                 json_source: None,
                 child: None,
+                undecodable: None,
             }
         }
 
@@ -214,6 +220,9 @@ pub mod host {
                 "frames": self.frames.iter().rev().collect::<Vec<_>>()});
             if let Some(text) = &self.json_source {
                 report["json_source"] = serde_json::Value::String(text.clone());
+            }
+            if let Some(bytes) = &self.undecodable {
+                report["undecodable"] = serde_json::json!(bytes);
             }
             if let Some(child) = &self.child {
                 report["child"] = serde_json::json!(child);
@@ -237,7 +246,11 @@ pub mod host {
 
     pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
         let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
-        json_input(utf8(&bytes)?)
+        let text = utf8(&bytes).map_err(|mut failure| {
+            failure.undecodable = Some(bytes.clone());
+            failure
+        })?;
+        json_input(text)
     }
 
     /// The caller owns the private output file. Business stdout and subprocess diagnostics
@@ -344,6 +357,7 @@ pub mod host {
                 frames: Vec::new(),
                 json_source: Some(text.to_owned()),
                 child: None,
+                undecodable: None,
                 reason: format!(
                     "{reason}: line {line} column {col} (char {})",
                     prefix.chars().count()

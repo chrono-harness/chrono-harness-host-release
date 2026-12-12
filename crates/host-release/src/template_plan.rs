@@ -96,7 +96,8 @@ pub mod host {
         revision: &str,
         native_failure: Option<&str>,
     ) -> Result<Value, Failure> {
-        check(sha(revision), "release config requires a commit SHA")?;
+        check(sha(revision), "release config requires a commit SHA")
+            .map_err(|e| Failure::from(e).at("require.raise").at("config.require"))?;
         let path = format!("repos/{repo}/contents/.chrono-harness/release.json?ref={revision}");
         let args = ["api".to_owned(), path];
         let reply = commands.execute("gh", &args)?;
@@ -652,11 +653,33 @@ pub mod host {
             event_name: &str,
             workflow_sha: &str,
         ) -> Result<Plan, Failure> {
+            // The original event_route reads both mappings before invoking the judge.
+            fn require_mapping(value: &Value, frame: &'static str) -> Result<(), Failure> {
+                let kind = match value {
+                    Value::Object(_) => return Ok(()),
+                    Value::Array(_) => "list",
+                    Value::Bool(_) => "bool",
+                    Value::Null => "NoneType",
+                    Value::String(_) => "str",
+                    Value::Number(n) if n.is_f64() => "float",
+                    Value::Number(_) => "int",
+                };
+                Err(Failure::typed(
+                    "AttributeError",
+                    format!("'{kind}' object has no attribute 'get'"),
+                )
+                .at(frame)
+                .at("event.route"))
+            }
+            require_mapping(event, "route.repository_get")?;
+            if let Some(run) = event.get("workflow_run") {
+                require_mapping(run, "route.branch_get")?;
+            }
             let run = &event["workflow_run"];
             let route = promotion(
                 json!({"kind":"event","repository":repo,"event_name":event_name,
                 "event":{"repository":event["repository"],"ref":event["ref"],"workflow_run":{"head_branch":run["head_branch"]}}}),
-            )?;
+            ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
             let landing = if route == "dev"
                 && matches!(
                     run["event"].as_str(),
