@@ -246,7 +246,7 @@
         "id": "chrono-host-bootstrap",
         "location": ".chrono-harness/bin/chrono-host-bootstrap",
         "presence": "present",
-        "sha256": "93cc8296af9d75af594dee1e6da0f68db61f7a59e38dd4e1d576d57fa36cbab7"
+        "sha256": "1256e644b42fe1470f6082a3f891d7b67469d38056331a451acb3c29d64935a4"
       },
       {
         "id": "sdk-usr-lib-libsystem-tbd",
@@ -1359,7 +1359,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-host-bootstrap 0.1.24"
+      "expected_version": "chrono-host-bootstrap 0.1.26"
     },
     {
       "id": "cargo",
