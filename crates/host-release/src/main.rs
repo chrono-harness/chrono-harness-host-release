@@ -153,6 +153,18 @@ fn run() -> Result<i32, String> {
         chrono_host_release::verified_recipe::template_plan::host::run()?;
         return Ok(0);
     }
+    if let [command, step] = args.as_slice() {
+        if command == "qualify-publication" {
+            return Ok(
+                chrono_host_release::publication::content::run_qualification(step).unwrap_or_else(
+                    |error| {
+                        eprintln!("{error}");
+                        1
+                    },
+                ),
+            );
+        }
+    }
     if args.first().is_some_and(|cmd| cmd == "release-document") {
         chrono_host_release::verified_recipe::release_document::run(
             &args[1..],
