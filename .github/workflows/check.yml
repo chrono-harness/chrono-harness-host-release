@@ -97,7 +97,7 @@ jobs:
           '/bin/sh' '.chrono-harness/ci/install.sh'
       - name: Download measured release baseline inputs
         if: ${{ fromJSON(needs.detect.outputs.detection).base == 'c51483f9ce9ad9a6e7f42fd445f22e88df077660' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: 16593039966
           merge-multiple: true
