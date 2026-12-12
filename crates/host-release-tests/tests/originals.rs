@@ -4379,6 +4379,9 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
     use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
     use std::collections::BTreeMap;
 
+    let direct = json!({"kind":"checksums","expected":["a","b","c"],"lines":["a","b","c"]});
+    assert!(chrono_host_release::template_run::publication(direct.to_string().as_bytes()).is_err());
+
     const SHA: &str = "1111111111111111111111111111111111111111";
     struct Source {
         plan: Value,

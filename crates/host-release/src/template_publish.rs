@@ -344,12 +344,12 @@ pub mod host {
         }
         let path = dir.join("SHA256SUMS");
         let manifest = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let lines: Vec<_> = manifest.lines().collect();
+        let lines = manifest.lines().map(str::to_owned).collect();
         let rows: Vec<_> = expected
             .iter()
             .map(|(name, digest)| format!("{digest}  {name}"))
             .collect();
-        publication(json!({"kind":"checksums","lines":lines,"expected":rows}))?;
+        template_run::verify_manifest_lines(rows, lines)?;
         expected.insert("SHA256SUMS".into(), files::sha256(manifest.as_bytes()));
         Ok(expected)
     }

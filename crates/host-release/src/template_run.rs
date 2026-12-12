@@ -1372,6 +1372,22 @@ impl crate::verified_recipe::delivery::PendingAssets
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn verify_manifest_lines(
+    mut expected: Vec<String>,
+    mut lines: Vec<String>,
+) -> Result<(), String> {
+    expected.sort_unstable();
+    lines.sort_unstable();
+    let expected: Vec<_> = expected.iter().map(String::as_str).collect();
+    let actual: Vec<_> = lines.iter().map(String::as_str).collect();
+    if crate::verified_recipe::delivery::checksum_lines(&expected, &actual) {
+        Ok(())
+    } else {
+        Err("asset checksums differ from SHA256SUMS".into())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub fn publication(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery as policy;
     use serde_json::json;
@@ -1418,17 +1434,11 @@ pub fn publication(input: impl Read) -> Result<Value, String> {
             release["body"].as_str(),
             &expected,
         )]))),
-        Publication::Checksums {
-            mut expected,
-            mut lines,
-        } => {
-            expected.sort_unstable();
-            lines.sort_unstable();
-            let expected: Vec<_> = expected.iter().map(String::as_str).collect();
-            let actual: Vec<_> = lines.iter().map(String::as_str).collect();
-            if !policy::checksum_lines(&expected, &actual) {
+        Publication::Checksums { expected, lines } => {
+            if expected.len() != 2 {
                 return Err("asset checksums differ from SHA256SUMS".into());
             }
+            verify_manifest_lines(expected, lines)?;
             Ok(Value::Null)
         }
         Publication::State {
