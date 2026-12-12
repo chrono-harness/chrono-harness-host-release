@@ -3713,6 +3713,174 @@ mod dependency_landing {
         }
     }
 
+    impl Replay {
+        fn raw(&mut self, tool: &str, args: &[&str], exit: i32, result: &str) {
+            self.calls.push_back((
+                tool.into(),
+                args.iter().map(|arg| arg.to_string()).collect(),
+                Reply {
+                    exit,
+                    stdout: result.as_bytes().to_vec(),
+                },
+            ));
+        }
+
+        fn pages(&mut self, path: &str, total: usize, rows: &[Value]) {
+            let body = json!([{"total_count":total,"workflow_runs":[]},{"workflow_runs":rows}]);
+            self.raw(
+                "gh",
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    &format!("repos/{REPO}/{path}&per_page=100"),
+                ],
+                0,
+                &body.to_string(),
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_binds_the_original_codeql_attempt_before_dispatching_once_or_reusing_a_run() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        let data = fixture();
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        let mut run = data["run"].clone();
+        run["created_at"] = json!("2026-11-27T00:00:00Z");
+        let source = format!("actions/runs?event=dynamic&head_sha={sha}");
+        for (total, rows) in [
+            (1, vec![]),
+            (0, vec![]),
+            (2, vec![run.clone(), run.clone()]),
+        ] {
+            let mut r = Replay::new();
+            r.read(true, "pulls/108".into(), &data["pull"]);
+            r.pages(&source, total, &rows);
+            let err = recover(&mut r, REPO, 108, Some("copier.yml"), &mut Vec::new()).unwrap_err();
+            assert!(err.contains(if total == 1 {
+                "incomplete run list"
+            } else {
+                "expected one successful CodeQL"
+            }));
+            r.drained();
+        }
+        for action in ["identified", "existing", "dispatched"] {
+            let mut r = Replay::new();
+            r.read(true, "pulls/108".into(), &data["pull"]);
+            r.pages(&source, 1, &[run.clone()]);
+            r.read(true, "actions/runs/45895050659/attempts/1".into(), &run);
+            r.read(
+                true,
+                format!("commits/{sha}/pulls?per_page=100&page=1"),
+                &data["associated"],
+            );
+            r.read(true, "pulls/108".into(), &data["pull"]);
+            r.read(true, format!("git/commits/{sha}"), &data["commit"]);
+            let workflow = (action != "identified").then_some("copier.yml");
+            if workflow.is_some() {
+                let rows = if action == "existing" {
+                    vec![
+                        json!({"display_title":"CodeQL 45895050659/1","event":"workflow_dispatch",
+                        "html_url":"previous run URL","run_attempt":1,"head_sha":"a".repeat(40),
+                        "status":"completed","conclusion":"failure"}),
+                    ]
+                } else {
+                    vec![]
+                };
+                r.pages("actions/workflows/copier.yml/runs?branch=dev&created=%3E%3D2026-11-27T00%3A00%3A00Z",rows.len(), &rows);
+                if action == "dispatched" {
+                    r.raw(
+                        "gh",
+                        &[
+                            "workflow",
+                            "run",
+                            "copier.yml",
+                            "--repo",
+                            REPO,
+                            "--ref",
+                            "dev",
+                            "-f",
+                            "codeql_attempt=45895050659/1",
+                        ],
+                        0,
+                        "recovery run URL\n",
+                    );
+                }
+            }
+            let mut err = Vec::new();
+            let raw = recover(&mut r, REPO, 108, workflow, &mut err).unwrap();
+            let result: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["outcome"], action);
+            assert_eq!(result["landing"]["sha"], sha);
+            assert_eq!(result["codeql_attempt"], "45895050659/1");
+            if action == "existing" {
+                assert_eq!(result["runs"][0]["conclusion"], "failure");
+            }
+            if action == "dispatched" {
+                assert_eq!(result["receipt"], "recovery run URL");
+            }
+            assert_eq!(err.is_empty(), action != "dispatched");
+            r.drained();
+        }
+    }
+
+    #[test]
+    fn only_the_selected_parent_and_protected_ancestor_can_be_checked_out() {
+        use chrono_host_release::verified_recipe::template_plan::host::checkout;
+        let (sha, base, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        for case in [
+            "bad sha",
+            "ancestor",
+            "parent",
+            "checkout",
+            "different head",
+            "ok",
+        ] {
+            let mut r = Replay::new();
+            if case != "bad sha" {
+                r.raw("git", &["rev-parse", "HEAD"], 0, &tip);
+                r.raw(
+                    "git",
+                    &["merge-base", "--is-ancestor", &sha, &tip],
+                    i32::from(case == "ancestor"),
+                    "",
+                );
+                if case != "ancestor" {
+                    r.raw(
+                        "git",
+                        &["rev-parse", &format!("{sha}^1")],
+                        0,
+                        if case == "parent" { &tip } else { &base },
+                    );
+                    if case != "parent" {
+                        r.raw(
+                            "git",
+                            &["checkout", "--detach", &sha],
+                            i32::from(case == "checkout"),
+                            "",
+                        );
+                        if case != "checkout" {
+                            r.raw(
+                                "git",
+                                &["rev-parse", "HEAD"],
+                                0,
+                                if case == "different head" {
+                                    &base
+                                } else {
+                                    &sha
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            let observed = checkout(&mut r, if case == "bad sha" { "dev" } else { &sha }, &base);
+            assert_eq!(observed.is_ok(), case == "ok");
+            r.drained();
+        }
+    }
+
     fn fixture() -> Value {
         serde_json::from_str(include_str!("fixtures/landed-dependency.json")).unwrap()
     }

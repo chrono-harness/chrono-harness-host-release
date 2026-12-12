@@ -64,6 +64,35 @@ pub fn landing_invocation(count: usize, first: &str, event: &str) -> (mode: Land
     } else { LandingInvocation::Invalid }
 }
 
+pub enum Recovery { Identify, Existing, Dispatch }
+
+pub fn recovery_mode(workflow: bool, previous: usize) -> (mode: Recovery)
+    ensures
+        (mode == Recovery::Identify) == !workflow,
+        (mode == Recovery::Existing) == (workflow && previous > 0),
+        (mode == Recovery::Dispatch) == (workflow && previous == 0),
+{
+    if !workflow { Recovery::Identify }
+    else if previous > 0 { Recovery::Existing }
+    else { Recovery::Dispatch }
+}
+
+pub fn recovery_source(codeql: bool, same_sha: bool, success: bool) -> (accept: bool)
+    ensures accept == (codeql && same_sha && success),
+{ codeql && same_sha && success }
+
+pub fn recovery_run(title: bool, dispatch: bool, automatic: bool) -> (reuse: bool)
+    ensures reuse == (title && (dispatch || automatic)),
+{ title && (dispatch || automatic) }
+
+pub fn recovery_complete(observed: usize, total: u64) -> (complete: bool)
+    ensures complete == (observed as int >= total as int),
+{ (observed as u128) >= (total as u128) }
+
+pub fn checkout_allowed(valid: bool, ancestor: bool, first_parent: bool) -> (allowed: bool)
+    ensures allowed == (valid && ancestor && first_parent),
+{ valid && ancestor && first_parent }
+
 pub fn empty_landing_message(codeql_only: bool) -> (message: &'static str)
     ensures message@ == if codeql_only {
         "No Actions-merged dependency pull request at this CodeQL commit"@
@@ -1361,6 +1390,310 @@ pub mod host {
             )?;
             Ok(Some(commit.to_string()))
         }
+    }
+
+    fn command(commands: &mut impl Commands, tool: &str, args: &[&str]) -> Result<String, String> {
+        let reply = commands.execute(
+            tool,
+            &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+        )?;
+        if reply.exit != 0 {
+            let mut argv = vec![tool];
+            argv.extend_from_slice(args);
+            return Err(format!(
+                "Command '{}' returned non-zero exit status {}.",
+                format!("{argv:?}").replace('"', "'"),
+                reply.exit
+            ));
+        }
+        String::from_utf8(reply.stdout)
+            .map(|text| text.trim().to_owned())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn checkout(
+        commands: &mut impl Commands,
+        candidate: &str,
+        base: &str,
+    ) -> Result<(), String> {
+        let valid = sha(candidate) && sha(base);
+        check(
+            valid,
+            "expected full commit IDs for the landed merge and first parent",
+        )?;
+        let tip = command(commands, "git", &["rev-parse", "HEAD"])?;
+        let ancestor = command(
+            commands,
+            "git",
+            &["merge-base", "--is-ancestor", candidate, &tip],
+        );
+        let protected = ancestor.is_ok();
+        ancestor?;
+        let parent = command(commands, "git", &["rev-parse", &format!("{candidate}^1")])?;
+        check(
+            super::checkout_allowed(valid, protected, parent == base),
+            "landed merge first parent differs from the selected base",
+        )?;
+        command(commands, "git", &["checkout", "--detach", candidate])?;
+        check(
+            command(commands, "git", &["rev-parse", "HEAD"])? == candidate,
+            "checkout did not reach the selected merge",
+        )
+    }
+
+    fn recovery_runs(
+        api: &mut Github<'_, impl Commands>,
+        repo: &str,
+        path: &str,
+    ) -> Result<Vec<Value>, String> {
+        let pages = api.call(&[
+            "api".into(),
+            "--paginate".into(),
+            "--slurp".into(),
+            format!("repos/{repo}/{path}&per_page=100"),
+        ])?;
+        let total = integer(&pages[0], "total_count")?;
+        let mut rows = Vec::new();
+        for page in pages.as_array().ok_or("invalid paginated response")? {
+            rows.extend_from_slice(
+                page["workflow_runs"]
+                    .as_array()
+                    .ok_or("invalid response page")?,
+            );
+        }
+        check(
+            super::recovery_complete(rows.len(), total),
+            "GitHub returned an incomplete run list",
+        )?;
+        Ok(rows)
+    }
+
+    // The CLI prints Python's insertion order. Serialize all field values through the
+    // existing ASCII JSON encoder without re-sorting the object keys.
+    fn ordered(fields: &[(&str, &Value)]) -> Result<String, String> {
+        let pairs = fields
+            .iter()
+            .map(|(key, value)| Ok(format!("\"{key}\": {}", sorted_json(value)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(format!("{{{}}}", pairs.join(", ")))
+    }
+
+    pub fn recover(
+        commands: &mut impl Commands,
+        repo: &str,
+        n: u64,
+        workflow: Option<&str>,
+        stderr: &mut impl Write,
+    ) -> Result<String, String> {
+        use super::Recovery;
+        let mut api = Github { commands };
+        let pr = api.get(repo, &format!("pulls/{n}"))?;
+        let revision = pr["merge_commit_sha"].as_str().unwrap_or("");
+        check(
+            pr["merged"] == true && sha(revision),
+            &format!("PR #{n} has no completed merge"),
+        )?;
+        let rows = recovery_runs(
+            &mut api,
+            repo,
+            &format!("actions/runs?event=dynamic&head_sha={revision}"),
+        )?;
+        let sources = rows
+            .iter()
+            .filter(|r| {
+                super::recovery_source(
+                    r["path"] == "dynamic/github-code-scanning/codeql",
+                    r["head_sha"] == revision,
+                    r["conclusion"] == "success",
+                )
+            })
+            .collect::<Vec<_>>();
+        let [source] = sources.as_slice() else {
+            return Err(format!(
+                "expected one successful CodeQL run for {revision}, found {}",
+                sources.len()
+            ));
+        };
+        let attempt = format!(
+            "{}/{}",
+            integer(source, "id")?,
+            integer(source, "run_attempt")?
+        );
+        let selected = select_event(
+            &mut api,
+            repo,
+            "workflow_dispatch",
+            &json!({"inputs":{"codeql_attempt":attempt}}),
+            None,
+        )?
+        .ok_or("recovery requires a landed dependency merge by GitHub Actions")?;
+        check(
+            selected["pr"] == n && selected["sha"] == revision,
+            "selected landing differs from the requested PR",
+        )?;
+        let landing = ordered(
+            &["pr", "base", "head", "sha", "codeql_run", "codeql_attempt"]
+                .map(|key| (key, &selected[key])),
+        )?;
+        let prefix = format!(
+            "{{\"repository\": {}, \"landing\": {landing}, \"codeql_attempt\": \"{attempt}\"",
+            sorted_json(&json!(repo))?
+        );
+        let title = format!("CodeQL {attempt}");
+        let mut previous = Vec::new();
+        if let Some(name) = workflow {
+            let query = query_value(&format!(">={}", field(source, "created_at")?));
+            for run in recovery_runs(
+                &mut api,
+                repo,
+                &format!("actions/workflows/{name}/runs?branch=dev&created={query}"),
+            )? {
+                if super::recovery_run(
+                    run["display_title"] == title,
+                    run["event"] == "workflow_dispatch",
+                    run["event"] == "workflow_run",
+                ) {
+                    previous.push(ordered(&[
+                        ("url", &run["html_url"]),
+                        ("attempt", &run["run_attempt"]),
+                        ("status", &run["status"]),
+                        ("conclusion", &run["conclusion"]),
+                    ])?);
+                }
+            }
+        }
+        let name = workflow.unwrap_or_default();
+        let quoted = sorted_json(&json!(name))?;
+        match super::recovery_mode(workflow.is_some(), previous.len()) {
+            Recovery::Identify => Ok(format!("{prefix}, \"outcome\": \"identified\"}}")),
+            Recovery::Existing => Ok(format!(
+                "{prefix}, \"outcome\": \"existing\", \"workflow\": {quoted}, \"runs\": [{}]}}",
+                previous.join(", ")
+            )),
+            Recovery::Dispatch => {
+                writeln!(stderr, "Dispatching {repo}/{name} on dev for {title}")
+                    .and_then(|_| stderr.flush())
+                    .map_err(|e| e.to_string())?;
+                let receipt = command(
+                    api.commands,
+                    "gh",
+                    &[
+                        "workflow",
+                        "run",
+                        name,
+                        "--repo",
+                        repo,
+                        "--ref",
+                        "dev",
+                        "-f",
+                        &format!("codeql_attempt={attempt}"),
+                    ],
+                )?;
+                Ok(format!(
+                    "{prefix}, \"outcome\": \"dispatched\", \"workflow\": {quoted}, \"receipt\": {}}}",
+                    sorted_json(&json!(receipt))?
+                ))
+            }
+        }
+    }
+
+    pub fn recovery_args(args: &[String]) -> Result<(&str, u64, Option<&str>), String> {
+        let mut positionals = Vec::new();
+        let mut workflow = None;
+        let mut args = args.iter();
+        let mut options = true;
+        while let Some(arg) = args.next() {
+            if options && arg == "--" {
+                options = false;
+            } else if options && arg == "--dispatch" {
+                workflow = Some(
+                    args.next()
+                        .ok_or("argument --dispatch: expected one argument")?
+                        .as_str(),
+                );
+            } else if options && arg.starts_with("--dispatch=") {
+                workflow = Some(&arg[11..]);
+            } else if options && arg.starts_with("--") {
+                return Err(format!("unrecognized arguments: {arg}"));
+            } else {
+                positionals.push(arg.as_str());
+            }
+        }
+        let (repo, raw) = match positionals.as_slice() {
+            [] => return Err("the following arguments are required: repository, pr".into()),
+            [_] => return Err("the following arguments are required: pr".into()),
+            [repo, raw] => (*repo, *raw),
+            [_, _, extra @ ..] => {
+                return Err(format!("unrecognized arguments: {}", extra.join(" ")));
+            }
+        };
+        let number = raw
+            .trim()
+            .parse::<i128>()
+            .map_err(|_| format!("argument pr: invalid int value: '{raw}'"))?;
+        fn component(text: &str) -> bool {
+            text.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }
+        check(
+            repo.split_once('/')
+                .is_some_and(|(owner, name)| component(owner) && component(name))
+                && number > 0
+                && number <= u64::MAX as i128,
+            "expected owner/repository and a positive PR number",
+        )?;
+        if let Some(value) = workflow {
+            check(
+                value.is_empty()
+                    || value.rsplit_once('.').is_some_and(|(stem, ext)| {
+                        component(stem) && matches!(ext, "yml" | "yaml")
+                    }),
+                "expected a workflow filename",
+            )?;
+        }
+        Ok((repo, number as u64, workflow))
+    }
+
+    pub fn run_recovery(args: &[String]) -> Result<i32, String> {
+        use crate::publication::content::component_commands;
+        let usage = "usage: recover_landing.py [-h] [--dispatch WORKFLOW] repository pr";
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!(
+                "{usage}\n\nRecover a deployed dependency landing workflow from a merged pull request.\n\npositional arguments:\n  repository           GitHub owner/repository\n  pr                   number of the merged dependency PR\n\noptions:\n  -h, --help           show this help message and exit\n  --dispatch WORKFLOW  recover using the host workflow filename"
+            );
+            return Ok(0);
+        }
+        let (repo, pr, workflow) = match recovery_args(args) {
+            Ok(valid) => valid,
+            Err(message) => {
+                eprintln!("{usage}\nrecover_landing.py: error: {message}");
+                return Ok(2);
+            }
+        };
+        let result = recover(
+            &mut component_commands()?,
+            repo,
+            pr,
+            workflow,
+            &mut std::io::stderr(),
+        )?;
+        println!("{result}");
+        Ok(0)
+    }
+
+    pub fn run_checkout() -> Result<i32, String> {
+        let candidate = std::env::var("CANDIDATE").map_err(|_| "missing CANDIDATE")?;
+        let base = std::env::var("BASE").map_err(|_| "missing BASE")?;
+        checkout(
+            &mut crate::publication::content::component_commands()?,
+            &candidate,
+            &base,
+        )?;
+        Ok(0)
     }
 
     // Preserve the original script locations only when invoked by that launcher.
