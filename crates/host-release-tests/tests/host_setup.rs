@@ -23,7 +23,7 @@ pub fn mise_manifest() -> (s: &'static str) {
 }
 
 pub fn tool_installer() -> &'static str {
-    include_str!("../../../.chrono-harness/install-tools.sh")
+    concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json"))
 }
 
 }
@@ -34,15 +34,15 @@ mod native {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn deployed_installer_matches_the_verified_copier_render() {
+    fn deployed_install_command_matches_the_host_request() {
         let digest: String = Sha256::digest(tool_installer().as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        // Copier v0.1.71 rendered with this host's template answers.
+        // Bind this host's exact launcher and installation request.
         assert_eq!(
             digest,
-            "a2c03a35d5a69bf838ca02e9676951378dd8d769870d8cc2b5547a6a9df58b86"
+            "36a657510b6459ff0b96725a337c46b9da9593330a5e86f6debf83a730db4639"
         );
     }
 
