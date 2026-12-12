@@ -1645,11 +1645,13 @@ pub fn download_install_pages(
             ));
         let status = run_curl(curl, authorization.as_bytes()).map_err(Failure::Invalid)?;
         if status != 0 {
-            if status == 22
-                && let Ok(raw) = fs::read_to_string(&headers)
-                && let Some(message) = install_page_error(&raw)
-            {
-                eprintln!("{message}");
+            if status == 22 {
+                if let Some(message) = fs::read_to_string(&headers)
+                    .ok()
+                    .and_then(|raw| install_page_error(&raw))
+                {
+                    eprintln!("{message}");
+                }
             }
             eprintln!("Failed to read releases for {repository} (page {page}).");
             return Err(Failure::Transport(status));
