@@ -1005,6 +1005,26 @@ fn downloaded_install_pages_feed_the_existing_release_resolver() {
 }
 
 #[test]
+fn install_page_errors_distinguish_access_from_rate_limits() {
+    use chrono_host_release::template_run::install_page_error;
+    let denied = Some("GitHub API access denied.");
+    let limited = Some("GitHub API rate limit reached.");
+    assert_eq!(install_page_error("HTTP/2 401\n\n"), denied);
+    assert_eq!(install_page_error("HTTP/2 403\n\n"), denied);
+    assert_eq!(install_page_error("HTTP/2 429\n\n"), limited);
+    assert_eq!(
+        install_page_error("HTTP/2 403\nX-RateLimit-Remaining: 0\n\n"),
+        limited
+    );
+    assert_eq!(
+        install_page_error("HTTP/2 200\nX-RateLimit-Remaining: 0\n\nHTTP/2 403\n\n"),
+        denied
+    );
+    assert_eq!(install_page_error("HTTP/2 500\n\n"), None);
+    assert_eq!(install_page_error(""), None);
+}
+
+#[test]
 fn install_page_credentials_prefer_explicit_tokens_then_github_login() {
     use chrono_host_release::template_run::install_page_token;
     use std::os::unix::process::ExitStatusExt;
