@@ -7,6 +7,47 @@ use vstd::prelude::*;
 verus! {
 pub enum LandingInvocation { Codeql, PullCheck, Invalid }
 
+/// Original workflow ValueError locations. Other errors remain native diagnostics.
+pub fn landing_rejection(message: &str) -> (line: usize)
+    ensures
+        line == (
+            if message@ == "unexpected CodeQL run or attempt"@ { 29usize } else
+            if message@ == "expected a successful CodeQL run on this repository's dev branch"@ { 43usize } else
+            if message@ == "ambiguous landed dependency pull request"@ { 59usize } else
+            if message@ == "pull request does not identify this merge"@ { 84usize } else
+            if message@ == "Git merge parents do not bind the dependency pull request head"@ { 99usize } else
+            if message@ == "expected the successful dependency PR check for this repository"@ { 123usize } else
+            if message@ == "expected one Dependabot PR at the checked head"@ { 132usize } else
+            if message@ == "dependency PR identity changed after its check"@ { 136usize } else
+            if message@ == "the checked PR has not merged"@ { 142usize } else
+            if message@ == "checked PR has no authorized native auto-merge; inspect and rerun this check"@ { 147usize } else
+            if message@ == "protected merge returned no merge commit"@ { 151usize } else
+            if message@ == "protected merge did not land the checked head; inspect and rerun this check"@ { 160usize } else
+            if message@ == "protected merge and PR record disagree"@ { 163usize } else
+            if message@ == "expected a CodeQL run ID and attempt"@ { 176usize } else
+            if message@ == "unsupported landing event"@ { 180usize } else
+            if message@ == "recovery requires a landed dependency merge by GitHub Actions"@ { 183usize } else
+            { 0usize }),
+{
+    if message == "unexpected CodeQL run or attempt" { return 29; }
+    if message == "expected a successful CodeQL run on this repository's dev branch" { return 43; }
+    if message == "ambiguous landed dependency pull request" { return 59; }
+    if message == "pull request does not identify this merge" { return 84; }
+    if message == "Git merge parents do not bind the dependency pull request head" { return 99; }
+    if message == "expected the successful dependency PR check for this repository" { return 123; }
+    if message == "expected one Dependabot PR at the checked head" { return 132; }
+    if message == "dependency PR identity changed after its check" { return 136; }
+    if message == "the checked PR has not merged" { return 142; }
+    if message == "checked PR has no authorized native auto-merge; inspect and rerun this check" { return 147; }
+    if message == "protected merge returned no merge commit" { return 151; }
+    if message == "protected merge did not land the checked head; inspect and rerun this check" { return 160; }
+    if message == "protected merge and PR record disagree" { return 163; }
+    if message == "expected a CodeQL run ID and attempt" { return 176; }
+    if message == "unsupported landing event" { return 180; }
+    if message == "recovery requires a landed dependency merge by GitHub Actions" { return 183; }
+    0
+}
+
 /// The installed Python command only accepts an empty argument list or
 /// --pr-check followed by the path on a workflow_run event.
 pub fn landing_invocation(count: usize, first: &str, event: &str) -> (mode: LandingInvocation)
@@ -1322,12 +1363,93 @@ pub mod host {
         }
     }
 
+    // Preserve the original script locations only when invoked by that launcher.
+    pub fn workflow_diagnostic(script: &str, style: &str, pull: bool, error: String) -> String {
+        let line = super::landing_rejection(&error);
+        if line == 0 {
+            return error;
+        }
+        let mut out = String::from("Traceback (most recent call last):\n");
+        let (text, strong, reset) = if style == "color" {
+            ("\x1b[35m", "\x1b[1;35m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        let mut frame = |line: usize, name: &str, code: &str| {
+            out.push_str(&format!(
+                "  File {text}\"{script}\"{reset}, line {text}{line}{reset}, in {text}{name}{reset}\n    {code}\n"
+            ));
+            if style == "ranges" && !code.starts_with("raise ") {
+                let start = code.find(" = ").map_or(7, |n| n + 3);
+                out.push_str(&format!(
+                    "{}{}\n",
+                    " ".repeat(start + 4),
+                    "^".repeat(code.len() - start)
+                ));
+            }
+        };
+        let merge = matches!(line, 84 | 99);
+        let name = if pull {
+            frame(
+                195,
+                "<module>",
+                r#"result = pr_check_landing(repository, sys.argv[2], event["workflow_run"], read, github_merge)"#,
+            );
+            if merge {
+                frame(
+                    164,
+                    "pr_check_landing",
+                    "result = verified_merge(repository, number, sha, pr, read)",
+                );
+            }
+            "pr_check_landing"
+        } else {
+            frame(
+                197,
+                "<module>",
+                r#"result = bind(repository, os.environ["GITHUB_EVENT_NAME"], event, read)"#,
+            );
+            if line == 29 {
+                frame(178, "bind", "run = codeql_attempt(run_id, attempt, read)");
+                "codeql_attempt"
+            } else if matches!(line, 43 | 59) || merge {
+                frame(181, "bind", "result = select(repository, run, read)");
+                if merge {
+                    frame(
+                        61,
+                        "select",
+                        r#"return verified_merge(repository, number, sha, read(f"pulls/{number}"), read)"#,
+                    );
+                }
+                "select"
+            } else {
+                "bind"
+            }
+        };
+        frame(
+            line,
+            if merge { "verified_merge" } else { name },
+            &format!("raise ValueError(\"{error}\")"),
+        );
+        format!("{out}{strong}ValueError{reset}: {text}{error}{reset}")
+    }
+
     pub fn run_selector(args: &[String]) -> Result<(), String> {
+        if let [flag, script, style, rest @ ..] = args {
+            if flag == "--workflow-python-trace" {
+                return selector(rest, false)
+                    .map_err(|e| workflow_diagnostic(script, style, !rest.is_empty(), e));
+            }
+        }
         let (args, codeql_only) = match args {
             [flag, rest @ ..] if flag == "--workflow-entry" => (rest, false),
             [flag] if flag == "--codeql-only" => (&args[..0], true),
             _ => (args, false),
         };
+        selector(args, codeql_only)
+    }
+
+    fn selector(args: &[String], codeql_only: bool) -> Result<(), String> {
         let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
         let event_name = env("GITHUB_EVENT_NAME")?;
         let first = args.first().map_or("", String::as_str);
