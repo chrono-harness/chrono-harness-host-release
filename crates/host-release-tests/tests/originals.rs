@@ -68,12 +68,26 @@ fn compatible_update_binds_commit_and_exact_output() {
         "timeout"
     );
     assert_eq!(fs::read(out).unwrap(), b"previous\neligible=true\n");
+    let mut literal = commit.clone();
+    literal["files"][0]["filename"] = json!("api/dev/Cargo.lock");
+    assert!(admit(&pull, &literal, &updates));
+    let mut npm = updates.clone();
+    npm[0]["packageEcosystem"] = json!("npm_and_yarn");
+    npm[0]["newVersion"] = json!("1.9.10");
+    npm[0]["updateType"] = json!("version-update:semver-patch");
+    let mut branch = pull.clone();
+    branch["head"]["ref"] = json!("dependabot/npm_and_yarn/api/dev/foo-1.9.10");
+    let mut patch = commit.clone();
+    patch["files"][0]["filename"] = json!("api/package-lock.json");
+    patch["commit"]["message"] = json!("Bumps foo from 1.9.9 to 1.9.10.\n- dependency-name: foo");
+    assert!(admit(&branch, &patch, &npm));
+    assert!(!admit(&pull, &patch, &npm));
     for (key, value) in [
         ("sha", json!("stale")),
         ("author", Value::Null),
         (
             "files",
-            json!([{"status":"modified","filename":"api/dev/Cargo.lock"}]),
+            json!([{"status":"modified","filename":"api/other/Cargo.lock"}]),
         ),
         (
             "files",
