@@ -3145,6 +3145,111 @@ fn origins_from_workflow_metadata(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
+    use std::collections::VecDeque;
+
+    struct Replay(VecDeque<(&'static str, Value, Value)>);
+    impl Replay {
+        fn reply(&mut self, command: &str, body: Value) -> Result<Value, String> {
+            let (expected, input, result) = self.0.pop_front().expect("unexpected judge request");
+            assert_eq!(command, expected);
+            assert_eq!(body, input);
+            Ok(result)
+        }
+    }
+    impl PlanJudge for Replay {
+        fn promotion(&mut self, body: Value) -> Result<Value, String> {
+            self.reply("template-promotion-v1", body)
+        }
+        fn run(&mut self, body: Value) -> Result<(), String> {
+            self.reply("template-run-v1", body).map(|_| ())
+        }
+    }
+    struct Api(VecDeque<(String, Value)>);
+    impl Commands for Api {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            let (path, row) = self.0.pop_front().expect("unexpected API call");
+            assert_eq!(program, "gh");
+            assert_eq!(args, ["api", &path]);
+            Ok(Reply {
+                exit: 0,
+                stdout: serde_json::to_vec(&row).unwrap(),
+            })
+        }
+    }
+    let repo = "owner/binary";
+    let sha = "a".repeat(40);
+    let run = json!({"head_sha":sha,"head_branch":"dev","run_number":15});
+    let event = json!({"repository":{"full_name":repo},"workflow_run":run});
+    let config = json!({"kind":"binary","version":"1.2.3","check":{"file":"check.yml"}});
+    let stable = "v1.2.3";
+    let comparison = json!({"status":"identical"});
+    let mut api = Api(VecDeque::from([
+        (
+            format!("repos/{repo}/compare/{sha}...dev"),
+            comparison.clone(),
+        ),
+        (
+            format!("repos/{repo}/git/matching-refs/tags/{stable}"),
+            json!([]),
+        ),
+    ]));
+    let mut judge = Replay(VecDeque::from([
+        (
+            "template-promotion-v1",
+            json!({"kind":"event","repository":repo,"event_name":"workflow_run",
+            "event":{"repository":event["repository"],"ref":null,"workflow_run":{"head_branch":"dev"}}}),
+            json!("dev"),
+        ),
+        (
+            "template-promotion-v1",
+            json!({"kind":"version-policy","config":config}),
+            json!(false),
+        ),
+        (
+            "template-run-v1",
+            json!({"run":run,"repository":repo,"branch":"dev","workflow":"check.yml","sha":sha}),
+            json!(null),
+        ),
+        (
+            "template-promotion-v1",
+            json!({"kind":"contains","comparison":comparison}),
+            json!(null),
+        ),
+        (
+            "template-promotion-v1",
+            json!({"kind":"tag","tag":stable,"refs":[]}),
+            json!(false),
+        ),
+    ]));
+    let plan = Github { commands: &mut api }
+        .plan_with_judge(
+            repo,
+            &event,
+            "workflow_run",
+            &sha,
+            Some(&config),
+            &mut judge,
+        )
+        .unwrap();
+    assert_eq!(
+        plan.fields(),
+        [
+            ("mode", "preview".to_owned()),
+            ("sha", sha),
+            ("tag", "v1.2.3-alpha.15".to_owned()),
+        ]
+    );
+    assert!(api.0.is_empty() && judge.0.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_plan::host::Github;

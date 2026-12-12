@@ -51,6 +51,22 @@ pub mod host {
     fn promotion(data: Value) -> Result<Value, String> {
         template_run::promotion(data.to_string().as_bytes())
     }
+    fn run_request(
+        run: &Value,
+        repo: &str,
+        branch: &str,
+        workflow: &str,
+        sha: &str,
+        evidence: Option<&Value>,
+    ) -> Value {
+        let mut doc =
+            json!({"run":run, "repository":repo, "branch":branch, "workflow":workflow, "sha":sha});
+        if let Some(evidence) = evidence {
+            doc["landing"] = evidence.clone();
+        }
+        doc
+    }
+
     fn checked_run(
         run: &Value,
         repo: &str,
@@ -59,12 +75,25 @@ pub mod host {
         sha: &str,
         evidence: Option<&Value>,
     ) -> Result<(), String> {
-        let mut doc =
-            json!({"run":run,"repository":repo,"branch":branch,"workflow":workflow,"sha":sha});
-        if let Some(evidence) = evidence {
-            doc["landing"] = evidence.clone();
-        }
+        let doc = run_request(run, repo, branch, workflow, sha, evidence);
         template_run::check(doc.to_string().as_bytes())
+    }
+
+    /// The same release-judge calls serve the workflow and a host-supplied mock.
+    pub trait PlanJudge {
+        fn promotion(&mut self, request: Value) -> Result<Value, String>;
+        fn run(&mut self, request: Value) -> Result<(), String>;
+    }
+
+    struct NativeJudge;
+
+    impl PlanJudge for NativeJudge {
+        fn promotion(&mut self, request: Value) -> Result<Value, String> {
+            promotion(request)
+        }
+        fn run(&mut self, request: Value) -> Result<(), String> {
+            template_run::check(request.to_string().as_bytes())
+        }
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -674,6 +703,11 @@ pub mod host {
     #[derive(Debug, PartialEq, Eq)]
     pub struct Plan(Vec<(&'static str, String)>);
     impl Plan {
+        /// The source selector returns its fields before a workflow writes any output.
+        pub fn fields(&self) -> &[(&'static str, String)] {
+            &self.0
+        }
+
         fn complete(tag: &str, sha: &str) -> Self {
             Self(vec![
                 ("mode", "complete".into()),
@@ -741,6 +775,27 @@ pub mod host {
             event_name: &str,
             workflow_sha: &str,
         ) -> Result<Plan, Failure> {
+            self.plan_with_judge(
+                repo,
+                event,
+                event_name,
+                workflow_sha,
+                None,
+                &mut NativeJudge,
+            )
+        }
+
+        /// A caller that already read the source config can provide that value
+        /// exactly as the original plan(config, repository, event, name) did.
+        pub fn plan_with_judge(
+            &mut self,
+            repo: &str,
+            event: &Value,
+            event_name: &str,
+            workflow_sha: &str,
+            config: Option<&Value>,
+            judge: &mut impl PlanJudge,
+        ) -> Result<Plan, Failure> {
             // The original event_route reads both mappings before invoking the judge.
             fn require_mapping(value: &Value, frame: &'static str) -> Result<(), Failure> {
                 let kind = match value {
@@ -764,7 +819,7 @@ pub mod host {
                 require_mapping(run, "route.branch_get")?;
             }
             let run = &event["workflow_run"];
-            let route = promotion(
+            let route = judge.promotion(
                 json!({"kind":"event","repository":repo,"event_name":event_name,
                 "event":{"repository":event["repository"],"ref":event["ref"],"workflow_run":{"head_branch":run["head_branch"]}}}),
             ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
@@ -804,13 +859,16 @@ pub mod host {
                 None if route == "dispatch" => workflow_sha,
                 None => field(run, "head_sha")?,
             };
-            let source_config = self.config(repo, fixed).map_err(|e| {
-                e.at(if landing.is_some() {
-                    "event.receipt_config"
-                } else {
-                    "event.source_config"
-                })
-            })?;
+            let source_config = match config {
+                Some(config) => config.clone(),
+                None => self.config(repo, fixed).map_err(|e| {
+                    e.at(if landing.is_some() {
+                        "event.receipt_config"
+                    } else {
+                        "event.source_config"
+                    })
+                })?,
+            };
             let mut config = source_config.clone();
             check(
                 matches!(config["kind"].as_str(), Some("binary" | "copier")),
@@ -821,7 +879,8 @@ pub mod host {
                 delivery::version_numbers(&floor.split('.').collect::<Vec<_>>()),
                 "invalid release version",
             )?;
-            let rolling = promotion(json!({"kind":"version-policy","config":config}))? == true;
+            let rolling =
+                judge.promotion(json!({"kind":"version-policy","config":config}))? == true;
             let latest = if rolling { self.latest(repo)? } else { None };
             if rolling {
                 config["version"] = json!(template_run::next_version_from(
@@ -839,14 +898,14 @@ pub mod host {
                         "unconfigured landing release",
                     )?;
                 }
-                checked_run(
+                judge.run(run_request(
                     run,
                     repo,
                     field(run, "head_branch")?,
                     workflow,
                     fixed,
                     evidence,
-                )?;
+                ))?;
                 if let Some(done) = self.complete(repo, &latest, fixed)? {
                     return Ok(done);
                 }
@@ -858,12 +917,14 @@ pub mod host {
                         )?;
                     }
                     check(sha(fixed), "invalid source commit")?;
-                    self.contains(repo, fixed, "dev")?;
+                    let comparison = self.compare(repo, fixed, "dev")?;
+                    judge.promotion(json!({"kind":"contains", "comparison":comparison}))?;
                     let tag = format!("v{version}");
                     let refs = self.get(repo, &format!("git/matching-refs/tags/{tag}"))?;
-                    if promotion(json!({"kind":"tag","tag":tag,"refs":refs}))? == true {
+                    if judge.promotion(json!({"kind":"tag","tag":tag,"refs":refs}))? == true {
                         let release = self.get(repo, &format!("releases/tags/{tag}"))?;
-                        if promotion(json!({"kind":"explicit","release":release,"tag":tag}))?
+                        if judge
+                            .promotion(json!({"kind":"explicit","release":release,"tag":tag}))?
                             == true
                         {
                             let revision = self.reference(repo, &format!("tags/{tag}"))?;
