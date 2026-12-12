@@ -95,7 +95,7 @@ required_check: check
 strict_host_adapters: {}
 tool_install_channels: pinned
 tool_versions:
-    chrono-ci: v0.1.19
+    chrono-ci: v0.1.26-alpha.3
     chrono-harness: v0.1.41
     chrono-inputs: v0.1.18-alpha.1
     chrono-judge-ci: v0.1.24

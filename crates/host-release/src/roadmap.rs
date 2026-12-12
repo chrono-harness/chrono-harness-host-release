@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
@@ -128,7 +127,7 @@ pub fn event_or_newest<'a>(event: Option<&'a str>, newest: Option<&'a str>) -> (
 
 pub fn unassigned_issue(pull: bool, state: &str, has_milestone: bool) -> (assign: bool)
     ensures assign == (!pull && state@ == "open"@ && !has_milestone),
-{ !pull && <&str>::exec_eq(state, "open") && !has_milestone }
+{ !pull && str::eq(state, "open") && !has_milestone }
 
 pub fn issue_destination<'a>(target: Option<&'a str>, final_index: Option<usize>) -> (title: &'a str)
     ensures title@ == match (target, final_index) {
@@ -192,7 +191,7 @@ pub fn owns_failure(pull: bool, login: &str, body: &[u8], marker: &[u8]) -> (own
     ensures owned == (!pull && login@ == "github-actions[bot]"@ &&
         marker.len() > 0 && marker.len() <= body.len() && body@.take(marker.len() as int) == marker@),
 {
-    if pull || !<&str>::exec_eq(login,"github-actions[bot]") || marker.len() == 0 || body.len() < marker.len() {
+    if pull || !str::eq(login,"github-actions[bot]") || marker.len() == 0 || body.len() < marker.len() {
         return false;
     }
     let mut i = 0;
@@ -346,9 +345,9 @@ pub fn release_result(status: &str, conclusion: &str) -> (result: ReleaseResult)
         assert("success"@[0] != "failure"@[0]);
         assert("success"@.len() != "timed_out"@.len());
     }
-    if !<&str>::exec_eq(status, "completed") { return ReleaseResult::Unrelated; }
-    if <&str>::exec_eq(conclusion, "success") { return ReleaseResult::Success; }
-    if <&str>::exec_eq(conclusion, "failure") || <&str>::exec_eq(conclusion, "timed_out") {
+    if !str::eq(status, "completed") { return ReleaseResult::Unrelated; }
+    if str::eq(conclusion, "success") { return ReleaseResult::Success; }
+    if str::eq(conclusion, "failure") || str::eq(conclusion, "timed_out") {
         return ReleaseResult::Failure;
     }
     ReleaseResult::Unrelated
@@ -369,12 +368,12 @@ pub fn release_issue(
     match release_result(status, conclusion) {
         ReleaseResult::Success => {
             if let Some(state) = issue {
-                if <&str>::exec_eq(state, "open") { return IssueAction::Close; }
+                if str::eq(state, "open") { return IssueAction::Close; }
             }
         }
         ReleaseResult::Failure => match issue {
             None => return IssueAction::Create,
-            Some(state) if <&str>::exec_eq(state, "closed") && !<&str>::exec_eq(reason, "not_planned") => return IssueAction::Reopen,
+            Some(state) if str::eq(state, "closed") && !str::eq(reason, "not_planned") => return IssueAction::Reopen,
             _ => (),
         },
         ReleaseResult::Unrelated => (),

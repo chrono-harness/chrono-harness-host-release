@@ -21,7 +21,7 @@ pub fn landing_event(branch: &str, event: &str, run: u64, attempt: u64, upstream
 pub trait InstallPageReader<E> {
     spec fn history(&self) -> Seq<(u64, Result<bool, E>)>;
     fn read(&mut self, page: u64) -> (response: Result<bool, E>)
-        ensures self.history() == old(self).history().push((page, response));
+        ensures final(self).history() == old(self).history().push((page, response));
 }
 
 pub enum PageEnd<E> { Complete, Failed(E), Exhausted }
@@ -30,7 +30,7 @@ pub enum PageEnd<E> { Complete, Failed(E), Exhausted }
 pub fn collect_install_pages<E, R: InstallPageReader<E>>(reader: &mut R) -> (end: PageEnd<E>)
     ensures ({
         let start = old(reader).history().len() as int;
-        let h = reader.history();
+        let h = final(reader).history();
         &&& h.len() > start
         &&& h.take(start) == old(reader).history()
         &&& forall|i: int| start <= i < h.len() ==> (#[trigger] h[i]).0 == i - start + 1
