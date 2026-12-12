@@ -13,11 +13,10 @@ pub fn workflow_oid(bytes: &[u8]) -> (valid: bool)
 }
 
 pub fn self_asset(platform: &str) -> (asset: Option<&'static str>)
-    ensures
-        (asset == Some("chrono-host-release-macos-aarch64")) == (platform@ == "macos-aarch64"@),
-        (asset == Some("chrono-host-release-linux-x86_64")) == (platform@ == "linux-x86_64"@),
-        (asset == Some("chrono-host-release-linux-aarch64")) == (platform@ == "linux-aarch64"@),
-        asset.is_none() == (platform@ != "macos-aarch64"@ && platform@ != "linux-x86_64"@ && platform@ != "linux-aarch64"@),
+    ensures asset == if platform@ == "macos-aarch64"@ { Some("chrono-host-release-macos-aarch64") }
+        else if platform@ == "linux-x86_64"@ { Some("chrono-host-release-linux-x86_64") }
+        else if platform@ == "linux-aarch64"@ { Some("chrono-host-release-linux-aarch64") }
+        else { None },
 {
     if super::same_text(platform, "macos-aarch64") { Some("chrono-host-release-macos-aarch64") }
     else if super::same_text(platform, "linux-x86_64") { Some("chrono-host-release-linux-x86_64") }
