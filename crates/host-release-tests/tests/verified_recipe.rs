@@ -118,6 +118,11 @@ fn binary_template_source_and_receipt() {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn dependency_landing_command_preserves_the_two_workflow_entrypoints() {
+    use policy::template_plan::landing_rejection;
+    expect_recipe(landing_rejection("expected a CodeQL run ID and attempt") == 176);
+    expect_recipe(landing_rejection("unexpected CodeQL run or attempt") == 29);
+    expect_recipe(landing_rejection("pull request does not identify this merge") == 84);
+    expect_recipe(landing_rejection("expected a workflow_run for --pr-check WORKFLOW_PATH") == 0);
     use policy::template_plan::{LandingInvocation, landing_invocation, empty_landing_message};
     expect_recipe(matches!(landing_invocation(0, "", "workflow_dispatch"), LandingInvocation::Codeql));
     expect_recipe(matches!(landing_invocation(2, "--pr-check", "workflow_run"), LandingInvocation::PullCheck));
