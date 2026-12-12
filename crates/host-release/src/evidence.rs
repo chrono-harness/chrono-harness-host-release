@@ -113,7 +113,7 @@ pub(crate) fn publish_observed<'a, E, F>(
         out matches Ok(false) <==> before != after || bytes.len() != before.len,
         out matches Ok(true) ==> publish.ensures((bytes,), Ok(())),
         match out { Err(e) => publish.ensures((bytes,), Err(e)), Ok(_) => true },
-        *used as int == *old(used) as int + (if out matches Ok(true) { bytes.len() as int } else { 0 }),
+        *final(used) as int == *old(used) as int + (if out matches Ok(true) { bytes.len() as int } else { 0 }),
 {
     if bytes.len() as u64 != before.len || before.dev != after.dev || before.ino != after.ino
         || before.len != after.len || before.mtime != after.mtime

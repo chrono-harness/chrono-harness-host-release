@@ -139,6 +139,7 @@ pub enum ConsumerAcceptance {
     Unexercised(usize),
 }
 
+#[verifier::prophetic]
 pub open spec fn selected_outcome<'a, F: Fn(usize) -> JobEvidence<'a>>(
     names: Seq<Option<&str>>, name: &str, sha: &str, step: &str, decode: F, passed: bool,
 ) -> bool {
@@ -364,7 +365,7 @@ pub trait PendingAssets {
 
     fn take(&mut self, name: &str) -> (pin: Option<String>)
         ensures
-            self.pins() == old(self).pins().remove(name@),
+            final(self).pins() == old(self).pins().remove(name@),
             match pin {
                 Some(value) => old(self).pins().contains_key(name@) && value@ == old(self).pins()[name@],
                 None => !old(self).pins().contains_key(name@),
@@ -399,7 +400,7 @@ pub fn consume_assets<A: PendingAssets>(pending: &mut A, rows: &[ObservedAsset])
     -> (result: Result<(),(usize,PublicationAssetError)>)
     ensures
         match result {
-            Ok(()) => pending.pins() == remaining_after(old(pending).pins(),rows@,rows.len() as int)
+            Ok(()) => final(pending).pins() == remaining_after(old(pending).pins(),rows@,rows.len() as int)
                 && forall|j:int| 0 <= j < rows.len() ==>
                     pinned_row(remaining_after(old(pending).pins(),rows@,j),#[trigger] rows@[j]),
             Err((i,cause)) => i < rows.len()

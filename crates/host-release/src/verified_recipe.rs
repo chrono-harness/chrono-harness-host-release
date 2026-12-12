@@ -97,7 +97,6 @@ pub mod delivery;
 #[path = "identity.rs"]
 pub mod workflow_identity;
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -106,7 +105,7 @@ verus! {
 pub fn same_text(actual: &str, expected: &str) -> (same: bool)
     ensures same == (actual@ == expected@),
 {
-    <&str>::exec_eq(actual, expected)
+    str::eq(actual, expected)
 }
 
 /// The release jobs exercise the actual binary without arguments.
