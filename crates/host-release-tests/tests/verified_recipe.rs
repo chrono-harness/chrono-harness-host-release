@@ -86,7 +86,12 @@ fn cargo_build_stops_on_the_first_failed_command() {
     expect_recipe(policy::same_text(self_asset("linux-aarch64").unwrap(), "chrono-host-release-linux-aarch64"));
     expect_recipe(self_asset("../linux-x86_64").is_none());
     use policy::template_build::CargoStep::{Compile, Exercise, Copy, Finished};
-    use policy::template_build::{after_cargo_step, script_spawn_error};
+    use policy::template_build::{after_cargo_step, script_path_status, script_spawn_error};
+    expect_recipe(script_path_status(true, false, 127) == 1);
+    expect_recipe(script_path_status(true, false, 126) == 1);
+    expect_recipe(script_path_status(false, false, 127) == 127);
+    expect_recipe(script_path_status(false, false, 126) == 126);
+    expect_recipe(script_path_status(true, true, 1) == 126);
     expect_recipe(script_spawn_error(Compile, true) == (5, true, 127));
     expect_recipe(script_spawn_error(Exercise, true) == (6, false, 127));
     expect_recipe(script_spawn_error(Copy, false) == (7, false, 126));

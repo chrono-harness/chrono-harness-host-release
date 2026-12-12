@@ -68,6 +68,13 @@ pub fn script_spawn_error(step: CargoStep, missing: bool) -> (result: (u8, bool,
     }
 }
 
+/// Bash 3 under errexit exits 1 when an explicit executable path is missing or denied.
+pub fn script_path_status(bash3: bool, directory: bool, ordinary_status: i32) -> (code: i32)
+    ensures code == if directory { 126 } else if bash3 { 1 } else { ordinary_status },
+{
+    if directory { 126 } else if bash3 { 1 } else { ordinary_status }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
 pub struct Receipt<'a> { pub id: &'a str, pub archive: &'a str, pub file: &'a str, pub run: &'a str, pub attempt: &'a str }
 
@@ -337,6 +344,30 @@ pub mod host {
         invoke: &mut impl FnMut(&OsStr, &[&OsStr]) -> io::Result<i32>,
         stderr: &mut impl Write,
     ) -> i32 {
+        script_build_for_bash(
+            launcher,
+            manifest,
+            binary,
+            platform,
+            destination,
+            target,
+            false,
+            invoke,
+            stderr,
+        )
+    }
+
+    pub fn script_build_for_bash(
+        launcher: &OsStr,
+        manifest: &OsStr,
+        binary: &OsStr,
+        platform: &OsStr,
+        destination: &OsStr,
+        target: Option<&OsStr>,
+        bash3: bool,
+        invoke: &mut impl FnMut(&OsStr, &[&OsStr]) -> io::Result<i32>,
+        stderr: &mut impl Write,
+    ) -> i32 {
         use std::os::unix::ffi::OsStrExt;
         let result = cargo_build(
             manifest,
@@ -348,7 +379,18 @@ pub mod host {
                 invoke(program, argv).or_else(|error| {
                     let missing = error.kind() == io::ErrorKind::NotFound;
                     let (line, missing_command, status) = super::script_spawn_error(step, missing);
-                    let reason = if missing_command {
+                    let path = matches!(step, CargoStep::Exercise);
+                    let directory = path && Path::new(program).is_dir();
+                    let status = if path {
+                        super::script_path_status(bash3, directory, status)
+                    } else {
+                        status
+                    };
+                    let reason = if directory && bash3 {
+                        "is a directory".to_owned()
+                    } else if directory {
+                        "Is a directory".to_owned()
+                    } else if missing_command {
                         "command not found".to_owned()
                     } else {
                         let message = error.to_string();
@@ -375,16 +417,21 @@ pub mod host {
     }
 
     pub fn run_script(args: &[OsString]) -> Result<i32, String> {
+        run_script_for_bash(args, false)
+    }
+
+    pub fn run_script_for_bash(args: &[OsString], bash3: bool) -> Result<i32, String> {
         let [launcher, manifest, binary, platform, destination] = args else {
             return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".into());
         };
-        Ok(script_build(
+        Ok(script_build_for_bash(
             launcher,
             manifest,
             binary,
             platform,
             destination,
             env::var_os("CARGO_TARGET_DIR").as_deref(),
+            bash3,
             &mut |program, argv| {
                 let status = Command::new(program).args(argv).status()?;
                 Ok(status
