@@ -66,6 +66,30 @@ pub mod host {
         }
         template_run::check(doc.to_string().as_bytes())
     }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Adoption {
+        repository: String,
+        workflow: String,
+        run: u64,
+        attempt: u64,
+        commit: String,
+        preview: String,
+    }
+
+    impl Adoption {
+        fn from_event(event: &Value) -> Result<Option<Self>, String> {
+            match event["inputs"].get("adoption") {
+                None => Ok(None),
+                Some(Value::String(text)) if text.is_empty() => Ok(None),
+                Some(Value::String(text)) => serde_json::from_str(text)
+                    .map(Some)
+                    .map_err(|e| format!("invalid adoption input: {e}")),
+                _ => Err("invalid adoption input type".into()),
+            }
+        }
+    }
+
     fn same_repo(run: &Value, repo: &str) -> bool {
         run["repository"]["full_name"] == repo && run["head_repository"]["full_name"] == repo
     }
@@ -805,8 +829,25 @@ pub mod host {
             let downstream = field(consumer, "repository")?;
             let branch = field(consumer, "branch")?;
             let consumer_workflow = field(consumer, "workflow")?;
-            let adopted = self.reference(downstream, &format!("heads/{branch}"))?;
-            let accepted = self.successful(downstream, branch, consumer_workflow, &adopted)?;
+            let observation = Adoption::from_event(event)?;
+            let (adopted, accepted) = if let Some(fixed) = &observation {
+                check(
+                    route == "dispatch"
+                        && fixed.repository == downstream
+                        && fixed.workflow == consumer_workflow
+                        && sha(&fixed.commit)
+                        && fixed.run > 0
+                        && fixed.attempt > 0,
+                    "adoption does not identify the configured downstream workflow",
+                )?;
+                let run = self.attempts(downstream, fixed.run, fixed.attempt)?;
+                self.contains(downstream, &fixed.commit, branch)?;
+                (fixed.commit.clone(), run)
+            } else {
+                let head = self.reference(downstream, &format!("heads/{branch}"))?;
+                let accepted = self.successful(downstream, branch, consumer_workflow, &head)?;
+                (head, accepted)
+            };
             checked_run(
                 &accepted,
                 downstream,
@@ -823,6 +864,12 @@ pub mod host {
             template_run::acceptance(json!({"jobs":jobs,"sha":accepted["head_sha"],"required_jobs":consumer["jobs"],"step":consumer["step"]}).to_string().as_bytes())?;
             let selection = self.consumer_pin(&config, repo, &adopted, rolling)?;
             let tag = selection[0].as_str().ok_or("invalid consumer tag")?;
+            if let Some(fixed) = &observation {
+                check(
+                    tag == fixed.preview,
+                    "downstream preview differs from the adoption",
+                )?;
+            }
             let checksums = &selection[1];
             let selected = self.reference(repo, &format!("tags/{tag}"))?;
             if let Some(done) = self.complete(repo, &latest, &selected)? {
@@ -853,6 +900,11 @@ pub mod host {
             if !landing_enabled {
                 self.public_preview(repo, tag, checksums)?;
             }
+            let url = field(&accepted, "html_url")?;
+            let proof = match &observation {
+                Some(fixed) => format!("{url}/attempts/{}", fixed.attempt),
+                None => url.to_owned(),
+            };
             Ok(Plan(vec![
                 ("mode", "stable".into()),
                 ("sha", selected),
@@ -860,7 +912,7 @@ pub mod host {
                 ("preview", tag.into()),
                 ("consumer", downstream.into()),
                 ("adopted", adopted),
-                ("proof", field(&accepted, "html_url")?.into()),
+                ("proof", proof),
             ]))
         }
     }
