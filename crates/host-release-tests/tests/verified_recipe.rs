@@ -51,7 +51,7 @@ verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_precedes_publication() {
-    use policy::template_build::publication_args;
+    use policy::template_build::{publication_args, publish_checked};
     let names = ["first", "second"];
     let failure = publication_args("org/repo", "v1", false, &names, 73);
     expect_recipe(matches!(failure, Err(73)));
@@ -61,6 +61,22 @@ fn component_manifest_precedes_publication() {
     expect_recipe(policy::same_text(args[10], "first"));
     expect_recipe(policy::same_text(args[11], "second"));
     expect_recipe(policy::same_text(args[12], "SHA256SUMS"));
+    let failed = publish_checked("org/repo", "v1", false, &names,
+        |input: &[&str]| -> (code: i32)
+            requires input@ == names@,
+            ensures code == 73,
+        { 73 },
+        |_: Vec<&str>| -> (code: i32) requires false { 0 },
+    );
+    expect_recipe(failed == 73);
+    let published = publish_checked("org/repo", "v1", true, &names,
+        |_: &[&str]| -> (code: i32) ensures code == 0 { 0 },
+        |args: Vec<&str>| -> (code: i32)
+            requires args.len() == 13, args@[10] == "first", args@[11] == "second",
+            ensures code == 19,
+        { 19 },
+    );
+    expect_recipe(published == 19);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
