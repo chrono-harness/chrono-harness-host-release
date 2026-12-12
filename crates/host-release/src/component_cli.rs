@@ -228,7 +228,8 @@ pub mod host {
             self
         }
 
-        pub(crate) fn diagnostic(&self) -> serde_json::Value {
+        /// Structured receipt shared by the process CLI and in-process command adapters.
+        pub fn diagnostic(&self) -> serde_json::Value {
             let mut report = serde_json::json!({"class": self.class, "message": self.reason,
                 "frames": self.frames.iter().rev().collect::<Vec<_>>()});
             if let Some(text) = &self.json_source {
