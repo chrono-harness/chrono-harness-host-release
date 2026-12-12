@@ -93,6 +93,7 @@ pub mod host {
     pub struct Failure {
         class: &'static str,
         reason: String,
+        http_reason: Option<String>,
         native: Option<String>,
         frames: Vec<&'static str>,
         json_source: Option<String>,
@@ -107,6 +108,7 @@ pub mod host {
                 reason: reason.into(),
                 native: None,
                 frames: Vec::new(),
+                http_reason: None,
                 json_source: None,
                 child: None,
                 undecodable: None,
@@ -129,6 +131,7 @@ pub mod host {
                 ),
                 native: Some(native),
                 frames: Vec::new(),
+                http_reason: Some(format!("HTTP Error {status}: {reason}")),
                 json_source: None,
                 child: None,
                 undecodable: None,
@@ -144,6 +147,7 @@ pub mod host {
                 ),
                 native,
                 frames: Vec::new(),
+                http_reason: None,
                 json_source: None,
                 undecodable: None,
                 child: Some((
@@ -165,6 +169,7 @@ pub mod host {
                 reason: format!("'{key}'"),
                 native: Some(format!("missing {key}")),
                 frames: Vec::new(),
+                http_reason: None,
                 json_source: None,
                 child: None,
                 undecodable: None,
@@ -196,6 +201,7 @@ pub mod host {
                 reason,
                 native: Some(native),
                 frames: Vec::new(),
+                http_reason: None,
                 json_source: None,
                 child: None,
                 undecodable: None,
@@ -210,12 +216,20 @@ pub mod host {
             }
         }
 
+        pub(crate) fn source_request(mut self) -> Self {
+            if let Some(reason) = self.http_reason.take() {
+                self.reason = reason;
+            }
+            self
+        }
+
         pub(crate) fn at(mut self, frame: &'static str) -> Self {
             self.frames.push(frame);
             self
         }
 
-        pub(crate) fn diagnostic(&self) -> serde_json::Value {
+        /// Structured receipt shared by the process CLI and in-process command adapters.
+        pub fn diagnostic(&self) -> serde_json::Value {
             let mut report = serde_json::json!({"class": self.class, "message": self.reason,
                 "frames": self.frames.iter().rev().collect::<Vec<_>>()});
             if let Some(text) = &self.json_source {
@@ -355,6 +369,7 @@ pub mod host {
                 class: "json.decoder.JSONDecodeError",
                 native: Some(native.clone()),
                 frames: Vec::new(),
+                http_reason: None,
                 json_source: Some(text.to_owned()),
                 child: None,
                 undecodable: None,
