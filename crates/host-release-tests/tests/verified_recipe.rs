@@ -74,10 +74,16 @@ fn cargo_build_stops_on_the_first_failed_command() {
         reveal_strlit("linux-x86_64");
         reveal_strlit("linux-aarch64");
         reveal_strlit("../linux-x86_64");
+        assert("linux-x86_64"@[0] != "macos-aarch64"@[0]);
+        assert("linux-aarch64"@[0] != "macos-aarch64"@[0]);
+        assert("linux-aarch64"@[6] != "linux-x86_64"@[6]);
+        assert("../linux-x86_64"@[0] != "macos-aarch64"@[0]);
+        assert("../linux-x86_64"@[0] != "linux-x86_64"@[0]);
+        assert("../linux-x86_64"@[0] != "linux-aarch64"@[0]);
     }
-    expect_recipe(self_asset("macos-aarch64") == Some("chrono-host-release-macos-aarch64"));
-    expect_recipe(self_asset("linux-x86_64") == Some("chrono-host-release-linux-x86_64"));
-    expect_recipe(self_asset("linux-aarch64") == Some("chrono-host-release-linux-aarch64"));
+    expect_recipe(policy::same_text(self_asset("macos-aarch64").unwrap(), "chrono-host-release-macos-aarch64"));
+    expect_recipe(policy::same_text(self_asset("linux-x86_64").unwrap(), "chrono-host-release-linux-x86_64"));
+    expect_recipe(policy::same_text(self_asset("linux-aarch64").unwrap(), "chrono-host-release-linux-aarch64"));
     expect_recipe(self_asset("../linux-x86_64").is_none());
     use policy::template_build::CargoStep::{Compile, Exercise, Copy, Finished};
     use policy::template_build::after_cargo_step;
