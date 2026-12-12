@@ -10,39 +10,24 @@ pub enum LandingInvocation { Codeql, PullCheck, Invalid }
 /// Original workflow ValueError locations. Other errors remain native diagnostics.
 pub fn landing_rejection(message: &str) -> (line: usize)
     ensures
-        message@ == "unexpected CodeQL run or attempt"@ ==> line == 29,
-        message@ == "expected a successful CodeQL run on this repository's dev branch"@ ==> line == 43,
-        message@ == "ambiguous landed dependency pull request"@ ==> line == 59,
-        message@ == "pull request does not identify this merge"@ ==> line == 84,
-        message@ == "Git merge parents do not bind the dependency pull request head"@ ==> line == 99,
-        message@ == "expected the successful dependency PR check for this repository"@ ==> line == 123,
-        message@ == "expected one Dependabot PR at the checked head"@ ==> line == 132,
-        message@ == "dependency PR identity changed after its check"@ ==> line == 136,
-        message@ == "the checked PR has not merged"@ ==> line == 142,
-        message@ == "checked PR has no authorized native auto-merge; inspect and rerun this check"@ ==> line == 147,
-        message@ == "protected merge returned no merge commit"@ ==> line == 151,
-        message@ == "protected merge did not land the checked head; inspect and rerun this check"@ ==> line == 160,
-        message@ == "protected merge and PR record disagree"@ ==> line == 163,
-        message@ == "expected a CodeQL run ID and attempt"@ ==> line == 176,
-        message@ == "unsupported landing event"@ ==> line == 180,
-        message@ == "recovery requires a landed dependency merge by GitHub Actions"@ ==> line == 183,
-        line == 0 ==> (
-            message@ != "unexpected CodeQL run or attempt"@ &&
-            message@ != "expected a successful CodeQL run on this repository's dev branch"@ &&
-            message@ != "ambiguous landed dependency pull request"@ &&
-            message@ != "pull request does not identify this merge"@ &&
-            message@ != "Git merge parents do not bind the dependency pull request head"@ &&
-            message@ != "expected the successful dependency PR check for this repository"@ &&
-            message@ != "expected one Dependabot PR at the checked head"@ &&
-            message@ != "dependency PR identity changed after its check"@ &&
-            message@ != "the checked PR has not merged"@ &&
-            message@ != "checked PR has no authorized native auto-merge; inspect and rerun this check"@ &&
-            message@ != "protected merge returned no merge commit"@ &&
-            message@ != "protected merge did not land the checked head; inspect and rerun this check"@ &&
-            message@ != "protected merge and PR record disagree"@ &&
-            message@ != "expected a CodeQL run ID and attempt"@ &&
-            message@ != "unsupported landing event"@ &&
-            message@ != "recovery requires a landed dependency merge by GitHub Actions"@),
+        line == (
+            if message@ == "unexpected CodeQL run or attempt"@ { 29usize } else
+            if message@ == "expected a successful CodeQL run on this repository's dev branch"@ { 43usize } else
+            if message@ == "ambiguous landed dependency pull request"@ { 59usize } else
+            if message@ == "pull request does not identify this merge"@ { 84usize } else
+            if message@ == "Git merge parents do not bind the dependency pull request head"@ { 99usize } else
+            if message@ == "expected the successful dependency PR check for this repository"@ { 123usize } else
+            if message@ == "expected one Dependabot PR at the checked head"@ { 132usize } else
+            if message@ == "dependency PR identity changed after its check"@ { 136usize } else
+            if message@ == "the checked PR has not merged"@ { 142usize } else
+            if message@ == "checked PR has no authorized native auto-merge; inspect and rerun this check"@ { 147usize } else
+            if message@ == "protected merge returned no merge commit"@ { 151usize } else
+            if message@ == "protected merge did not land the checked head; inspect and rerun this check"@ { 160usize } else
+            if message@ == "protected merge and PR record disagree"@ { 163usize } else
+            if message@ == "expected a CodeQL run ID and attempt"@ { 176usize } else
+            if message@ == "unsupported landing event"@ { 180usize } else
+            if message@ == "recovery requires a landed dependency merge by GitHub Actions"@ { 183usize } else
+            { 0usize }),
 {
     if message == "unexpected CodeQL run or attempt" { return 29; }
     if message == "expected a successful CodeQL run on this repository's dev branch" { return 43; }
