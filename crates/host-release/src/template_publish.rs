@@ -676,15 +676,17 @@ pub mod host {
             }
             return Ok(None);
         }
-        if decision["create_tag"] == true {
+        let name = format!("tags/{tag}");
+        let reference = if decision["create_tag"] == true {
             gh.write(
                 "POST",
                 "git/refs",
-                json!({"ref":format!("refs/tags/{tag}"),"sha":sha}),
-            )?;
-        }
-        let name = format!("tags/{tag}");
-        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
+                json!({"ref":format!("refs/{name}"),"sha":sha}),
+            )?
+        } else {
+            gh.get(&format!("git/ref/{name}"))?
+        };
+        check_ref(&name, sha, reference, judge)?;
         let mut notes = if stable {
             format!(
                 "Verified preview {}\nConsumer acceptance: {}",
