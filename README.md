@@ -2,6 +2,8 @@
 
 构建和发布宿主平台包。
 
+Copier 生成的只读作业可运行 `chrono-host-release classify-compatible-update`。它读取 `GITHUB_EVENT_PATH` 中的 PR、`UPDATES` 中的 Dependabot 元数据和 `GITHUB_REPOSITORY`，由已获只读权限的 `gh` 在 30 秒内查询事件 head 的提交。单个直接依赖的稳定同主版本更新通过签名、消息、目录和文件核对后，程序向 `GITHUB_OUTPUT` 追加 `eligible=true`。不符合条件时输出通知，两种结果都退出 0。输入读取、请求或输出失败时退出 1。该命令不检出 PR，也不发起合并。
+
 在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，检查按变更验证发布配方及其消费者。
 
 本地完整检查的固定汇总报告、准备输入和执行原件由 runner 保留 24 小时。最后一份成功报告到期，且读者与交接义务结束后，模板维护任务释放其引用，后续轮次回收原件。两组证明编译库及依赖清单位于 `release-proofs/`，供原生检查核对编译输入；整次检查持有工作树租约。工作树维护在取得排他租约后回收该批编译文件和专用的 `native-check/`。需要长期使用的结果应在窗口内复制到检出外。既有未登记目录由持有者核对并转存后显式接管。
