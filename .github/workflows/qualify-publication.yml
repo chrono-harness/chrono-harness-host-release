@@ -14,14 +14,14 @@ jobs:
       SHA256: 54fc300f9ddfdba0a29590872e80f96ee8c9e41abde6cbd83f4c60a06c055530
       PREFIX: qualify-host-release
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the qualification driver from protected dev
+        run: cargo build --locked --manifest-path crates/host-release/Cargo.toml --target-dir "$RUNNER_TEMP/qualification"
       - name: Download and verify the published Linux binary
         working-directory: ${{ runner.temp }}
-        run: |
-          mkdir payload
-          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir payload
-          printf '%s  payload/%s\n' "$SHA256" "$ASSET" | sha256sum --check
-          chmod +x "payload/$ASSET"
-          echo "TAG=$PREFIX-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+        run: '"$RUNNER_TEMP/qualification/debug/chrono-host-release" qualify-publication prepare'
 
       - name: Publish from the protected branch
         id: publish
@@ -32,20 +32,13 @@ jobs:
 
       - name: Fetch the public asset with the workflow token
         working-directory: ${{ runner.temp }}
-        run: |
-          release_id=$(jq -er 'select(.event == "tag-created").release_id' ownership.jsonl)
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > release.json
-          asset_id=$(jq -er --arg tag "$TAG" --arg asset "$ASSET" \
-            'select(.tag_name == $tag and .draft == false) | .assets[] | select(.name == $asset) | .id' release.json)
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > downloaded
-          printf '%s  downloaded\n' "$SHA256" | sha256sum --check
-          printf 'asset_id=%s sha256=%s consumer=%s\n' "$asset_id" "$SHA256" "$GITHUB_SHA"
+        env:
+          TARGET_COMMIT: ${{ steps.publish.outputs.target_commit }}
+        run: '"$RUNNER_TEMP/qualification/debug/chrono-host-release" qualify-publication readback'
 
       - name: Clean up the owned release and annotated tag
         if: always() && steps.publish.outputs.target_commit != ''
         working-directory: ${{ runner.temp }}
         env:
           TARGET_COMMIT: ${{ steps.publish.outputs.target_commit }}
-        run: |
-          cat ownership.jsonl
-          "payload/$ASSET" cleanup-created-assets ownership.jsonl "$GITHUB_REPOSITORY" "$PREFIX" "$TARGET_COMMIT"
+        run: '"$RUNNER_TEMP/qualification/debug/chrono-host-release" qualify-publication cleanup'
