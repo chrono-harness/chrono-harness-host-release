@@ -95,6 +95,7 @@ pub mod host {
         reason: String,
         native: Option<String>,
         frames: Vec<&'static str>,
+        json_source: Option<String>,
     }
 
     impl Failure {
@@ -104,6 +105,7 @@ pub mod host {
                 reason: reason.into(),
                 native: None,
                 frames: Vec::new(),
+                json_source: None,
             }
         }
 
@@ -123,6 +125,7 @@ pub mod host {
                 ),
                 native: Some(native),
                 frames: Vec::new(),
+                json_source: None,
             }
         }
 
@@ -135,6 +138,7 @@ pub mod host {
                 ),
                 native,
                 frames: Vec::new(),
+                json_source: None,
             }
         }
 
@@ -148,6 +152,7 @@ pub mod host {
                 reason: format!("'{key}'"),
                 native: Some(format!("missing {key}")),
                 frames: Vec::new(),
+                json_source: None,
             }
         }
 
@@ -176,6 +181,15 @@ pub mod host {
                 reason,
                 native: Some(native),
                 frames: Vec::new(),
+                json_source: None,
+            }
+        }
+
+        pub(crate) fn event_input(self) -> Self {
+            if self.json_source.is_some() {
+                self.at("plan.decode_event")
+            } else {
+                self.at("plan.read_event")
             }
         }
 
@@ -185,8 +199,12 @@ pub mod host {
         }
 
         pub(crate) fn diagnostic(&self) -> serde_json::Value {
-            serde_json::json!({"class": self.class, "message": self.reason,
-                "frames": self.frames.iter().rev().collect::<Vec<_>>()})
+            let mut report = serde_json::json!({"class": self.class, "message": self.reason,
+                "frames": self.frames.iter().rev().collect::<Vec<_>>()});
+            if let Some(text) = &self.json_source {
+                report["json_source"] = serde_json::Value::String(text.clone());
+            }
+            report
         }
 
         pub(crate) fn native(self) -> String {
@@ -310,6 +328,7 @@ pub mod host {
                 class: "json.decoder.JSONDecodeError",
                 native: Some(native.clone()),
                 frames: Vec::new(),
+                json_source: Some(text.to_owned()),
                 reason: format!(
                     "{reason}: line {line} column {col} (char {})",
                     prefix.chars().count()

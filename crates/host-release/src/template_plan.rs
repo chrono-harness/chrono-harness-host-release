@@ -1027,7 +1027,7 @@ pub mod host {
     pub fn run() -> Result<(), Failure> {
         let repository = env("GITHUB_REPOSITORY").map_err(|e| e.at("plan.repository"))?;
         let path = env("GITHUB_EVENT_PATH").map_err(|e| e.at("plan.event_path"))?;
-        let event = read_json(Path::new(&path)).map_err(|e| e.at("plan.read_event"))?;
+        let event = read_json(Path::new(&path)).map_err(Failure::event_input)?;
         let mut commands = crate::publication::content::roadmap_commands()?;
         let result = Github {
             commands: &mut commands,
