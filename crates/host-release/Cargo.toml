@@ -10,7 +10,7 @@ doctest = false
 
 [dependencies]
 wait-timeout = "0.2.1"
-base64 = "0.22"
+base64 = "0.23"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 httpdate = "=1.0.3"
 litrs = "=1.1.0"
