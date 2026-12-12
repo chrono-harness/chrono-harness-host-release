@@ -968,7 +968,7 @@ fn downloaded_install_pages_feed_the_existing_release_resolver() {
         let status = chrono_host_release::template_run::download_install_pages(
             "x/y",
             &directory,
-            None,
+            || Ok(None),
             |command, _| {
                 let args: Vec<_> = command.get_args().collect();
                 let headers = args.iter().position(|a| a == &"-D").unwrap() + 1;
@@ -1005,6 +1005,71 @@ fn downloaded_install_pages_feed_the_existing_release_resolver() {
 }
 
 #[test]
+fn install_page_credentials_prefer_explicit_tokens_then_github_login() {
+    use chrono_host_release::template_run::install_page_token;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    for (github, gh, expected) in [
+        (Some("ci"), Some("cli"), "ci"),
+        (Some(""), Some("cli"), "cli"),
+        (None, Some("cli"), "cli"),
+    ] {
+        let token = install_page_token(
+            |key| match key {
+                "GITHUB_TOKEN" => github.map(Into::into),
+                "GH_TOKEN" => gh.map(Into::into),
+                _ => panic!("unexpected variable"),
+            },
+            |_| panic!("explicit credentials take precedence"),
+        )
+        .unwrap();
+        assert_eq!(token.as_deref(), Some(expected));
+    }
+
+    let reply = |code, value: &[u8]| Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: value.to_vec(),
+        stderr: b"private details".to_vec(),
+    };
+    let token = install_page_token(
+        |_| None,
+        |cmd| {
+            assert_eq!(cmd.get_program(), "gh");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                ["auth", "token", "--hostname", "github.com"]
+            );
+            Ok(reply(0, b"login\r\n"))
+        },
+    )
+    .unwrap();
+    assert_eq!(token.as_deref(), Some("login"));
+    for missing in [
+        Err(std::io::ErrorKind::NotFound.into()),
+        Ok(reply(1, b"ignored")),
+    ] {
+        assert_eq!(install_page_token(|_| None, |_| missing).unwrap(), None);
+    }
+    for malformed in [b"private\nextra".as_slice(), b"private\xff", b"\n"] {
+        let error = install_page_token(|_| None, |_| Ok(reply(0, malformed))).unwrap_err();
+        assert!(!error.contains("private"));
+    }
+    assert!(install_page_token(|_| Some("private\rheader".into()), |_| panic!()).is_err());
+    assert!(
+        install_page_token(
+            |_| None,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into())
+        )
+        .is_err()
+    );
+    assert_eq!(
+        install_page_token(|_| None, |_| Ok(reply(2, b"private"))).unwrap_err(),
+        "gh auth token failed"
+    );
+}
+
+#[test]
 fn install_page_series_publishes_numbered_pages_only_after_the_final_response() {
     use chrono_host_release::template_run::download_install_pages;
     use std::{ffi::OsStr, fs, path::Path};
@@ -1012,11 +1077,21 @@ fn install_page_series_publishes_numbered_pages_only_after_the_final_response() 
     let temp = tempfile::tempdir().unwrap();
     let series = temp.path().join("pages");
     let mut seen = 0;
-    let status =
-        download_install_pages("sample/tool", &series, Some("example"), |command, input| {
+    let status = download_install_pages(
+        "sample/tool",
+        &series,
+        || Ok(Some("example".into())),
+        |command, input| {
             seen += 1;
             assert!(!series.exists());
             assert_eq!(command.get_program(), "curl");
+            for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(name, val)| name == key && val.is_none())
+                );
+            }
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
                 &args[..8],
@@ -1058,8 +1133,9 @@ fn install_page_series_publishes_numbered_pages_only_after_the_final_response() 
             fs::write(args[9], headers).unwrap();
             fs::write(args[11], format!("[{seen}]")).unwrap();
             Ok(0)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!((status, seen), (0, 2));
     for i in 1..=seen {
         assert_eq!(
@@ -1069,9 +1145,12 @@ fn install_page_series_publishes_numbered_pages_only_after_the_final_response() 
         assert!(series.join(format!("{i:020}.headers")).is_file());
     }
     assert!(
-        download_install_pages("sample/tool", &series, None, |_, _| panic!(
-            "already exists"
-        ))
+        download_install_pages(
+            "sample/tool",
+            &series,
+            || panic!("already exists"),
+            |_, _| panic!("already exists")
+        )
         .is_err()
     );
 }
@@ -1085,24 +1164,29 @@ fn incomplete_install_page_series_keeps_the_original_failure() {
     let series = temp.path().join("pages");
     for fault in ["http", "headers"] {
         let mut page = 0;
-        let result = download_install_pages("sample/tool", &series, None, |command, input| {
-            page += 1;
-            let args: Vec<_> = command.get_args().collect();
-            assert!(input.is_empty());
-            assert!(!args.iter().any(|a| a == &"-H"));
-            let header = args.iter().position(|a| a == &"-D").unwrap() + 1;
-            let body = args.iter().position(|a| a == &"-o").unwrap() + 1;
-            if page == 1 {
-                fs::write(args[header], "HTTP/2 200\nLink: <url>; rel=\"next\"\n\n").unwrap();
-                fs::write(args[body], "[]").unwrap();
-                Ok(0)
-            } else if fault == "http" {
-                Ok(22)
-            } else {
-                fs::write(args[header], "HTTP/2 200\n").unwrap();
-                Ok(0)
-            }
-        });
+        let result = download_install_pages(
+            "sample/tool",
+            &series,
+            || Ok(None),
+            |command, input| {
+                page += 1;
+                let args: Vec<_> = command.get_args().collect();
+                assert!(input.is_empty());
+                assert!(!args.iter().any(|a| a == &"-H"));
+                let header = args.iter().position(|a| a == &"-D").unwrap() + 1;
+                let body = args.iter().position(|a| a == &"-o").unwrap() + 1;
+                if page == 1 {
+                    fs::write(args[header], "HTTP/2 200\nLink: <url>; rel=\"next\"\n\n").unwrap();
+                    fs::write(args[body], "[]").unwrap();
+                    Ok(0)
+                } else if fault == "http" {
+                    Ok(22)
+                } else {
+                    fs::write(args[header], "HTTP/2 200\n").unwrap();
+                    Ok(0)
+                }
+            },
+        );
         assert_eq!(page, 2);
         if fault == "http" {
             assert_eq!(result, Ok(22));
@@ -1113,8 +1197,13 @@ fn incomplete_install_page_series_keeps_the_original_failure() {
     }
     for repo in ["sample", "../tool", "sample/tool?x"] {
         assert!(
-            download_install_pages(repo, &series, None, |_, _| panic!("invalid repository"))
-                .is_err()
+            download_install_pages(
+                repo,
+                &series,
+                || panic!("invalid repository"),
+                |_, _| panic!("invalid repository")
+            )
+            .is_err()
         );
     }
 }

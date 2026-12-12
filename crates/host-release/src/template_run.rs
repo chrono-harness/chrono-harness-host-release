@@ -1520,13 +1520,55 @@ impl<E, F: FnMut(u64) -> Result<bool, E>> InstallPageReader<E> for F {
     }
 }
 
+/// Only the public GitHub API is used for installation. Do not use GH_HOST or
+/// forward gh diagnostics, since either stream might contain credential material.
+#[cfg(not(verus_keep_ghost))]
+pub fn install_page_token(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    run: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Output>,
+) -> Result<Option<String>, String> {
+    use std::{
+        io::ErrorKind,
+        process::{Command, Stdio},
+    };
+    fn checked(value: &str) -> Result<Option<String>, String> {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid GitHub authentication header".into());
+        }
+        Ok(Some(value.to_owned()))
+    }
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Some(value) = env(key).filter(|v| !v.is_empty()) {
+            return checked(value.to_str().ok_or("invalid GitHub token encoding")?);
+        }
+    }
+    let mut gh = Command::new("gh");
+    gh.args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = match run(gh) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("could not run gh auth token".into()),
+        Ok(output) if output.status.code() == Some(1) => return Ok(None),
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return Err("gh auth token failed".into()),
+    };
+    let token = std::str::from_utf8(&output.stdout).map_err(|_| "invalid gh token encoding")?;
+    checked(
+        token
+            .strip_suffix("\r\n")
+            .or_else(|| token.strip_suffix('\n'))
+            .unwrap_or(token),
+    )
+}
+
 /// Collect the original response files in a fresh directory in the caller's private
 /// installation scratch. Only a complete, successfully parsed series is published.
 #[cfg(not(verus_keep_ghost))]
 pub fn download_install_pages(
     repository: &str,
     directory: &std::path::Path,
-    token: Option<&str>,
+    token: impl FnOnce() -> Result<Option<String>, String>,
     mut run_curl: impl FnMut(std::process::Command, &[u8]) -> Result<i32, String>,
 ) -> Result<i32, String> {
     use crate::verified_recipe::delivery::name;
@@ -1554,10 +1596,7 @@ pub fn download_install_pages(
         .unwrap_or(std::path::Path::new("."));
     let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let mut authorization = String::new();
-    if let Some(value) = token.filter(|v| !v.is_empty()) {
-        if value.bytes().any(|c| c.is_ascii_control()) {
-            return Err("invalid GITHUB_TOKEN header value".into());
-        }
+    if let Some(value) = token()? {
         authorization = format!("Authorization: Bearer {value}\n");
     }
     enum Failure {
@@ -1569,6 +1608,7 @@ pub fn download_install_pages(
         let headers = stage.path().join(format!("{stem}.headers"));
         let body = stage.path().join(format!("{stem}.json"));
         let mut curl = Command::new("curl");
+        curl.env_remove("GITHUB_TOKEN").env_remove("GH_TOKEN");
         curl.args([
             "--disable",
             "--proto",
