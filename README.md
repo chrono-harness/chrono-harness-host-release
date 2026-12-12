@@ -105,3 +105,6 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 模板正式晋升的既有 workflow_dispatch 可通过字符串输入 `adoption` 重放采用事件。
 其 JSON 对象含 `repository`、`workflow`（登记文件名）、`run`、`attempt`、`commit` 和 `preview`。
 发布器读回指定 attempt、原 jobs 和指定提交中的采用版本，并核对它已经落到使用方登记分支。
+
+
+宿主保留原 Cargo 发布脚本时，可在参数检查后执行 `chrono-host-release build-template-binary --script "$0" MANIFEST BINARY "$platform" "$destination"`。本入口依次运行 Cargo、`$CARGO_TARGET_DIR/release/BINARY --help` 和 cp，保留当前目录与进程的标准流。由调用方提供目标目录。三个命令沿用原构建脚本第 5、6、7 行的错误位置及第一个失败状态。
