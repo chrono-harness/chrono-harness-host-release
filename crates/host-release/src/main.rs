@@ -144,6 +144,17 @@ fn run() -> Result<i32, String> {
             }
         };
     }
+    if args.first().is_some_and(|name| name == "publish-assets") {
+        return Ok(
+            chrono_host_release::verified_recipe::template_build::host::run_publish_assets(
+                &args[1..],
+            )
+            .unwrap_or_else(|message| {
+                eprintln!("{message}");
+                1
+            }),
+        );
+    }
     if let [command] = args.as_slice() {
         if matches!(
             command.as_str(),
