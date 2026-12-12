@@ -521,6 +521,14 @@ fn publication_replay_requires_an_existing_ref_and_all_assets() {
     expect_recipe(delivery::publication_state(false, 2, None, None, "sha", 0) == 3);
     expect_recipe(delivery::checksum_lines(&["one","two"], &["one","two"]));
     expect_recipe(!delivery::checksum_lines(&["one","two"], &["one"]));
+    expect_recipe(delivery::checksum_lines(&["binary-a","binary-b","license"], &["binary-a","binary-b","license"]));
+    let expected = ["binary-a","binary-b","license"];
+    let changed = ["binary-a","binary-b","different"];
+    proof {
+        reveal_strlit("license"); reveal_strlit("different");
+        assert(expected@[2]@ != changed@[2]@);
+    }
+    expect_recipe(!delivery::checksum_lines(&expected, &changed));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

@@ -756,11 +756,21 @@ pub fn publication_state(has_release: bool, reference: u8, draft: Option<bool>, 
 }
 
 pub fn checksum_lines(expected: &[&str], observed: &[&str]) -> (valid: bool)
-    ensures valid == (expected.len() == 2 && observed.len() == 2
-        && expected@[0]@ == observed@[0]@ && expected@[1]@ == observed@[1]@),
+    ensures valid == (expected.len() >= 2 && expected.len() == observed.len()
+        && forall|i: int| 0 <= i < expected.len() ==> #[trigger] expected@[i]@ == observed@[i]@),
 {
-    expected.len() == 2 && observed.len() == 2
-        && same_text(expected[0], observed[0]) && same_text(expected[1], observed[1])
+    if expected.len() < 2 || expected.len() != observed.len() { return false; }
+    let mut i = 0;
+    while i < expected.len()
+        invariant
+            i <= expected.len(), expected.len() >= 2, expected.len() == observed.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] expected@[j]@ == observed@[j]@,
+        decreases expected.len() - i,
+    {
+        if !same_text(expected[i], observed[i]) { return false; }
+        i += 1;
+    }
+    true
 }
 
 /// The compare endpoint reports head relative to base. Only these two states allow a fast-forward.

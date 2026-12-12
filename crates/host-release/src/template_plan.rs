@@ -115,6 +115,70 @@ pub mod host {
         super::super::component_cli::host::json_input(&component_pin::host::decode(&response)?)
     }
 
+    /// Release files are read at the same immutable revision as the plan.
+    pub(crate) fn release_files(
+        commands: &mut impl Commands,
+        repo: &str,
+        revision: &str,
+        config: &Value,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+        let mut files = std::collections::BTreeMap::new();
+        let Some(paths) = config.get("release_files") else {
+            return Ok(files);
+        };
+        check(sha(revision), "release files require a commit SHA")?;
+        check(
+            config["kind"] == "binary",
+            "release_files requires a binary plan",
+        )?;
+        let binary = field(config, "binary")?;
+        let reserved = [
+            "SHA256SUMS".to_owned(),
+            format!("{binary}-macos-aarch64"),
+            format!("{binary}-linux-x86_64"),
+        ];
+        for entry in paths
+            .as_array()
+            .ok_or("release_files must be a list of repository paths")?
+        {
+            let path = entry.as_str().ok_or("expected a release file path")?;
+            crate::files::relative_path(path)?;
+            check(
+                path.split('/').all(|part| {
+                    !part.is_empty()
+                        && part != "."
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                }),
+                "invalid release file path",
+            )?;
+            let name = path.rsplit('/').next().unwrap();
+            check(
+                !name.starts_with('.')
+                    && !reserved.iter().any(|s| s == name)
+                    && !files.contains_key(name),
+                "invalid or duplicate release asset name",
+            )?;
+            let endpoint = format!("repos/{repo}/contents/{path}?ref={revision}");
+            let reply = commands.execute(
+                "gh",
+                &[
+                    "api".into(),
+                    "-H".into(),
+                    "Accept: application/vnd.github.raw+json".into(),
+                    endpoint,
+                ],
+            )?;
+            check(
+                reply.exit == 0,
+                &format!("cannot read release file {path} at {revision}"),
+            )?;
+            files.insert(name.to_owned(), reply.stdout);
+        }
+        Ok(files)
+    }
+
     pub struct Github<'a, C> {
         pub commands: &'a mut C,
     }
@@ -823,7 +887,7 @@ pub mod host {
             template_run::acceptance(json!({"jobs":jobs,"sha":accepted["head_sha"],"required_jobs":consumer["jobs"],"step":consumer["step"]}).to_string().as_bytes())?;
             let selection = self.consumer_pin(&config, repo, &adopted, rolling)?;
             let tag = selection[0].as_str().ok_or("invalid consumer tag")?;
-            let checksums = &selection[1];
+            let mut checksums = selection[1].clone();
             let selected = self.reference(repo, &format!("tags/{tag}"))?;
             if let Some(done) = self.complete(repo, &latest, &selected)? {
                 return Ok(done);
@@ -834,10 +898,15 @@ pub mod host {
                     "adopted preview has a different release config",
                 )?;
             }
+            if config.get("release_files").is_some() {
+                for (name, bytes) in release_files(self.commands, repo, &selected, &config)? {
+                    checksums[&name] = json!(format!("sha256:{}", crate::files::sha256(&bytes)));
+                }
+            }
             let landing_enabled =
                 config["kind"] == "copier" && config["check"]["dependency_landings"] == true;
             let release = if landing_enabled {
-                self.public_preview(repo, tag, checksums)?
+                self.public_preview(repo, tag, &checksums)?
             } else {
                 Value::Null
             };
@@ -851,7 +920,7 @@ pub mod host {
             }
             promotion(request)?;
             if !landing_enabled {
-                self.public_preview(repo, tag, checksums)?;
+                self.public_preview(repo, tag, &checksums)?;
             }
             Ok(Plan(vec![
                 ("mode", "stable".into()),
