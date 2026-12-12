@@ -117,7 +117,7 @@ pub mod host {
     ) -> Result<(), String> {
         judge.judge(
             "template-publication-v1",
-            json!({"kind":"ref","name":format!("refs/{name}"),"source":sha,"reference":reference}),
+            json!({"kind":"ref","source":sha,"name":format!("refs/{name}"),"reference":reference}),
         )?;
         Ok(())
     }
