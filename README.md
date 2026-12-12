@@ -56,7 +56,9 @@ Copier 生成的只读作业可运行 `chrono-host-release classify-compatible-u
 
 安装器写入一次性 mise 清单时可用 `resolve-install-v1 --fresh-mise-tool`。它向已核对的 GitHub release 端点发送 `Cache-Control: no-cache`，并在下载时添加当前 Unix 秒的查询参数。每个平台仍以 GitHub 实际资产的 SHA-256 校验下载。`--mise-tool` 输出供登记和持久化的规范 URL。
 
-需要从 GitHub 读取全部页时，安装器在一次安装专用的临时目录下选择尚不存在的子目录，运行 `chrono-host-release resolve-install-v1 --download-pages OWNER/REPO DIRECTORY`。程序调用 curl 获取每页，遇到最后一个有效响应后才公布按页号排序的 `*.json` 与对应的 `*.headers`。它接受可选的 `GITHUB_TOKEN`，成功退出 0，下载失败返回 curl 的退出码，响应无效或目录已存在时退出 2。调用方保留成功目录供同次安装复用，并在安装结束后清理临时目录。
+需要从 GitHub 读取全部页时，安装器在一次安装专用的临时目录下选择尚不存在的子目录，运行 `chrono-host-release resolve-install-v1 --download-pages OWNER/REPO DIRECTORY`。程序调用 curl 获取每页，遇到最后一个有效响应后才公布按页号排序的 `*.json` 与对应的 `*.headers`。成功退出 0，下载失败返回 curl 的退出码，响应无效或目录已存在时退出 2。调用方保留成功目录供同次安装复用，并在安装结束后清理临时目录。
+
+每次下载按顺序选择首个非空的 `GITHUB_TOKEN`、`GH_TOKEN` 或 `gh auth token --hostname github.com` 返回的登录凭据。未安装 gh 或没有登录时仍可匿名读取公开发行。授权头只通过标准输入交给 curl，请求固定发往 `api.github.com`，不跟随跳转。已授权请求失败时原样返回失败，避免改用匿名身份重试。只读本地页文件的选版命令不查询登录。
 
 Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-tool COMMAND OWNER/REPO SELECTOR LINUX_ASSET MACOS_ASSET PAGE_FILE...`。每个文件是一页原始 JSON 数组；完整读取后，stdout 给出该命令的 mise TOML 安装项。调用方将 curl 的原始响应头文件交给同一程序的 `resolve-install-v1 --page-state HEADERS`。最终 HTTP 200 响应中，GitHub Link 字段有 `rel="next"` 时输出 `next`，末页输出 `done`。响应头缺失、不完整或 Link 格式错误时退出 2。调用方负责从 GitHub 获取全部页，并使用同次返回的 URL 和摘要下载和校验各自的平台文件。
 

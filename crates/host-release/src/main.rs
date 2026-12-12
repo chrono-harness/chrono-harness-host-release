@@ -390,12 +390,11 @@ fn run() -> Result<i32, String> {
             Ok(0)
         },
         [command, flag, repo, directory] if command == "resolve-install-v1" && flag == "--download-pages" => {
-            let token = std::env::var("GITHUB_TOKEN").map(Some).or_else(|e| match e {
-                std::env::VarError::NotPresent => Ok(None),
-                std::env::VarError::NotUnicode(_) => Err("invalid GITHUB_TOKEN encoding"),
-            })?;
-            chrono_host_release::template_run::download_install_pages(
-                repo, Path::new(directory), token.as_deref(), chrono_host_release::template_run::run_page_curl,
+            use chrono_host_release::template_run::{download_install_pages, install_page_token, run_page_curl};
+            download_install_pages(
+                repo, Path::new(directory),
+                || install_page_token(|key| std::env::var_os(key), |mut cmd| cmd.output()),
+                run_page_curl,
             )
         }
         [command, flag, binary, repo, selector, linux, macos, pages @ ..] if command == "resolve-install-v1" && matches!(flag.as_str(),"--mise-tool"|"--fresh-mise-tool") => {
