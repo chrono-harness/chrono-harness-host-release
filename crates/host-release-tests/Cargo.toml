@@ -40,5 +40,5 @@ name = "host_setup"
 path = "tests/host_setup.rs"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
