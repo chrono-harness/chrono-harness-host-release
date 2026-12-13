@@ -29,6 +29,10 @@
       "disposition": "finish-dispose"
     },
     {
+      "path": ".chrono-harness/state/inputs/",
+      "disposition": "finish-dispose"
+    },
+    {
       "path": ".chrono-harness/state/local/",
       "disposition": "finish-dispose"
     },
