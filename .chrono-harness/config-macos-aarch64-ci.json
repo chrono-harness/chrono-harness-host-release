@@ -1456,6 +1456,12 @@
       "tracked": false
     },
     {
+      "path": ".chrono-harness/state/inputs/",
+      "owner": "host",
+      "kind": "evidence",
+      "tracked": false
+    },
+    {
       "path": ".chrono-harness/state/local/",
       "owner": "host",
       "kind": "worktree-record",
