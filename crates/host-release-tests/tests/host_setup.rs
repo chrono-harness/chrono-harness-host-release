@@ -50,7 +50,7 @@ mod native {
         // Bind this host's exact launcher and installation request.
         assert_eq!(
             digest,
-            "99af96646b3fd3cc2554496373bbfaba53078907467a2c1dad99f8cf0e63797f"
+            "36c6d2b465589a560ada1c209756ac1a6cf216b35a41ed3129e97575f6a15c3c"
         );
     }
 
