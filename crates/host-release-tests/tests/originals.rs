@@ -3102,9 +3102,7 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                 ("POST", "releases") => {
                     assert_eq!(
                         self.body["body"],
-                        format!(
-                            "Verified preview {PREVIEW}\nConsumer acceptance: https://example.test/run"
-                        )
+                        format!("Verified preview {PREVIEW} at {SHA}")
                     );
                     let mut pending = self.body.clone();
                     pending["assets"] = json!([]);
@@ -3153,7 +3151,6 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         ("TAG", TAG),
         ("SOURCE_SHA", SHA),
         ("PREVIEW", PREVIEW),
-        ("PROOF", "https://example.test/run"),
         ("DIST", temp.path().to_str().unwrap()),
     ];
     let env = Env(values
@@ -3415,74 +3412,6 @@ fn origins_from_workflow_metadata(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn original_release_plan_stops_at_the_empty_push_list() {
-    use chrono_host_release::publication::{Commands, Reply};
-    use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
-    use std::collections::VecDeque;
-
-    struct Api(VecDeque<(String, Value)>);
-    impl Commands for Api {
-        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
-            let (path, response) = self.0.pop_front().expect("unexpected API request");
-            assert_eq!(program, "gh");
-            assert_eq!(args, ["api", &path]);
-            Ok(Reply {
-                exit: 0,
-                stdout: serde_json::to_vec(&response).unwrap(),
-            })
-        }
-        fn body(&mut self, _: &Value) -> Result<String, String> {
-            panic!("unexpected write")
-        }
-    }
-    struct Judge;
-    impl PlanJudge for Judge {
-        fn promotion(&mut self, data: Value) -> Result<Value, String> {
-            Ok(match data["kind"].as_str().unwrap() {
-                "event" => json!("dispatch"),
-                "version-policy" => json!(false),
-                kind => panic!("unexpected judge {kind}"),
-            })
-        }
-        fn run(&mut self, _: Value) -> Result<(), String> {
-            panic!("no successful run")
-        }
-    }
-    let sha = "a".repeat(40);
-    let config = json!({"kind":"binary", "version":"1.2.3","check":{"file":"check.yml"},
-        "consumer":{"repository":"org/consumer","branch":"dev","workflow":"adopt.yml"}});
-    let mut api = Api(VecDeque::from([
-        (
-            "repos/org/consumer/git/ref/heads/dev".into(),
-            json!({"object":{"type":"commit","sha":sha}}),
-        ),
-        (
-            format!(
-                "repos/org/consumer/actions/workflows/adopt.yml/runs?event=push&branch=dev&head_sha={sha}&status=success&per_page=1"
-            ),
-            json!({"workflow_runs":[]}),
-        ),
-    ]));
-    // An unrelated input with this name was ignored by the source command.
-    let event = json!({"inputs":{"adoption":"not-json"}});
-    let failure = Github { commands: &mut api }
-        .original_plan(
-            "org/binary",
-            &event,
-            "workflow_dispatch",
-            &sha,
-            Some(&config),
-            &mut Judge,
-        )
-        .unwrap_err();
-    assert!(failure.to_string().contains(&format!(
-        "no successful adopt.yml push for org/consumer@{sha}"
-    )));
-    assert!(api.0.is_empty());
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
 fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
@@ -3588,83 +3517,56 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() {
+fn release_plan_selects_only_the_producers_published_preview() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_plan::host::Github;
     const REPO: &str = "owner/copier";
-    const DOWN: &str = "example/host";
-    const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const ADOPTED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TAG: &str = "v0.1.0-alpha.15";
-    struct State {
-        skip: bool,
-        paths: Vec<String>,
+    struct Producer {
+        draft: bool,
+        number: u64,
+        comparison: &'static str,
     }
-    fn run(repo: &str, sha: &str, file: &str) -> Value {
-        json!({"id":135,"run_attempt":1,"run_number":15,"repository":{"full_name":repo},"head_repository":{"full_name":repo},
-            "path":format!(".github/workflows/{file}"),"event":"push","status":"completed","conclusion":"success",
-            "head_sha":sha,"head_branch":"dev","html_url":format!("https://github.com/{repo}/actions/runs/135")})
+    fn run(number: u64) -> Value {
+        json!({"id":135,"run_attempt":1,"run_number":number,"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+            "path":".github/workflows/check.yml","event":"push","status":"completed","conclusion":"success","head_sha":SHA,"head_branch":"dev"})
     }
-    impl Commands for State {
+    impl Commands for Producer {
         fn body(&mut self, _: &Value) -> Result<String, String> {
-            panic!("plan must only read")
+            panic!("planning must only read")
         }
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
             assert_eq!(program, "gh");
             assert_eq!(args[0], "api");
-            let path = args.last().unwrap();
-            self.paths.push(path.clone());
-            let data = if path
-                == &format!("repos/{REPO}/contents/.chrono-harness/release.json?ref={SOURCE}")
-            {
-                let config = json!({"kind":"copier","version":"0.1.0","check":{"file":"check.yml"},
-                    "consumer":{"repository":DOWN,"branch":"dev","workflow":"copier.yml","pin":".chrono-harness/template-answers.yml","jobs":["copier"],"step":"render"}});
+            let path = args
+                .last()
+                .unwrap()
+                .strip_prefix("repos/owner/copier/")
+                .expect("producer API only");
+            let data = if path == format!("contents/.chrono-harness/release.json?ref={SHA}") {
+                let config =
+                    json!({"kind":"copier","version":"0.1.0","check":{"file":"check.yml"}});
                 json!({"content":encode_content(config.to_string().as_bytes())})
-            } else if path == &format!("repos/{DOWN}/actions/runs/135/attempts/1") {
-                run(DOWN, ADOPTED, "copier.yml")
-            } else if path == &format!("repos/{DOWN}/compare/{ADOPTED}...dev") {
-                json!({"status":"ahead"})
-            } else if path == &format!("repos/{DOWN}/git/ref/heads/dev") {
-                json!({"object":{"type":"commit","sha":ADOPTED}})
-            } else if path == &format!("repos/{REPO}/git/ref/tags/{TAG}") {
-                json!({"object":{"type":"commit","sha":SOURCE}})
+            } else if path == format!("git/ref/tags/{TAG}") {
+                json!({"object":{"type":"commit","sha":SHA}})
+            } else if path == format!("releases/tags/{TAG}") {
+                json!({"tag_name":TAG,"prerelease":true,"draft":self.draft,"published_at":"2026-12-01T00:00:00Z","assets":[]})
             } else if path
-                == &format!(
-                    "repos/{DOWN}/actions/workflows/copier.yml/runs?event=push&branch=dev&head_sha={ADOPTED}&status=success&per_page=1"
+                == format!(
+                    "actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SHA}&status=success&per_page=100"
                 )
-            {
-                json!({"workflow_runs":[]})
-            } else if path == &format!("repos/{DOWN}/actions/runs?head_sha={ADOPTED}&per_page=100")
             {
                 assert_eq!(&args[1..3], ["--paginate", "--slurp"]);
-                json!([{"workflow_runs":[{"path":"unrelated"}]},{"workflow_runs":[run(DOWN,ADOPTED,"copier.yml")]}])
-            } else if path == &format!("repos/{DOWN}/actions/runs/135/attempts/1/jobs?per_page=100")
-            {
-                assert_eq!(&args[1..3], ["--paginate", "--slurp"]);
-                json!([{"jobs":[]},{"jobs":[{"name":"copier","conclusion":"success","head_sha":ADOPTED,
-                    "steps":[{"name":"render","conclusion":if self.skip {"skipped"}else{"success"}}]}]}])
-            } else if path
-                == &format!(
-                    "repos/{DOWN}/contents/.chrono-harness/template-answers.yml?ref={ADOPTED}"
-                )
-            {
-                json!({"content":encode_content(format!("_src_path: gh:{REPO}\n_commit: {TAG}\n").as_bytes())})
-            } else if path
-                == &format!(
-                    "repos/{REPO}/actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SOURCE}&status=success&per_page=1"
-                )
-            {
-                json!({"workflow_runs":[run(REPO,SOURCE,"check.yml")]})
-            } else if path == &format!("repos/{REPO}/compare/{SOURCE}...dev")
-                || path == &format!("repos/{REPO}/compare/main...{SOURCE}")
-            {
+                json!([{"workflow_runs":[run(91)]},{"workflow_runs":[run(self.number)]}])
+            } else if path == format!("compare/{SHA}...dev") {
                 json!({"status":"ahead"})
-            } else if path == &format!("repos/{REPO}/releases/tags/{TAG}") {
-                json!({"tag_name":TAG,"prerelease":true,"draft":false,"assets":[]})
-            } else if path == &format!("repos/{REPO}/git/matching-refs/tags/v0.1.0") {
+            } else if path == format!("compare/main...{SHA}") {
+                json!({"status":self.comparison})
+            } else if path == "git/matching-refs/tags/v0.1.0" {
                 json!([])
             } else {
-                panic!("unexpected {args:?}")
+                panic!("unexpected API request {path}")
             };
             Ok(Reply {
                 exit: 0,
@@ -3672,123 +3574,75 @@ fn release_plan_reads_the_landed_consumer_and_preserves_the_output_file_order() 
             })
         }
     }
-    let mut state = State {
-        skip: true,
-        paths: vec![],
+    let dispatch = |inputs: Value| json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev","inputs":inputs});
+    let mut source = Producer {
+        draft: false,
+        number: 15,
+        comparison: "ahead",
     };
-    let event = json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev"});
-    assert!(
-        Github {
-            commands: &mut state
-        }
-        .plan(REPO, &event, "workflow_dispatch", SOURCE)
-        .is_err()
-    );
-    assert!(
-        !state
-            .paths
-            .iter()
-            .any(|p| p.contains("template-answers.yml"))
-    );
-    state.skip = false;
-    let plan = Github {
-        commands: &mut state,
+    let mut gh = Github {
+        commands: &mut source,
+    };
+    for inputs in [
+        json!({}),
+        json!({"adoption":"old"}),
+        json!({"preview":""}),
+        json!({"preview":"v0.1.0"}),
+        json!({"preview":"../../other"}),
+        json!({"preview":"v0.1.0-alpha.015"}),
+    ] {
+        assert!(
+            gh.plan(REPO, &dispatch(inputs), "workflow_dispatch", SHA)
+                .is_err()
+        );
     }
-    .plan(REPO, &event, "workflow_dispatch", SOURCE)
-    .unwrap();
+    let event = dispatch(json!({"preview":TAG}));
+    let plan = gh.plan(REPO, &event, "workflow_dispatch", SHA).unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let output = temp.path().join("outputs");
+    let output = temp.path().join("output");
     std::fs::write(&output, "prior=kept\n").unwrap();
     let mut stdout = Vec::new();
     plan.write(&mut stdout, &output).unwrap();
     assert_eq!(
         std::fs::read_to_string(&output).unwrap(),
-        format!(
-            "prior=kept\nmode=stable\nsha={SOURCE}\ntag=v0.1.0\npreview={TAG}\nconsumer={DOWN}\nadopted={ADOPTED}\nproof=https://github.com/{DOWN}/actions/runs/135\n"
-        )
+        format!("prior=kept\nmode=stable\nsha={SHA}\ntag=v0.1.0\npreview={TAG}\n")
     );
     assert_eq!(
-        String::from_utf8(stdout).unwrap(),
-        format!(
-            "{{\"mode\": \"stable\", \"sha\": \"{SOURCE}\", \"tag\": \"v0.1.0\", \"preview\": \"{TAG}\", \"consumer\": \"{DOWN}\", \"adopted\": \"{ADOPTED}\", \"proof\": \"https://github.com/{DOWN}/actions/runs/135\"}}\n"
-        )
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"mode":"stable","sha":SHA,"tag":"v0.1.0","preview":TAG})
     );
-    let observation = json!({"repository":DOWN,"workflow":"copier.yml","run":135,"attempt":1,
-        "commit":ADOPTED,"preview":TAG});
-    let with_receipt = |data: Value| {
-        json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev",
-        "inputs":{"adoption":data.to_string()}})
-    };
-    state.paths.clear();
-    let fixed_plan = Github {
-        commands: &mut state,
-    }
-    .plan(
-        REPO,
-        &with_receipt(observation.clone()),
-        "workflow_dispatch",
-        SOURCE,
-    )
-    .unwrap();
-    let mut fixed_output = Vec::new();
-    fixed_plan
-        .write(&mut fixed_output, &temp.path().join("fixed-outputs"))
-        .unwrap();
-    let fixed_json: Value = serde_json::from_slice(&fixed_output).unwrap();
-    assert_eq!(
-        fixed_json["proof"],
-        format!("https://github.com/{DOWN}/actions/runs/135/attempts/1")
-    );
-    assert!(
-        !state
-            .paths
-            .iter()
-            .any(|p| p == &format!("repos/{DOWN}/git/ref/heads/dev"))
-    );
-    for (key, replacement) in [
-        ("repository", json!(REPO)),
-        ("workflow", json!("wrong.yml")),
-        ("preview", json!("v0.1.0-alpha.99")),
-        ("attempt", json!(0)),
+    for mut invalid in [
+        Producer {
+            draft: true,
+            number: 15,
+            comparison: "ahead",
+        },
+        Producer {
+            draft: false,
+            number: 16,
+            comparison: "ahead",
+        },
+        Producer {
+            draft: false,
+            number: 15,
+            comparison: "diverged",
+        },
     ] {
-        let mut wrong = observation.clone();
-        wrong[key] = replacement;
         assert!(
             Github {
-                commands: &mut state
+                commands: &mut invalid
             }
-            .plan(REPO, &with_receipt(wrong), "workflow_dispatch", SOURCE)
+            .plan(REPO, &event, "workflow_dispatch", SHA)
             .is_err()
         );
     }
-    state.skip = true;
-    assert!(
-        Github {
-            commands: &mut state
-        }
-        .plan(
-            REPO,
-            &with_receipt(observation),
-            "workflow_dispatch",
-            SOURCE
-        )
-        .is_err()
-    );
-    let preview = Github {
-        commands: &mut state,
-    }
-    .plan(
-        REPO,
-        &json!({"repository":{"full_name":REPO},"workflow_run":run(REPO,SOURCE,"check.yml")}),
-        "workflow_run",
-        SOURCE,
-    )
-    .unwrap();
-    let mut stdout = Vec::new();
-    preview.write(&mut stdout, &output).unwrap();
+    let auto = json!({"repository":{"full_name":REPO},"workflow_run":run(15)});
+    let preview = gh.plan(REPO, &auto, "workflow_run", SHA).unwrap();
+    let mut rendered = Vec::new();
+    preview.write(&mut rendered, &output).unwrap();
     assert_eq!(
-        String::from_utf8(stdout).unwrap(),
-        format!("{{\"mode\": \"preview\", \"sha\": \"{SOURCE}\", \"tag\": \"{TAG}\"}}\n")
+        serde_json::from_slice::<Value>(&rendered).unwrap(),
+        json!({"mode":"preview","sha":SHA,"tag":TAG})
     );
 }
 
@@ -4710,7 +4564,7 @@ fn both_release_scripts_report_the_fixed_config_readers_command_and_exit() {
     let message = format!(
         "subprocess.CalledProcessError: Command '['gh', 'api', 'repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}']' returned non-zero exit status 13."
     );
-    let event = json!({"repository":{"full_name":repo},"ref":"refs/heads/dev"});
+    let event = json!({"repository":{"full_name":repo},"ref":"refs/heads/dev","inputs":{"preview":"v1.2.3-alpha.1"}});
     let plan = template_plan::host::Github { commands: &mut gh }.plan_script(
         repo,
         &event,

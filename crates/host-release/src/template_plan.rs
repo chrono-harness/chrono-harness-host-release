@@ -1,4 +1,4 @@
-//! Select the exact Copier release, source commit and downstream acceptance run.
+//! Select a producer release from its public preview and original source checks.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -285,28 +285,20 @@ pub mod host {
             template_run::check(request.to_string().as_bytes())
         }
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Adoption {
-        repository: String,
-        workflow: String,
-        run: u64,
-        attempt: u64,
-        commit: String,
-        preview: String,
-    }
-
-    impl Adoption {
-        fn from_event(event: &Value) -> Result<Option<Self>, String> {
-            match event["inputs"].get("adoption") {
-                None => Ok(None),
-                Some(Value::String(text)) if text.is_empty() => Ok(None),
-                Some(Value::String(text)) => serde_json::from_str(text)
-                    .map(Some)
-                    .map_err(|e| format!("invalid adoption input: {e}")),
-                _ => Err("invalid adoption input type".into()),
-            }
-        }
+    pub(crate) fn preview_id(tag: &str) -> Result<(&str, u64), String> {
+        let (core, serial) = tag
+            .strip_prefix('v')
+            .and_then(|value| value.split_once("-alpha."))
+            .ok_or("invalid preview tag")?;
+        check(
+            delivery::version_numbers(&core.split('.').collect::<Vec<_>>())
+                && delivery::decimal_text(serial.as_bytes(), false),
+            "invalid preview input",
+        )?;
+        Ok((
+            core,
+            serial.parse().map_err(|_| "invalid preview run number")?,
+        ))
     }
 
     fn same_repo(run: &Value, repo: &str) -> bool {
@@ -450,10 +442,6 @@ pub mod host {
             }
             Ok(rows)
         }
-        fn contents(&mut self, repo: &str, path: &str, revision: &str) -> Result<String, String> {
-            let data = self.get(repo, &format!("contents/{path}?ref={revision}"))?;
-            component_pin::host::decode_contents(&data)
-        }
         fn config(&mut self, repo: &str, revision: &str) -> Result<Value, Failure> {
             fixed_config(self.commands, repo, revision, None)
         }
@@ -488,35 +476,24 @@ pub mod host {
                 "jobs",
             )
         }
-        fn successful(
+        fn preview_push(
             &mut self,
             repo: &str,
-            branch: &str,
             workflow: &str,
             revision: &str,
-            source: PlanSource,
+            number: u64,
         ) -> Result<Value, String> {
-            let data=self.get(repo,&format!("actions/workflows/{workflow}/runs?event=push&branch={}&head_sha={revision}&status=success&per_page=1",query_value(branch)))?;
-            if let Some(first) = data["workflow_runs"]
-                .as_array()
-                .ok_or("invalid workflow list")?
-                .first()
-            {
-                return Ok(first.clone());
-            }
-            if source == PlanSource::OriginalScript {
-                return Err(format!(
-                    "no successful {workflow} push for {repo}@{revision}"
-                ));
-            }
-            let runs = self.rows(
-                repo,
-                &format!("actions/runs?head_sha={revision}&per_page=100"),
-                "workflow_runs",
-            )?;
+            let runs = self.rows(repo,
+                &format!("actions/workflows/{workflow}/runs?event=push&branch=dev&head_sha={revision}&status=success&per_page=100"),
+                "workflow_runs")?;
             runs.into_iter()
-                .find(|run| checked_run(run, repo, branch, workflow, revision, None).is_ok())
-                .ok_or_else(|| format!("no successful {workflow} push for {repo}@{revision}"))
+                .find(|run| {
+                    run["run_number"] == number
+                        && checked_run(run, repo, "dev", workflow, revision, None).is_ok()
+                })
+                .ok_or_else(|| {
+                    format!("no successful {workflow} dev push {number} for {repo}@{revision}")
+                })
         }
         fn latest(
             &mut self,
@@ -561,41 +538,38 @@ pub mod host {
             &mut self,
             repo: &str,
             tag: &str,
-            checksums: &Value,
+            revision: &str,
+            config: &Value,
             judge: &mut impl PlanJudge,
         ) -> Result<Value, String> {
             let release = self.get(repo, &format!("releases/tags/{tag}"))?;
-            let mut assets = if checksums.is_null() {
-                json!({})
-            } else {
-                checksums.clone()
-            };
-            if !checksums.is_null() {
+            check(
+                release["published_at"]
+                    .as_str()
+                    .is_some_and(|date| !date.is_empty()),
+                "preview has not been published",
+            )?;
+            let mut assets = json!({});
+            if config["kind"] == "binary" {
+                let published = release["assets"]
+                    .as_array()
+                    .ok_or("missing preview assets")?;
+                for name in
+                    super::super::template_publish::host::binary_names(field(config, "binary")?)
+                {
+                    let asset = published
+                        .iter()
+                        .find(|asset| asset["name"] == name)
+                        .ok_or_else(|| format!("missing preview asset {name}"))?;
+                    assets[&name] = json!(field(asset, "digest")?);
+                }
+                for (name, bytes) in release_files(self.commands, repo, revision, config)? {
+                    assets[&name] = json!(format!("sha256:{}", crate::files::sha256(&bytes)));
+                }
                 assets["SHA256SUMS"] = Value::Null;
             }
             judge.other("template-release-v1", json!({"release":release,"tag":tag,"prerelease":true,"draft":false,"assets":assets}))?;
             Ok(release)
-        }
-        fn consumer_pin(
-            &mut self,
-            config: &Value,
-            repository: &str,
-            adopted: &str,
-            rolling: bool,
-            judge: &mut impl PlanJudge,
-        ) -> Result<Value, String> {
-            let consumer = &config["consumer"];
-            let downstream = field(consumer, "repository")?;
-            let raw = self.contents(downstream, field(consumer, "pin")?, adopted)?;
-            let request = if config["kind"] == "copier" {
-                let answers: Value = serde_yaml_ng::from_str(&raw).map_err(|e| e.to_string())?;
-                json!({"kind":"copier","repository":repository,"version":config["version"],"rolling":rolling,"answers":answers})
-            } else {
-                let binary = field(config, "binary")?;
-                let parsed: Value = toml::from_str(&raw).map_err(|e| e.to_string())?;
-                json!({"kind":"binary","repository":repository,"binary":binary,"version":config["version"],"tool":parsed["tools"][format!("http:{binary}")]})
-            };
-            judge.other("template-consumer-pin-v1", request)
         }
     }
 
@@ -890,14 +864,12 @@ pub mod host {
             repo: &str,
             workflow: &str,
             selected: &str,
+            number: u64,
             release: &Value,
         ) -> Result<(Value, Option<Value>), String> {
             let body = release["body"].as_str().unwrap_or_default();
             if !body.contains("Dependency landing") {
-                return Ok((
-                    self.successful(repo, "dev", workflow, selected, PlanSource::Template)?,
-                    None,
-                ));
+                return Ok((self.preview_push(repo, workflow, selected, number)?, None));
             }
             let prefix = format!("Preview of {selected}\n\nDependency landing\n");
             let stored = codec::json(
@@ -1029,7 +1001,7 @@ pub mod host {
             )
         }
 
-        /// Source commands used the first successful branch push and no landing or adoption fallback.
+        /// The source command uses the same producer-only dispatch contract.
         pub fn original_plan(
             &mut self,
             repo: &str,
@@ -1087,6 +1059,15 @@ pub mod host {
                 json!({"kind":"event","repository":repo,"event_name":event_name,
                 "event":{"repository":event["repository"],"ref":event["ref"],"workflow_run":{"head_branch":run["head_branch"]}}}),
             ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
+            if route == "main" {
+                return Ok(Plan::ignored());
+            }
+            let preview = if route == "dispatch" {
+                let tag = field(&event["inputs"], "preview")?;
+                Some((tag, preview_id(tag)?))
+            } else {
+                None
+            };
             let landing = if source == PlanSource::Template
                 && route == "dev"
                 && matches!(
@@ -1159,7 +1140,7 @@ pub mod host {
             }
             let version = field(&config, "version")?;
             let workflow = field(&config["check"], "file")?;
-            let checked_main = if matches!(route.as_str(), Some("dev" | "main")) {
+            if route == "dev" {
                 let evidence = landing.as_ref().map(|v| &v.evidence);
                 if evidence.is_some() {
                     check(
@@ -1178,153 +1159,78 @@ pub mod host {
                 if let Some(done) = self.complete(repo, &latest, fixed, judge)? {
                     return Ok(done);
                 }
-                if route == "dev" {
-                    if evidence.is_some() {
-                        check(
-                            config["check"]["dependency_landings"] == true,
-                            "source did not configure landing releases",
-                        )?;
-                    }
-                    check(sha(fixed), "invalid source commit")?;
-                    let comparison = self.compare(repo, fixed, "dev")?;
-                    judge.promotion(json!({"kind":"contains", "comparison":comparison}))?;
-                    let tag = format!("v{version}");
-                    let refs = self.get(repo, &format!("git/matching-refs/tags/{tag}"))?;
-                    if judge.promotion(json!({"kind":"tag","tag":tag,"refs":refs}))? == true {
-                        let release = self.get(repo, &format!("releases/tags/{tag}"))?;
-                        if judge
-                            .promotion(json!({"kind":"explicit","release":release,"tag":tag}))?
-                            == true
-                        {
-                            let revision = self.reference(repo, &format!("tags/{tag}"))?;
-                            self.contains(repo, &revision, "main", judge)?;
-                            return Ok(Plan::complete(&tag, &revision));
-                        }
-                    }
-                    let check_run = evidence
-                        .and_then(|item| item.get("pr_check"))
-                        .unwrap_or(run);
-                    let number = integer(check_run, "run_number")?;
-                    let mut result = Plan(vec![
-                        ("mode", "preview".into()),
-                        ("sha", fixed.into()),
-                        ("tag", format!("{tag}-alpha.{number}")),
-                    ]);
-                    if let Some(binding) = landing {
-                        result.0.push(("landing", sorted_json(&binding.receipt)?));
-                    }
-                    return Ok(result);
+                if evidence.is_some() {
+                    check(
+                        config["check"]["dependency_landings"] == true,
+                        "source did not configure landing releases",
+                    )?;
                 }
-                Some(fixed)
-            } else {
-                None
-            };
-            let consumer = &config["consumer"];
-            let downstream = field(consumer, "repository")?;
-            let branch = field(consumer, "branch")?;
-            let consumer_workflow = field(consumer, "workflow")?;
-            let observation = if source == PlanSource::Template {
-                Adoption::from_event(event)?
-            } else {
-                None
-            };
-            let (adopted, accepted) = if let Some(fixed) = &observation {
-                check(
-                    route == "dispatch"
-                        && fixed.repository == downstream
-                        && fixed.workflow == consumer_workflow
-                        && sha(&fixed.commit)
-                        && fixed.run > 0
-                        && fixed.attempt > 0,
-                    "adoption does not identify the configured downstream workflow",
-                )?;
-                let run = self.attempts(downstream, fixed.run, fixed.attempt)?;
-                self.contains(downstream, &fixed.commit, branch, judge)?;
-                (fixed.commit.clone(), run)
-            } else {
-                let head = self.reference(downstream, &format!("heads/{branch}"))?;
-                let accepted =
-                    self.successful(downstream, branch, consumer_workflow, &head, source)?;
-                (head, accepted)
-            };
-            judge.run(run_request(
-                &accepted,
-                downstream,
-                branch,
-                consumer_workflow,
-                &adopted,
-                None,
-            ))?;
-            let jobs = self.jobs(
-                downstream,
-                integer(&accepted, "id")?,
-                integer(&accepted, "run_attempt")?,
-            )?;
-            judge.other("template-acceptance-v1", json!({"jobs":jobs,"sha":accepted["head_sha"],"required_jobs":consumer["jobs"],"step":consumer["step"]}))?;
-            let selection = self.consumer_pin(&config, repo, &adopted, rolling, judge)?;
-            let tag = selection[0].as_str().ok_or("invalid consumer tag")?;
-            if let Some(fixed) = &observation {
-                check(
-                    tag == fixed.preview,
-                    "downstream preview differs from the adoption",
-                )?;
+                check(sha(fixed), "invalid source commit")?;
+                let comparison = self.compare(repo, fixed, "dev")?;
+                judge.promotion(json!({"kind":"contains", "comparison":comparison}))?;
+                let tag = format!("v{version}");
+                let refs = self.get(repo, &format!("git/matching-refs/tags/{tag}"))?;
+                if judge.promotion(json!({"kind":"tag","tag":tag,"refs":refs}))? == true {
+                    let release = self.get(repo, &format!("releases/tags/{tag}"))?;
+                    if judge.promotion(json!({"kind":"explicit","release":release,"tag":tag}))?
+                        == true
+                    {
+                        let revision = self.reference(repo, &format!("tags/{tag}"))?;
+                        self.contains(repo, &revision, "main", judge)?;
+                        return Ok(Plan::complete(&tag, &revision));
+                    }
+                }
+                let check_run = evidence
+                    .and_then(|item| item.get("pr_check"))
+                    .unwrap_or(run);
+                let number = integer(check_run, "run_number")?;
+                let mut result = Plan(vec![
+                    ("mode", "preview".into()),
+                    ("sha", fixed.into()),
+                    ("tag", format!("{tag}-alpha.{number}")),
+                ]);
+                if let Some(binding) = landing {
+                    result.0.push(("landing", sorted_json(&binding.receipt)?));
+                }
+                return Ok(result);
             }
-            let mut checksums = selection[1].clone();
+            let (tag, (series, number)) =
+                preview.ok_or("expected a dev workflow or preview dispatch")?;
             let selected = self.reference(repo, &format!("tags/{tag}"))?;
-            if let Some(done) = self.complete(repo, &latest, &selected, judge)? {
-                return Ok(done);
-            }
-            if route == "dispatch" {
-                check(
-                    self.config(repo, &selected)? == source_config,
-                    "adopted preview has a different release config",
-                )?;
-            }
-            if source == PlanSource::Template && config.get("release_files").is_some() {
-                for (name, bytes) in release_files(self.commands, repo, &selected, &config)? {
-                    checksums[&name] = json!(format!("sha256:{}", crate::files::sha256(&bytes)));
-                }
-            }
-            let landing_enabled = source == PlanSource::Template
-                && config["kind"] == "copier"
-                && config["check"]["dependency_landings"] == true;
-            let release = if landing_enabled {
-                self.public_preview(repo, tag, &checksums, judge)?
-            } else {
-                Value::Null
-            };
-            let (origin, evidence) = if source == PlanSource::OriginalScript {
-                (
-                    self.successful(repo, "dev", workflow, &selected, source)?,
-                    None,
-                )
-            } else {
-                self.preview_origin(repo, workflow, &selected, &release)?
-            };
+            check(
+                self.config(repo, &selected)? == source_config,
+                "preview has a different release config",
+            )?;
+            let release = self.public_preview(repo, tag, &selected, &config, judge)?;
+            let (origin, evidence) =
+                self.preview_origin(repo, workflow, &selected, number, &release)?;
+            let complete = self.complete(repo, &latest, &selected, judge)?;
             let development = self.compare(repo, &selected, "dev")?;
-            let main = self.compare(repo, "main", &selected)?;
-            let mut request = json!({"kind":"adopted","checked_main":checked_main,"selected":selected,"tag":tag,"version":version,
+            let main = if complete.is_some() {
+                // A replayed preview must already be included in main.
+                self.compare(repo, &selected, "main")?
+            } else {
+                self.compare(repo, "main", &selected)?
+            };
+            let expected_version = if complete.is_some() { series } else { version };
+            let mut request = json!({"kind":"adopted","checked_main":null,"selected":selected,"tag":tag,"version":expected_version,
                 "repository":repo,"workflow":workflow,"origin":origin,"development":development,"main":main});
             if let Some(binding) = evidence {
+                check(
+                    config["kind"] == "copier" && config["check"]["dependency_landings"] == true,
+                    "source did not configure landing releases",
+                )?;
                 request["landing"] = binding;
             }
             judge.promotion(request)?;
-            if !landing_enabled {
-                self.public_preview(repo, tag, &checksums, judge)?;
+            if let Some(done) = complete {
+                return Ok(done);
             }
-            let url = field(&accepted, "html_url")?;
-            let proof = match &observation {
-                Some(fixed) => format!("{url}/attempts/{}", fixed.attempt),
-                None => url.to_owned(),
-            };
             Ok(Plan(vec![
                 ("mode", "stable".into()),
                 ("sha", selected),
                 ("tag", format!("v{version}")),
                 ("preview", tag.into()),
-                ("consumer", downstream.into()),
-                ("adopted", adopted),
-                ("proof", proof),
             ]))
         }
     }
