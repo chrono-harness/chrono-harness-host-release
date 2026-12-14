@@ -106,9 +106,7 @@ Shell 安装器可直接运行 `chrono-host-release resolve-install-v1 --mise-to
 
 `chrono-host-release release-document OWNER/REPO TAG BUDGET_MILLISECONDS` reads the original GitHub release JSON for a tag. HTTP 404 returns JSON null. It runs the installed `gh` with the host credentials through Chrono Harness and bounds each request by 120 seconds and the remaining total budget. Rate-limited 403 and 429 responses use Retry-After and exhausted quota reset headers. The reader makes at most eight attempts. A different tag, a permissions error, a transport failure or an exhausted budget exits nonzero.
 
-模板正式晋升的既有 workflow_dispatch 可通过字符串输入 `adoption` 重放采用事件。
-其 JSON 对象含 `repository`、`workflow`（登记文件名）、`run`、`attempt`、`commit` 和 `preview`。
-发布器读回指定 attempt、原 jobs 和指定提交中的采用版本，并核对它已经落到使用方登记分支。
+模板生产者从 dev 派发 workflow_dispatch，唯一输入 `preview` 填写本仓已公开的预览标签，例如 `v1.2.3-alpha.15`。发布器以标签提交核对本仓成功 CI、版本、预览资产和 main 的快进关系。正式计划输出 mode、sha、tag 和 preview；发布作业从 PREVIEW 读取该标签，核对预览字节与 SHA256SUMS 后晋升。使用方自行选择何时升级。
 
 
 宿主保留原 Cargo 发布脚本时，可在参数检查后执行 `chrono-host-release build-template-binary --script "$0" MANIFEST BINARY "$platform" "$destination"`。本入口依次运行 Cargo、`$CARGO_TARGET_DIR/release/BINARY --help` 和 cp，保留当前目录与进程的标准流。由调用方提供目标目录。三个命令沿用原构建脚本第 5、6、7 行的错误位置及第一个失败状态。

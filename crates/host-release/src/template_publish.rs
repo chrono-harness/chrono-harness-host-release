@@ -349,7 +349,7 @@ pub mod host {
         }
     }
 
-    fn binary_names(binary: &str) -> [String; 2] {
+    pub(crate) fn binary_names(binary: &str) -> [String; 2] {
         [
             format!("{binary}-macos-aarch64"),
             format!("{binary}-linux-x86_64"),
@@ -618,6 +618,11 @@ pub mod host {
         }
         if stable {
             let parent = env.read("PREVIEW").map_err(|e| e.at("main.preview"))?;
+            let (version, _) = super::super::template_plan::host::preview_id(parent)?;
+            require(
+                tag.strip_prefix('v') == Some(version),
+                "stable tag differs from public preview version",
+            )?;
             let name = format!("tags/{parent}");
             let reference = gh
                 .get(&format!("git/ref/{name}"))
@@ -688,11 +693,7 @@ pub mod host {
         };
         check_ref(&name, sha, reference, judge)?;
         let mut notes = if stable {
-            format!(
-                "Verified preview {}\nConsumer acceptance: {}",
-                env.read("PREVIEW")?,
-                env.read("PROOF")?
-            )
+            format!("Verified preview {} at {sha}", env.read("PREVIEW")?)
         } else {
             format!("Preview of {sha}")
         };
@@ -795,7 +796,6 @@ pub mod host {
             "SOURCE_SHA",
             "DIST",
             "PREVIEW",
-            "PROOF",
             "LANDING",
             "GITHUB_EVENT_PATH",
             "BUILD_RECEIPTS",
