@@ -2830,6 +2830,7 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         commands: Vec<(String, String, Value)>,
         release: Value,
         conflict: bool,
+        annotated: bool,
     }
     impl Commands for Github {
         fn body(&mut self, data: &Value) -> Result<String, String> {
@@ -2855,6 +2856,13 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
                 })
             };
             match (method, path) {
+                ("GET", "git/ref/tags/v1.2.1") if self.annotated => record(
+                    json!({"object":{"type":"tag","sha":"bd059e5983867c7eec87a33f86804ca2c4100662"}}),
+                    0,
+                ),
+                ("GET", "git/tags/bd059e5983867c7eec87a33f86804ca2c4100662") => {
+                    record(json!({"object":{"type":"commit","sha":SHA}}), 0)
+                }
                 ("GET", "git/ref/tags/v1.2.1") => {
                     record(json!({"object":{"type":"commit","sha":SHA}}), 0)
                 }
@@ -2930,9 +2938,11 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         action: "install chrono-tool\n".into(),
         commands: vec![],
         conflict: false,
+        annotated: true,
         release: json!({"tag_name":"v1.2.1","draft":false,"prerelease":false,"published_at":"2026-12-11T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/v1.2.1"),"assets":[asset("chrono-tool-linux-x86_64"),asset("chrono-tool-macos-aarch64")]}),
     };
     assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    github.annotated = false;
     let tree = github
         .commands
         .iter()
@@ -3716,6 +3726,75 @@ fn component_workflow_binds_pushes_and_only_refreshes_on_requested_dispatch() {
     assert!(!read(&env, false).unwrap().refresh);
     env.insert("TAG".into(), "v1.2.3-alpha.1".into());
     assert!(read(&env, true).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_workflow_resolves_annotated_tags_to_the_pushed_commit() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::component_pin::host::workflow_request;
+    use std::collections::BTreeMap;
+    const TAG: &str = "bd059e5983867c7eec87a33f86804ca2c4100662";
+    const COMMIT: &str = "5000528bc206ef2d8f724aa9eefc4a575e931236";
+    struct Tag {
+        target: Value,
+        reads: usize,
+    }
+    impl Commands for Tag {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(p, "gh");
+            assert_eq!(&args[..3], ["api", "--method", "GET"]);
+            let path = args[3]
+                .strip_prefix("repos/chrono-harness/chrono-harness-judge-registration/")
+                .unwrap();
+            self.reads += 1;
+            let object = if path == "git/ref/tags/v0.1.52" {
+                json!({"type":"tag","sha":TAG})
+            } else if path == format!("git/tags/{TAG}") {
+                self.target.clone()
+            } else {
+                assert_eq!(path, format!("git/tags/{}", "2".repeat(40)));
+                json!({"type":"commit","sha":COMMIT})
+            };
+            Ok(Reply {
+                exit: 0,
+                stdout: serde_json::to_vec(&json!({"object":object})).unwrap(),
+            })
+        }
+    }
+    let env: BTreeMap<String, String> = [
+        (
+            "GITHUB_REPOSITORY",
+            "chrono-harness/chrono-harness-judge-registration",
+        ),
+        ("GITHUB_EVENT_NAME", "push"),
+        ("TAG", "v0.1.52"),
+        ("GITHUB_SHA", COMMIT),
+        ("BINARY", "chrono-judge-registration"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    for (target, success, reads) in [
+        (json!({"type":"commit","sha":COMMIT}), true, 2),
+        (json!({"type":"tag","sha":"2".repeat(40)}), true, 3),
+        (json!({"type":"commit","sha":"3".repeat(40)}), false, 2),
+        (json!({"type":"tree","sha":COMMIT}), false, 2),
+        (json!({"type":"tag","sha":"bad"}), false, 2),
+        (json!({"type":"tag","sha":TAG}), false, 5),
+    ] {
+        let mut api = Tag { target, reads: 0 };
+        let result = workflow_request(&mut api, &env, "action.yml".into(), false);
+        if success {
+            assert_eq!(result.unwrap().source, COMMIT);
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(api.reads, reads);
+    }
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]

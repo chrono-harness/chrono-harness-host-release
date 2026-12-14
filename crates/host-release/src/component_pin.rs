@@ -51,7 +51,7 @@ pub fn platform_status(available: bool, same_version: bool, same_release_bytes: 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
     use super::{PlatformStatus, Update, platform_status, select_update};
-    use crate::publication::{Commands, api, read_api};
+    use crate::publication::{Commands, api, peel_tag, read_api};
     use crate::verified_recipe::component_cli::host::{Failure, json_input, utf8};
     use crate::verified_recipe::{delivery, version_order};
     use base64::{
@@ -382,7 +382,10 @@ pub mod host {
         let base = format!("repos/{repo}/");
         let tagged = commands.required("GET", format!("{base}git/ref/tags/{tag}"), None)?;
         let reference = item(&tagged, "object")?;
-        if item(reference, "sha")? != sha || item(reference, "type")? != "commit" {
+        let source = peel_tag(reference, |oid| {
+            commands.required("GET", format!("{base}git/tags/{oid}"), None)
+        })?;
+        if source != sha {
             return Err("release tag does not point to the requested source".into());
         }
         let name = match &request.binary {
@@ -510,17 +513,16 @@ pub mod host {
         .map_err(Failure::native)?;
         let event = read("GITHUB_EVENT_NAME")?;
         let tagged = read_api(commands, format!("repos/{repository}/git/ref/tags/{tag}"))?;
-        let source = field(&tagged["object"], "sha").map_err(Failure::native)?;
-        if !super::workflow_source(
-            event == "push",
-            env.get("GITHUB_SHA").is_some_and(|s| s == source),
-        ) {
+        let source = peel_tag(&tagged["object"], |oid| {
+            read_api(commands, format!("repos/{repository}/git/tags/{oid}"))
+        })?;
+        if !super::workflow_source(event == "push", env.get("GITHUB_SHA") == Some(&source)) {
             return Err("release tag differs from the push source".into());
         }
         let binary = read("BINARY")?;
         Ok(Request {
             repository: repository.into(),
-            source: source.into(),
+            source,
             tag: tag.into(),
             binary: Some(binary.into()),
             companion: env.get("COMPANION").filter(|s| !s.is_empty()).cloned(),

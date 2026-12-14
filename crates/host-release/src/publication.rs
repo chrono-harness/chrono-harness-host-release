@@ -545,29 +545,34 @@ fn verify_tag(
     let Some(reference) = reference else {
         return Ok(());
     };
-    let mut object = reference["object"].clone();
+    let commit = peel_tag(&reference["object"], |oid| {
+        read_api(commands, format!("repos/{repository}/git/tags/{oid}"))
+    })?;
+    if commit != source {
+        return Err(error("release tag points at another source"));
+    }
+    Ok(())
+}
+
+/// Resolve a lightweight or annotated release tag to its source commit.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn peel_tag<E: From<String>>(
+    reference: &Value,
+    mut read_tag: impl FnMut(&str) -> Result<Value, E>,
+) -> Result<String, E> {
+    let mut object = reference.clone();
     for _ in 0..4 {
         let oid = object["sha"]
             .as_str()
             .filter(|s| crate::verified_recipe::delivery::valid_release_oid(s.as_bytes()))
             .ok_or_else(|| error("invalid tag object identity"))?;
         match object["type"].as_str() {
-            Some("commit") if oid == source => return Ok(()),
-            Some("tag") => {
-                object = api(
-                    commands,
-                    "GET",
-                    format!("repos/{repository}/git/tags/{oid}"),
-                    None,
-                    false,
-                )?
-                .ok_or("missing tag object")?["object"]
-                    .clone();
-            }
-            _ => return Err(error("release tag points at another source")),
+            Some("commit") => return Ok(oid.to_owned()),
+            Some("tag") => object = read_tag(oid)?["object"].take(),
+            _ => return Err(error("release tag points at another source").into()),
         }
     }
-    Err(error("release tag nesting exceeds supported bound"))
+    Err(error("release tag nesting exceeds supported bound").into())
 }
 
 /// 对已公开版本只读复核；晋升不得续传或修补作为来源的测试版。
