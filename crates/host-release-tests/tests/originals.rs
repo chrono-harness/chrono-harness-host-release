@@ -3554,11 +3554,18 @@ fn release_plan_selects_only_the_producers_published_preview() {
                 json!({"tag_name":TAG,"prerelease":true,"draft":self.draft,"published_at":"2026-12-01T00:00:00Z","assets":[]})
             } else if path
                 == format!(
-                    "actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SHA}&status=success&per_page=100"
+                    "actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SHA}&per_page=100"
                 )
             {
                 assert_eq!(&args[1..3], ["--paginate", "--slurp"]);
-                json!([{"workflow_runs":[run(91)]},{"workflow_runs":[run(self.number)]}])
+                let mut failed = run(15);
+                failed["conclusion"] = json!("failure");
+                let mut pending = run(15);
+                pending["status"] = json!("in_progress");
+                pending["conclusion"] = Value::Null;
+                let mut foreign = run(15);
+                foreign["head_repository"]["full_name"] = json!("fork/copier");
+                json!([{"workflow_runs":[run(91),failed,pending,foreign]},{"workflow_runs":[run(self.number)]}])
             } else if path == format!("compare/{SHA}...dev") {
                 json!({"status":"ahead"})
             } else if path == format!("compare/main...{SHA}") {

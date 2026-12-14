@@ -484,7 +484,7 @@ pub mod host {
             number: u64,
         ) -> Result<Value, String> {
             let runs = self.rows(repo,
-                &format!("actions/workflows/{workflow}/runs?event=push&branch=dev&head_sha={revision}&status=success&per_page=100"),
+                &format!("actions/workflows/{workflow}/runs?event=push&branch=dev&head_sha={revision}&per_page=100"),
                 "workflow_runs")?;
             runs.into_iter()
                 .find(|run| {
