@@ -414,6 +414,13 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
+      ],
+      "version_requirements": [
+        {
+          "consumer": "facts_git",
+          "feature": "--no-optional-locks",
+          "minimum": "2.15.0"
+        }
       ]
     },
     {
