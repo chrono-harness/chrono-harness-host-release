@@ -101,7 +101,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
     permissions:
       contents: write
-    uses: chrono-harness/chrono-harness-copier/.github/workflows/publish-component-action.yml@bd6d51ce930c7cf1c9fd969d393beab45c929709
+    uses: chrono-harness/chrono-harness-copier/.github/workflows/publish-component-action.yml@59ba4807f1fefac9cdca6ab7509f97abaeef0ae7
     with:
       binary: chrono-host-release
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
