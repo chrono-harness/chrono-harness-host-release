@@ -814,6 +814,21 @@ fn every_run_identity_field_is_required(omitted: usize)
 }
 
 #[cfg(verus_keep_ghost)]
+fn roadmap_language_defaults_to_english() {
+    proof {
+        reveal_strlit("zh-CN");
+        reveal_strlit("en");
+        reveal_strlit("");
+        assert("zh-CN"@.len() != "en"@.len());
+        assert("zh-CN"@.len() != ""@.len());
+    }
+    expect_recipe(command::roadmap_english(None));
+    expect_recipe(command::roadmap_english(Some("")));
+    expect_recipe(command::roadmap_english(Some("en")));
+    expect_recipe(!command::roadmap_english(Some("zh-CN")));
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_command_requires_one_complete_argument(command: String, other: String, first: String, second: String)
     requires command@ == "template-run-v1"@, other@ != "template-run-v1"@,
 {

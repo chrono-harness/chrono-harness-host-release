@@ -9,9 +9,9 @@ use vstd::prelude::*;
 
 verus! {
 pub fn roadmap_english(lang: Option<&str>) -> (english: bool)
-    ensures english == (lang.is_some() && lang.unwrap()@ == "en"@),
+    ensures english == !(lang.is_some() && lang.unwrap()@ == "zh-CN"@),
 {
-    match lang { Some(code) => same_text(code, "en"), None => false }
+    match lang { Some(code) => !same_text(code, "zh-CN"), None => true }
 }
 
 pub fn template_run_command(args: &[String]) -> (selected: bool)
@@ -471,7 +471,7 @@ fn run() -> Result<i32, String> {
             frontend::export(Path::new(root), Path::new(output), &std::env::vars_os().collect())?;
             Ok(0)
         },
-        _ => Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1".into()),
+        _ => Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1\nSee README.md (English) or README.zh-CN.md (简体中文) for commands and recovery.".into()),
     }
 }
 
