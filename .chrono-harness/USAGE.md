@@ -1,39 +1,56 @@
-# chrono-harness-host-release 使用说明
+# chrono-harness-host-release operations
 
-组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
+[简体中文](USAGE.zh-CN.md) · [Product guide](../README.md) · [Contributor guide](../CLAUDE.md) · [Component directory](https://github.com/chrono-harness/chrono-harness-main)
 
-构建和发布宿主平台包。
+Build and publish platform packages for a host. Open day-to-day PRs against `dev`. Stable releases come from `main`.
 
-开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
+## Set up a checkout
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 由 `.chrono-harness/ci/install.sh` 安装登记的检查工具。各分支、标签和 detached HEAD 使用相同规则。
+From the repository root, run
 
-开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见根 [CLAUDE.md](../CLAUDE.md)。
+```sh
+mise trust
+mise run harness-setup
+```
 
-用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。
+Repeat setup at the start of a task. It refreshes the root instructions. After success reread [AGENTS.md](../AGENTS.md), the alias of [CLAUDE.md](../CLAUDE.md). On failure inspect the diagnostic and keep the last guide until setup succeeds.
 
-## 本地工作树维护
+The default `pinned` strategy uses [the mise configuration](../.config/mise/conf.d/chrono-harness.toml). In [template answers](template-answers.yml), `tool_versions` selects `stable`, `preview` or an exact tag per tool. For a temporary switch run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` for the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag as needed. Run ordinary setup to restore the repository choices. [CI installation](ci/install.sh) installs registered check tools. The same rules apply on branches, tags and detached HEAD.
 
-在主检出运行 `mise run harness-setup` 会按[发行固定值](maintenance-worker.toml)安装或刷新本克隆每两小时一次的维护。CI 和关联检出跳过安装。`CHRONO_WORKTREE_TIMER=off mise run harness-setup` 只跳过本次安装。要停用已有服务，在主检出运行 `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree`。
+<a id="本仓验证"></a>
 
-升级后用 `mise exec -- chrono-worktree status --host-root .` 查看登记与保护原因。旧登记不会自动改写。核对目标检出的归属、尚未交接的工作和[清理策略](cleanup.json)后，在主检出逐项运行 `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy`，其中 `path` 是已登记检出的绝对路径。若迁移被拒绝，保留现场并按回执处理。
+## Verify a change
 
-原策略以创建后 23 小时和 24 小时分别判定复用与删除。现在两者都要求连续空闲 24 小时，首次观察、受管使用和最近写入均须满足窗口。只读访问需使用租约。仍在使用、身份未知、诊断未交接或保全失败的工作继续保留。维护不删除原分支。按回执 `source_preservation` 中的 `original_ref`、`index_ref` 和 `retained_ref` 在新目录[恢复并核对差异](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50)。
+Run `mise exec -- ./check.sh` from the root. [Product source](../crates/host-release) and [native tests](../crates/host-release-tests) are separate. Git changes select production proofs for release recipes, independent boundary expectations and native checks. The GitHub summary reads the original unit results for the pinned candidate.
 
-## 本仓验证
+Local and CI checks select the same configuration by OS and architecture. Reading Git facts requires Git 2.15 for `--no-optional-locks`. Worktree operations need Git 2.31 for `rev-parse --path-format=absolute`. The entry supports macOS Bash 3.2 and passes the actual Bash major version to the launcher for accurate diagnostics. Native builds use [the pinned Rust toolchain](../rust-toolchain.toml) and Cargo lockfiles. Formal checks use matching Verus and verify the locally installed proof launcher. [The organization’s frozen dependency decision](https://github.com/chrono-harness/chrono-harness-main/pull/278) governs tool admission.
 
-产品位于 [`crates/host-release`](../crates/host-release)。原生测试位于 [`crates/host-release-tests`](../crates/host-release-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更选择发布配方的生产证明、独立边界预期及原生检查。GitHub 汇总读取固定候选的单元原件。
+<a id="安装-action"></a>
 
-本地和 CI 按操作系统及架构选用同一份检查配置。检查读取 Git 事实时使用 Git 2.15 引入的 `--no-optional-locks`。工作树操作使用 Git 2.31 引入的 `rev-parse --path-format=absolute`。检查入口支持 macOS 自带的 Bash 3.2，并把实际 Bash 主版本交给启动器以保留对应的执行诊断。原生构建使用 `rust-toolchain.toml` 选定的 Rust 与 Cargo 锁文件。形式化验证使用配套的 Verus 工具链，并核对本仓安装的证明启动器。工具准入沿用组织的冻结决定。[依赖准入决定](https://github.com/chrono-harness/chrono-harness-main/pull/278)
+## Install the Action
 
-## 安装 Action
+Stable publication writes the exact version and Linux x86_64 and macOS arm64 download digests to `component-actions/stable`. To backfill a public stable version, dispatch the same Release workflow from `dev` with the complete version tag in `tag`. Use the repository's existing contents write permission. Replays reuse the same commit. Late older versions leave the branch in place.
 
-正式发行作业将精确版本与 Linux x86_64、macOS arm64 下载摘要写入本仓的 `component-actions/stable`。回补公开正式版时，从 `dev` 派发同一 Release 工作流，`tag` 填完整版本标签。沿用本仓内容写入权限。同版重放复用提交，晚到旧版不移动分支。
+## Select a dependency landing
 
-要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
+Run `chrono-host-release select-dependency-landing` from the dependency landing workflow. It reads `GITHUB_REPOSITORY`, `GITHUB_EVENT_NAME` and `GITHUB_EVENT_PATH`. CodeQL supports `workflow_run` and `workflow_dispatch` with `codeql_attempt`. Hosts using only anonymous CodeQL sources pass `--codeql-only`. Same-repository Dependabot write jobs pass `--pr-check .github/workflows/check.yml`. The pinned head and native auto-merge authorization constrain one merge request. A match emits JSON on stdout and appends `sha` and `base` to `GITHUB_OUTPUT`. Automatic misses explain why and exit 0. Input, origin or operation failures exit 1.
+
+## Track a pull request
+
+Run `mise exec -- chrono-pr pr-reminders` for local reminders, then `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` to query GitHub for that PR and exact head.
+
+## Change the project language
+
+In a clean checkout choose English or Simplified Chinese with the pinned Copier version. Commit the generated files and answers together.
 
 ```sh
 uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
 ```
 
-依赖落地工作流运行 `chrono-host-release select-dependency-landing`，从 GITHUB_REPOSITORY、GITHUB_EVENT_NAME 和 GITHUB_EVENT_PATH 读取本次事件。CodeQL 工作流支持 workflow_run 和带 codeql_attempt 的 workflow_dispatch。只用匿名 CodeQL 源的宿主传入 --codeql-only。同仓 Dependabot 写作业传入 --pr-check .github/workflows/check.yml，由固定 head 和原生自动合并授权约束一次合并请求。命中时在 stdout 写 JSON，向 GITHUB_OUTPUT 追加 sha 和 base；自动事件未命中时说明原因并退出 0，输入、来源或操作失败时退出 1。
+## Local worktree maintenance
+
+Run `mise run harness-setup` in the primary checkout to install or refresh this clone's two-hour maintenance service using the [pinned worker](maintenance-worker.toml). CI and linked checkouts skip installation. `CHRONO_WORKTREE_TIMER=off mise run harness-setup` skips this installation only. To stop an existing service, run `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree` in the primary checkout.
+
+After an upgrade, use `mise exec -- chrono-worktree status --host-root .` to review registrations and protection reasons. Existing registrations require explicit migration. Confirm the checkout's owner, pending work and [cleanup policy](cleanup.json) before running `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy` in the primary checkout for each registered absolute path. If migration fails, preserve the checkout and follow the receipt.
+
+Previously, reuse and deletion depended on creation age (23 and 24 hours respectively). Both now require 24 continuous idle hours since first observation, last managed use and last write. Readers must hold a lease. Active or unknown usage, pending diagnostic handoffs and preservation failures protect the checkout. Maintenance keeps the original branch. Use `original_ref`, `index_ref` and `retained_ref` from the receipt's `source_preservation` to [restore and check the changes](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50) in a new directory.

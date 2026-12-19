@@ -1,0 +1,79 @@
+{
+  "schema": 2,
+  "repository": "chrono-harness/chrono-harness-host-release",
+  "requirements": [
+    {
+      "id": "host-release/product-release-identity",
+      "title": "从产品版本追到发行资产和安装结果",
+      "behavior": "每个产品独立发行。维护者从公开版本定位对应 GitHub 原始 run/attempt、固定源码、实际发布资产与安装记录，并据此确认该版本交付的功能。",
+      "acceptance": [
+        "选择一个真实版本，逐项比对标签提交、平台资产身份、原作业和安装结果；取不到的原件在该版本验收中明确标为待核实。",
+        "发布者给定预期名称、摘要、GitHub 资产和已下载文件时，verify-release-readback 读取文件一次，仅在其名称、已上传状态、大小和摘要全部吻合时输出文件 SHA-256；读取失败或不符时退出 2，标准输出为空。",
+        "给定同一发行的预期资产和 GitHub 清单，match-release-assets 仅返回名称、上传状态、字节数、SHA-256 全部匹配的成员。缺失及不符成员不入选，重复名称或非法 pin 退出 2。",
+        "安装器将完整的 HTTP 200 响应头交给 resolve-install-v1 --page-state。成功时 stdout 返回一行 next 或 done 并退出 0。stdout 写出失败时，stderr 报告原始 I/O 错误并退出 2。",
+        "resolve-install-v1 --download-pages 每次下载依次采用非空 GITHUB_TOKEN、GH_TOKEN 或 gh 在 github.com 的登录。无 gh 或未登录时可公开读取。只向 api.github.com 请求，不跟随跳转，令牌不进入参数、日志或分页文件。授权请求失败不降级重试。",
+        "本仓标签发行从通过准入的来源输出 prerelease。三平台的实际二进制必须通过独立无参探针，公开资产和 SHA256SUMS 按 macOS arm64、Linux x86_64、Linux arm64 排列；缺少任一文件时不创建发行。",
+        "受保护 dev 的临时资格作业仅运行固定摘要的 Linux 产物；认证回读必须核对本次创建的公开发行和唯一资产的名称、ID、大小与下载摘要。回读失败仍按发布步骤提供的 target_commit 运行归属清理并记录原件。",
+        "内容寻址的宿主资源用 publish-assets 验收实际下载。完整且经调用方验证的草稿可公开，公开记录可只读复用，相容的部分草稿可以续传。重复、冲突、验证失败与未确认公开终态均须报告。",
+        "临时验证可在资源准备后读取指定分支的精确提交。发布器在创建草稿前返回解析出的提交，清理按同一提交和原创建回执核对对象。",
+        "受保护的单写者验证作业可以记录经 GitHub 确认的草稿和 tag 创建；清理只接受与已登记仓库、前缀、目标、发行 ID 和 ref OID 对应的对象，重试保留无归属或已替换的对象。",
+        "读取指定标签的发行时，返回同标签的 GitHub 文档或 404 空值，根据 403、429 与服务器等待时间在总预算内重试。权限、传输或文档错误返回失败。",
+        "资源发布者可用 update-release-page 更新指定公开标签的标题和导语。按该记录的正数发行 ID 写入，保留原正文，并指定 make_latest 为 false。导语按完整行匹配。已满足的页面直接成功。标签不符或草稿不写入，GitHub 命令失败传递原退出码。"
+      ],
+      "requires": [
+        "copier/template-version-roadmap",
+        "distribution/verified-tool-install",
+        "host-release/publish-from-landing",
+        "main/coverage-claims"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/155",
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/158"
+      ]
+    },
+    {
+      "id": "host-release/publish-from-landing",
+      "title": "从已验收的落地提交公开发行",
+      "behavior": "dev 落地 CI 成功且本次选中检查单元或首次清单时，以版本计划、原 CI run ID、attempt 和完整源码提交标识独立测试版。按前后两端实际生产和验证输入选择受影响组件，收齐全部登记平台及其通过的原报告后组包。",
+      "acceptance": [
+        "逐项区分本次执行和从固定先前测试版沿用的组件。沿用时核原源码、树、生产作业、固定 artifact ID、回执摘要和输入等价；证据不足时执行原操作。",
+        "正式版请求必须与固定源码中的正式版本计划一致。发布者核对实际 GitHub 运行、事件、分支、提交、attempt 及成功结果，在 draft 中逐个验资产后公开。",
+        "模板生产者从 dev 派发正式晋升时只提交自己的公开预览标签。发布器核对本仓预览、同源提交及成功 CI、版本、资产摘要和 main 快进，重放沿用已核验版本。使用方自行决定是否升级。",
+        "实际 Release 可查到对应标签、源码及资产，并通过真实安装。已有公开版本只有源码、版本和资产全部一致时方可复用，冲突明确失败。"
+      ],
+      "details": "当前平台期限计入本轮恢复、核验、构建、验证与组包的实际时间。沿用的原执行保留原起止和退出状态，按其原运行时限验收。",
+      "requires": []
+    },
+    {
+      "id": "host-release/release-build-and-promotion",
+      "title": "按固定配方构建、验收和晋升正式版",
+      "behavior": "宿主 .chrono-harness/release/ 中的 chrono-release-build/v5 显式登记 build、verification、collector、每个 verifier 的工具链和资产目的地。chrono-github-release/v1 将登记的 runner、命令、时限及产物投影为作业。本地与 CI 运行同一配方。",
+      "acceptance": [
+        "旧格式、已有输出、受 Git 跟踪的资产目的地、链接及源目标重叠在执行前报错；每步前后核暂存的字节与 mode。chrono-release-unit/v1 保留 argv、cwd、原 stdout/stderr、摘要及退出。",
+        "正式晋升核实显式选定测试版 run/attempt、原工作流、原平台回执及期限、不可变 artifact 与公开资产；正式包中工具字节和对应测试版一致。来源过期、缺失或漂移时报错。",
+        "CI verify 能指出投影漂移与所有权冲突。构建失败仍尝试上传证据；显式 artifact_retention_days 须是正整数。",
+        "二进制发行计划可在 release_files 登记仓内文件路径。预览从固定源码提交读取文件，以原文件名和内容摘要纳入 SHA256SUMS。正式晋升、草稿恢复和重放核对预览中的全部文件。Instructions 使用两份许可文件，二进制仍各自绑定两平台构建原件。"
+      ],
+      "details": "晋升仅在新输出中重建版本清单和安装入口，记录测试版来源，保留原生产者身份并在两种登记平台完成正式安装验收。宿主逐项声明正式通道省去的构建作业。",
+      "requires": []
+    },
+    {
+      "id": "host-release/version-policy",
+      "title": "维护产品版本和需求交付记录",
+      "behavior": "维护者在行为或公开接口变化的同一 PR 更新本仓 spec/catalog.json，保留修订需求的稳定 ID，登记目标产品版本。SPEC schema 独立演进。稳定公共接口按 SemVer 为不兼容变更提高主版本、兼容新增提高次版本、兼容修复提高补丁版本；0.x 的公共接口变更记录影响、替代和迁移方式。",
+      "acceptance": [
+        "每条计划先登记 planned；功能落地且有验收原件后登记 ready。退役条款保留原因和使用方迁移证据。",
+        "查询公开版本时能核对本仓 GitHub Release、SemVer 标签、固定提交和对应提交中的交付行。测试版使用独立预发行标签，修复、撤回或替代以新版本及新记录公布。",
+        "早于目录迁移的版本若有准确版本、提交及原始行为证据可补录 historical。缺原件的功能待核实。"
+      ],
+      "details": "独立产品按各自计划选择版本。文档整理说明归属与范围。真实采用依据使用方的 PR、落地及作业确认。跨版本可用性须核对之后的修订、移除及实际采用。",
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/149",
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/147"
+      ]
+    }
+  ],
+  "deliveries": []
+}
