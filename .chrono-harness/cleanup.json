@@ -7,8 +7,7 @@
   "remove_branch": false,
   "allow_evidence_disposal": true,
   "age_policy": {
-    "reuse_after_seconds": 82800,
-    "delete_after_seconds": 86400,
+    "idle_after_seconds": 86400,
     "preserved_branch_prefix": "retained/"
   },
   "artifacts": [

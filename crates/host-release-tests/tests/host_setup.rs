@@ -17,13 +17,15 @@ pub fn deployed_ci_entry(digest: &String) -> (accepted: bool)
 
 /// A mise setup installs tools first and refreshes the rules only when selected.
 pub fn setup_sequence(commands: &[String], instructions: bool) -> (accepted: bool)
-    ensures accepted == (commands.len() == (if instructions { 2usize } else { 1usize })
+    ensures accepted == (commands.len() == (if instructions { 3usize } else { 2usize })
         && commands@[0]@ == "sh .chrono-harness/install-tools.sh"@
-        && (!instructions || commands@[1]@ == "mise exec -- chrono-instructions sync-rules --host-root ."@)),
+        && (!instructions || commands@[1]@ == "mise exec -- chrono-instructions sync-rules --host-root ."@)
+        && commands@[commands@.len() - 1]@ == "sh .chrono-harness/setup-maintenance.sh"@),
 {
-    if commands.len() != (if instructions { 2usize } else { 1usize }) { return false; }
+    if commands.len() != (if instructions { 3usize } else { 2usize }) { return false; }
     commands[0] == "sh .chrono-harness/install-tools.sh".to_string() && (!instructions
         || commands[1] == "mise exec -- chrono-instructions sync-rules --host-root .".to_string())
+        && commands[commands.len() - 1] == "sh .chrono-harness/setup-maintenance.sh".to_string()
 }
 
 pub fn mise_manifest() -> (s: &'static str) {
@@ -31,7 +33,7 @@ pub fn mise_manifest() -> (s: &'static str) {
 }
 
 pub fn tool_installer() -> &'static str {
-    concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json"))
+    concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json"), "\0", include_str!("../../../.chrono-harness/setup-maintenance.sh"))
 }
 
 }
@@ -50,7 +52,7 @@ mod native {
         // Bind this host's exact launcher and installation request.
         assert_eq!(
             digest,
-            "16757d703ffb8ae934e8593b57be045e20db14266eb789e0aa324e9a79eaf2ef"
+            "f5a8d9071927d07dfbddd04a68c4add7fd1aab0721fe150599e94c74fc4ea3b5"
         );
     }
 
@@ -111,10 +113,18 @@ mod native {
             selected
         ));
         let install_only =
-            "[tools]\n[tasks.harness-setup]\nrun = 'sh .chrono-harness/install-tools.sh'";
+            "[tools]\n[tasks.harness-setup]\nrun = ['sh .chrono-harness/install-tools.sh', 'sh .chrono-harness/setup-maintenance.sh']";
         assert!(setup_matches(install_only, false));
         assert!(!setup_matches(install_only, true));
-        let reverse = "[tools.'http:chrono-instructions']\n[tasks.harness-setup]\nrun=['mise exec -- chrono-instructions sync-rules --host-root .','sh .chrono-harness/install-tools.sh']";
+        assert!(!setup_matches(
+            &install_only.replace(", 'sh .chrono-harness/setup-maintenance.sh'", ""),
+            false
+        ));
+        assert!(!setup_matches(
+            &original.replace("setup-maintenance.sh", "install-tools.sh"),
+            selected
+        ));
+        let reverse = "[tools.'http:chrono-instructions']\n[tasks.harness-setup]\nrun=['mise exec -- chrono-instructions sync-rules --host-root .','sh .chrono-harness/install-tools.sh','sh .chrono-harness/setup-maintenance.sh']";
         assert!(!setup_matches(reverse, true));
         let extra = "[tools]\n[tasks.harness-setup]\nrun = ['sh .chrono-harness/install-tools.sh', 'another-command']";
         assert!(!setup_matches(extra, false));
