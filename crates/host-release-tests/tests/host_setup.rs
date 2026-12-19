@@ -112,8 +112,7 @@ mod native {
             ),
             selected
         ));
-        let install_only =
-            "[tools]\n[tasks.harness-setup]\nrun = ['sh .chrono-harness/install-tools.sh', 'sh .chrono-harness/setup-maintenance.sh']";
+        let install_only = "[tools]\n[tasks.harness-setup]\nrun = ['sh .chrono-harness/install-tools.sh', 'sh .chrono-harness/setup-maintenance.sh']";
         assert!(setup_matches(install_only, false));
         assert!(!setup_matches(install_only, true));
         assert!(!setup_matches(
