@@ -14,6 +14,47 @@ pub fn publication_attempt(run: u64, attempt: u64) -> (valid: bool)
 {
     run > 0 && attempt > 0
 }
+/// Inventory lookup is bounded to one page. Empty or truncated sets cannot authorize a release.
+pub fn publication_request(build_only: bool, valid_tag: bool, assets: usize) -> (ok: bool)
+    ensures ok == (!build_only && valid_tag && 1 <= assets < 100),
+{ !build_only && valid_tag && assets > 0 && assets < 100 }
+
+pub fn validator_request(count: usize, command: bool, placeholders: usize, repo: bool,
+    tag: bool, target: bool) -> (ok: bool)
+    ensures ok == (1 <= count < 100 && command && placeholders == 1 && repo && tag && target),
+{ publication_request(false, tag, count) && command && placeholders == 1 && repo && target }
+
+pub fn draft_target(observed: Option<&str>, oid: &str, requested: &str, branch_output: bool)
+    -> (ok: bool)
+    ensures ok == (match observed {
+        None => false,
+        Some(value) => value@ == oid@ || (!branch_output && value@ == requested@),
+    }),
+{
+    match observed {
+        Some(value) => same_text(value, oid) || (!branch_output && same_text(value, requested)),
+        None => false,
+    }
+}
+
+pub fn asset_bytes(digest: &str, size: u64, expected_digest: &str, expected_size: u64) -> (ok: bool)
+    ensures ok == (digest@ == expected_digest@ && size == expected_size),
+{ size == expected_size && same_text(digest, expected_digest) }
+
+/// A concurrent publication is allowed. A new draft or changed draft cannot inherit validation.
+pub fn stable_validation(id: u64, observed: u64, draft: bool, still_draft: bool,
+    same_body: bool, same_target: bool) -> (ok: bool)
+    ensures ok == (id == observed && (!still_draft || (draft && same_body && same_target))),
+{
+    if id != observed { return false; }
+    if still_draft { draft && same_target && same_body } else { true }
+}
+
+pub fn public_readback(expected: u64, observed: u64, reply_draft: Option<bool>,
+    observed_draft: Option<bool>) -> (valid: bool)
+    ensures valid == (expected == observed && reply_draft == Some(false) && observed_draft == Some(false)),
+{ expected == observed && policy::boolean_fields(&[(reply_draft, false), (observed_draft, false)]) }
+
 /// A validated, complete inventory may be reused when public or published when still a draft.
 pub fn asset_visibility_action(draft: bool, complete: bool, validated: bool, same_inventory: bool) -> (action: u8)
     ensures (action == 1) == (draft && complete && validated && same_inventory),
@@ -652,11 +693,11 @@ pub fn publish(
     if !publication_attempt(run, attempt) {
         return Err(error("missing publication run or attempt"));
     }
-    if identity.channel == Channel::Build
-        || !name(&identity.version)
-        || assets.is_empty()
-        || assets.len() >= 100
-    {
+    if !publication_request(
+        identity.channel == Channel::Build,
+        name(&identity.version),
+        assets.len(),
+    ) {
         return Err(error(
             "publication requires a delivery channel and bounded explicit assets",
         ));
@@ -754,12 +795,12 @@ pub fn publish(
     }
     // 重新读取实际公开状态；PATCH 成功不能代替落地核验。
     let observed = api(commands, "GET", endpoint, None, false)?.ok_or("missing public release")?;
-    if release_header(&observed, identity)? != id
-        || !policy::boolean_fields(&[
-            (release["draft"].as_bool(), false),
-            (observed["draft"].as_bool(), false),
-        ])
-        || !remote_assets(config, id, assets, commands)?.is_empty()
+    if !public_readback(
+        id,
+        release_header(&observed, identity)?,
+        release["draft"].as_bool(),
+        observed["draft"].as_bool(),
+    ) || !remote_assets(config, id, assets, commands)?.is_empty()
     {
         return Err(error("public release verification failed"));
     }
@@ -1212,20 +1253,18 @@ pub mod content {
         let [validator, validator_args @ ..] = &args[separator + 1..] else {
             return Err(usage.into());
         };
-        if paths.is_empty()
-            || paths.len() >= 100
-            || validator.is_empty()
-            || validator_args
+        if !validator_request(
+            paths.len(),
+            !validator.is_empty(),
+            validator_args
                 .iter()
                 .filter(|s| s.as_str() == "{dir}")
-                .count()
-                != 1
-            || !repo
-                .split_once('/')
-                .is_some_and(|(owner, repo)| name(owner) && name(repo))
-            || !name(tag)
-            || !target.split('/').all(name)
-        {
+                .count(),
+            repo.split_once('/')
+                .is_some_and(|(owner, repo)| name(owner) && name(repo)),
+            name(tag),
+            target.split('/').all(name),
+        ) {
             return Err(usage.into());
         }
         let mut assets = BTreeMap::new();
@@ -1363,16 +1402,16 @@ pub mod content {
             let oid = source
                 .as_deref()
                 .ok_or_else(|| error("missing draft target"))?;
-            if !release["target_commitish"]
-                .as_str()
-                .is_some_and(|old| old == oid || (branch_output.is_none() && old == target))
-            {
+            if !draft_target(
+                release["target_commitish"].as_str(),
+                oid,
+                target,
+                branch_output.is_some(),
+            ) {
                 return Err(error("different draft target"));
             }
             for (n, entry) in &remote {
-                if (entry.digest.as_str(), entry.size)
-                    != (assets[n].sha256.as_str(), assets[n].size)
-                {
+                if !asset_bytes(&entry.digest, entry.size, &assets[n].sha256, assets[n].size) {
                     return Err(error(format!("conflicting draft asset: {n}")));
                 }
             }
@@ -1383,19 +1422,17 @@ pub mod content {
                 let reply = post_asset(commands, repo, id, n, asset.size, &asset.path)?;
                 if reply.exit != 0 {
                     let fresh = inventory(repo, id, &assets, commands)?;
-                    if !fresh
-                        .get(n)
-                        .is_some_and(|row| row.digest == asset.sha256 && row.size == asset.size)
-                    {
+                    if !fresh.get(n).is_some_and(|row| {
+                        asset_bytes(&row.digest, row.size, &asset.sha256, asset.size)
+                    }) {
                         return Err(error(format!("asset upload exited {}: {n}", reply.exit)));
                     }
                 }
             }
             remote = inventory(repo, id, &assets, commands)?;
-            if remote
-                .iter()
-                .any(|(n, row)| row.digest != assets[n].sha256 || row.size != assets[n].size)
-            {
+            if remote.iter().any(|(n, row)| {
+                !asset_bytes(&row.digest, row.size, &assets[n].sha256, assets[n].size)
+            }) {
                 return Err(error("draft upload changed bytes"));
             }
         }
@@ -1427,11 +1464,14 @@ pub mod content {
         let validated = commands.execute(validator, &argv)?.exit == 0;
         let current = read_api(commands, release_api.clone())?;
         let (current_id, still_draft) = header(&current, tag)?;
-        if current_id != id
-            || (still_draft && current["body"] != release["body"])
-            || (still_draft
-                && (!draft || current["target_commitish"] != release["target_commitish"]))
-        {
+        if !stable_validation(
+            id,
+            current_id,
+            draft,
+            still_draft,
+            current["body"] == release["body"],
+            current["target_commitish"] == release["target_commitish"],
+        ) {
             return Err(error("release identity changed during validation"));
         }
         let fresh = inventory(repo, id, &assets, commands)?;

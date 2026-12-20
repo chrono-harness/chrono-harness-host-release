@@ -396,6 +396,30 @@ pub enum PublicationAssetError {
     DifferentBytes,
 }
 
+fn consume_one<A: PendingAssets>(pending: &mut A, row: ObservedAsset)
+    -> (result: Result<(),PublicationAssetError>)
+    ensures match result {
+        Ok(()) => pinned_row(old(pending).pins(), row)
+            && row.0 is Some
+            && final(pending).pins() == old(pending).pins().remove(row.0.unwrap()@),
+        Err(PublicationAssetError::MissingName) => row.0 is None,
+        Err(PublicationAssetError::UnexpectedName) => row.0 is Some
+            && !old(pending).pins().contains_key(row.0.unwrap()@),
+        Err(PublicationAssetError::DifferentBytes) => row.0 is Some
+            && old(pending).pins().contains_key(row.0.unwrap()@)
+            && !pinned_row(old(pending).pins(),row),
+    },
+{
+    let name = match row.0 {
+        Some(name) => name, None => return Err(PublicationAssetError::MissingName),
+    };
+    let pin = match pending.take(name) {
+        Some(value) => value, None => return Err(PublicationAssetError::UnexpectedName),
+    };
+    if uploaded_asset((name,Some(pin.as_str())),row) { Ok(()) }
+    else { Err(PublicationAssetError::DifferentBytes) }
+}
+
 pub fn consume_assets<A: PendingAssets>(pending: &mut A, rows: &[ObservedAsset])
     -> (result: Result<(),(usize,PublicationAssetError)>)
     ensures
@@ -424,15 +448,8 @@ pub fn consume_assets<A: PendingAssets>(pending: &mut A, rows: &[ObservedAsset])
             forall|j:int| 0 <= j < i ==> pinned_row(remaining_after(old(pending).pins(),rows@,j),#[trigger] rows@[j]),
         decreases rows.len()-i,
     {
-        let row=rows[i];
-        let name=match row.0 {
-            Some(name)=>name, None=>return Err((i,PublicationAssetError::MissingName)),
-        };
-        let pin=match pending.take(name) {
-            Some(value)=>value, None=>return Err((i,PublicationAssetError::UnexpectedName)),
-        };
-        if !uploaded_asset((name,Some(pin.as_str())),row) {
-            return Err((i,PublicationAssetError::DifferentBytes));
+        if let Err(cause) = consume_one(pending, rows[i]) {
+            return Err((i, cause));
         }
         i+=1;
     }

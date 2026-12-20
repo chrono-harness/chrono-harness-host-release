@@ -11,6 +11,34 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn publishing_needs_complete_stable_evidence() {
+    let last = publication::validator_request(99, true, 1, true, true, true);
+    let next = publication::validator_request(100, true, 1, true, true, true);
+    let ambiguous = publication::validator_request(1, true, 2, true, true, true);
+    let build = publication::publication_request(true, true, 1);
+    let empty = publication::publication_request(false, true, 0);
+    assert(last && !next && !ambiguous && !build && !empty);
+
+    let pinned = publication::draft_target(Some("sha"), "sha", "dev", true);
+    let missing = publication::draft_target(None, "sha", "dev", false);
+    let branch = publication::draft_target(Some("dev"), "sha", "dev", true);
+    let mutable = publication::draft_target(Some("dev"), "sha", "dev", false);
+    proof { reveal_strlit("sha"); reveal_strlit("dev"); assert("sha"@[0] != "dev"@[0]); }
+    assert(pinned && !missing && !branch && mutable);
+
+    let changed = publication::stable_validation(7, 7, true, true, true, false);
+    let replaced = publication::stable_validation(7, 8, true, false, true, true);
+    let reverted = publication::stable_validation(7, 7, false, true, true, true);
+    let published = publication::stable_validation(7, 7, true, false, false, false);
+    assert(!changed && !replaced && !reverted && published);
+
+    let partial = publication::asset_bytes("x", 2, "x", 3);
+    let unknown = publication::public_readback(7, 7, Some(false), None);
+    let same = publication::public_readback(7, 7, Some(false), Some(false));
+    assert(!partial && !unknown && same);
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn original_run_and_attempt_must_both_be_positive_and_canonical() {
     let valid = publication::publication_attempt(4567, 3);
