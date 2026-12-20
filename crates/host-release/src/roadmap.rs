@@ -480,6 +480,7 @@ struct Issue {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 28a21d4ab6b472dc3fb0317546dc0a22a9e6d1a10a6b29a890466214bcf38edd Map GitHub issue or milestone text into the proven ownership and release predicates.
 fn owned_issue<'a>(issues: &'a [Issue], marker: &str) -> Option<&'a Issue> {
     issues.iter().find(|i| {
         owns_failure(
@@ -492,6 +493,7 @@ fn owned_issue<'a>(issues: &'a [Issue], marker: &str) -> Option<&'a Issue> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c01f74b00d9a4545acecaaed5a010973128d2c615cc92cc421703a59e2c90acb Map GitHub issue or milestone text into the proven ownership and release predicates.
 fn release_description(milestone: u64, original: &str, lines: &[String]) -> Result<String, String> {
     let begin = "<!-- chrono-harness release -->";
     let end = "<!-- /chrono-harness release -->";
@@ -511,6 +513,7 @@ fn release_description(milestone: u64, original: &str, lines: &[String]) -> Resu
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 00da618442566805029e72fb621dd02a31d49eaffe6f9e52fce66662269c3caf Map GitHub issue or milestone text into the proven ownership and release predicates.
 fn canonical_title(title: &str) -> bool {
     let version = title.strip_prefix('v');
     let parts: Vec<_> = version.unwrap_or("").split('.').collect();
@@ -518,6 +521,7 @@ fn canonical_title(title: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3fd5e562eba31e2c1b2580fd791236d458ce336ac6a903e10d314eae0904a1a1 Read the version policy from the optional release plan.
 fn rolling_plan(plan: Option<&serde_json::Value>) -> Result<bool, String> {
     use super::delivery::{VersionPolicy, version_numbers, version_policy};
     let Some(plan) = plan else {
@@ -550,6 +554,7 @@ struct RoadmapSelection<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> RoadmapSelection<'a> {
+    // verus-boundary 5f5ed305b79c37105585e5fb4ce7d879c9d64df5431d8736603632ab50f76340 Project GitHub releases into the milestone selection inputs and collect the chosen rows.
     fn refresh(&self) -> std::collections::BTreeMap<&'a str, &ReleaseIndices> {
         self.milestones
             .iter()
@@ -562,6 +567,7 @@ impl<'a> RoadmapSelection<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bf2f912bbaece425f896d48222d673f288904a6e13b820cee14511f2666032cd Project GitHub releases into the milestone selection inputs and collect the chosen rows.
 fn select_milestones<'a>(
     releases: &'a [MilestoneRelease],
     event_tag: Option<&'a str>,
@@ -607,6 +613,7 @@ fn select_milestones<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 88eab94b6bd2ec367c47db1762f6b97bea55f08550d94e3d2f35e314a188d643 Connect roadmap requests, the GitHub client and CLI output.
 pub fn run(input: impl std::io::Read, output: impl std::io::Write) -> Result<i32, String> {
     use serde_json::{json, to_writer};
     let query: Query = serde_json::from_reader(input).map_err(|e| e.to_string())?;
@@ -728,6 +735,7 @@ pub mod client;
 use client::{Client, Gh, Method};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e89c34b60bb31c345da35049c2828ba5e4020972a4ef36ffdeae0696b15dd105 Fetch or create the GitHub failure label using label_response.
 fn ensure_failure_label(client: &mut impl Client) -> Result<(), String> {
     let mut step = LabelStep::Lookup;
     loop {
@@ -747,6 +755,7 @@ fn ensure_failure_label(client: &mut impl Client) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 53d942bd1df48539506e4f1fc643ec98e9eddfd03c023f0ac2a3ab6b9573fe62 Connect roadmap requests, the GitHub client and CLI output.
 pub fn sync_release_issue(
     commands: &mut impl crate::publication::Commands,
     repo: &str,
@@ -765,6 +774,7 @@ pub fn sync_release_issue(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 601f5bf0a0743dc60b0e17f58ba46b0643a75dcd1732ec07ff7c11ffcd3ab57d Read workflow run and issue data and apply release_result and release_issue to GitHub writes.
 fn sync_issue_with(client: &mut impl Client, id: u64, english: bool) -> Result<(), String> {
     use serde_json::json;
     let run = client.call(Method::Run(id), None)?;
@@ -847,6 +857,7 @@ struct Milestone {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c5f00c1abff5f79697808f4d44142cb0429fa41c92b1cc8f31aff37b07d4447 Fetch or create a milestone selected by existing_milestone.
 fn ensure_milestone(
     client: &mut impl Client,
     milestones: &mut Vec<Milestone>,
@@ -875,6 +886,7 @@ struct LinkedRelease {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d462e02f9774e1240c4ac1191b71353e0a78edff266583f4523a4f3b0da4cebe Connect roadmap requests, the GitHub client and CLI output.
 pub fn reconcile(
     commands: &mut impl crate::publication::Commands,
     repo: &str,
@@ -890,6 +902,7 @@ pub fn reconcile(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4bdf9f36f908a869548520b0a56a868e0a24508ee971f62b688bc889f5be4558 Read GitHub releases, issues and milestones and execute the selected milestone updates.
 fn reconcile_with(
     client: &mut impl Client,
     plan: Option<&serde_json::Value>,
@@ -999,6 +1012,7 @@ fn reconcile_with(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ba19fc0308c15b17382b19ab3350947d0680d4a2cfd92a2578ad5cfa73904936 Connect roadmap requests, the GitHub client and CLI output.
 pub fn run_reconcile(
     repo: &str,
     plan: &std::path::Path,

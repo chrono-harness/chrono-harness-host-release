@@ -5,6 +5,55 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn component_commands(valid_names: bool, duplicate: bool) -> (ok: bool)
+    ensures ok == (valid_names && !duplicate),
+{ valid_names && !duplicate }
+
+pub fn required_platforms(linux: bool, macos: bool) -> (ok: bool)
+    ensures ok == (linux && macos),
+{ linux && macos }
+
+pub fn asset_binding(url: bool, checksum: bool) -> (ok: bool)
+    ensures ok == (url && checksum),
+{ url && checksum }
+
+pub fn component_release(draft: bool, tagged: bool) -> (ok: bool)
+    ensures ok == (!draft && tagged),
+{ !draft && tagged }
+
+pub(crate) open spec fn part_byte(bytes: Seq<u8>, i:int) -> bool
+    recommends 7 <= i < bytes.len(),
+{
+    let b = bytes[i];
+    97 <= b <= 122 || 48 <= b <= 57 || (b == 45 && i > 7 && i + 1 < bytes.len() && bytes[i-1] != 45)
+}
+
+pub(crate) fn component(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes@.len() > 7 && bytes@.take(7) == seq![99u8,104,114,111,110,111,45]
+        && forall|i:int| 7 <= i < bytes@.len() ==> part_byte(bytes@, i)),
+{
+    let prefix = [99u8,104,114,111,110,111,45];
+    if bytes.len() <= 7 { return false; }
+    if &bytes[..7] != prefix.as_slice() { return false; }
+    let mut i = 7;
+    while i < bytes.len()
+        invariant
+            7 <= i <= bytes.len(),
+            bytes.len() > 7, bytes@.take(7) == seq![99u8,104,114,111,110,111,45],
+            forall|j:int| 7 <= j < i ==> part_byte(bytes@, j),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || (b == 45 && i > 7 && i+1 < bytes.len() && bytes[i-1] != 45)) {
+            assert(!part_byte(bytes@, i as int));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
 pub fn source_commit(bytes: &[u8]) -> (accepted: bool)
     ensures accepted == (bytes.len() == 40 && super::delivery::lower_hex(bytes@)),
 {
@@ -88,6 +137,7 @@ pub mod host {
             optional: bool,
         ) -> Result<Option<Value>, Failure>;
 
+        // verus-boundary defe27125590dce2ff850d53246e5d92a9a848f40d8fb0e4f2b3423f3edbbeba Extract a required pin field from the decoded request.
         fn required(
             &mut self,
             method: &str,
@@ -101,6 +151,7 @@ pub mod host {
 
     struct NativeApi<'a, C>(&'a mut C);
     impl<C: Commands> ComponentApi for NativeApi<'_, C> {
+        // verus-boundary ed41cb3ff0a6336e3cfc49e90630854d6a9cdd32f30c881c3d97a44ab909501e Read GitHub contents and decode the source document.
         fn request(
             &mut self,
             method: &str,
@@ -112,16 +163,19 @@ pub mod host {
         }
     }
 
+    // verus-boundary c80b70e2e88f90e34d68fef925901e4401439df795a21b42350fd46f39163893 Extract a required pin field from the decoded request.
     fn item<'a>(row: &'a Value, key: &str) -> Result<&'a Value, Failure> {
         row.get(key).ok_or_else(|| Failure::key(key))
     }
 
+    // verus-boundary b716884e9a0afb162445cba9560f98a315b18b451e20e2d2dc99f6ee6319e130 Extract a required pin field from the decoded request.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, Failure> {
         item(row, key)?
             .as_str()
             .ok_or_else(|| Failure::typed("TypeError", format!("{key} must be a string")))
     }
 
+    // verus-boundary 39b7fc783d60d0965d3d18fbe0197ded29a75a6ee06892192df501153108561d Decode the component version and rendered action reference.
     fn version(value: &str) -> Result<[&[u8]; 3], Failure> {
         let parts: Vec<_> = value.split('.').collect();
         if !delivery::version_numbers(&parts) {
@@ -134,17 +188,9 @@ pub mod host {
         ])
     }
 
-    fn component(name: &str) -> bool {
-        name.strip_prefix("chrono-").is_some_and(|rest| {
-            rest.split('-').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
-            })
-        })
-    }
+    use super::component;
 
+    // verus-boundary d8e9cb69302a1880d260afa745679d83b1f2ea49ede292dc35daaf7e0ee15019 Read GitHub contents and decode the source document.
     fn contents(
         commands: &mut impl ComponentApi,
         base: &str,
@@ -155,10 +201,12 @@ pub mod host {
         decode(&doc)
     }
 
+    // verus-boundary 7b614f3575dd99b500b767c951b800564c213f49f0e53d6e0a0383fb90650942 Read GitHub contents and decode the source document.
     pub(crate) fn decode_contents(doc: &Value) -> Result<String, String> {
         decode(doc).map_err(|err| err.native())
     }
 
+    // verus-boundary 70340923d38cce57da074aa4491e2817e262e9662e44ad0315ff8b5ae103474a Read GitHub contents and decode the source document.
     pub(crate) fn decode(doc: &Value) -> Result<String, Failure> {
         let content = field(doc, "content")?;
         if !content.is_ascii() {
@@ -203,6 +251,7 @@ pub mod host {
         Ok(utf8(&bytes)?.to_owned())
     }
 
+    // verus-boundary 666dbb9cea407b687fc4ee7e26139239ae9bb9c20ff00fb72cca291b1a236e4f Decode the component version and rendered action reference.
     fn resolved(
         repo: &str,
         name: &str,
@@ -228,6 +277,7 @@ pub mod host {
         Ok(json!({"version":chosen["version"],"bin":name,"platforms":chosen["platforms"]}))
     }
 
+    // verus-boundary e15c726688cc32f2ee13fe1d6f12bb01eecb168cb27aff1e44596dc0c364b628 Read the mise tool table and pass mandatory keys, URLs and checksums to required_platforms and asset_binding.
     fn installed<'a>(config: &'a Value, repo: &str, name: &str) -> Result<&'a Value, Failure> {
         let tool = &config["tools"][format!("http:{name}")];
         if tool["bin"] != name {
@@ -238,7 +288,10 @@ pub mod host {
         let rows = item(tool, "platforms")?
             .as_object()
             .ok_or("missing component platforms")?;
-        if !rows.contains_key("linux-x64") || !rows.contains_key("macos-arm64") {
+        if !super::required_platforms(
+            rows.contains_key("linux-x64"),
+            rows.contains_key("macos-arm64"),
+        ) {
             return Err("missing or unsupported platform in component recipe".into());
         }
         for (platform, row) in rows {
@@ -248,19 +301,21 @@ pub mod host {
                 .ok_or("missing or unsupported platform in component recipe")?;
             let url =
                 format!("https://github.com/{repo}/releases/download/v{value}/{name}-{suffix}");
-            if row["url"] != url
-                || !row["checksum"]
+            if !super::asset_binding(
+                row["url"] == url,
+                row["checksum"]
                     .as_str()
                     .unwrap_or("")
                     .strip_prefix("sha256:")
-                    .is_some_and(delivery::valid_digest)
-            {
+                    .is_some_and(delivery::valid_digest),
+            ) {
                 return Err(format!("invalid release asset or digest for {platform}").into());
             }
         }
         Ok(tool)
     }
 
+    // verus-boundary c79633efeb48135bb91832b12b9989d86d94c4fae2f565b2b5a45ec534a4752d Serialize the component pin into its workflow or recipe representation.
     fn render(name: &str, tool: &Value) -> Result<String, Failure> {
         let key = format!("tools.\"http:{name}\"");
         let mut out = format!(
@@ -278,6 +333,7 @@ pub mod host {
         }
         Ok(out)
     }
+    // verus-boundary 2a5211b787b1981842e1794b7a850690d2465feb364cf3c694597873d342335c Fetch the installed recipe and original action for version_order, platform_status and select_update.
     fn previous_recipe(
         commands: &mut impl ComponentApi,
         request: &Request,
@@ -354,10 +410,12 @@ pub mod host {
         }
     }
 
+    // verus-boundary 0cd8bdbd77c8da4651f24982da3616aef401134dfd9ddd7a2d067659661fdba8 Adapt the CLI publication arguments to the component client.
     pub fn publish(commands: &mut impl Commands, request: &Request) -> Result<String, String> {
         publish_component(&mut NativeApi(commands), request).map_err(|error| error.native())
     }
 
+    // verus-boundary 0e642e0274dfeb697843f8042d3362d55e09521be82f8e2dea27e8f8f5c36175 Fetch GitHub refs, release rows and recipe bytes for source_commit, component_commands, component_release and select_update and submit the selected changes.
     pub fn publish_component(
         commands: &mut impl ComponentApi,
         request: &Request,
@@ -403,11 +461,17 @@ pub mod host {
         if let Some(other) = request.companion.as_deref() {
             names.push(other);
         }
-        if names.iter().any(|s| !component(s)) || request.companion.as_ref() == Some(&name) {
+        if !super::component_commands(
+            names.iter().all(|s| component(s.as_bytes())),
+            request.companion.as_ref() == Some(&name),
+        ) {
             return Err("invalid registered component command".into());
         }
         let release = commands.required("GET", format!("{base}releases/tags/{tag}"), None)?;
-        if item(&release, "draft")? != false || item(&release, "tag_name")? != tag {
+        if !super::component_release(
+            item(&release, "draft")? != false,
+            item(&release, "tag_name")? == tag,
+        ) {
             return Err("expected the public release for the exact tag".into());
         }
         let assets = release
@@ -493,6 +557,7 @@ pub mod host {
 
     /// The reusable workflow resolves a stable ref and, for tag pushes, binds it to
     /// the triggering commit before publication. The publisher re-reads the ref.
+    // verus-boundary ef26231b8813d52e8cfb890f2fc25501124dd6fda11385004bad518f411786af Serialize the component pin into its workflow or recipe representation.
     pub fn workflow_request(
         commands: &mut impl Commands,
         env: &BTreeMap<String, String>,
@@ -531,6 +596,7 @@ pub mod host {
         })
     }
 
+    // verus-boundary e6277dc96376499bf19c47cd854a9b69c03d897de8535d8a786606e9b658ea3c Translate the component CLI environment and signed event into the publication request.
     pub fn run(args: &[String]) -> Result<String, String> {
         if args.first().map(String::as_str) == Some("--workflow") {
             let (path, refresh) = match args {

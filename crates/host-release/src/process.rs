@@ -20,6 +20,15 @@ pub fn child_status(signal: Option<i32>, code: i32) -> (status: Option<i32>)
     }
 }
 
+fn capture_failed(failures: usize, stdout_complete: bool, stdout_errors: usize,
+    stderr_complete: bool, stderr_errors: usize) -> (failed: bool)
+    ensures !failed == (failures == 0 && stdout_complete && stdout_errors == 0
+        && stderr_complete && stderr_errors == 0),
+{
+    failures > 0 || stream_failed(stdout_complete, stdout_errors)
+        || stream_failed(stderr_complete, stderr_errors)
+}
+
 pub fn stream_failed(complete: bool, failures: usize) -> (failed: bool)
     ensures failed == (!complete || failures > 0),
 { !complete || failures > 0 }
@@ -50,6 +59,7 @@ pub struct CapturedStream {
 #[cfg(not(verus_keep_ghost))]
 impl CapturedStream {
     /// 路径只引用实际写成的文件；保留失败时继续提供已观察的原字节。
+    // verus-boundary a6c668157eba11368d9263b84f086c3126a71a216a71f15cfd4d7809e1e6186c Serialize the captured command and streams into receipt JSON.
     pub fn receipt(&self) -> Value {
         let mut value = json!({
             "size": self.bytes.len(),
@@ -88,20 +98,28 @@ pub struct CapturedProcess {
 
 #[cfg(not(verus_keep_ghost))]
 impl CapturedProcess {
+    // verus-boundary 3b643d33350baa5cbf131f3a60d24778bf544bb47049341f4922340a25501e6c Project child status and stream observations into the verified capture and exit predicates.
     pub fn auxiliary_failed(&self) -> bool {
-        !self.failures.is_empty()
-            || stream_failed(self.stdout.complete, self.stdout.failures.len())
-            || stream_failed(self.stderr.complete, self.stderr.failures.len())
+        capture_failed(
+            self.failures.len(),
+            self.stdout.complete,
+            self.stdout.failures.len(),
+            self.stderr.complete,
+            self.stderr.failures.len(),
+        )
     }
 
+    // verus-boundary 2af06f24bfd37bd66b5ff4b8dc77cada77567032a3e6d26a78a188b2f233e679 Project child status and stream observations into the verified capture and exit predicates.
     pub fn exit_code(&self) -> i32 {
         policy::result_exit(self.child_exit, self.auxiliary_failed())
     }
 
+    // verus-boundary fec1d5b3796f1bf6ded1dcbdb0d7a9cf8c9b5932b54a8b14620dcf07bcb59bdd Project child status and stream observations into the verified capture and exit predicates.
     pub fn passed(&self) -> bool {
         policy::passed(self.child_exit, self.auxiliary_failed())
     }
 
+    // verus-boundary 972f53e61e9354ac60b2801dad2317b9976edf38a71a0c6d343985dab27a7713 Serialize the captured command and streams into receipt JSON.
     pub fn receipt(&self, phase: &str, operation: Option<&str>) -> Value {
         json!({
             "phase": phase, "operation": operation,
@@ -115,6 +133,7 @@ impl CapturedProcess {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c67d33728ff08ccb88e0aa6ea74c83b2a2d566df39ac41d8729695a982ddc87e Read the process clock for capture timing.
 fn timestamp() -> Result<u128, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -132,6 +151,7 @@ struct StreamWriter<W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<W: Write> StreamWriter<W> {
+    // verus-boundary 6703b6daa5a7ef30ed041b01f774fe6fce84152683f78c0966f66293c42bf82a Implement native stream capture and retain writer failures.
     fn new(output: &Path, relative: String, forward: W) -> Self {
         let mut failures = Vec::new();
         let file = match fs::create_dir_all(output.join("processes")).and_then(|()| {
@@ -154,6 +174,7 @@ impl<W: Write> StreamWriter<W> {
         }
     }
 
+    // verus-boundary 06f1cb323b8b80de2e9b8e9d58c0dbfe46b3bb5cb637e68f2c21b6ba3cb6c040 Implement native stream capture and retain writer failures.
     fn finish(mut self, bytes: Vec<u8>, complete: bool) -> CapturedStream {
         if let Some(file) = self.file.as_mut() {
             if let Err(error) = file.flush() {
@@ -172,6 +193,7 @@ impl<W: Write> StreamWriter<W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<W: Write> Write for StreamWriter<W> {
+    // verus-boundary 92b053b1fbe9f21a73256be709d1da8a00d4f21b5db56f86cc6bdb607b3d8b98 Implement native stream capture and retain writer failures.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if let Some(file) = self.file.as_mut() {
             if let Err(error) = file.write_all(bytes) {
@@ -188,6 +210,7 @@ impl<W: Write> Write for StreamWriter<W> {
         // Auxiliary errors must not interrupt either original reader or replace child failure.
         Ok(bytes.len())
     }
+    // verus-boundary 59b864887d118afab03a745e4e66878bb5f8ed718132c9e84d489cfba16b98b1 Implement native stream capture and retain writer failures.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -196,6 +219,7 @@ impl<W: Write> Write for StreamWriter<W> {
 #[cfg(not(verus_keep_ghost))]
 /// Reuse the runner's bounded process owner, deadline, inherited capabilities and stream readers.
 /// Output paths remain relative to the release output, which may lie outside the source clone.
+// verus-boundary 3607bcc730ab50317ede8a91c068d2f8ef598ee7e4f8101ce013b0bdc6387204 Spawn and wait for the configured child process.
 pub fn execute(
     root: &Path,
     spec: &crate::observed::CommandSpec,

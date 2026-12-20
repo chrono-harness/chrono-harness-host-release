@@ -161,9 +161,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use std::ffi::OsStr;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)
+)]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "kebab-case"))]
 pub enum Channel {
     Build,
     Preview,
@@ -200,11 +202,13 @@ pub struct WorkflowIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 590bc9581d3da9f976c2c314858a2b26583cbef96b5fcfeb8ab2eecdbb651414 Format workflow identity errors.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_IDENTITY: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0aa2b74fa11b70bd78bf55230c067352f1d127374394c22a9473cc38c32c3279 Decode the required workflow variable as text.
 fn text<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
     environment
         .get(OsStr::new(name))
@@ -214,6 +218,7 @@ fn text<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String>
 
 /// GitHub 的工作流修订可以前移；只有同一路径的完整字节相同才可消费本候选。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 20f0ab95e638d945636aba1b31d596164677fc6464536d63ea09e6857e6a31ee Read the pinned workflow environment for workflow_environment.
 pub fn verify_workflow(
     path: &str,
     source_commit: &str,
@@ -241,6 +246,7 @@ pub fn verify_workflow(
 
 /// 只读核对由 GitHub 原运行 API 取得的工作流提交与固定候选。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0cb941ca2bb27be38f832603dc82c65b4325838afc8c2b6096f33f85e806b693 Obtain Git source and workflow commit observations for fixed_revisions.
 pub(crate) fn verify_workflow_commits(
     path: &str,
     source_commit: &str,
@@ -299,6 +305,7 @@ pub(crate) fn verify_workflow_commits(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4760bdc28e4a2eef0d23173ee0c9b5b2db9bdc8147d9fa9f2b4fdd005ffc813b Convert workflow run and version fields to their native representation.
 fn positive(environment: &Environment, name: &str) -> Result<u64, String> {
     let value = text(environment, name)?;
     if !policy::decimal_text(value.as_bytes(), false) {
@@ -308,6 +315,7 @@ fn positive(environment: &Environment, name: &str) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bd7299c1258a4b94e9a6fd75933d6db72315aeee6e264cb6e1872161eb1ddca4 Convert workflow run and version fields to their native representation.
 fn core(version: &str) -> Result<&str, String> {
     let core = version.split('-').next().unwrap_or("");
     let numbers: Vec<_> = core.strip_prefix('v').unwrap_or("").split('.').collect();
@@ -320,6 +328,7 @@ fn core(version: &str) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary de70d2988b7fa161b9cf9a75fb6826d0e412567880e5452875c299ce773231fa Decode the release environment for channel, requested_version and workflow validation.
 pub fn resolve(
     planned_version: &str,
     source_commit: &str,
@@ -402,6 +411,7 @@ pub fn resolve(
 /// Git argument vectors are fixed. The host only dispatches the GitHub release
 /// build after this command returns success.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 59f79f21af06be237791fba84b613ac4de06b6efc93e0f8a461e8ddc430b43a0 Read the tag arguments before branch admission.
 pub fn check_pushed_tag(
     tag: &str,
     git: impl FnMut(&[&str]) -> Result<(i32, String), String>,
@@ -410,6 +420,7 @@ pub fn check_pushed_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7bb10563f1b0378936f21e71a04dc35a92b218d0190ca462859711e505900c57 Execute Git ancestry and reference queries for tag_branch, pushed_dev and pushed_main.
 pub fn admitted_tag_branch(
     tag: &str,
     mut git: impl FnMut(&[&str]) -> Result<(i32, String), String>,

@@ -71,6 +71,7 @@ mod native {
     use std::io::{BufRead, Write};
 
     impl Method {
+        // verus-boundary 5c106f39e9bac330e93e5f3870f5312839b87e2735360b0b5cda4a83cf3da410 Encode the GitHub method, resource path and request fields.
         fn octokit(self) -> (&'static str, &'static str, Value) {
             match self {
                 Self::Releases => ("repos", "listReleases", json!({"per_page":100})),
@@ -104,6 +105,7 @@ mod native {
             }
         }
 
+        // verus-boundary 0f1e9618eff7d1a0d18b84b92eb638cd18c89b6e8566aadbca146e154b475491 Encode the GitHub method, resource path and request fields.
         fn route(self) -> (&'static str, String) {
             match self {
                 Self::Releases => ("GET", "releases?per_page=100".into()),
@@ -129,6 +131,7 @@ mod native {
     }
 
     pub trait Client {
+        // verus-boundary d5305b6edf06ea47f1be034e314b1aabea26818ae9888f0d07a9e712f212e66f Translate the API response to the registered roadmap decision.
         fn decision<T>(
             &mut self,
             _command: &'static str,
@@ -140,6 +143,7 @@ mod native {
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String>;
     }
 
+    // verus-boundary cfac30ae053c096c8b0b069af08ff54284e487eca2ea42f379255e2ec64d9f1b Encode the GitHub method, resource path and request fields.
     fn label_request(step: LabelStep) -> (Method, Option<Value>) {
         if matches!(step, LabelStep::Post) {
             (
@@ -159,6 +163,7 @@ mod native {
     }
 
     impl<C: Commands> Client for Gh<'_, C> {
+        // verus-boundary 87162d9efe8d55f6bfc287216650f888576ff038cca49094ece92f33f1807c22 Exchange issue and label requests with the native GitHub client.
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String> {
             let (verb, suffix) = method.route();
             let endpoint = format!("repos/{}/{suffix}", self.repo);
@@ -213,6 +218,7 @@ mod native {
             }
             Ok(value)
         }
+        // verus-boundary 471e655095b87e5649998c6ed3814d899c9589db151cf0c451d171c32135d891 Exchange issue and label requests with the native GitHub client.
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String> {
             let (method, body) = label_request(step);
             let (verb, suffix) = method.route();
@@ -256,6 +262,7 @@ mod native {
         Error { status: Option<u16> },
     }
 
+    // verus-boundary a93d08aecec6adfdee50c7a4aacc147a0866739eb7e4c04df25785498d6c119d Read and write the roadmap client wire protocol.
     fn read<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
         let mut line = String::new();
         if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -264,6 +271,7 @@ mod native {
         serde_json::from_str(&line).map_err(|e| e.to_string())
     }
 
+    // verus-boundary 0a8534e238a75a78b555fc2ec1fcd00fade5d738168849e0e19226dc81a98816 Read and write the roadmap client wire protocol.
     fn send(output: &mut impl Write, value: &Value) -> Result<(), String> {
         serde_json::to_writer(&mut *output, value).map_err(|e| e.to_string())?;
         output
@@ -280,6 +288,7 @@ mod native {
     }
 
     impl<R: BufRead, W: Write> Octokit<'_, R, W> {
+        // verus-boundary 36e665693529f03046c7c1e8fab43e3704f1a26ee3b89108a89291b1d700933f Read and write the roadmap client wire protocol.
         fn exchange(&mut self, method: Method, body: Option<Value>) -> Result<Response, String> {
             self.rejected = false;
             let (namespace, name, extra) = method.octokit();
@@ -303,6 +312,7 @@ mod native {
     }
 
     impl<R: BufRead, W: Write> Client for Octokit<'_, R, W> {
+        // verus-boundary 6732678f497c729bef66382e8bc415145a745853ac81bebb57abeae2f906c592 Translate the API response to the registered roadmap decision.
         fn decision<T>(
             &mut self,
             command: &'static str,
@@ -319,6 +329,7 @@ mod native {
             }
             result
         }
+        // verus-boundary cf34d69cd4ad444399af36a386248fe70e0663d080bd5e1d3d9262931da101f2 Exchange issue and label requests with the native GitHub client.
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String> {
             match self.exchange(method, body)? {
                 Response::Data(value) => Ok(value),
@@ -326,6 +337,7 @@ mod native {
             }
         }
 
+        // verus-boundary b773b06e1e99811523a76df6b1f6ec844de85b79455f76a229663967de2e36d5 Exchange issue and label requests with the native GitHub client.
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String> {
             let (method, body) = label_request(step);
             match self.exchange(method, body)? {
@@ -335,6 +347,7 @@ mod native {
         }
     }
 
+    // verus-boundary ee0ace6269f07622275c3dab1a8eb9066ef1736c151de51ab9df3022b4fcd289 Read and write the roadmap client wire protocol.
     pub fn run(
         mut input: impl BufRead,
         mut output: impl Write,

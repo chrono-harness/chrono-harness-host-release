@@ -102,6 +102,7 @@ pub mod host {
     }
 
     impl Failure {
+        // verus-boundary d5dc05f405bb934bb6c489cb9cfee9ed81e8cf789c042d4c7e2022f2a4419f01 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn typed(class: &'static str, reason: impl Into<String>) -> Self {
             Self {
                 class,
@@ -115,6 +116,7 @@ pub mod host {
             }
         }
 
+        // verus-boundary 58321aebe8d6b27a8f37c0aade2d7f3434cf892e949dab265324ad67d2c3ebe7 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn http(
             status: u16,
             reason: &str,
@@ -138,6 +140,7 @@ pub mod host {
             }
         }
 
+        // verus-boundary 975ed8db1066ff10ef67d76fafff6fe361e790766ee853309cf8fa136cffde37 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn gh_exit(args: &[String], exit: i32, native: Option<String>) -> Self {
             Self {
                 class: "subprocess.CalledProcessError",
@@ -159,10 +162,12 @@ pub mod host {
             }
         }
 
+        // verus-boundary 7f0e72c4761023d667c8bfca8e2eaecaed781b66af0ffb2f7c6ca44c0294e8fc Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn runtime(reason: impl Into<String>) -> Self {
             Self::typed("RuntimeError", reason)
         }
 
+        // verus-boundary 2b1947ad5a84b15247aafe54c3853b06c3711aff65c0398d91aca6b99afe8296 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn key(key: &str) -> Self {
             Self {
                 class: "KeyError",
@@ -176,6 +181,7 @@ pub mod host {
             }
         }
 
+        // verus-boundary b49a834e281e2498c2da4c4189c2765ce3fece20dba67a9ccfd04c969c54aa67 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn io(error: io::Error, path: &Path) -> Self {
             let class = match error.kind() {
                 io::ErrorKind::NotFound => "FileNotFoundError",
@@ -208,6 +214,7 @@ pub mod host {
             }
         }
 
+        // verus-boundary ed2cf36b1657e5af3ddd61a336def64af4e673da5f9083219a900edd26fbb970 Obtain the caller's environment or serialized event input.
         pub(crate) fn event_input(self) -> Self {
             if self.json_source.is_some() {
                 self.at("plan.decode_event")
@@ -216,6 +223,7 @@ pub mod host {
             }
         }
 
+        // verus-boundary 2debf4af18f365daee5bb8b5cd2e100948554145cf344cab78d14e4731d1ebcc Obtain the caller's environment or serialized event input.
         pub(crate) fn source_request(mut self) -> Self {
             if let Some(reason) = self.http_reason.take() {
                 self.reason = reason;
@@ -223,12 +231,14 @@ pub mod host {
             self
         }
 
+        // verus-boundary 5dd670bfe2bd764b45be612a94adb6e07135aaab3fd57fad8df0631aa0a6f04c Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn at(mut self, frame: &'static str) -> Self {
             self.frames.push(frame);
             self
         }
 
         /// Structured receipt shared by the process CLI and in-process command adapters.
+        // verus-boundary 7dbbf1dec5ed9d6f44d2e9058503ef64ea463649bc251ccdf4303eb09dd73143 Emit the CLI diagnostic and translate process completion.
         pub fn diagnostic(&self) -> serde_json::Value {
             let mut report = serde_json::json!({"class": self.class, "message": self.reason,
                 "frames": self.frames.iter().rev().collect::<Vec<_>>()});
@@ -244,20 +254,24 @@ pub mod host {
             report
         }
 
+        // verus-boundary fd0e38c7f76f8f55856ae6f01d2652dd79cd89013d36d13bdf7d8228dfb5c6dc Emit the CLI diagnostic and translate process completion.
         pub(crate) fn native(self) -> String {
             self.native.unwrap_or(self.reason)
         }
     }
     impl From<Failure> for String {
+        // verus-boundary 0a6010521bf72f73fec3f8c6d60310989d25a0624f3885ea619149072f5d1715 Represent native process, HTTP and input failures in the CLI error format.
         fn from(reason: Failure) -> Self {
             reason.native()
         }
     }
 
+    // verus-boundary 12a8cb2e859232e2e6ccce119c0dc2bd4dd715e7cb66e28817cb02696479d0fe Obtain the caller's environment or serialized event input.
     pub(crate) fn env(key: &str) -> Result<String, Failure> {
         std::env::var(key).map_err(|_| Failure::key(key))
     }
 
+    // verus-boundary 16978ac4b33ffbc8de3295728cfdd81aab06247e47e92d086b57264800db8e74 Obtain the caller's environment or serialized event input.
     pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
         let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
         let text = utf8(&bytes).map_err(|mut failure| {
@@ -269,6 +283,7 @@ pub mod host {
 
     /// The caller owns the private output file. Business stdout and subprocess diagnostics
     /// keep their original streams and each publication operation executes exactly once.
+    // verus-boundary ccabcad90c37c249692362d4150e2bbdec52e3813b0bd3917d286bdfe4f1c18f Emit the CLI diagnostic and translate process completion.
     pub fn finish_diagnostic(result: Result<(), Failure>, output: &Path) -> Result<i32, String> {
         let status = super::public_result(result.is_ok());
         if let Err(error) = result {
@@ -282,6 +297,7 @@ pub mod host {
         Ok(status)
     }
 
+    // verus-boundary 906cfbfeea96249807f2e1caef9c361daaa66800c3c07f6b6593c0669941f4a1 Emit the CLI diagnostic and translate process completion.
     pub fn finish(result: Result<(), Failure>) -> i32 {
         let status = super::public_result(result.is_ok());
         if let Err(error) = result {
@@ -291,21 +307,25 @@ pub mod host {
     }
 
     impl From<String> for Failure {
+        // verus-boundary 7c7752ac3886c44283ebd7f5e690575bc050115796bc2f1b60240e238527ee8c Represent native process, HTTP and input failures in the CLI error format.
         fn from(reason: String) -> Self {
             Self::typed("ValueError", reason)
         }
     }
     impl From<&str> for Failure {
+        // verus-boundary 887c9cbde73a269dd1d8758cc52e08f71d1e45955bf6c73c7ebabe7aeb06c689 Represent native process, HTTP and input failures in the CLI error format.
         fn from(reason: &str) -> Self {
             Self::typed("ValueError", reason)
         }
     }
     impl std::fmt::Display for Failure {
+        // verus-boundary afbbbf2dda67dac9bb2ca542513c4874fa7614d2a653aedb2d0740ec74130913 Represent native process, HTTP and input failures in the CLI error format.
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "{}: {}", self.class, self.reason)
         }
     }
 
+    // verus-boundary ae4eeec23c15763f8645a611fa5a2f27ecfbe8571f319282b12c6dfa5987ca47 Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Failure> {
         std::str::from_utf8(bytes).map_err(|error| {
             let start = error.valid_up_to();
@@ -329,6 +349,7 @@ pub mod host {
         })
     }
 
+    // verus-boundary c9cd4393e03981060eb6e94778fe5548ce93150c9328f0014c075eeb563bb7bb Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn json_input(text: &str) -> Result<Value, Failure> {
         serde_json::from_str(text).map_err(|error| {
             // serde_json columns count bytes. Python reports a character column and offset.
@@ -381,6 +402,7 @@ pub mod host {
         })
     }
 
+    // verus-boundary 19cf9d01f4eedbab6694aad88099daaf308c0aab56b4db99e3534b50f17dac64 Decode CLI bytes and preserve quoting and JSON error locations.
     fn quoted(value: &str) -> String {
         let quote = if value.contains('\'') && !value.contains('"') {
             '"'
@@ -405,6 +427,7 @@ pub mod host {
         result
     }
 
+    // verus-boundary d4af0f5c332884c748df58ad0818f6f7a0f53e6eeb5fa0dcf7ae8bc7ed88b2d5 Decode CLI bytes and preserve quoting and JSON error locations.
     fn command_text(args: &[String]) -> String {
         let words = std::iter::once("gh")
             .chain(args.iter().map(String::as_str))
@@ -425,6 +448,7 @@ pub mod host {
     where
         F: FnMut(&[String], Option<&Value>, bool) -> Result<Output, Failure>,
     {
+        // verus-boundary e92ab8fedad5b0e538a42bd635a68574a7b790660ee3599cbf16b4ba2671320a Exchange serialized requests and exit details with the requested component.
         fn request(
             &mut self,
             method: &str,
@@ -482,6 +506,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary df5908746a37a821c6fdb8ad9f4f997cbc69b9631b7defe36fc0cce5a0f6d440 Exchange serialized requests and exit details with the requested component.
     fn execute(args: &[String], body: Option<&Value>, patch: bool) -> Result<Output, Failure> {
         // File-backed pipes keep the 60-second deadline independent of buffer size.
         let temporary = |error| Failure::io(error, &std::env::temp_dir());
@@ -586,6 +611,7 @@ pub mod host {
         ),
     ];
 
+    // verus-boundary 73c1c508b91e0d4876312a7cbdfe14cd36dfb3e628966544d45e627527c65d72 Format the usage and help text for the command line.
     pub fn usage(program: &str, width: usize) -> String {
         let mut out = format!("usage: {program}");
         let own_line = out.len() > width.saturating_mul(3) / 4;
@@ -607,6 +633,7 @@ pub mod host {
     }
 
     // All help text is fixed ASCII. Break long words only when the word itself exceeds the column width.
+    // verus-boundary 5e6c8d41164932da35ae634e9be0440279ffd0160f5a0775cd4463ea790ba189 Format the usage and help text for the command line.
     fn prose(text: &str, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
@@ -631,6 +658,7 @@ pub mod host {
         lines
     }
 
+    // verus-boundary 7578133c12fba6ed8d72d718e4b0102bb5c5566669a37b9fecbd77e8acffa00d Format the usage and help text for the command line.
     pub fn help(program: &str, width: usize) -> String {
         let mut lines = vec![usage(program, width), String::new()];
         lines.extend(prose(
@@ -668,6 +696,7 @@ pub mod host {
         Option(usize, Option<&'a str>),
     }
 
+    // verus-boundary d1dec5df2cd8dabe5d540515b5c8ae59b95de0e581517a20cda6c2eb757afb64 Decode OS argv and option abbreviations with short_help_value and option_value.
     fn token(arg: &str) -> Token<'_> {
         if arg == "--" {
             return Token::End;
@@ -710,6 +739,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary fdb1fd4c06e19c4b3418b6f5b59566537420a45c6314e26d7c8513a36c2ee6aa Decode OS argv and option abbreviations with short_help_value and option_value.
     pub fn parse(path: &Path, args: &[String]) -> Result<Option<Request>, String> {
         let mut values: [Option<String>; 5] = Default::default();
         let mut refresh = false;
@@ -784,6 +814,7 @@ pub mod host {
         }))
     }
 
+    // verus-boundary fcbd7593f12a4e2f5ec6bbd4e2cccd50015e3d253cdfef4ed6e70bcb5290a4f4 Connect the argument parser to the command process.
     pub fn run(path: &Path, columns: usize, args: &[String]) -> i32 {
         let program = path
             .file_name()

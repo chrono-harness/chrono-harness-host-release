@@ -94,6 +94,7 @@ pub struct Summary {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 75f497418f636b37d0ee438aa268219348e7e16eaa80a860c3aeaf4952598ebc Run the configured bootstrap process and deserialize its platform report.
 pub fn query<T: DeserializeOwned>(
     root: &Path,
     environment: &Environment,
@@ -162,6 +163,7 @@ pub fn query<T: DeserializeOwned>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 745fae7e6fa15121748a20772b5267e025b47fc40a742a84b83a4527b50df384 Read the process directory and environment for bootstrap.
 pub fn native_platform(timeout_seconds: u64) -> Result<NativePlatform, String> {
     query(
         &std::env::current_dir().map_err(|e| e.to_string())?,

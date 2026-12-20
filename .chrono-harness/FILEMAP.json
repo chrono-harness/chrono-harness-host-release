@@ -20,10 +20,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1251,10 +1247,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1276,10 +1268,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1301,10 +1289,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1326,10 +1310,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1351,10 +1331,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1376,10 +1352,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1401,10 +1373,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1426,10 +1394,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1451,10 +1415,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1488,10 +1448,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1513,10 +1469,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1538,10 +1490,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1563,10 +1511,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1588,10 +1532,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1613,10 +1553,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1638,10 +1574,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1663,10 +1595,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1688,10 +1616,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1713,10 +1637,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1738,10 +1658,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1763,10 +1679,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1788,10 +1700,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1813,10 +1721,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1838,10 +1742,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1863,10 +1763,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1888,10 +1784,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1913,10 +1805,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1938,10 +1826,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -1963,10 +1847,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -2037,10 +1917,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -2062,10 +1938,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -2087,10 +1959,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -2112,10 +1980,6 @@
           {
             "path": "crates/host-release/src/verified_recipe.rs",
             "operation": "verify.release-recipe"
-          },
-          {
-            "path": "crates/host-release-tests/tests/verified_recipe.rs",
-            "operation": "verify.release-recipe-tests"
           }
         ]
       }
@@ -2476,6 +2340,16 @@
       "kind": "test-execution",
       "from": "project:host-release",
       "to": "test:host-release-tests"
+    },
+    {
+      "kind": "test-execution",
+      "from": "tool:chrono-judge-registration",
+      "to": "test:host-release-tests"
+    },
+    {
+      "kind": "test-execution",
+      "from": "input:chrono-judge-registration",
+      "to": "test:host-release-tests"
     }
   ],
   "cost_models": {
@@ -2496,6 +2370,7 @@
   "execution_plans": {
     "test:host-release-tests": {
       "operations": [
+        "validate.rust-contracts",
         "prepare.release-proof-directory",
         "verify.release-recipe",
         "verify.release-recipe-tests",

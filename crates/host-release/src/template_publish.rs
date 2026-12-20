@@ -5,6 +5,33 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn stable_mode(mode: &str) -> (decision: Option<bool>)
+    ensures decision == if mode@ == "stable"@ { Some(true) }
+        else if mode@ == "preview"@ { Some(false) } else { None },
+{
+    if super::same_text(mode, "stable") { Some(true) }
+    else if super::same_text(mode, "preview") { Some(false) }
+    else { None }
+}
+
+pub fn landing_source(binary: bool, source_matches: bool) -> (ok: bool)
+    ensures ok == (!binary && source_matches),
+{ !binary && source_matches }
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum Publication { Create, Resume, Replay, Invalid }
+
+pub fn publication(action: &str) -> (step: Publication)
+    ensures step == (if action@ == "replay"@ { Publication::Replay }
+        else if action@ == "create"@ { Publication::Create }
+        else if action@ == "resume"@ { Publication::Resume } else { Publication::Invalid }),
+{
+    if super::same_text(action, "replay") { Publication::Replay }
+    else if super::same_text(action, "create") { Publication::Create }
+    else if super::same_text(action, "resume") { Publication::Resume }
+    else { Publication::Invalid }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Existing { Unrelated, Verify, Unfinished }
 
@@ -61,22 +88,18 @@ pub mod host {
         path::{Path, PathBuf},
     };
 
+    // verus-boundary 12fb954c970115de01dc4573a88bb39d1d9a922c5f9bffe5d9498a04acb4e70c Decode a typed field from the GitHub response.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
         row[key].as_str().ok_or_else(|| format!("missing {key}"))
     }
+    // verus-boundary 2903b31c42902be84e7409e6ebef54c3aaae0965591925d6f322d2dea69aa6a5 Decode a typed field from the GitHub response.
     fn number(row: &Value, key: &str) -> Result<u64, String> {
         row[key]
             .as_u64()
             .or_else(|| row[key].as_str()?.parse().ok())
             .ok_or_else(|| format!("invalid {key}"))
     }
-    fn require(observed: bool, message: &str) -> Result<(), String> {
-        if observed {
-            Ok(())
-        } else {
-            Err(message.to_owned())
-        }
-    }
+    use super::super::require;
     /// The original source command invokes these release judges through the caller's PATH.
     pub trait PublishJudge {
         fn judge(&mut self, command: &str, request: Value) -> Result<Value, String>;
@@ -85,6 +108,7 @@ pub mod host {
     struct TemplateJudge;
 
     impl PublishJudge for TemplateJudge {
+        // verus-boundary b1fd0e6a7355dcd30a2f7634a71c9ad8419a4f4c31b690f80ffe94b98533fd65 Encode release or ref evidence for the publication judge.
         fn judge(&mut self, command: &str, request: Value) -> Result<Value, String> {
             let text = request.to_string();
             match command {
@@ -97,6 +121,7 @@ pub mod host {
             }
         }
     }
+    // verus-boundary 60c37af6706605a51e9446cbad432a4540dfe510db9b899519a74255c881d7b1 Encode release or ref evidence for the publication judge.
     fn check_release(
         release: &Value,
         tag: &str,
@@ -109,6 +134,7 @@ pub mod host {
             json!({"release":release,"tag":tag,"prerelease":preview,"draft":draft,"assets":assets});
         judge.judge("template-release-v1", data).map(|_| ())
     }
+    // verus-boundary 7e0419ceba713fb861b6f684de50d8b09a727e359328e70e1e8488a6b5e1c67f Encode release or ref evidence for the publication judge.
     fn check_ref(
         name: &str,
         sha: &str,
@@ -122,6 +148,7 @@ pub mod host {
         Ok(())
     }
 
+    // verus-boundary 93dee60a8ccde9a2707d17ec374b2ad27a518835a0498db8c23ce62824b2b25b Decode HTTP response parts or encode a repository API path.
     pub(crate) fn http_parts<'a>(
         reply: &'a crate::publication::Reply,
         method: &str,
@@ -167,9 +194,11 @@ pub mod host {
         pub repo: &'a str,
     }
     impl<C: Commands> Github<'_, C> {
+        // verus-boundary b578dc8370729a2decbb0974caf39e1dc4904fa43ed48c986edff196d5be54bc Decode HTTP response parts or encode a repository API path.
         fn path(&self, tail: &str) -> String {
             format!("repos/{}/{tail}", self.repo)
         }
+        // verus-boundary f9803e3a9219ab3adddd1d28d13b9a96cf76c8c5e944cc2284803c5dce494587 Execute the GitHub transport and return the original response.
         fn request(
             &mut self,
             method: &str,
@@ -204,16 +233,20 @@ pub mod host {
             }
             Ok(codec::json(body)?)
         }
+        // verus-boundary 54ffe5aaa73fe76e17873c4b42eb76b7e0f7ff5fdedd8fadc44fb266d3071247 Execute the GitHub transport and return the original response.
         fn get(&mut self, tail: &str) -> Result<Value, Failure> {
             self.request("GET", tail, None, false)
         }
+        // verus-boundary 2e9fa545f960f56db8caf511f850c69034a20d6c195c3b3d595f4f24feea7e7c Execute the GitHub transport and return the original response.
         fn optional(&mut self, tail: &str) -> Result<Value, Failure> {
             self.request("GET", tail, None, true)
                 .map_err(|e| e.at("optional.request"))
         }
+        // verus-boundary 09779628f49a84902431db6630f7d5218a3b49d977fd86b490040382b1a263d4 Execute the GitHub transport and return the original response.
         fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, Failure> {
             self.request(method, tail, Some(data), false)
         }
+        // verus-boundary c1e5f619d95a1f53a6b191e3a6f0465a5c2c4389211f7033188e983eae963f01 Execute the GitHub transport and return the original response.
         fn release_command(&mut self, args: &[String]) -> Result<(), String> {
             let mut argv = vec!["release".to_owned()];
             argv.extend_from_slice(args);
@@ -229,6 +262,7 @@ pub mod host {
                 &format!("gh release exited {}", reply.exit),
             )
         }
+        // verus-boundary c33a36a87c05dacb781d408d5e100e08b1a3b9bd19de7d35921ddf53ef5ff657 Execute the GitHub transport and return the original response.
         fn config(&mut self, sha: &str) -> Result<Value, Failure> {
             super::super::template_plan::host::fixed_config(
                 self.commands,
@@ -238,6 +272,7 @@ pub mod host {
             )
         }
 
+        // verus-boundary d8410670e2235259bb5f7a6e1db8fa04885db4163a142822a258bbf6b52a6268 Execute the GitHub transport and return the original response.
         fn jobs(&mut self, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             let argv = vec![
                 "api".into(),
@@ -257,6 +292,7 @@ pub mod host {
             }
             Ok(jobs)
         }
+        // verus-boundary 6f86d5f5cc68d72036a975004f34caee54b273dcd5c3fd4ae957eeec39651945 Read paginated release records through next_page and return the requested tag.
         fn tagged(&mut self, tag: &str) -> Result<Value, Failure> {
             let public = self
                 .optional(&format!("releases/tags/{tag}"))
@@ -283,6 +319,7 @@ pub mod host {
                 page += 1;
             }
         }
+        // verus-boundary 836fe553fae6166b2be27827120328c60997e9b7d79675da02b58501caaee522 Supply candidate GitHub tags and commits to landing_preview.
         fn existing_landing(&mut self, tag: &str, sha: &str) -> Result<Option<String>, Failure> {
             let series = format!(
                 "{}.",
@@ -333,6 +370,7 @@ pub mod host {
             }
             Ok(None)
         }
+        // verus-boundary 944e019edc4f3f0f63376caef22b22b4fe1605b70e037067ee12b09e703bd146 Pass the observed tag, release and digests to the publication judge.
         fn state(
             &mut self,
             tag: &str,
@@ -349,12 +387,14 @@ pub mod host {
         }
     }
 
+    // verus-boundary d017eeb24ddb49f1d7732baf5ced2acc9889ec807434a51de00452d256b6f181 Render the configured platform binary filenames.
     pub(crate) fn binary_names(binary: &str) -> [String; 2] {
         [
             format!("{binary}-macos-aarch64"),
             format!("{binary}-linux-x86_64"),
         ]
     }
+    // verus-boundary 2512bad7d532e2cbf7481f04be566c9ed2be2c7057a1ab45da132f1c3cbd1760 Read checksums and serialize asset or release note data.
     fn checksums(
         dir: &Path,
         binary: &str,
@@ -398,12 +438,14 @@ pub mod host {
         expected.insert("SHA256SUMS".into(), files::sha256(manifest.as_bytes()));
         Ok(expected)
     }
+    // verus-boundary 611cef75b7d412e839a0061ebd3c6650678136a134c932898ad2bfbacdbb9d9e Read checksums and serialize asset or release note data.
     fn release_assets(digests: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         digests
             .iter()
             .map(|(key, digest)| (key.clone(), format!("sha256:{digest}")))
             .collect()
     }
+    // verus-boundary 345902638ca0ef15eabab11987041a43d3d5454dd7fcf411692e8cf852436bc4 Read checksums and serialize asset or release note data.
     pub fn notes_json(value: &Value, pretty: bool) -> Result<String, String> {
         let raw = if pretty {
             serde_json::to_string_pretty(value)
@@ -436,21 +478,25 @@ pub mod host {
 
     pub struct Env(pub BTreeMap<String, String>);
     impl Env {
+        // verus-boundary 1e70233b337f850aecfc28be2da8a08f47b8a921e0840f59db2896e4b4d2afe4 Read workflow environment values with the required wire type.
         fn read(&self, key: &str) -> Result<&str, Failure> {
             self.0
                 .get(key)
                 .map(String::as_str)
                 .ok_or_else(|| Failure::key(key))
         }
+        // verus-boundary 7063a7dc84f71973250d3d825425a14b6c52552407115aa375a1e8107fea8205 Read workflow environment values with the required wire type.
         fn value(&self, key: &str) -> Result<Value, Failure> {
             json_input(self.read(key)?)
         }
+        // verus-boundary b6b28fa04354337f72c2df4888d7fed98f128487a5b05cd49e266133b9db869c Read workflow environment values with the required wire type.
         fn integer(&self, key: &str) -> Result<u64, String> {
             self.read(key)?
                 .parse()
                 .map_err(|_| format!("invalid {key}"))
         }
     }
+    // verus-boundary 9dea08293120b5dcc8dc25f5f1f2a0a41e6f64ceb64c80a6fa51aaef1a607042 Supply build observations or notes to the external judge and decode the reply.
     pub fn origins<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -463,6 +509,7 @@ pub mod host {
             .map_err(Failure::native)
     }
 
+    // verus-boundary 8e4502343a8c4e97f5ce0066f07efb25cedd766ba7686084cc9857d23ea70e98 Supply build observations or notes to the external judge and decode the reply.
     fn origins_component<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -499,6 +546,7 @@ pub mod host {
         }
         Ok(judge.judge("template-binary-origins-v1", query)?)
     }
+    // verus-boundary b74f4ad91709a6db33a01e39fc3ec818342498424ecb10e001c8301db308c738 Supply build observations or notes to the external judge and decode the reply.
     fn draft_notes(
         release: &Value,
         expected: &str,
@@ -508,6 +556,7 @@ pub mod host {
         judge.judge("template-publication-v1",json!({"kind":"draft","release":release,"origins":true,"verify":verify,"expected":expected}))?
             .as_bool().ok_or_else(||"invalid draft decision".into())
     }
+    // verus-boundary 8b21d38d9f3a2054c41781d021a0d39cc5d1f5f4e759985e5cbf7dfa48db7dc1 Invoke the release asset transfer process.
     fn asset_command<C: Commands>(
         gh: &mut Github<C>,
         tag: &str,
@@ -524,10 +573,12 @@ pub mod host {
         ])
     }
 
+    // verus-boundary b1e69749fe89c54bd0acee9cc31b790ab2d713372713811ecff2f473e621bef5 Bind template or component CLI inputs and the selected GitHub transport.
     pub fn publish<C: Commands>(gh: &mut Github<C>, env: &Env) -> Result<Option<String>, String> {
         publish_component(gh, env).map_err(Failure::native)
     }
 
+    // verus-boundary aa83cf55b65482a0ca6851b814cab0ad8370451a69226543bed5573bfafddeb6 Bind template or component CLI inputs and the selected GitHub transport.
     pub fn publish_component<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -535,6 +586,7 @@ pub mod host {
         publish_script(gh, env, true)
     }
 
+    // verus-boundary 70d1d32f3ea3c71771d86de79178bb5567b62c4c9c77a6da6683fb2f2ac8811a Bind template or component CLI inputs and the selected GitHub transport.
     pub fn publish_script<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -543,6 +595,7 @@ pub mod host {
         publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
     }
 
+    // verus-boundary d29b0b644cb2b13447f38bbd3172d330d5018d5a862d01f038185a69a71031ac Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and typed publication actions.
     fn publish_from<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -560,10 +613,7 @@ pub mod host {
             .read("SOURCE_SHA")
             .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
         let config = gh.config(sha).map_err(|e| e.at("main.config"))?;
-        require(
-            matches!(mode, "preview" | "stable"),
-            "unsupported publication mode",
-        )?;
+        let stable = super::stable_mode(mode).ok_or("unsupported publication mode")?;
         let binary = match field(&config, "kind")? {
             "copier" => None,
             "binary" => Some(field(&config, "binary")?),
@@ -573,7 +623,6 @@ pub mod host {
         if !dist.is_dir() {
             fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
         }
-        let stable = mode == "stable";
         let landing = !original
             && super::token_at_landing(stable, env.0.get("LANDING").is_some_and(|s| !s.is_empty()));
         if !request_token_available {
@@ -657,7 +706,10 @@ pub mod host {
             )?;
         }
         let decision = gh.state(tag, sha, !stable, &digests, &release, judge)?;
-        if decision["action"] == "replay" {
+        use super::{Publication, publication};
+        let step = publication(field(&decision, "action")?);
+        require(step != Publication::Invalid, "invalid publication decision")?;
+        if step == Publication::Replay {
             if let Some(bin) = binary {
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 asset_command(gh, tag, tmp.path())?;
@@ -704,7 +756,7 @@ pub mod host {
             )?;
             let receipt = env.value("LANDING")?;
             require(
-                receipt["sha"] == sha,
+                super::landing_source(binary.is_some(), receipt["sha"] == sha),
                 "landing preview source differs from publication",
             )?;
             notes = format!(
@@ -718,13 +770,16 @@ pub mod host {
                 notes_json(evidence, true)?
             ));
         }
-        if decision["action"] == "create" {
+        if step == Publication::Create {
             release=gh.write("POST","releases",json!({"tag_name":tag,"target_commitish":sha,"name":tag,"body":notes,"draft":true,"prerelease":!stable}))?;
         }
         let address = format!("releases/{}", number(&release, "id")?);
         let current = gh.get(&address).map_err(|e| e.at("main.current"))?;
         let decision = gh.state(tag, sha, !stable, &digests, &current, judge)?;
-        require(decision["action"] == "resume", "expected a verified draft")?;
+        require(
+            publication(field(&decision, "action")?) == Publication::Resume,
+            "expected a verified draft",
+        )?;
         let has_origins = origins.is_some() || landing;
         if has_origins && draft_notes(&current, &notes, false, judge)? {
             gh.write("PATCH", &address, json!({"body":notes}))?;
@@ -767,16 +822,19 @@ pub mod host {
         check_release(&published, tag, !stable, false, &assets, judge)?;
         Ok(None)
     }
+    // verus-boundary 62eadf09793020c5a67d17016d3be72cb2a68445b1208da8733b316138e5db15 Bind template or component CLI inputs and the selected GitHub transport.
     pub fn run() -> Result<(), Failure> {
         run_mode(false)
     }
 
+    // verus-boundary 2a0dd1fe4248d1775b1e1b372c19e9b0f47351d349ddccb615ad0ba22d275ada Bind template or component CLI inputs and the selected GitHub transport.
     pub fn run_mode(copier_cli: bool) -> Result<(), Failure> {
         let mut commands = crate::publication::content::template_commands_for(copier_cli)?;
         run_from(&mut commands, &mut TemplateJudge, copier_cli, false)
     }
 
     /// Use the original host's command and network implementations for each publication operation.
+    // verus-boundary 298cdf6fef98c2703e2dfe947eba91ca7521ac92d615d78737a56e6253c04c53 Bind template or component CLI inputs and the selected GitHub transport.
     pub fn run_original(
         commands: &mut impl Commands,
         judge: &mut impl PublishJudge,
@@ -784,6 +842,7 @@ pub mod host {
         run_from(commands, judge, true, true)
     }
 
+    // verus-boundary 3f3cddfffbc52d3486bd87bd49c4c08fa55ccac3428002702612856741e6104d Bind template or component CLI inputs and the selected GitHub transport.
     fn run_from(
         commands: &mut impl Commands,
         judge: &mut impl PublishJudge,

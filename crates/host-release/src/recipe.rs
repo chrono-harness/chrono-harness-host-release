@@ -7,6 +7,65 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn owner_allows_write(count: usize, is_tracked: Option<bool>, collides: bool) -> (ok: bool)
+    ensures ok == (count == 1 && is_tracked == Some(false) && !collides),
+{ count == 1 && is_tracked == Some(false) && !collides }
+
+pub fn verification_inputs(unique: bool, all_builds: bool) -> (ok: bool)
+    ensures ok == (unique && all_builds),
+{ unique && all_builds }
+
+pub fn registered_jobs(exact: bool, distinct: bool) -> (ok: bool)
+    ensures ok == (exact && distinct),
+{ exact && distinct }
+
+pub fn invocation_valid(tool: bool, nul: bool) -> (ok: bool)
+    ensures ok == (tool && !nul),
+{ tool && !nul }
+
+pub fn collector_binding(id: bool, dotted: bool, duplicate: bool, exact: bool,
+    package: bool) -> (valid: bool)
+    ensures valid == (id && !dotted && !duplicate && exact && package),
+{ id && !dotted && !duplicate && exact && package }
+
+pub fn release_plan(schema: bool, assets: usize, version: &str) -> (ok: bool)
+    ensures ok == (schema && assets > 0 && version@.len() > 0),
+{ schema && assets != 0 && !version.is_empty() }
+
+pub fn frontend_binding(job: bool, business: bool, fresh: bool, cost: bool, profile: bool,
+    files_overlap: bool, units_overlap: bool, metadata_overlap: bool) -> (ok: bool)
+    ensures ok == (job && !business && fresh && cost && profile && !files_overlap
+        && !units_overlap && !metadata_overlap),
+{
+    job && !business && fresh && cost && profile && !files_overlap
+        && !units_overlap && !metadata_overlap
+}
+
+pub fn unit_inventory(manifests: bool, assets: bool, operations: bool) -> (ok: bool)
+    ensures ok == (manifests && assets && operations),
+{ manifests && assets && operations }
+
+pub fn consumer_binding(need: bool, distinct: bool, exact: bool) -> (ok: bool)
+    ensures ok == (need && distinct && exact),
+{ need && distinct && exact }
+
+pub fn build_binding(needs: usize, manifest: bool, asset: bool) -> (ok: bool)
+    ensures ok == (needs == 0 && manifest && asset),
+{ needs == 0 && manifest && asset }
+
+pub fn capacity(exact_costs: bool, populated: bool, units: usize, workers: usize,
+    unit_seconds: u64, platform_seconds: u64) -> (ok: bool)
+    ensures ok == (exact_costs && populated && 1 <= workers <= units
+        && unit_seconds > 0 && platform_seconds > 0),
+{
+    exact_costs && populated && units != 0 && workers > 0 && workers <= units
+        && unit_seconds != 0 && platform_seconds != 0
+}
+
+fn distinct_names(required: bool, total: usize, distinct: usize, valid: bool) -> (ok: bool)
+    ensures ok == (valid && total == distinct && (required ==> total > 0)),
+{ (!required || total != 0) && valid && distinct == total }
+
 fn needs_prepare_binding(rust_required: bool, is_compiler: bool) -> (needed: bool)
     ensures needed == (!rust_required || !is_compiler),
 {
@@ -34,17 +93,20 @@ use std::{
 pub const CONFIG: &str = ".chrono-harness/release/build.json";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9583841940987bebd59fa4f7b350ed6254345ef85e71b53a1f66afa33c2fd2d3 Format the recipe diagnostic.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_RECIPE: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 48069c4bc1e491b95c8527fdc92eeaf441965c4d7a9a17b1734b3e48ee2eade4 Read and deserialize a recipe file after native path validation.
 pub fn read_json(root: &Path, relative: &str) -> Result<Value, String> {
     let path = no_symlink_parents(root, relative)?;
     crate::codec::json(&fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0897e51f78f0047d1973b0922c94c5e77711ec77b35ff789215b7d39feb3e3ca Invoke the registered query tool with the supplied projects document.
 pub(crate) fn registration_view<T: serde::de::DeserializeOwned>(
     root: &Path,
     view: &str,
@@ -82,19 +144,25 @@ pub(crate) fn registration_view<T: serde::de::DeserializeOwned>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a8cdc752fd595e67b816aa10f6de3f6760619f3d72246fe4cd8210c9fa4e90a7 Compare path components with the OS path implementation.
 pub fn overlaps(a: &str, b: &str) -> bool {
     let (a, b) = (Path::new(a), Path::new(b));
     a.starts_with(b) || b.starts_with(a)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d315762eed8a379411c8a76b7a47c45ab5dc66e3c3b467a953083e1e6f5db9ae Supply the string set cardinality and decoded names to distinct_names.
 fn names(values: &[String], nonempty: bool) -> bool {
-    (!nonempty || !values.is_empty())
-        && values.iter().all(|s| !s.is_empty() && !s.contains('\0'))
-        && values.iter().collect::<BTreeSet<_>>().len() == values.len()
+    distinct_names(
+        nonempty,
+        values.len(),
+        values.iter().collect::<BTreeSet<_>>().len(),
+        values.iter().all(|s| !s.is_empty() && !s.contains('\0')),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 38e3de241287df896d02cb886e933aa6c74e2cbaf739c84227f3d4197b77d461 Compare the two deserialized string multisets after sorting.
 fn same_members<'a>(
     actual: impl Iterator<Item = &'a str>,
     expected: impl Iterator<Item = &'a str>,
@@ -106,11 +174,13 @@ fn same_members<'a>(
     actual == expected
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
+#[cfg(verus_keep_ghost)]
+use super::Invocation;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(tag = "kind", deny_unknown_fields))]
 pub enum Unit {
-    #[serde(rename = "build")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "build"))]
     Build {
         id: String,
         manifest: String,
@@ -118,7 +188,7 @@ pub enum Unit {
         needs: Vec<String>,
         handoff: String,
     },
-    #[serde(rename = "verify")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "verify"))]
     Verify {
         id: String,
         operation: String,
@@ -128,24 +198,47 @@ pub enum Unit {
     },
 }
 
-#[cfg(not(verus_keep_ghost))]
+verus! {
 impl Unit {
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> (out: &str)
+        ensures out@ == match self {
+            Self::Build { id, .. } => id@,
+            Self::Verify { id, .. } => id@,
+        },
+    {
         match self {
-            Self::Build { id, .. } | Self::Verify { id, .. } => id,
+            Self::Build { id, .. } => id.as_str(),
+            Self::Verify { id, .. } => id.as_str(),
         }
     }
-    pub fn needs(&self) -> &[String] {
+    pub fn needs(&self) -> (out: &[String])
+        ensures out@ == match self {
+            Self::Build { needs, .. } => needs@,
+            Self::Verify { needs, .. } => needs@,
+        },
+    {
         match self {
-            Self::Build { needs, .. } | Self::Verify { needs, .. } => needs,
+            Self::Build { needs, .. } => needs.as_slice(),
+            Self::Verify { needs, .. } => needs.as_slice(),
         }
     }
-    pub fn handoff(&self) -> &str {
+    pub fn handoff(&self) -> (out: &str)
+        ensures out@ == match self {
+            Self::Build { handoff, .. } => handoff@,
+            Self::Verify { handoff, .. } => handoff@,
+        },
+    {
         match self {
-            Self::Build { handoff, .. } | Self::Verify { handoff, .. } => handoff,
+            Self::Build { handoff, .. } => handoff.as_str(),
+            Self::Verify { handoff, .. } => handoff.as_str(),
         }
     }
-    pub fn invocation(&self) -> Invocation {
+    pub fn invocation(&self) -> (out: Invocation)
+        ensures out == match self {
+            Self::Build { .. } => Invocation::Build,
+            Self::Verify { rust_toolchain, .. } => Invocation::Verify { rust_toolchain: *rust_toolchain },
+        },
+    {
         match self {
             Self::Build { .. } => Invocation::Build,
             Self::Verify { rust_toolchain, .. } => Invocation::Verify {
@@ -153,18 +246,34 @@ impl Unit {
             },
         }
     }
-    pub fn asset(&self) -> Option<&str> {
+    pub fn asset(&self) -> (out: Option<&str>)
+        ensures match self {
+            Self::Build { asset, .. } => out is Some && out.unwrap()@ == asset@,
+            _ => out is None,
+        },
+    {
         match self {
-            Self::Build { asset, .. } => Some(asset),
+            Self::Build { asset, .. } => Some(asset.as_str()),
             _ => None,
         }
     }
-    pub fn operation(&self) -> Option<&str> {
+    pub fn operation(&self) -> (out: Option<&str>)
+        ensures match self {
+            Self::Verify { operation, .. } => out is Some && out.unwrap()@ == operation@,
+            _ => out is None,
+        },
+    {
         match self {
-            Self::Verify { operation, .. } => Some(operation),
+            Self::Verify { operation, .. } => Some(operation.as_str()),
             _ => None,
         }
     }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Unit {
+    // verus-boundary 9dfa0f84ab97d4d8b2e3f4b78567dcf8229a1aa2ee3ef5cb89066aacddbdad91 Serialize the unit into its receipt representation.
     pub fn value(&self) -> Value {
         serde_json::to_value(self).expect("serializable release unit")
     }
@@ -226,6 +335,7 @@ pub struct NativeFrontend {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 862932b8b386af2af4f4df60cecbbb418dd72fc42b926dc0454bda6268757eba Deserialize an explicitly present Boolean through serde.
 fn present_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
 }
@@ -297,10 +407,12 @@ pub enum Scope<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Loaded {
+    // verus-boundary 44daa00da30cc4bb4dffbda321050c8ed77ac3d90ed6ba8809948f5cca797b80 Supply the disk reader for recipe loading.
     pub fn load(root: &Path) -> Result<Self, String> {
         Self::load_from(root, |path| read_json(root, path))
     }
 
+    // verus-boundary 2579196ad254ac6738a8157540254329f07b11603bccf90e48b930f3da89c5af Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
     pub(crate) fn load_from(
         root: &Path,
         read: impl Fn(&str) -> Result<Value, String>,
@@ -326,10 +438,11 @@ impl Loaded {
         let staging = &recipe.consumer_staging;
         let plan: ReleasePlan =
             serde_json::from_value(read(&staging.release_plan)?).map_err(error)?;
-        if plan.schema != "chrono-release-plan/v1"
-            || plan.assets.is_empty()
-            || plan.version.is_empty()
-        {
+        if !release_plan(
+            plan.schema == "chrono-release-plan/v1",
+            plan.assets.len(),
+            &plan.version,
+        ) {
             return Err(error("unsupported or empty consumer release plan"));
         }
         let sources: Vec<_> = plan.assets.values().cloned().collect();
@@ -365,7 +478,11 @@ impl Loaded {
                         })
                     })
                     .collect();
-                if owners.len() != 1 || owners[0]["tracked"] != false {
+                if !owner_allows_write(
+                    owners.len(),
+                    owners.first().and_then(|v| v["tracked"].as_bool()),
+                    false,
+                ) {
                     return Err(error("consumer destination needs one untracked artifact"));
                 }
                 no_symlink_parents(
@@ -405,9 +522,10 @@ impl Loaded {
                 .get(operation)
                 .and_then(|v| v.first())
                 .ok_or_else(|| error(format!("unknown registered operation: {operation}")))?;
-            if !recipe.tools.contains_key(&action.tool)
-                || action.argv.iter().any(|a| a.contains('\0'))
-            {
+            if !invocation_valid(
+                recipe.tools.contains_key(&action.tool),
+                action.argv.iter().any(|a| a.contains('\0')),
+            ) {
                 return Err(error("invalid operation tool or argv"));
             }
             actions.insert(operation.clone(), action.clone());
@@ -430,10 +548,11 @@ impl Loaded {
                     needs,
                     ..
                 } => {
-                    if !needs.is_empty()
-                        || !recipe.manifests.contains(manifest)
-                        || !plan.assets.contains_key(asset)
-                    {
+                    if !build_binding(
+                        needs.len(),
+                        recipe.manifests.contains(manifest),
+                        plan.assets.contains_key(asset),
+                    ) {
                         return Err(error(
                             "unknown build manifest/asset or nonempty build needs",
                         ));
@@ -458,45 +577,48 @@ impl Loaded {
             }
             handoffs.push(unit.handoff().to_owned());
         }
-        if !same_members(
-            builds.values().map(|u| match u {
-                Unit::Build { manifest, .. } => manifest.as_str(),
-                _ => unreachable!(),
-            }),
-            recipe.manifests.iter().map(String::as_str),
-        ) || !same_members(
-            builds.values().map(|u| u.asset().unwrap()),
-            plan.assets.keys().map(String::as_str),
-        ) || !same_members(
-            tests.values().map(|u| u.operation().unwrap()),
-            recipe.verification_operations.iter().map(String::as_str),
+        if !unit_inventory(
+            same_members(
+                builds.values().map(|u| match u {
+                    Unit::Build { manifest, .. } => manifest.as_str(),
+                    _ => unreachable!(),
+                }),
+                recipe.manifests.iter().map(String::as_str),
+            ),
+            same_members(
+                builds.values().map(|u| u.asset().unwrap()),
+                plan.assets.keys().map(String::as_str),
+            ),
+            same_members(
+                tests.values().map(|u| u.operation().unwrap()),
+                recipe.verification_operations.iter().map(String::as_str),
+            ),
         ) {
             return Err(error(
                 "units must cover each manifest, asset and unfiltered operation exactly once",
             ));
         }
         for unit in tests.values() {
-            if !names(unit.needs(), false)
-                || unit
-                    .needs()
-                    .iter()
-                    .any(|n| !builds.contains_key(n.as_str()))
-            {
+            if !verification_inputs(
+                names(unit.needs(), false),
+                unit.needs().iter().all(|n| builds.contains_key(n.as_str())),
+            ) {
                 return Err(error(
                     "verification needs must be unique declared build units",
                 ));
             }
         }
         let collector = &recipe.collector;
-        if !policy::delivery::job_id(collector.id.as_bytes())
-            || collector.id.contains('.')
-            || ids.contains(&collector.id)
-            || !same_members(
+        if !collector_binding(
+            policy::delivery::job_id(collector.id.as_bytes()),
+            collector.id.contains('.'),
+            ids.contains(&collector.id),
+            same_members(
                 collector.needs.iter().map(String::as_str),
                 ids.iter().map(String::as_str),
-            )
-            || !plan.assets.contains_key(&collector.package_asset)
-        {
+            ),
+            plan.assets.contains_key(&collector.package_asset),
+        ) {
             return Err(error(
                 "collector needs exact build/test membership and package asset",
             ));
@@ -509,21 +631,23 @@ impl Loaded {
             return Err(error("collector metadata overlaps handoff"));
         }
         ids.insert(collector.id.clone());
-        if ids != recipe.unit_costs.keys().cloned().collect()
-            || recipe.unit_costs.values().any(String::is_empty)
-            || recipe.units.is_empty()
-            || !(1..=recipe.units.len()).contains(&recipe.local_workers)
-            || recipe.limits.unit_seconds == 0
-            || recipe.limits.platform_seconds == 0
-        {
+        if !capacity(
+            ids == recipe.unit_costs.keys().cloned().collect(),
+            recipe.unit_costs.values().all(|s| !s.is_empty()),
+            recipe.units.len(),
+            recipe.local_workers,
+            recipe.limits.unit_seconds,
+            recipe.limits.platform_seconds,
+        ) {
             return Err(error(
                 "release units need exact costs and positive limits/workers",
             ));
         }
         for bindings in recipe.native_jobs.values() {
-            if ids != bindings.keys().cloned().collect()
-                || !names(&bindings.values().cloned().collect::<Vec<_>>(), true)
-            {
+            if !registered_jobs(
+                ids == bindings.keys().cloned().collect(),
+                names(&bindings.values().cloned().collect::<Vec<_>>(), true),
+            ) {
                 return Err(error(
                     "native jobs need explicit exact unique unit bindings",
                 ));
@@ -539,21 +663,22 @@ impl Loaded {
             .collect();
         let mut frontend_jobs = BTreeSet::new();
         for frontend in recipe.native_frontends.values() {
-            if !policy::delivery::job_id(frontend.job.as_bytes())
-                || business_jobs.contains(&frontend.job)
-                || !frontend_jobs.insert(&frontend.job)
-                || frontend.cost.trim().is_empty()
-                || !frontend
+            if !frontend_binding(
+                policy::delivery::job_id(frontend.job.as_bytes()),
+                business_jobs.contains(&frontend.job),
+                frontend_jobs.insert(&frontend.job),
+                !frontend.cost.trim().is_empty(),
+                frontend
                     .bootstrap_profile
-                    .starts_with(".chrono-harness/ci/")
-                || overlaps(&frontend.executable, &frontend.bootstrap_report)
-                || handoffs
+                    .starts_with(".chrono-harness/ci/"),
+                overlaps(&frontend.executable, &frontend.bootstrap_report),
+                handoffs
                     .iter()
                     .chain(destinations.iter())
                     .chain(sources.iter())
-                    .any(|p| overlaps(&frontend.directory, p))
-                || overlaps(&frontend.directory, &collector.dependency_metadata)
-            {
+                    .any(|p| overlaps(&frontend.directory, p)),
+                overlaps(&frontend.directory, &collector.dependency_metadata),
+            ) {
                 return Err(error("invalid or overlapping native frontend binding"));
             }
             for relative in [
@@ -586,10 +711,11 @@ impl Loaded {
                             .is_some_and(|p| p.ends_with('/') && directory.starts_with(p))
                     })
                     .collect();
-                if owners.len() != 1
-                    || owners[0]["tracked"] != false
-                    || selected.iter().any(|p| overlaps(relative, p))
-                {
+                if !owner_allows_write(
+                    owners.len(),
+                    owners.first().and_then(|v| v["tracked"].as_bool()),
+                    selected.iter().any(|p| overlaps(relative, p)),
+                ) {
                     return Err(error(
                         "failure evidence needs nonoverlapping untracked artifact owners",
                     ));
@@ -614,13 +740,14 @@ impl Loaded {
             assets.sort_unstable();
             let contract = recipe.verification_consumers.get(*name);
             let (status, need, findings) = if let Some(contract) = contract {
-                if contract.need.trim().is_empty()
-                    || !names(&contract.release_assets, false)
-                    || !same_members(
+                if !consumer_binding(
+                    !contract.need.trim().is_empty(),
+                    names(&contract.release_assets, false),
+                    same_members(
                         contract.release_assets.iter().map(String::as_str),
                         assets.iter().copied(),
-                    )
-                {
+                    ),
+                ) {
                     return Err(format!(
                         "E_RELEASE_CONSUMPTION: execution dependencies differ from consumer assets: {name}"
                     ));
@@ -648,6 +775,7 @@ impl Loaded {
         })
     }
 
+    // verus-boundary 2241671e9dfead6417becbb9cb5ee6887df71b3b8f68c2f5b419b9fef7aa1614 Look up the unit by its decoded registry key.
     pub fn unit(&self, id: &str) -> Result<&Unit, String> {
         self.recipe
             .units
@@ -657,6 +785,7 @@ impl Loaded {
     }
 
     /// 只观察当前 scope 实际需要的工具与 manifest；汇总不解析 Rust 绑定。
+    // verus-boundary cb6daa385b4d5001bc682b8d75c7df4a78971a2b9e83d0fb1f4f3dc1fac3c715 Resolve the requested program names against native platform tool paths.
     pub fn tools(
         &self,
         root: &Path,

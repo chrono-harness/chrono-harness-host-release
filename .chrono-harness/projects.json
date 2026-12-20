@@ -15,6 +15,14 @@
       "root": "crates/host-release",
       "test_project": "host-release-tests",
       "actions": {
+        "contracts": {
+          "operation": "validate.rust-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json"
+          ]
+        },
         "prepare_proof_directory": {
           "operation": "prepare.release-proof-directory",
           "tool": "bash",

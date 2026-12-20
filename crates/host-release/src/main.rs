@@ -79,6 +79,7 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5a55538ebc2687f1fc23e99ab42177577a5615afe70c341da08678b679699ad4 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
@@ -476,6 +477,7 @@ fn run() -> Result<i32, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0c10edda8fdcb04967079574f2ec64784edc86fad152b7883d25d9e5221ae888 Translate CLI completion to the process exit status.
 fn main() -> ExitCode {
     let code = match run() {
         Ok(code) => code,

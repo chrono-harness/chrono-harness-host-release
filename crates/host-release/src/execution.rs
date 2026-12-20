@@ -16,6 +16,21 @@ use crate::verified_recipe::{
 };
 
 verus! {
+pub fn import_asset(build: bool, selected: bool) -> (needed: bool)
+    ensures needed == (build && selected),
+{ build && selected }
+
+pub fn consistent_compiler(requires_rust: bool, mismatch: bool) -> (ok: bool)
+    ensures ok == (requires_rust ==> !mismatch),
+{ !requires_rust || !mismatch }
+
+pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
+    count: usize, platform: bool) -> (ok: bool)
+    ensures ok == (schema && version && commit && tree && count == 1 && platform),
+{
+    count == 1 && platform && schema && version && commit && tree
+}
+
 /// Selection and version receipts both use this order.
 pub fn compiler_names() -> (names: [&'static str; 2])
     ensures names[0]@ == "cargo"@, names[1]@ == "rustc"@,
@@ -118,11 +133,13 @@ use std::{
 pub type Environment = BTreeMap<OsString, OsString>;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dc3cefc21ab89bcc0ec53c014ddf95f1cb84ae6b2c1ebcc2cdba8f4deac4cedf Format the native release execution error.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_EXECUTION: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c2ec496678f5bfb635a99fc364c1fd5800038c0d57615c00375036fd8f9fad6c Read the system clock for the original receipt.
 fn timestamp() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -133,6 +150,7 @@ fn timestamp() -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 178716992687262180dc3414aa40e0fb0de81e11cd35b63d4145f50989663c15 Convert OS environment and path values to receipt text.
 fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
     environment
         .get(std::ffi::OsStr::new(name))
@@ -142,6 +160,7 @@ fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4965e9c16156f59594c7a8c4dcc0b0d193753bd3559b68191734ce70ecff8714 Convert OS environment and path values to receipt text.
 fn path_text(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
@@ -149,6 +168,7 @@ fn path_text(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2beba41046cd9a2b056e9bbfd21b293c3208059adfd9ac5ee348b90728f4de49 Serialize the unit report to the filesystem.
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(error)?;
@@ -165,6 +185,7 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dc4571df78466b470dbc7c08fd11d7a02c9e6111ca048a69eccd497c7b70ac2a Observe executable metadata and original bytes from disk.
 fn executable(path: &Path) -> Result<Value, String> {
     let metadata = fs::metadata(path).map_err(error)?;
     let mode = metadata.permissions().mode() & 0o7777;
@@ -195,6 +216,7 @@ struct Execution<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Execution<'a> {
+    // verus-boundary e4a13ac97caf0b235d448f7db5b8aba2a51acee546bd42bb65867e994ce77e93 Open the native output and receipt files and resolve the selected tools.
     fn begin(
         root: &Path,
         output: &Path,
@@ -304,6 +326,7 @@ impl<'a> Execution<'a> {
         })
     }
 
+    // verus-boundary fe9dbeac34f0e808fd65ac363d968c651b5de9205056c5fc116c351b4d85f7b1 Append auxiliary error details to the native receipt.
     fn secondary(&mut self, component: &str, message: impl std::fmt::Display) {
         let message = message.to_string();
         let record = json!({"phase":self.phase,"component":component,"message":message});
@@ -320,6 +343,7 @@ impl<'a> Execution<'a> {
         );
     }
 
+    // verus-boundary e40b9d5d6c77261325a72b04f527d2395edd03681a1b6e64847da1b35ed3e8d1 Run the configured process and retain the actual command, streams and exit.
     fn run(
         &mut self,
         phase: &str,
@@ -443,6 +467,7 @@ impl<'a> Execution<'a> {
         Ok(captured.stdout.bytes)
     }
 
+    // verus-boundary 2aacf5d42a4b9667389c5b336f9dc01534249dad83522737b46f57b16864bac1 Run the configured process and retain the actual command, streams and exit.
     fn git(&mut self, phase: &str, args: &[&str]) -> Result<Vec<u8>, String> {
         let argv = std::iter::once(path_text(&self.tools["git"])?)
             .chain(args.iter().map(|s| (*s).to_owned()))
@@ -450,12 +475,14 @@ impl<'a> Execution<'a> {
         self.run(phase, argv, None)
     }
 
+    // verus-boundary 0dcd3e380befa45b29bb4993fa8afcbc9b959c7b1e4bcb53bcaefd8922bbfe6f Run the configured process and retain the actual command, streams and exit.
     fn text_run(&mut self, phase: &str, argv: Vec<String>) -> Result<String, String> {
         String::from_utf8(self.run(phase, argv, None)?)
             .map(|s| s.trim().to_owned())
             .map_err(error)
     }
 
+    // verus-boundary 17952c165909eddc9924e54345052594771e3e53f9e4168310d779fb903574cc Obtain the actual Git, host, compiler and workflow observations for the receipt.
     fn context(&mut self) -> Result<Lineage, String> {
         let source = String::from_utf8(self.git("source-identity", &["rev-parse", "HEAD"])?)
             .map_err(error)?
@@ -593,6 +620,7 @@ impl<'a> Execution<'a> {
         Ok(lineage)
     }
 
+    // verus-boundary 0aa35e1786c04bddbf5e569b049bf89a358bbeed3188589bff7a1e2195e6242b Invoke the registered compiler tools and capture their versions.
     fn toolchain(&mut self) -> Result<(), String> {
         let cfg = &self.loaded.recipe;
         let mut argv = vec![
@@ -651,6 +679,7 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
+    // verus-boundary fa42fe8c979cf5b557d692cdcca76e5fa07a62f083b0888262da8222d0d78843 Read final Git source identity and working tree state.
     fn final_source(&mut self) -> Result<(), String> {
         let clean = self.git(
             "source-clean-final",
@@ -669,6 +698,7 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
+    // verus-boundary 7a1000fc76e07867337dfe6e89a17ffada66f687732eeeaf5035436ac94a4f0c Read the selected staging inputs and journal the resulting filesystem writes.
     fn stage(&mut self) -> Result<Staging, String> {
         let mut staging = Staging::selected(self.loaded, &self.report["assets"])?;
         let destinations = staging.destinations();
@@ -691,6 +721,7 @@ impl<'a> Execution<'a> {
         Ok(staging)
     }
 
+    // verus-boundary a338bb9fa2bba1809acb560aedca5a5eb03c6f90bad034e7db120bb495b2aead Write streams and receipts using unit_completion and unit_exit.
     fn finish(mut self, outcome: Result<(), String>) -> i32 {
         let operation_failure = outcome.err();
         let child_failure = self.child_failure.take();
@@ -765,6 +796,7 @@ impl<'a> Execution<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 676365b64240062af21a40ff3a905337a92e3fbc368e79c0dfe0638906169c44 Copy the original process artifacts and retain their disk identities.
 fn retain_original(
     output: &Path,
     id: &str,
@@ -830,6 +862,7 @@ fn retain_original(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 707ef5ef9967de527772289f1abd72c85c58d574bfc58c0a48eb3cefca7560d4 Read the assembled manifest and file metadata for package_matches.
 fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Value, String> {
     let release = recipe::read_json(output, "release.json")?;
     let context = &report["context"];
@@ -842,14 +875,15 @@ fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Va
         },
         std::env::consts::ARCH
     );
-    if release["schema"] != "chrono-release/v1"
-        || release["version"] != context["release_identity"]["version"]
-        || release["source_commit"] != context["source_commit"]
-        || release["source_tree"] != context["source_tree"]
-        || release["platforms"]
-            .as_object()
-            .is_none_or(|p| p.len() != 1 || !p.contains_key(&platform))
-    {
+    let platforms = release["platforms"].as_object();
+    if !package_matches(
+        release["schema"] == "chrono-release/v1",
+        release["version"] == context["release_identity"]["version"],
+        release["source_commit"] == context["source_commit"],
+        release["source_tree"] == context["source_tree"],
+        platforms.map_or(0, |p| p.len()),
+        platforms.is_some_and(|p| p.contains_key(&platform)),
+    ) {
         return Err(error("final package source/version/platform mismatch"));
     }
     let members = release["platforms"][&platform]
@@ -900,6 +934,7 @@ fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Va
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aa048158647c95f9c7fd602acc2717c427a450c8e33d4d9c11b2653822f84c43 Invoke registered build, verification and package operations with the selected receipts, import_asset, consistent_compiler and staging observations.
 fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String> {
     let loaded = execution.loaded;
     if let Scope::Unit(id) = execution.scope {
@@ -939,7 +974,7 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
     let mut originals = BTreeMap::new();
     let mut fingerprint = None;
     for unit in &loaded.recipe.units {
-        if unit.asset().is_none() || !selected.contains_key(unit.id()) {
+        if !import_asset(unit.asset().is_some(), selected.contains_key(unit.id())) {
             continue;
         }
         execution.phase = format!("selected-build:{}", unit.id());
@@ -1061,9 +1096,10 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
                         &selected[unit.id()],
                     )?,
                 };
-                if policy::requires_rust(&unit.invocation())
-                    && verified.compiler_fingerprint() != fingerprint
-                {
+                if !consistent_compiler(
+                    policy::requires_rust(&unit.invocation()),
+                    verified.compiler_fingerprint() != fingerprint,
+                ) {
                     return Err(error(
                         "selected verification toolchain differs from producers",
                     ));
@@ -1168,6 +1204,7 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0976d0154e670464e1b6248e12583b56e50c5c119a7031829571bcbfe0968c5d Adapt the selected unit and host environment to the native runner.
 pub fn scoped(
     root: &Path,
     output: &Path,

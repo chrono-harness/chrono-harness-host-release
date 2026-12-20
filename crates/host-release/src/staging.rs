@@ -9,6 +9,12 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn selected_source(path: Option<&str>, source: &str, explicit_null: bool) -> (ok: bool)
+    ensures ok == (explicit_null && match path { Some(p) => p@ == source@, None => false }),
+{
+    match path { Some(p) => explicit_null && same_text(p, source), None => false }
+}
+
 pub fn copied_member(digest: &str, expected: &str, size: u64, expected_size: u64) -> (valid: bool)
     ensures valid == (digest@ == expected@ && size == expected_size),
 {
@@ -32,6 +38,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 64d1d8ff45a63c6b4ba59559310b5d784feec5a2be7046b9fddd5865398f42d9 Format staging errors.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_STAGING: {message}")
 }
@@ -55,6 +62,7 @@ pub struct Staging {
 #[cfg(not(verus_keep_ghost))]
 impl Staging {
     /// assets 来自所选 build 原件；只取这些资产登记的消费目的地。
+    // verus-boundary 8c27b34fd636cf1c1651b368e9a6f1c11c347314574b638b22de95c4fb5d6166 Read the selected JSON identities through selected_source and decode the executable metadata.
     pub fn selected(loaded: &Loaded, assets: &Value) -> Result<Self, String> {
         let assets = assets
             .as_object()
@@ -68,7 +76,11 @@ impl Staging {
                 continue;
             };
             let identity = &asset["identity"];
-            if identity["path"] != row.source || identity.get("error") != Some(&Value::Null) {
+            if !selected_source(
+                identity["path"].as_str(),
+                &row.source,
+                identity.get("error") == Some(&Value::Null),
+            ) {
                 return Err(error("selected source identity differs from release plan"));
             }
             bindings.push(Binding {
@@ -87,6 +99,7 @@ impl Staging {
     }
 
     /// 调用方用原 git 过程核这些字面路径未被跟踪，再暂存。
+    // verus-boundary 49833709e41f5a9a5d1e8c3329fbaf27296e00f9f1bf89bd8d3a24874a820e52 Project the registered destination paths for native staging.
     pub fn destinations(&self) -> Vec<&str> {
         self.bindings
             .iter()
@@ -94,6 +107,7 @@ impl Staging {
             .collect()
     }
 
+    // verus-boundary 4c7b3271982cf78b28b23c407911f8470ffedbbb04ae364dd334efcaf1c4e305 Copy files to registered paths and record filesystem results.
     pub fn copy(&self, root: &Path) -> Result<(), String> {
         for binding in &self.bindings {
             if transport::observe(root, &binding.source)? != binding.expected {
@@ -106,6 +120,7 @@ impl Staging {
     }
 
     /// 即使某个路径读取失败，也保留全部可取得的观察；调用方保留原 child 结果。
+    // verus-boundary 840964ec9c265237bb33d881543ed872fbad7e6b612229c4f931dea034878e20 Observe the actual staged executable metadata.
     pub fn observe(&mut self, root: &Path, phase: &str, operation: Option<&str>) -> bool {
         let mut files = BTreeMap::new();
         let mut matches = true;
@@ -125,6 +140,7 @@ impl Staging {
         matches
     }
 
+    // verus-boundary 4254fdcff9b1b381cc39cb35da79b8cfdea39019f36d78ff3c326f22674c41ee Serialize the staging observations.
     pub fn receipt(&self) -> Value {
         let bindings:Vec<_>=self.bindings.iter().map(|b| json!({"asset":b.asset,"source":b.source,"destination":b.destination,"expected":b.expected.receipt(&b.source)})).collect();
         json!({"release_plan":self.release_plan,"host_config":self.host_config,"bindings":bindings,"observations":self.observations})
@@ -132,6 +148,7 @@ impl Staging {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1d44ade4004da519deb68cc9bcd715df32ef3cc23b0254b3b07ed1310bfb1da8 Stream the selected member and report copied_member mismatches.
 pub(crate) fn copy_member(
     root: &Path,
     source: &Path,

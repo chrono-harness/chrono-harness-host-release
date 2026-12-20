@@ -137,6 +137,7 @@ pub(crate) fn group_status(sources_available: bool, all_files_retained: bool) ->
 
 #[cfg(not(verus_keep_ghost))]
 impl From<&fs::Metadata> for FileIdentity {
+    // verus-boundary 7342757a06f65bec83cd43f46f8d629e49e4fe2dacd261fd27d4467f3bd7e915 Convert the configured evidence description to native file paths.
     fn from(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
@@ -164,6 +165,7 @@ struct Collector<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Collector<'_> {
+    // verus-boundary 08f803eaf092e74878b85a6256c037ef3f262c06a945bae44e6c1b518f0155b3 Read native file metadata and stream the reserved bytes through publish_observed.
     fn file(&mut self, root: &Path, file: &Path, destination: &str) -> Value {
         let relative = match file.strip_prefix(root).ok().and_then(Path::to_str) {
             Some(relative) => relative,
@@ -230,6 +232,7 @@ impl Collector<'_> {
         record
     }
 
+    // verus-boundary 5f5e5fab5ac1e719e1e28a300ac14e9af94d42d30a69987e7604c28e24344476 Enumerate directory entries and preserve inaccessible and symlink errors.
     fn tree(&mut self, root: &Path, start: &Path, prefix: &str) -> Vec<Value> {
         let mut pending = vec![start.to_owned()];
         let mut records = Vec::new();
@@ -276,12 +279,14 @@ impl Collector<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0d80bf98094dfe85d689aba3d7e63dff582df1251c99d081925d2f3f22f3d718 Project the retained status column of file reports into group_status.
 fn all_retained(files: &[Value]) -> bool {
     files.iter().all(|f| f["status"] == "retained")
 }
 
 /// 非 UTF-8 业务输出仍是原字节；仅标记中的路径要求 UTF-8。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d2f143d43b1b3e53bcd09e34231bf2659b198b9e4fa5a8b882b8684a64bbcff9 Walk the registered filesystem sources and use nested_eligible and group_status to report retention.
 pub fn retain(
     root: &Path,
     output: &Path,

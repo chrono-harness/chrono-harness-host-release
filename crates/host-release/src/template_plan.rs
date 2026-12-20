@@ -3,6 +3,8 @@
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub enum LandingInvocation { Codeql, PullCheck, Invalid }
@@ -177,6 +179,54 @@ pub fn empty_landing_message(codeql_only: bool) -> (message: &'static str)
     else { "No Actions-merged dependency pull request for this event" }
 }
 
+fn component(text: &str) -> (ok: bool)
+    ensures ok == (text.spec_bytes().len() > 0 && text.spec_bytes()[0] != 45
+        && text.spec_bytes()[0] != 46 && text.spec_bytes()[0] != 95
+        && forall|i:int| 0 <= i < text.spec_bytes().len() ==>
+            super::delivery::name_byte(#[trigger] text.spec_bytes()[i])),
+{
+    let b = text.as_bytes();
+    super::delivery::job_id(b) && b[0] != 45 && b[0] != 46 && b[0] != 95
+}
+
+pub fn captured(bytes: &[u8]) -> (out: &[u8])
+    ensures
+        out.len() <= bytes.len(), out@ == bytes@.take(out.len() as int),
+        out.len() > 0 ==> out@[out.len() - 1] != 10,
+        forall|i:int| out.len() <= i < bytes.len() ==> #[trigger] bytes@[i] == 10,
+{
+    let mut n = bytes.len();
+    while n > 0 && bytes[n - 1] == 10
+        invariant n <= bytes.len(), forall|i:int| n <= i < bytes.len() ==> #[trigger] bytes@[i] == 10,
+        decreases n,
+    { n -= 1; }
+    &bytes[..n]
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Trigger { Main, Dev, Dispatch, Invalid }
+
+pub fn trigger(value: Option<&str>) -> (t: Trigger)
+    ensures
+        (t is Main) == (value.is_some() && value.unwrap()@ == "main"@),
+        (t is Dev) == (value.is_some() && value.unwrap()@ == "dev"@),
+        (t is Dispatch) == (value.is_some() && value.unwrap()@ == "dispatch"@),
+{
+    let Some(route) = value else { return Trigger::Invalid; };
+    if super::same_text(route, "main") { Trigger::Main }
+    else if super::same_text(route, "dev") { Trigger::Dev }
+    else if super::same_text(route, "dispatch") { Trigger::Dispatch }
+    else { Trigger::Invalid }
+}
+
+pub fn needs_landing(template: bool, dev: bool, dispatch: bool, workflow: bool) -> (needed: bool)
+    ensures needed == (template && dev && (dispatch || workflow)),
+{ template && dev && (dispatch || workflow) }
+
+pub fn recognized_workflow(configured: bool, pr_landings: bool, dependency: bool) -> (ok: bool)
+    ensures ok == (configured || (pr_landings && dependency)),
+{ configured || pr_landings && dependency }
+
 pub fn landing_workflow(copier: bool, enabled: bool, selected_workflow: bool, repositories: bool,
                         completed: bool, success: bool) -> (valid: bool)
     ensures valid == (copier && enabled && selected_workflow && repositories && completed && success),
@@ -211,18 +261,20 @@ pub mod host {
     use std::io::{BufWriter, Write};
     use std::path::Path;
 
+    // verus-boundary 1a72af948cb0c0483b07f4972552e5fc59aff83f5c68ca48d4dccccd64a59a85 Decode the typed event fields and preserve the source error location.
     fn field<'a>(doc: &'a Value, key: &str) -> Result<&'a str, String> {
         doc[key].as_str().ok_or_else(|| format!("missing {key}"))
     }
+    // verus-boundary 238c6c9f0fd71f80b298467b5087233f51083256487f9c8f8e52202051c9a928 Decode the typed event fields and preserve the source error location.
     fn integer(doc: &Value, key: &str) -> Result<u64, String> {
         doc[key].as_u64().ok_or_else(|| format!("invalid {key}"))
     }
-    fn check(ok: bool, message: &str) -> Result<(), String> {
-        if ok { Ok(()) } else { Err(message.to_owned()) }
-    }
+    use super::super::require as check;
+    // verus-boundary 06839885f133234985ecdec33032c30d73be7de3837981195ed17e662c54179a Serialize the judge request and decode its promotion or workflow response.
     fn promotion(data: Value) -> Result<Value, String> {
         template_run::promotion(data.to_string().as_bytes())
     }
+    // verus-boundary 135f53367be7e5d54f161dcc4a1212ad877c7db6e4c9003efc14d75b3b3a4531 Serialize the judge request and decode its promotion or workflow response.
     fn run_request(
         run: &Value,
         repo: &str,
@@ -239,6 +291,7 @@ pub mod host {
         doc
     }
 
+    // verus-boundary 7ee3c5949594f389239945533abb707fcf3970f66b73cb85b200579cba1dd566 Serialize the judge request and decode its promotion or workflow response.
     fn checked_run(
         run: &Value,
         repo: &str,
@@ -255,6 +308,7 @@ pub mod host {
     pub trait PlanJudge {
         fn promotion(&mut self, request: Value) -> Result<Value, String>;
         fn run(&mut self, request: Value) -> Result<(), String>;
+        // verus-boundary b030b40993adb6c11d78842c631182717460fa9f36b43c088ce7299ca9de2283 Serialize the judge request and decode its promotion or workflow response.
         fn other(&mut self, command: &str, request: Value) -> Result<Value, String> {
             let text = request.to_string();
             let bytes = text.as_bytes();
@@ -278,13 +332,16 @@ pub mod host {
     struct NativeJudge;
 
     impl PlanJudge for NativeJudge {
+        // verus-boundary af02a939dd1bdfc7015df2f9fb469132c244f797fba801f526c8a87bbc50b631 Serialize the judge request and decode its promotion or workflow response.
         fn promotion(&mut self, request: Value) -> Result<Value, String> {
             promotion(request)
         }
+        // verus-boundary e357ce792d15a02bcb0b2c471dea1ba471a3cecbbda7a8fc1fce820dc9b459cb Serialize the judge request and decode its promotion or workflow response.
         fn run(&mut self, request: Value) -> Result<(), String> {
             template_run::check(request.to_string().as_bytes())
         }
     }
+    // verus-boundary 74bbcd5e334207512d77e6afb0c21c03718fd088d451e783afc40cfbb57a3761 Extract the preview, repository and revision fields from GitHub data.
     pub(crate) fn preview_id(tag: &str) -> Result<(&str, u64), String> {
         let (core, serial) = tag
             .strip_prefix('v')
@@ -301,12 +358,15 @@ pub mod host {
         ))
     }
 
+    // verus-boundary 7da27277d8f3040898dd0f8bf4adc088f2437e50005bdd3afa1cd4d49d07c845 Extract the preview, repository and revision fields from GitHub data.
     fn same_repo(run: &Value, repo: &str) -> bool {
         run["repository"]["full_name"] == repo && run["head_repository"]["full_name"] == repo
     }
+    // verus-boundary 68f5ecb48bde5d6b492bfb6149d746a1444dc4ac97b7bbd619c727ea3ad11842 Extract the preview, repository and revision fields from GitHub data.
     fn sha(s: &str) -> bool {
         component_pin::source_commit(s.as_bytes())
     }
+    // verus-boundary 116c1409b0e85e6a8964541ad2a7d0128fe13ccf85913391ec540fb11103add0 Extract the preview, repository and revision fields from GitHub data.
     fn locator(title: &str, prefix: &str) -> Result<(u64, u64), String> {
         let (r, a) = title
             .strip_prefix(prefix)
@@ -325,6 +385,7 @@ pub mod host {
     }
 
     /// Both historical Python entrypoints used the same config_at(repo, commit) read.
+    // verus-boundary dc0353473e807c6cd5c1e334439fa5dbc57778a96dc0d13f824547826f907ed9 Read configuration and release files at the supplied Git revision.
     pub(crate) fn fixed_config(
         commands: &mut impl Commands,
         repo: &str,
@@ -351,6 +412,7 @@ pub mod host {
     }
 
     /// Release files are read at the same immutable revision as the plan.
+    // verus-boundary 3c6a04054650be56a94114591f6258d94ba2171da7442293c72714fffc5b3f69 Read configuration and release files at the supplied Git revision.
     pub(crate) fn release_files(
         commands: &mut impl Commands,
         repo: &str,
@@ -418,6 +480,7 @@ pub mod host {
         pub commands: &'a mut C,
     }
     impl<C: Commands> Github<'_, C> {
+        // verus-boundary d5d47bdd6bd74bc88fcb370518a74b4bd49f3a667e525bed0d685e57ca2c70cc Request and decode GitHub data or pagination for the plan.
         fn call(&mut self, args: &[String]) -> Result<Value, String> {
             let reply = self.commands.execute("gh", args)?;
             check(
@@ -426,9 +489,11 @@ pub mod host {
             )?;
             codec::json(&reply.stdout)
         }
+        // verus-boundary d7788aaa653202937f73ec6f5cf646cf9e2ed41ce2e961b94897ecacbdba1905 Request and decode GitHub data or pagination for the plan.
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
             self.call(&["api".into(), format!("repos/{repo}/{path}")])
         }
+        // verus-boundary cef9f3d18b307924d0dfcfbcf70ddb827cbe0ae9ef98cf970182efd6b5f53775 Request and decode GitHub data or pagination for the plan.
         fn rows(&mut self, repo: &str, path: &str, key: &str) -> Result<Vec<Value>, String> {
             let pages = self.call(&[
                 "api".into(),
@@ -442,9 +507,11 @@ pub mod host {
             }
             Ok(rows)
         }
+        // verus-boundary 51397d38b0c5658cdbb807fa421c2b6963389f6d2402eead65cb8b9828a10f0a Request and decode GitHub data or pagination for the plan.
         fn config(&mut self, repo: &str, revision: &str) -> Result<Value, Failure> {
             fixed_config(self.commands, repo, revision, None)
         }
+        // verus-boundary 04a1c5b60736db45450af284bccfee826d497385dec177dd88066cd7552a87be Request and decode GitHub data or pagination for the plan.
         fn reference(&mut self, repo: &str, name: &str) -> Result<String, String> {
             let data = self.get(repo, &format!("git/ref/{name}"))?;
             let object = &data["object"];
@@ -455,9 +522,11 @@ pub mod host {
             )?;
             Ok(revision.to_owned())
         }
+        // verus-boundary 5d8b67d32ed26b2a5e98fa9753c11e8e0e4b1d119494518f0cc976934af29249 Request and decode GitHub data or pagination for the plan.
         fn compare(&mut self, repo: &str, base: &str, head: &str) -> Result<Value, String> {
             self.get(repo, &format!("compare/{base}...{head}"))
         }
+        // verus-boundary a6a71266f5f3aa547fcdb8847c8cb77647cec726fc66a992312775b200b118ed Collect GitHub comparisons and release responses for the configured promotion judge.
         fn contains(
             &mut self,
             repo: &str,
@@ -469,6 +538,7 @@ pub mod host {
                 .promotion(json!({"kind":"contains","comparison":self.compare(repo,base,head)?}))?;
             Ok(())
         }
+        // verus-boundary 84bd1d92689a08f99cd69decf3c38d170c8be94bfb93aa5b65e2a0123b1bb037 Request and decode GitHub data or pagination for the plan.
         fn jobs(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             self.rows(
                 repo,
@@ -476,6 +546,7 @@ pub mod host {
                 "jobs",
             )
         }
+        // verus-boundary d23c6a735db3f10c53847bd683435a3dba1271f70b685a94ff3f4d9cf3a813d6 Collect GitHub comparisons and release responses for the configured promotion judge.
         fn preview_push(
             &mut self,
             repo: &str,
@@ -495,6 +566,7 @@ pub mod host {
                     format!("no successful {workflow} dev push {number} for {repo}@{revision}")
                 })
         }
+        // verus-boundary b6ca70fade0db99797abe1dfedab3a7ce0914d0506902010f8ab2be28022e2fc Collect GitHub comparisons and release responses for the configured promotion judge.
         fn latest(
             &mut self,
             repo: &str,
@@ -517,6 +589,7 @@ pub mod host {
             self.contains(repo, &commit, "main", judge)?;
             Ok(Some((tag.to_owned(), commit)))
         }
+        // verus-boundary 85fb115ad0a6d75e64a89b267fbf2e9f762906c6c4d4ff0f78c51707615e5652 Collect GitHub comparisons and release responses for the configured promotion judge.
         fn complete(
             &mut self,
             repo: &str,
@@ -534,6 +607,7 @@ pub mod host {
             }
             Ok(None)
         }
+        // verus-boundary d2e55996d559e31d00e897956f70c6a7d7b96c0a7feac7c9161900ce02210fa5 Collect GitHub comparisons and release responses for the configured promotion judge.
         fn public_preview(
             &mut self,
             repo: &str,
@@ -573,6 +647,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary d347f865404aeb61471eb470dd56c6019cc651d1fec3df1fc198d9d95f65a700 Request and decode GitHub data or pagination for the plan.
     fn query_value(value: &str) -> String {
         let mut output = String::new();
         for b in value.bytes() {
@@ -590,6 +665,7 @@ pub mod host {
 
     pub trait LandingApi {
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String>;
+        // verus-boundary ef707f363adc5b3bbdae2bb95004a00bb76250579dbff3a90c5eb813ddb5ad0f Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn merge(
             &mut self,
             _repo: &str,
@@ -598,6 +674,7 @@ pub mod host {
         ) -> Result<Option<String>, String> {
             Err("the checked PR has not merged".into())
         }
+        // verus-boundary 73f12d9b2ca2b27180e251ec5c529db3034d1e66ac8ddc72136962d020832948 Request and decode GitHub data or pagination for the plan.
         fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
             let mut result = Vec::new();
             let mut page = 1u64;
@@ -611,9 +688,11 @@ pub mod host {
                 page = page.checked_add(1).ok_or("release page limit")?;
             }
         }
+        // verus-boundary a599eba11de20bdfbc1d37ca5f166be3362533815963c7a53038f81d7eef3154 Request and decode GitHub data or pagination for the plan.
         fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
             self.checked_attempt(repo, run, attempt, "different run or attempt")
         }
+        // verus-boundary 0787a4cb4643cc4b895aea7684023f6db74468ce594a75d07a02c54270401042 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn checked_attempt(
             &mut self,
             repo: &str,
@@ -628,6 +707,7 @@ pub mod host {
             )?;
             Ok(result)
         }
+        // verus-boundary 1e1de33b5d3208e381ebcaa42f9d819cd69e6a4642e5c7a20011fa3cd9577f3c Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn verified_merge(
             &mut self,
             repo: &str,
@@ -675,6 +755,7 @@ pub mod host {
                 json!({"pr":n,"base":ids[0],"head":ids[1],"sha":revision}),
             ))
         }
+        // verus-boundary 94f92c29562e4767b0f4be33e64ae94c598481497d9dd2d7c1f3e7844c3ce03d Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn codeql_select(&mut self, repo: &str, run: &Value) -> Result<Option<Value>, String> {
             let revision = field(run, "head_sha")?;
             check(
@@ -706,6 +787,7 @@ pub mod host {
             let pr = self.get(repo, &format!("pulls/{n}"))?;
             self.verified_merge(repo, n, revision, &pr)
         }
+        // verus-boundary 155fb51547a5f4198883a54e8b8ebf7c57af1e2bfb642956deca23297ade4545 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn pull_check(
             &mut self,
             repo: &str,
@@ -786,6 +868,7 @@ pub mod host {
     }
 
     impl<C: Commands> LandingApi for Github<'_, C> {
+        // verus-boundary c7123058fd540fbef5e3d6d57aa9f31ac29a4a0226a373aa9dca5ae5d0194cfc Bridge the workflow check to GitHub GET or merge requests.
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
             Github::get(self, repo, path)
         }
@@ -797,6 +880,7 @@ pub mod host {
     }
 
     impl<C: Commands> Github<'_, C> {
+        // verus-boundary ba78134535af96b8c2be6dd2139d42b00e2f533e8f3feafbd6e1088cacd0de4d Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn landing(&mut self, repo: &str, run: &Value) -> Result<Option<Landing>, String> {
             let fixed = field(run, "head_sha")?;
             check(sha(fixed), "invalid landing workflow revision")?;
@@ -859,6 +943,7 @@ pub mod host {
             Ok(Some(Landing { receipt, evidence }))
         }
 
+        // verus-boundary 74af06aa7bedac8ed2921849ed6719bacefb0ea98fe847da296df4fa1159cb33 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn preview_origin(
             &mut self,
             repo: &str,
@@ -898,10 +983,12 @@ pub mod host {
     pub struct Plan(Vec<(&'static str, String)>);
     impl Plan {
         /// The source selector returns its fields before a workflow writes any output.
+        // verus-boundary 954ef341243dbd8a37e78b877b8ec32e8e700b210995736d59699c1150412a4c Expose the serialized workflow output fields.
         pub fn fields(&self) -> &[(&'static str, String)] {
             &self.0
         }
 
+        // verus-boundary eb1bd958955eebff13c443345e47bc54b8b51582f560aaaa0cc6e54ed92b3350 Expose the serialized workflow output fields.
         fn complete(tag: &str, sha: &str) -> Self {
             Self(vec![
                 ("mode", "complete".into()),
@@ -909,14 +996,17 @@ pub mod host {
                 ("tag", tag.into()),
             ])
         }
+        // verus-boundary e6d9866271bc8853321af6768022fec67839fc217e75430a6ddc7a0cadc1f29c Expose the serialized workflow output fields.
         fn ignored() -> Self {
             Self(vec![("mode", "complete".into())])
         }
+        // verus-boundary 8fbdd223b4b85f3b48c413e0b7f50626d75a066d97de98bf890eb5fc4c0908b5 Render sorted plan JSON and workflow outputs.
         pub fn write(&self, stdout: impl Write, output: &Path) -> Result<(), String> {
             self.write_to(stdout, || Ok(output.to_owned()))
                 .map_err(Failure::native)
         }
 
+        // verus-boundary 5f1f8bc62554322770d89bed9e4fa7b2233219933939a4e19abf717d7cf82b13 Render sorted plan JSON and workflow outputs.
         fn write_to(
             &self,
             mut stdout: impl Write,
@@ -948,10 +1038,12 @@ pub mod host {
             output.flush().map_err(|e| Failure::io(e, &path))
         }
     }
+    // verus-boundary 5f2ef4d7a8d14aeb3e2bfba3b8c42db0126c6594235c4ed773ba06a24cf84b31 Render sorted plan JSON and workflow outputs.
     fn sorted_json(value: &Value) -> Result<String, String> {
         crate::verified_recipe::template_publish::host::notes_json(value, false)
     }
     impl<C: Commands> Github<'_, C> {
+        // verus-boundary fc0bb87c7306e9e309d32d2301c0fe19616995a456e43962e4a3b562dca333bc Supply the event representation, plan source and judge implementation.
         pub fn plan(
             &mut self,
             repo: &str,
@@ -962,6 +1054,7 @@ pub mod host {
             self.plan_script(repo, event, event_name, workflow_sha)
                 .map_err(Failure::native)
         }
+        // verus-boundary c08bbca7c904ec365d1cf0f3a6b2543669d7ad3337da26487cb1b421409de309 Supply the event representation, plan source and judge implementation.
         pub fn plan_script(
             &mut self,
             repo: &str,
@@ -981,6 +1074,7 @@ pub mod host {
 
         /// A caller that already read the source config can provide that value
         /// exactly as the original plan(config, repository, event, name) did.
+        // verus-boundary 997cc8f7643f3d8c4c4d1518f02e6bb48b467c58c621ea15641adb53439ca935 Supply the event representation, plan source and judge implementation.
         pub fn plan_with_judge(
             &mut self,
             repo: &str,
@@ -1002,6 +1096,7 @@ pub mod host {
         }
 
         /// The source command uses the same producer-only dispatch contract.
+        // verus-boundary f8b084d482e33ebd566b342f6f34b7f604b8b1c812d610bec1847cf97a3ad542 Supply the event representation, plan source and judge implementation.
         pub fn original_plan(
             &mut self,
             repo: &str,
@@ -1022,6 +1117,7 @@ pub mod host {
             )
         }
 
+        // verus-boundary e8b7ab2f142ea3cbdb94ecd49bbe6e20cc3c6e19951588400c232105ccb3dbc7 Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
         fn select(
             &mut self,
             repo: &str,
@@ -1033,6 +1129,7 @@ pub mod host {
             source: PlanSource,
         ) -> Result<Plan, Failure> {
             // The original event_route reads both mappings before invoking the judge.
+            // verus-boundary 1a46127bd241eb82768a01c3866e1053fe30b8adaff02dc0fca83e8a22a33542 Decode the typed event fields and preserve the source error location.
             fn require_mapping(value: &Value, frame: &'static str) -> Result<(), Failure> {
                 let kind = match value {
                     Value::Object(_) => return Ok(()),
@@ -1059,29 +1156,32 @@ pub mod host {
                 json!({"kind":"event","repository":repo,"event_name":event_name,
                 "event":{"repository":event["repository"],"ref":event["ref"],"workflow_run":{"head_branch":run["head_branch"]}}}),
             ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
-            if route == "main" {
+            use super::Trigger;
+            let route = super::trigger(route.as_str());
+            if route == Trigger::Main {
                 return Ok(Plan::ignored());
             }
-            let preview = if route == "dispatch" {
+            let preview = if route == Trigger::Dispatch {
                 let tag = field(&event["inputs"], "preview")?;
                 Some((tag, preview_id(tag)?))
             } else {
                 None
             };
-            let landing = if source == PlanSource::Template
-                && route == "dev"
-                && matches!(
-                    run["event"].as_str(),
-                    Some("workflow_dispatch" | "workflow_run")
-                ) {
+            let landing = if super::needs_landing(
+                source == PlanSource::Template,
+                route == Trigger::Dev,
+                run["event"] == "workflow_dispatch",
+                run["event"] == "workflow_run",
+            ) {
                 let pub_config = self
                     .config(repo, workflow_sha)
                     .map_err(|e| e.at("event.workflow_config"))?;
                 let check_config = &pub_config["check"];
-                let selected = run["path"]
-                    == format!(".github/workflows/{}", field(check_config, "file")?)
-                    || check_config["pr_check_landings"] == true
-                        && run["path"] == ".github/workflows/dependency-landing.yml";
+                let selected = super::recognized_workflow(
+                    run["path"] == format!(".github/workflows/{}", field(check_config, "file")?),
+                    check_config["pr_check_landings"] == true,
+                    run["path"] == ".github/workflows/dependency-landing.yml",
+                );
                 check(
                     super::landing_workflow(
                         pub_config["kind"] == "copier",
@@ -1102,7 +1202,7 @@ pub mod host {
             };
             let fixed = match &landing {
                 Some(binding) => field(&binding.receipt, "sha")?,
-                None if route == "dispatch" => workflow_sha,
+                None if route == Trigger::Dispatch => workflow_sha,
                 None => field(run, "head_sha")?,
             };
             let source_config = match config {
@@ -1140,11 +1240,11 @@ pub mod host {
             }
             let version = field(&config, "version")?;
             let workflow = field(&config["check"], "file")?;
-            if route == "dev" {
+            if route == Trigger::Dev {
                 let evidence = landing.as_ref().map(|v| &v.evidence);
                 if evidence.is_some() {
                     check(
-                        route == "dev" && config["kind"] == "copier",
+                        route == Trigger::Dev && config["kind"] == "copier",
                         "unconfigured landing release",
                     )?;
                 }
@@ -1235,6 +1335,7 @@ pub mod host {
         }
     }
     /// Execute the original workflow's event with an injectable GitHub boundary.
+    // verus-boundary 3489a5a3322c958f4f27dcc26f1ad073ff61444106cd39ae26d35ff5b7a84750 Supply the event representation, plan source and judge implementation.
     pub fn select_event(
         api: &mut impl LandingApi,
         repo: &str,
@@ -1285,6 +1386,7 @@ pub mod host {
         pub authenticated: bool,
     }
     impl<C: Commands> LandingApi for EventSource<'_, C> {
+        // verus-boundary db51f83e1bb022643448f19f79c1bc0f29b6a70245902a450a72fa2d2cbd6ad4 Bridge the workflow check to GitHub GET or merge requests.
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
             if self.authenticated {
                 return Github {
@@ -1331,6 +1433,7 @@ pub mod host {
             }
             codec::json(body)
         }
+        // verus-boundary 369fe42affb343be211ea5449a9bbd618f5cd5387cca8c9b79d51a26aa983662 Bridge the workflow check to GitHub GET or merge requests.
         fn merge(&mut self, repo: &str, number: u64, head: &str) -> Result<Option<String>, String> {
             check(self.authenticated, "missing GH_TOKEN")?;
             let path = format!("repos/{repo}/pulls/{number}/merge");
@@ -1371,6 +1474,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary 5dcee575144125a2040360f8b9cdae6067281a58f8974e61b1f24651ec258f4c Collect command output and workflow history from the host.
     fn command(commands: &mut impl Commands, tool: &str, args: &[&str]) -> Result<String, String> {
         let reply = commands.execute(
             tool,
@@ -1390,6 +1494,7 @@ pub mod host {
             .map_err(|e| e.to_string())
     }
 
+    // verus-boundary 5283bd92743be971c31e47b7701e85e4033073b6425877b5d6dfb82cab100c2a Obtain Git history and checkout the revision admitted by checkout_allowed.
     pub fn checkout(
         commands: &mut impl Commands,
         candidate: &str,
@@ -1420,6 +1525,7 @@ pub mod host {
         )
     }
 
+    // verus-boundary 549596fcd777df426a436696a31593ba9566d1dd693915013507b78d9a8134e4 Collect command output and workflow history from the host.
     fn recovery_runs(
         api: &mut Github<'_, impl Commands>,
         repo: &str,
@@ -1449,6 +1555,7 @@ pub mod host {
 
     // The CLI prints Python's insertion order. Serialize all field values through the
     // existing ASCII JSON encoder without re-sorting the object keys.
+    // verus-boundary cb3c60c27ab0f24a5f538bc7dbc666ec57fec1f45dcf0f6274da96ea31d6a907 Collect command output and workflow history from the host.
     fn ordered(fields: &[(&str, &Value)]) -> Result<String, String> {
         let pairs = fields
             .iter()
@@ -1457,6 +1564,7 @@ pub mod host {
         Ok(format!("{{{}}}", pairs.join(", ")))
     }
 
+    // verus-boundary bf3e0b4feb1c64fa522a6d4b7c8ac6f9c0b1e28f3dea126e9a4fcdf94446668b Fetch and dispatch GitHub runs according to recovery_mode and recovery_run.
     pub fn recover(
         commands: &mut impl Commands,
         repo: &str,
@@ -1576,6 +1684,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary ca63839ba370634c9fbf5428fd03c8963a99bd7e4a5601ae33b5efb1de656de5 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn recovery_args(args: &[String]) -> Result<(&str, u64, Option<&str>), String> {
         let mut positionals = Vec::new();
         let mut workflow = None;
@@ -1610,14 +1719,7 @@ pub mod host {
             .trim()
             .parse::<i128>()
             .map_err(|_| format!("argument pr: invalid int value: '{raw}'"))?;
-        fn component(text: &str) -> bool {
-            text.as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-                && text
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        }
+        use super::component;
         check(
             repo.split_once('/')
                 .is_some_and(|(owner, name)| component(owner) && component(name))
@@ -1637,6 +1739,7 @@ pub mod host {
         Ok((repo, number as u64, workflow))
     }
 
+    // verus-boundary 8177a20f0cdd78373f00a33ca202b6c4d3730f6978f30403bfad0a83919cbb76 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_recovery(args: &[String]) -> Result<i32, String> {
         use crate::publication::content::component_commands;
         let (title, args) = match args {
@@ -1684,11 +1787,9 @@ pub mod host {
     }
 
     // Bash command substitution drops all trailing line feeds but no spaces.
-    fn captured(bytes: &[u8]) -> &[u8] {
-        let last = bytes.iter().rposition(|b| *b != b'\n').map_or(0, |i| i + 1);
-        &bytes[..last]
-    }
+    use super::captured;
 
+    // verus-boundary 2b224a1290d2968855829cce534f92d0eed533ab3e57c4757f26a3b1bb5a924e Read workflow source and extract pinned actions with action_pin_line.
     fn workflow_pins(bytes: &[u8], action: &str) -> Vec<String> {
         let marker = format!("uses: {action}@");
         let mut pins = Vec::new();
@@ -1707,6 +1808,7 @@ pub mod host {
         pins
     }
 
+    // verus-boundary 9ad84b8cef95d0a61412c671f6a43c7c175aaba682dea1cd7c1ffa35bcab833c Execute the Git commands in landing_steps and report checkout_allowed and changed_action failures.
     pub fn workflow_git(
         commands: &mut impl Commands,
         candidate: &str,
@@ -1812,6 +1914,7 @@ pub mod host {
         Ok(0)
     }
 
+    // verus-boundary a619db0be2479c593a49a76698c761de6740d1ae0ebcf2c540a4e496a11d05de Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_workflow_git(args: &[String]) -> Result<i32, String> {
         let variable = |key: &str| std::env::var(key).map_err(|_| format!("missing {key}"));
         let candidate = variable("CANDIDATE")?;
@@ -1846,6 +1949,7 @@ pub mod host {
         )
     }
 
+    // verus-boundary 5e11a60948074af739528c127cac3aacb276982616061932f2a93a08f373afe9 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_checkout(script: Option<&str>) -> Result<i32, String> {
         let candidate = std::env::var("CANDIDATE").map_err(|_| "missing CANDIDATE")?;
         let base = std::env::var("BASE").map_err(|_| "missing BASE")?;
@@ -1867,6 +1971,7 @@ pub mod host {
     }
 
     // Preserve the original script locations only when invoked by that launcher.
+    // verus-boundary 993d0a8d37f8f5afd22300e2e92da44b52b1819a9cb56dbdda403b1087c0603a Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn workflow_diagnostic(script: &str, style: &str, pull: bool, error: String) -> String {
         let line = super::landing_rejection(&error);
         if line == 0 {
@@ -1937,6 +2042,7 @@ pub mod host {
         format!("{out}{strong}ValueError{reset}: {text}{error}{reset}")
     }
 
+    // verus-boundary 0a5fe8e8a5b128dc8bc5f073ccf4cf5713f89e306f33fcb647c705a0e907c916 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_selector(args: &[String]) -> Result<(), String> {
         if let [flag, script, style, rest @ ..] = args {
             if flag == "--workflow-python-trace" {
@@ -1952,6 +2058,7 @@ pub mod host {
         selector(args, codeql_only)
     }
 
+    // verus-boundary 278f7d2443802815c4e3167ad0e3b58dffe545cf737300f3e3aaf60979ff7cb9 Decode workflow CLI arguments and preserve shell diagnostics and output.
     fn selector(args: &[String], codeql_only: bool) -> Result<(), String> {
         let env = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
         let event_name = env("GITHUB_EVENT_NAME")?;
@@ -1996,6 +2103,7 @@ pub mod host {
         .map_err(|e| e.to_string())
     }
 
+    // verus-boundary eefb385d6946ea2237eaa2e899078ce4e48f0670fb69aa47d97369ad9e362b66 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run() -> Result<(), Failure> {
         run_source(
             &mut NativeJudge,
@@ -2005,6 +2113,7 @@ pub mod host {
     }
 
     /// Execute the source distribution command, including its external release judges.
+    // verus-boundary d8eca660819938861d3f6b7d0de1a41b21f5f806798a8d5febbb926ed9f75829 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_script(judge: &mut impl PlanJudge) -> Result<(), Failure> {
         run_source(
             judge,
@@ -2014,6 +2123,7 @@ pub mod host {
     }
 
     /// A source invocation already has its caller's command boundary, including stderr and PATH.
+    // verus-boundary b3e3f1707820dfd6d4fba6880102be2425a5b45979213ac8aaa6c62627293134 Decode workflow CLI arguments and preserve shell diagnostics and output.
     pub fn run_original(
         commands: impl Commands,
         judge: &mut impl PlanJudge,
@@ -2021,6 +2131,7 @@ pub mod host {
         run_source(judge, PlanSource::OriginalScript, || Ok(commands))
     }
 
+    // verus-boundary 1270552011b2a21005b56288e31f5256719f7248290314302c042019e7e72dcc Decode workflow CLI arguments and preserve shell diagnostics and output.
     fn run_source<C: Commands>(
         judge: &mut impl PlanJudge,
         source: PlanSource,

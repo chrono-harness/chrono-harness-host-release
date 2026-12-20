@@ -105,6 +105,26 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 
+pub fn require(observed: bool, message: &str) -> (result: Result<(), String>)
+    ensures result.is_ok() == observed,
+        !observed ==> result.unwrap_err()@ == message@,
+{
+    if observed { Ok(()) } else { Err(message.to_string()) }
+}
+
+pub fn graphic_token(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len() ==>
+        33 <= #[trigger] bytes[i] <= 126),
+{
+    if bytes.is_empty() { return false; }
+    for i in 0..bytes.len()
+        invariant forall|j:int| 0 <= j < i ==> 33 <= #[trigger] bytes[j] <= 126,
+    {
+        if bytes[i] < 33 || bytes[i] > 126 { return false; }
+    }
+    true
+}
+
 pub fn same_text(actual: &str, expected: &str) -> (same: bool)
     ensures same == (actual@ == expected@),
 {

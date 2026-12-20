@@ -9,6 +9,57 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+fn line_break(character: char) -> (split: bool)
+    ensures split == (10 <= character as u32 <= 13 || 28 <= character as u32 <= 30
+        || character as u32 == 133 || character as u32 == 8232 || character as u32 == 8233),
+{
+    matches!(character, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e'
+        | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+pub enum OwnershipStep { Request, Draft, Tag, Refuse }
+
+pub fn ownership_step(event: &str, requested: bool, release: Option<u64>, has_ref: bool,
+    id: Option<u64>, supplied_ref: bool, valid_ref: bool) -> (step: OwnershipStep)
+    ensures
+        (step is Request) == (event@ == "draft-create-requested"@ && !requested
+            && release.is_none() && !has_ref && id.is_none() && !supplied_ref),
+        (step is Draft) == (event@ == "draft-created"@ && requested && release.is_none()
+            && !has_ref && id.is_some() && id.unwrap() > 0 && !supplied_ref),
+        (step is Tag) == (event@ == "tag-created"@ && requested && release.is_some()
+            && release == id && !has_ref && supplied_ref && valid_ref),
+{
+    if has_ref { return OwnershipStep::Refuse; }
+    if !requested && release.is_none() && id.is_none() && !supplied_ref
+        && same_text(event, "draft-create-requested") { OwnershipStep::Request }
+    else if requested && release.is_none() && id.is_some() && id.unwrap() > 0
+        && !supplied_ref && same_text(event, "draft-created") { OwnershipStep::Draft }
+    else if requested && release.is_some() && release == id && supplied_ref && valid_ref
+        && same_text(event, "tag-created") { OwnershipStep::Tag }
+    else { OwnershipStep::Refuse }
+}
+
+pub fn cleanup_scope(repository: bool, target: bool, named: bool, suffix: bool, different: bool)
+    -> (ok: bool)
+    ensures ok == (repository && target && named && suffix && !different),
+{ repository && target && named && suffix && !different }
+
+pub fn asset_admitted(name: bool, digest: bool, size: u64) -> (ok: bool)
+    ensures ok == (name && digest && size > 0),
+{ name && digest && size != 0 }
+
+pub fn may_reuse_draft(declared: bool, same: bool) -> (ok: bool)
+    ensures ok == (declared ==> same),
+{ !declared || same }
+
+pub fn upload_confirmed(exit: i32, recovered: bool) -> (ok: bool)
+    ensures ok == (exit == 0 || recovered),
+{ exit == 0 || recovered }
+
+pub fn release_confirmed(readback: bool, inventory: bool) -> (ok: bool)
+    ensures ok == (readback && inventory),
+{ readback && inventory }
+
 pub fn publication_attempt(run: u64, attempt: u64) -> (valid: bool)
     ensures valid == (run > 0 && attempt > 0),
 {
@@ -163,17 +214,20 @@ pub trait Commands {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 749ed3c8a3bccf711d99b6d970ea57d24454a47744703402786a26d131e22928 Format a publication error for the CLI.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_PUBLICATION: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eb3d04de0ca9cdcc1fd42dd0240e97d292edfbd7811b070af95702a432b561e4 Decode an asset name using the verified filename grammar.
 fn name(s: &str) -> bool {
     policy::name(s.as_bytes())
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
+    // verus-boundary 1a1f028174fa48782892daefd0659e767c2fe5549baf78cab169d4041403a956 Decode repository, asset and workflow names through the verified name grammar.
     pub fn validate(&self) -> Result<(), String> {
         let parts: Vec<_> = self.repository.split('/').collect();
         if parts.len() != 2
@@ -193,6 +247,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eda5e7434c594983ccdb591afc5b62c1154bb78bc7b37af896046dff7bbe3c52 Execute a GitHub API request and decode the original response.
 pub(crate) fn api(
     commands: &mut impl Commands,
     method: &str,
@@ -208,6 +263,7 @@ pub(crate) fn api(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 05e2d46e848443609e9b15b45bfd4c88d0edf9d2b415ab4801c0a3f775189bd1 Execute a GitHub API request and decode the original response.
 fn api_with_body_path(
     commands: &mut impl Commands,
     method: &str,
@@ -234,6 +290,7 @@ fn api_with_body_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b60a45ef1e303f07ee4df97cf8ac70e9287143aa25c1f0e87e400296930dcb47 Execute a GitHub API request and decode the original response.
 fn api_request(
     commands: &mut impl Commands,
     method: &str,
@@ -254,11 +311,13 @@ fn api_request(
 
 /// 显式原件读取复用发布者的原退出／JSON 判法，不允许写入或接受缺失。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d73108956505199e5123d90435f2261528ac11d7fe92e13b35bc675503a555dd Execute a GitHub API request and decode the original response.
 pub(crate) fn read_api(commands: &mut impl Commands, endpoint: String) -> Result<Value, String> {
     api(commands, "GET", endpoint, None, false)?.ok_or_else(|| error("missing original API result"))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e70b030f82c05e7bcda0c8b9902e905198751541c23e39451e1faec2a09b612a Query the existing preview release and decode the tag record.
 pub(crate) fn existing_preview(
     commands: &mut impl Commands,
     config: &Config,
@@ -285,6 +344,7 @@ pub(crate) fn existing_preview(
 
 /// 安装消费者沿用发布 API 的缺失判法，只接受当前仓库、版本的两个 GET 查询。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0b7326a84284004f3422c16a92923f13a896cd7873d27597c0f5c248d8972967 Read original command metadata and decode the HTTP response for api_outcome.
 pub(crate) fn original_absence(
     process: &Value,
     stdout: &[u8],
@@ -325,6 +385,7 @@ pub(crate) fn original_absence(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ad4275fb9b6ba88fb5eb0ec11c7b145ae3d8186c681b81528c8689cb03e75d44 Fetch the GitHub check, run or branch and expose the recorded workflow fields.
 pub fn verify_ci(
     config: &Config,
     identity: &Identity,
@@ -351,6 +412,7 @@ pub fn verify_ci(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 95f41151cdf4cb68c0f13688605b65c9f30b0c9f2aa9a825a37eeb2d880e555c Fetch the GitHub check, run or branch and expose the recorded workflow fields.
 pub(crate) fn verify_landing_run(
     config: &Config,
     run: &Value,
@@ -379,6 +441,7 @@ pub(crate) fn verify_landing_run(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b03730c906caabc1a0cf677b0fc2d7955a1e3c21288d1a76ed10075e7ee3a7d4 Fetch the GitHub check, run or branch and expose the recorded workflow fields.
 fn verify_stable_branch(
     config: &Config,
     identity: &Identity,
@@ -409,6 +472,7 @@ fn verify_stable_branch(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 85d2eca4e8f4cb6357a2d13ce9b17645c177b61de9170e9ac0a61d82541c723b Decode release header fields for the verified identity comparisons.
 fn release_header(release: &Value, identity: &Identity) -> Result<u64, String> {
     let preview = identity.channel == Channel::Preview;
     if !policy::text_fields(&[
@@ -429,6 +493,7 @@ fn release_header(release: &Value, identity: &Identity) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 83c23c9ac41dab9f041b0f270e60acd8f8f13eff87e779099ff7e48d6508945c Project optional GitHub asset fields into ObservedAsset.
 pub(crate) fn observed_asset(asset: &Value) -> policy::ObservedAsset<'_> {
     (
         asset["name"].as_str(),
@@ -440,6 +505,7 @@ pub(crate) fn observed_asset(asset: &Value) -> policy::ObservedAsset<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e05bf3462c8cf65389315d6d43568b8ff25a4c95daa3772e085d488d681efc8b Read published metadata and asset fields for release_assets.
 pub fn verify_release_readback(
     args: &[String],
     input: impl std::io::Read,
@@ -469,6 +535,7 @@ pub fn verify_release_readback(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bb2fab34d567ec91c05ef13fc4b1722b9c49b9d79f306a78b25d88e396dce9cb Deserialize expected and remote assets for consume_assets.
 pub fn match_release_assets(input: impl std::io::Read) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -522,6 +589,7 @@ pub fn match_release_assets(input: impl std::io::Read) -> Result<Vec<String>, St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 86e879e194f64f62046395764478e66003cee702fe94d494f7079b929835afb3 Read the mutable release asset inventory from GitHub.
 fn remote_assets(
     config: &Config,
     id: u64,
@@ -569,6 +637,7 @@ fn remote_assets(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a7764a065e2ce52d3a9f0c39f6ceaa5356c99e1855e1fc657c20212ecdb2baa Read the GitHub reference and dereference an annotated tag to its commit.
 fn verify_tag(
     repository: &str,
     tag: &str,
@@ -597,6 +666,7 @@ fn verify_tag(
 
 /// Resolve a lightweight or annotated release tag to its source commit.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7d7d72b868e302eae0b3bc800134e2e0923374676ce0ccb4598e7f9a8e0c9181 Read the GitHub reference and dereference an annotated tag to its commit.
 pub(crate) fn peel_tag<E: From<String>>(
     reference: &Value,
     mut read_tag: impl FnMut(&str) -> Result<Value, E>,
@@ -618,6 +688,7 @@ pub(crate) fn peel_tag<E: From<String>>(
 
 /// 对已公开版本只读复核；晋升不得续传或修补作为来源的测试版。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4cdba826b1b484cdc7766a8f28577187b63ccf0bbf80cc74b7398f3322085edd Fetch the released tag and record for the publication readback.
 pub(crate) fn verify_published(
     config: &Config,
     identity: &Identity,
@@ -648,6 +719,7 @@ pub(crate) fn verify_published(
 
 /// REST 按标签只能可靠读取公开版本。先按待发布标签定位，再按 ID 读取同一 Release。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4abf8332c5323d414c2b3154278946447ea81d0e1b4153030b9c5db576d2fd81 Query the GraphQL release ID and fetch the corresponding REST record.
 fn release_by_pending_tag(
     repository: &str,
     tag: &str,
@@ -681,6 +753,7 @@ fn release_by_pending_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 28a17bd34c0fa7bf1de5252ae4785478b6b6955f2b3b83ce0834559d70a80f64 Execute GitHub reads and writes selected by publication_request, asset_admitted, draft_state and public_readback.
 pub fn publish(
     config: &Config,
     identity: &Identity,
@@ -703,10 +776,11 @@ pub fn publish(
         ));
     }
     for (name, asset) in assets {
-        if !self::name(name)
-            || !crate::verified_recipe::delivery::valid_digest(&asset.sha256)
-            || asset.size == 0
-        {
+        if !asset_admitted(
+            self::name(name),
+            policy::valid_digest(&asset.sha256),
+            asset.size,
+        ) {
             return Err(error("invalid explicit asset identity"));
         }
     }
@@ -837,6 +911,7 @@ pub mod content {
         quiet_http: bool,
     }
 
+    // verus-boundary 1ebc111f15c4a1c32e58cb90f62eb49bcaa10dff3b75b37ceba7e129d1a1902a Bind the command adapter to the native executable and timeout.
     pub fn component_commands() -> Result<TimedCommands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
@@ -846,6 +921,7 @@ pub mod content {
         })
     }
 
+    // verus-boundary 20f079d7716a17f125e1ec1e25a8f4f50b29069955133825d697c6761f7d9c61 Bind the command adapter to the native executable and timeout.
     pub fn landing_commands() -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
@@ -855,10 +931,12 @@ pub mod content {
         })
     }
 
+    // verus-boundary 1ce2d6ef242edf3128e8fc265e03554ffe3b4301959d359d5e234f29ee8ed202 Bind the command adapter to the native executable and timeout.
     pub fn template_commands() -> Result<impl Commands, String> {
         template_commands_for(false)
     }
 
+    // verus-boundary bddb0975f486b628ec5f1cd22e04108a6bb501a12179062482a45ca4ac9beaf5 Bind the command adapter to the native executable and timeout.
     pub fn template_commands_for(quiet_http: bool) -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
@@ -868,6 +946,7 @@ pub mod content {
         })
     }
 
+    // verus-boundary e04bd7fd80dfe9148bcebbf931a2edc0a9038869e3b8442bfddeb6a267a601e2 Run the child process with its request body and capture exit and output.
     pub(crate) fn wait_for_child(
         child: &mut std::process::Child,
         timeout: std::time::Duration,
@@ -882,10 +961,12 @@ pub mod content {
     }
 
     impl Commands for TimedCommands {
+        // verus-boundary 88c726e0ad66b26779e90dfbe4cf4acb822907141c15ecad0c85c2800646734f Run the child process with its request body and capture exit and output.
         fn body(&mut self, value: &Value) -> Result<String, String> {
             self.github.body(value)
         }
 
+        // verus-boundary 2dc63eb7b416843f3c777e254cbfa426b5376a22323e431faa8d239e9c8a0b80 Run the child process with its request body and capture exit and output.
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
             if self.http_only && !args.iter().any(|arg| arg == "--include") {
                 return self.github.execute(program, args);
@@ -922,11 +1003,13 @@ pub mod content {
         }
     }
 
+    // verus-boundary cc65a829530bacae920b8981d8c9b8f994fc6873f9e8a39d1a41d9026b3e5f87 Bind the command adapter to the native executable and timeout.
     pub fn roadmap_commands() -> Result<impl Commands, String> {
         Ok(Github(tempfile::tempdir().map_err(error)?))
     }
 
     impl Commands for Github {
+        // verus-boundary 1b778398a35c4b507ab8aa1b007510a59544ac257e44e24ac128f0cd0f701d9e Run the child process with its request body and capture exit and output.
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
             let result = Command::new(program)
                 .args(args)
@@ -939,6 +1022,7 @@ pub mod content {
             })
         }
 
+        // verus-boundary afbfd1bab5265de0ee263c92d403e26869bbbc14535653b303d83dcc33099c17 Run the child process with its request body and capture exit and output.
         fn body(&mut self, value: &Value) -> Result<String, String> {
             let path = self.0.path().join("request.json");
             fs::write(&path, serde_json::to_vec(value).map_err(error)?).map_err(error)?;
@@ -947,6 +1031,7 @@ pub mod content {
     }
 
     impl AssetCommands for Github {
+        // verus-boundary 0a6582cd0dec180a00e9505d7a18381c0fd0bd5b9a3caee3d11c6388cf42f4f7 Transfer binary asset data through the GitHub client.
         fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String> {
             let file = fs::File::create_new(destination).map_err(error)?;
             let status = Command::new("gh")
@@ -961,6 +1046,7 @@ pub mod content {
         }
     }
 
+    // verus-boundary a3b392fc0c02b33df4996dbc62730c7f11a64ff818500e01ba54d8639d13e28c Transfer binary asset data through the GitHub client.
     fn post_asset(
         commands: &mut impl Commands,
         repo: &str,
@@ -988,10 +1074,12 @@ pub mod content {
         )
     }
 
+    // verus-boundary a6410354e39102b771c8e3f65cae42797851c2580bce73f2fa9e6b8b4b89cdf2 Bind native arguments, environment and streams for the publication command.
     pub fn run_stage_asset(args: &[String]) -> Result<Value, String> {
         stage_asset(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
+    // verus-boundary 394f1f9c329c247ddcb631a818196ce757a519519274ef58d45f2b782bf3b834 Stage a native asset and supply the actual uploaded identity for readback.
     pub fn stage_asset(args: &[String], commands: &mut impl Commands) -> Result<Value, String> {
         let [repo, release, asset, digest, path] = args else {
             return Err(error(
@@ -1071,30 +1159,19 @@ pub mod content {
         confirm(row)
     }
 
+    // verus-boundary 3a97b17d739e0b38220330cdad2f3186caea52d729f69721f5c6c28711f284c4 Bind native arguments, environment and streams for the publication command.
     pub fn run(args: &[String]) -> Result<String, String> {
         publish_assets(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
+    // verus-boundary 2780ab73967147bf59e49520ddbda122f8a60f84562264aaecc4e971665daf95 Bind native arguments, environment and streams for the publication command.
     pub fn run_update_page(args: &[String]) -> Result<i32, String> {
         update_page(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
     // Match the line boundaries used by the former caller's str.splitlines().
-    fn line_break(character: char) -> bool {
-        matches!(
-            character,
-            '\n' | '\r'
-                | '\x0b'
-                | '\x0c'
-                | '\x1c'
-                | '\x1d'
-                | '\x1e'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        )
-    }
 
+    // verus-boundary 7756962806414f0975682f34b3002eda61e28e6dbaad279d5db69c4864110889 Read and update the GitHub page using public_page_id and public_page_change.
     fn update_page(args: &[String], commands: &mut impl Commands) -> Result<i32, String> {
         let [repo, tag, title, intro] = args else {
             return Err(error(
@@ -1154,6 +1231,7 @@ pub mod content {
         size: u64,
     }
 
+    // verus-boundary e4c41ee2152d613bce276ac32ade87399d08670d7f0f9afdfafbbf4197fab9a4 Fetch the remote asset inventory and decode each uploaded row.
     fn inventory(
         repo: &str,
         id: u64,
@@ -1201,6 +1279,7 @@ pub mod content {
         Ok(entries)
     }
 
+    // verus-boundary e709cd4931ccdcc869b6cd2bb788a518f712c6d7cff01029d9d9fd17398ec019 Decode the required tag, numeric ID and draft flag from a release response.
     fn header(record: &Value, tag: &str) -> Result<(u64, bool), String> {
         if record["tag_name"].as_str() != Some(tag) {
             return Err(error("different release tag"));
@@ -1217,6 +1296,7 @@ pub mod content {
         ))
     }
 
+    // verus-boundary 1fb46f71bab63d56c3c483e4f97a5a7cb227f4630f9d532f7c1af80963d93b9a Serialize an ownership observation to the event log.
     fn record_event(file: &mut Option<fs::File>, event: Value) -> Result<(), String> {
         use std::io::Write;
         if let Some(file) = file {
@@ -1229,6 +1309,7 @@ pub mod content {
         Ok(())
     }
 
+    // verus-boundary fea0fd5f1dfcc78f9d7f047c23234f542be2a688d4eef2faf56b4e94c654eac4 Bind original files, validator exit and GitHub asset observations to draft_target, asset_bytes, stable_validation, asset_visibility_action and release_confirmed.
     pub fn publish_assets(
         args: &[String],
         commands: &mut impl AssetCommands,
@@ -1393,10 +1474,9 @@ pub mod content {
         let release_api = format!("repos/{repo}/releases/{id}");
         let mut remote = inventory(repo, id, &assets, commands)?;
         if draft {
-            if release["body"]
-                .as_str()
-                .is_some_and(|body| body.starts_with("Asset names: ") && body != declaration)
-            {
+            if release["body"].as_str().is_some_and(|body| {
+                !may_reuse_draft(body.starts_with("Asset names: "), body == declaration)
+            }) {
                 return Err(error("draft declares a different asset set"));
             }
             let oid = source
@@ -1420,13 +1500,14 @@ pub mod content {
                     continue;
                 }
                 let reply = post_asset(commands, repo, id, n, asset.size, &asset.path)?;
-                if reply.exit != 0 {
-                    let fresh = inventory(repo, id, &assets, commands)?;
-                    if !fresh.get(n).is_some_and(|row| {
-                        asset_bytes(&row.digest, row.size, &asset.sha256, asset.size)
-                    }) {
-                        return Err(error(format!("asset upload exited {}: {n}", reply.exit)));
-                    }
+                let recovered = reply.exit != 0
+                    && inventory(repo, id, &assets, commands)?
+                        .get(n)
+                        .is_some_and(|row| {
+                            asset_bytes(&row.digest, row.size, &asset.sha256, asset.size)
+                        });
+                if !upload_confirmed(reply.exit, recovered) {
+                    return Err(error(format!("asset upload exited {}: {n}", reply.exit)));
                 }
             }
             remote = inventory(repo, id, &assets, commands)?;
@@ -1443,7 +1524,8 @@ pub mod content {
         for (n, row) in &remote {
             let path = downloads.path().join(n);
             commands.download(&format!("repos/{repo}/releases/assets/{}", row.id), &path)?;
-            if crate::files::file_identity(&path)? != (row.digest.clone(), row.size) {
+            let (digest, size) = crate::files::file_identity(&path)?;
+            if !asset_bytes(&digest, size, &row.digest, row.size) {
                 return Err(error(format!("download differs from release asset: {n}")));
             }
         }
@@ -1530,8 +1612,9 @@ pub mod content {
             }
         }
         let public = read_api(commands, format!("repos/{repo}/releases/tags/{tag}"))?;
-        if header(&public, tag)? != (id, false) || inventory(repo, id, &assets, commands)? != remote
-        {
+        let header_matches = header(&public, tag)? == (id, false);
+        let unchanged = header_matches && inventory(repo, id, &assets, commands)? == remote;
+        if !release_confirmed(header_matches, unchanged) {
             return Err(error("public release verification failed"));
         }
         if published {
@@ -1551,6 +1634,7 @@ pub mod content {
         ))
     }
 
+    // verus-boundary 0d666fd6e4a5e6bdd4bb76d6d2a14d4714ffcf7ce3849b058a175dad99ed3220 Create and read back the annotated tag and native GitHub reference.
     fn claim_tag(
         events: &mut Option<fs::File>,
         repo: &str,
@@ -1620,6 +1704,7 @@ pub mod content {
         ref_oid: Option<String>,
     }
 
+    // verus-boundary 5726390ac960b9977d13242a0a2d61659a87a3a3ae0ca45b37baacfc4f14d549 Read ownership JSON lines and apply cleanup_scope and ownership_step to each event.
     fn read_ownership(
         path: &Path,
         repo: &str,
@@ -1636,45 +1721,34 @@ pub mod content {
         let mut ref_oid = None;
         for line in contents.lines() {
             let row: Event = serde_json::from_str(line).map_err(error)?;
-            if row.repository != repo
-                || row.target_commit != oid
-                || !name(&row.tag)
-                || !row
-                    .tag
+            if !cleanup_scope(
+                row.repository == repo,
+                row.target_commit == oid,
+                name(&row.tag),
+                row.tag
                     .strip_prefix(prefix)
-                    .is_some_and(|s| s.starts_with('-') && s.len() > 1)
-                || tag.as_ref().is_some_and(|t| t != &row.tag)
-            {
+                    .is_some_and(|s| s.starts_with('-') && s.len() > 1),
+                tag.as_ref().is_some_and(|t| t != &row.tag),
+            ) {
                 return Err(error(
                     "creation event is outside the requested cleanup scope",
                 ));
             }
-            match row.event.as_str() {
-                "draft-create-requested"
-                    if tag.is_none() && row.release_id.is_none() && row.ref_oid.is_none() =>
-                {
-                    tag = Some(row.tag)
-                }
-                "draft-created"
-                    if tag.is_some()
-                        && release.is_none()
-                        && row.release_id.is_some_and(|id| id > 0)
-                        && row.ref_oid.is_none() =>
-                {
-                    release = row.release_id
-                }
-                "tag-created"
-                    if release.is_some()
-                        && release == row.release_id
-                        && ref_oid.is_none()
-                        && row
-                            .ref_oid
-                            .as_ref()
-                            .is_some_and(|oid| policy::valid_release_oid(oid.as_bytes())) =>
-                {
-                    ref_oid = row.ref_oid
-                }
-                _ => return Err(error("invalid creation event sequence")),
+            match ownership_step(
+                &row.event,
+                tag.is_some(),
+                release,
+                ref_oid.is_some(),
+                row.release_id,
+                row.ref_oid.is_some(),
+                row.ref_oid
+                    .as_ref()
+                    .is_some_and(|oid| policy::valid_release_oid(oid.as_bytes())),
+            ) {
+                OwnershipStep::Request => tag = Some(row.tag),
+                OwnershipStep::Draft => release = row.release_id,
+                OwnershipStep::Tag => ref_oid = row.ref_oid,
+                OwnershipStep::Refuse => return Err(error("invalid creation event sequence")),
             }
         }
         Ok(release.map(|release| Ownership {
@@ -1686,6 +1760,7 @@ pub mod content {
 
     /// Runs inside the temporary publication job. The workflow supplies the fixed
     /// asset and keeps the cleanup step eligible after a failed readback.
+    // verus-boundary f538c45b8d5b0237c3b92496c169eb7caaf7245f5d49bb98690a80c3b15246ac Run the configured temporary publication commands and feed qualification_release and installation_asset.
     pub fn qualification_step(
         step: &str,
         work: &Path,
@@ -1838,6 +1913,7 @@ pub mod content {
         Ok(0)
     }
 
+    // verus-boundary d3a36a79c5df5bfb56f95abbc68d4e47422dc6f8a11f1caaf71a966719c7cd6e Bind native arguments, environment and streams for the publication command.
     pub fn run_qualification(step: &str) -> Result<i32, String> {
         qualification_step(
             step,
@@ -1848,10 +1924,12 @@ pub mod content {
         )
     }
 
+    // verus-boundary afbfb157f607ec289c72f6ff002567931220c4bcdd372dff2166a89890082346 Bind native arguments, environment and streams for the publication command.
     pub fn run_cleanup(args: &[String]) -> Result<(), String> {
         cleanup(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
+    // verus-boundary 09c26d50daf12b4e7e36e275315f0c18b90510b2614f7dc33186e7c0b569238a Read the creation journal and current GitHub objects for ownership_step, matches_cleanup_release and text_fields before issuing scoped deletion commands.
     pub fn cleanup(args: &[String], commands: &mut impl Commands) -> Result<(), String> {
         let [path, repo, prefix, oid] = args else {
             return Err(error(
@@ -1911,9 +1989,11 @@ pub mod content {
         }
         let ref_endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
         let matches_owned = |row: &Value| {
-            row["ref"] == format!("refs/tags/{tag}")
-                && row["object"]["type"] == "tag"
-                && row["object"]["sha"] == ref_oid.as_str()
+            policy::text_fields(&[
+                (row["ref"].as_str(), &format!("refs/tags/{tag}")),
+                (row["object"]["type"].as_str(), "tag"),
+                (row["object"]["sha"].as_str(), ref_oid.as_str()),
+            ])
         };
         if !api(commands, "GET", ref_endpoint.clone(), None, true)?
             .as_ref()
@@ -1922,13 +2002,16 @@ pub mod content {
             return Ok(());
         }
         let obj = read_api(commands, format!("repos/{repo}/git/tags/{ref_oid}"))?;
-        if obj["sha"] != ref_oid.as_str()
-            || obj["tag"] != tag.as_str()
-            || obj["object"]["type"] != "commit"
-            || obj["object"]["sha"] != oid.as_str()
-            || obj["message"].as_str().map(str::trim_end)
-                != Some(format!("Verified assets for GitHub release {id}").as_str())
-        {
+        if !policy::text_fields(&[
+            (obj["sha"].as_str(), ref_oid.as_str()),
+            (obj["tag"].as_str(), tag.as_str()),
+            (obj["object"]["type"].as_str(), "commit"),
+            (obj["object"]["sha"].as_str(), oid.as_str()),
+            (
+                obj["message"].as_str().map(str::trim_end),
+                &format!("Verified assets for GitHub release {id}"),
+            ),
+        ]) {
             return Ok(());
         }
         let scratch = tempfile::tempdir().map_err(error)?;

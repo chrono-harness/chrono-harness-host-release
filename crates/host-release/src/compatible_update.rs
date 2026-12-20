@@ -112,6 +112,7 @@ pub mod host {
     pub const NOTICE: &str = "::notice::Leave this update open for agent review. Check the signed commit, versions and changed files.";
 
     // The signed release summary may use either a bare package or a Markdown link.
+    // verus-boundary 5e2bff08dccba602e056996f843d2c4196cc00cac99f0daf9ab428b4fafe242a Decode the signed Dependabot message into dependency and version fields.
     fn bump(line: &str) -> Option<(&str, &str, &str)> {
         let text = line.strip_prefix("Bumps ")?.strip_suffix('.')?;
         let (prefix, to) = text.rsplit_once(" to ")?;
@@ -128,10 +129,12 @@ pub mod host {
         word(subject).then_some((subject, from, to))
     }
 
+    // verus-boundary b2f7ad4cf8c4b00cbda051b70b1532932868ca44232af6ee354c67f0aa819cb9 Split the dependency path into the API file fields.
     fn split_file(path: &str) -> (&str, &str) {
         path.rsplit_once('/').unwrap_or(("", path))
     }
 
+    // verus-boundary 9fd5ea22fa8693e7d23e07d25648d9613f6227af918527c1db7cccabd052308a Extract the signed GitHub and Dependabot fields for metadata, version, origin and message.
     pub fn admit(pull: &Value, commit: &Value, updates: &Value) -> bool {
         let Some([update]) = updates.as_array().map(Vec::as_slice) else {
             return false;
@@ -229,6 +232,7 @@ pub mod host {
         })
     }
 
+    // verus-boundary 3e5af54846a4017c6a1976b57407f42b4f736e1ddf016f9f668f31103e22d0d6 Decode GitHub update inputs and render the admission result.
     pub fn classify(
         repo: &str,
         pull: &Value,
@@ -260,6 +264,7 @@ pub mod host {
         .map_err(|e| e.to_string())
     }
 
+    // verus-boundary 8c52050bbd9c4a379f5c7f50ad6afbb321788c128f0cfd907253c05a9e836dda Decode GitHub update inputs and render the admission result.
     pub fn run() -> Result<(), String> {
         let read = |key| env::var(key).map_err(|e| format!("{key}: {e}"));
         let event = fs::read(read("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?;

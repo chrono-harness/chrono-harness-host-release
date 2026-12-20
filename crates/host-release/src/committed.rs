@@ -43,6 +43,7 @@ pub struct Committed<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Committed<'a> {
+    // verus-boundary 60646265781f5fe3486ebd80602ead8b0911dcb1c209ff4d5e50bcdb0505032f Bind the Git handle to a commit checked by valid_release_oid.
     pub fn new(
         root: &'a Path,
         env: &'a Environment,
@@ -71,6 +72,7 @@ impl<'a> Committed<'a> {
         Ok(source)
     }
 
+    // verus-boundary 2eea034dfcfa58ee52995dbe5165a265a4986b8e538e3ec3644b3ee4d8586aa6 Execute Git with the pinned environment and capture its output.
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut git = if let Some(descriptors) = std::env::var_os(crate::observed::DESCRIPTORS) {
             let search = self.env.get(OsStr::new("PATH")).and_then(|v| v.to_str());
@@ -109,6 +111,7 @@ impl<'a> Committed<'a> {
         Ok(result.stdout)
     }
 
+    // verus-boundary e49e5c22d1f64c456d09c18da711dc8496cd56e0eabfeced7cdce98058cd2fe0 Bind the Git handle to a commit checked by valid_release_oid.
     fn validate_oid(oid: &str) -> Result<(), String> {
         if crate::verified_recipe::delivery::valid_release_oid(oid.as_bytes()) {
             Ok(())
@@ -116,6 +119,7 @@ impl<'a> Committed<'a> {
             Err("expected full nonzero lowercase commit OID".into())
         }
     }
+    // verus-boundary 08ba8a8337ec8cffbbc139cd15033ef30ed05969decf2f2202e2ee68e36eff1d Read a file from the requested Git object and return its original bytes.
     pub fn read_at(&self, treeish: &str, path: &str) -> Result<Vec<u8>, String> {
         Self::validate_oid(treeish)?;
         crate::files::relative_path(path)?;
@@ -129,6 +133,7 @@ impl<'a> Committed<'a> {
         }
         self.run(&["cat-file", "blob", &format!("{treeish}:{path}")])
     }
+    // verus-boundary 342c600b96103f286a78f247df406d6019af444d8ccc13d7ccd77f301268b588 Read a file from the requested Git object and return its original bytes.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
         self.read_at(&self.tree, path)
     }

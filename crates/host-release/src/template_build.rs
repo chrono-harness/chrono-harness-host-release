@@ -6,6 +6,21 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum Builder { Script, Cargo, InvalidManifest, InvalidBinary }
+
+pub fn builder(declared: bool, manifest: bool, binary: bool) -> (choice: Builder)
+    ensures
+        (choice is Script) == !declared,
+        (choice is InvalidManifest) == (declared && !manifest),
+        (choice is InvalidBinary) == (declared && manifest && !binary),
+        (choice is Cargo) == (declared && manifest && binary),
+{
+    if !declared { Builder::Script }
+    else if !manifest { Builder::InvalidManifest }
+    else if !binary { Builder::InvalidBinary }
+    else { Builder::Cargo }
+}
+
 pub fn workflow_oid(bytes: &[u8]) -> (valid: bool)
     ensures valid == (bytes.len() == 40 && delivery::lower_hex(bytes@)),
 {
@@ -160,6 +175,7 @@ pub mod host {
     /// Only rev-parse stdout is captured. Both output streams of the host build remain live.
     pub type Invoke<'a> = dyn FnMut(&str, &[&str], bool) -> io::Result<(i32, Vec<u8>)> + 'a;
 
+    // verus-boundary 0bfd199b786350e3871b08682230ef44944ee7c25b30ff097c2ec6727b303719 Execute the build process with its arguments and capture native output.
     fn invoke(program: &str, args: &[&str], capture: bool) -> io::Result<(i32, Vec<u8>)> {
         let mut command = Command::new(program);
         command.args(args);
@@ -180,6 +196,7 @@ pub mod host {
         ))
     }
 
+    // verus-boundary e0b4345cd4913457dfcbdb7b0e19a90fbcbe88a67f1e5f4376cb2bb13b688ed1 Execute the build process with its arguments and capture native output.
     fn execute(
         invoke: &mut Invoke<'_>,
         program: &str,
@@ -202,6 +219,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary 4c734c4f0e90cd04212e934f22e03d1a30cb13efaeee32f8189e529b05fa99e5 Supply the local executable path and self-release client.
     pub fn stage_self_binary(
         platform: &str,
         target: &Path,
@@ -240,6 +258,7 @@ pub mod host {
         Ok(0)
     }
 
+    // verus-boundary a27f966d0d494fdcf04f2bb1c69d9465d552b7163bccf4b8deee7e32096d140f Supply the local executable path and self-release client.
     pub fn publish_self_release(
         repo: &str,
         tag: &str,
@@ -269,6 +288,7 @@ pub mod host {
         ))
     }
 
+    // verus-boundary bedbe9fb2e2d3408048d562e8ca60da206b65c1f41eb9214e7ef645d54c015cb Read the manifest and invoke the configured asset transfer command.
     pub fn publish_assets(
         repo: &str,
         tag: &str,
@@ -314,6 +334,7 @@ pub mod host {
         ))
     }
 
+    // verus-boundary 1e05897a1dbc4d6149ce690b786b96c437b81e1414deabdfb1456501e70722dc Read native self-build arguments and connect the command executor.
     pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
         publish_assets(
@@ -332,6 +353,7 @@ pub mod host {
         )
     }
 
+    // verus-boundary fd25aa362d977a093244f263a4f8933584cf675355aef3378efb02c6f38d297c Read native self-build arguments and connect the command executor.
     pub fn run_self_release(operation: &str) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
         if operation == "publish-self-release" {
@@ -360,6 +382,7 @@ pub mod host {
         )
     }
 
+    // verus-boundary aa897cb6569684442179740fa9c701f53b1bdaa0ab962add55965ff8ee6a8d25 Read HEAD from Git and pass the observed bytes to bound_status.
     pub fn bind(source: &str, invoke: &mut Invoke<'_>) -> i32 {
         if !super::workflow_oid(source.as_bytes()) {
             return 1;
@@ -380,11 +403,13 @@ pub mod host {
         super::bound_status(head == source.as_bytes())
     }
 
+    // verus-boundary 58bd42e96d832c7e9f9f39baaca5ff2112d66504916f90a1069fa27348bd2f35 Read the template build configuration from disk.
     fn read_config(config: &Path) -> Result<Value, (i32, String)> {
         let bytes = fs::read(config).map_err(|e| (2, e.to_string()))?;
         codec::json(&bytes).map_err(|e| (5, e))
     }
 
+    // verus-boundary 3ca8a9c709106999e476a503f491e38108205e341221e648a13f83e5456f5220 Extract build text or join the configured filesystem path.
     fn field(value: &Value, name: &str) -> Result<String, (i32, String)> {
         match &value[name] {
             Value::Null | Value::Bool(false) => Err((1, String::new())),
@@ -395,6 +420,7 @@ pub mod host {
 
     /// Keep the shell's literal slash concatenation, including empty operands
     /// and repeated separators observable by the compiler, executable and cp.
+    // verus-boundary d4102ec2cbde753a91e06324e7cf7db5dd1d8fafd57a5aa8827e4d8fec0de484 Extract build text or join the configured filesystem path.
     fn joined(parts: &[&OsStr]) -> OsString {
         let mut result = OsString::new();
         for part in parts {
@@ -403,6 +429,7 @@ pub mod host {
         result
     }
 
+    // verus-boundary 416d3a897c1d008bc093ce4b57b440feccfda674a407507842326c3586bec714 Invoke the configured Cargo or shell process with platform-specific arguments.
     fn cargo_build(
         manifest: &OsStr,
         binary: &OsStr,
@@ -446,6 +473,7 @@ pub mod host {
         }
     }
 
+    // verus-boundary dd28f9846ee7a6c824fea159a685660760c8549da2a2487d2637db6744cb8d05 Invoke the configured Cargo or shell process with platform-specific arguments.
     pub fn script_build(
         launcher: &OsStr,
         manifest: &OsStr,
@@ -469,6 +497,7 @@ pub mod host {
         )
     }
 
+    // verus-boundary 49701c3c2588910f505dc88b1d17357ffeb7871d1610b2ec32eca63f47261085 Invoke the configured Cargo or shell process with platform-specific arguments.
     pub fn script_build_for_bash(
         launcher: &OsStr,
         manifest: &OsStr,
@@ -528,10 +557,12 @@ pub mod host {
         })
     }
 
+    // verus-boundary f5e2e68308b837453828d88e51929d91a3d8829be59a0e9c14cbac2d79bb970a Bind template arguments and the host command implementation.
     pub fn run_script(args: &[OsString]) -> Result<i32, String> {
         run_script_for_bash(args, false)
     }
 
+    // verus-boundary ff70cd2664614c07a199884cd19438400ab98488a025d23a49b807e34c22965c Bind template arguments and the host command implementation.
     pub fn run_script_for_bash(args: &[OsString], bash3: bool) -> Result<i32, String> {
         let [launcher, manifest, binary, platform, destination] = args else {
             return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".into());
@@ -554,6 +585,7 @@ pub mod host {
         ))
     }
 
+    // verus-boundary a5929919e0d60591226cefff07a6128856efe636d54eb04027806aee37e76552 Decode build configuration and invoke the program chosen by builder.
     pub fn build(
         config: &Path,
         dist: &Path,
@@ -566,27 +598,36 @@ pub mod host {
         let destination = dist
             .to_str()
             .ok_or_else(|| (1, "non-UTF-8 distribution path".into()))?;
-        if let Some(manifest) = config["build"].get("cargo_manifest") {
-            let manifest = manifest
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| (2, "build.cargo_manifest must name a Cargo manifest".into()))?;
-            let binary = config["binary"]
-                .as_str()
-                .filter(|v| Path::new(v).file_name().and_then(|s| s.to_str()) == Some(*v))
-                .ok_or_else(|| (2, "binary must be an executable filename".into()))?;
-            return cargo_build(
-                OsStr::new(manifest),
-                OsStr::new(binary),
-                OsStr::new(platform),
-                OsStr::new(destination),
-                cargo_target.map(OsStr::new),
-                |_, program, args| {
-                    // These values came from the UTF-8 release config and job environment.
-                    let argv: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
-                    Ok(execute(invoke, program.to_str().unwrap(), &argv, false).0)
-                },
-            );
+        let declared = config["build"].get("cargo_manifest");
+        let manifest = declared.and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+        let binary = config["binary"]
+            .as_str()
+            .filter(|v| Path::new(v).file_name().and_then(|s| s.to_str()) == Some(*v));
+        use super::Builder;
+        match super::builder(declared.is_some(), manifest.is_some(), binary.is_some()) {
+            Builder::InvalidManifest => {
+                return Err((2, "build.cargo_manifest must name a Cargo manifest".into()));
+            }
+            Builder::InvalidBinary => {
+                return Err((2, "binary must be an executable filename".into()));
+            }
+            Builder::Script => (),
+            Builder::Cargo => {
+                let (manifest, binary) = (manifest.unwrap(), binary.unwrap());
+                return cargo_build(
+                    OsStr::new(manifest),
+                    OsStr::new(binary),
+                    OsStr::new(platform),
+                    OsStr::new(destination),
+                    cargo_target.map(OsStr::new),
+                    |_, program, args| {
+                        // These values came from the UTF-8 release config and job environment.
+                        let argv: Vec<&str> =
+                            args.iter().map(|arg| arg.to_str().unwrap()).collect();
+                        Ok(execute(invoke, program.to_str().unwrap(), &argv, false).0)
+                    },
+                );
+            }
         }
         let build = field(&config, "build")?;
         Ok(execute(
@@ -607,6 +648,7 @@ pub mod host {
         pub attempt: &'a str,
     }
 
+    // verus-boundary 265048db2ab03d16421e63796c1464178ae0b3014c697428e26ac45bb029e703 Serialize the original template build result.
     pub fn receipt(
         config: &Path,
         dist: &Path,
@@ -632,6 +674,7 @@ pub mod host {
         writeln!(output, "{}={json}", producer.key).map_err(|e| (1, e.to_string()))
     }
 
+    // verus-boundary 268c0d18500a8006ce4291c6fdf918506202a9d3f7256b77b1a37391abbc60e8 Read template inputs and write the resulting build receipt.
     fn run_inner(operation: &str) -> Result<i32, (i32, String)> {
         let env = |name: &str| env::var(name).map_err(|_| (1, format!("{name}: unbound variable")));
         if operation == "bind-template-source" {
@@ -665,6 +708,7 @@ pub mod host {
         Ok(0)
     }
 
+    // verus-boundary f53cc8a2c9f6349eca1e0f79fcab26a02ab5c37505a46e6ccf5def3c88b1e659 Bind template arguments and the host command implementation.
     pub fn run(operation: &str) -> i32 {
         run_inner(operation).unwrap_or_else(|(code, message)| {
             if !message.is_empty() {
