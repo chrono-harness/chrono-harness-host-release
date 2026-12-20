@@ -5517,6 +5517,146 @@ fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    mock(root, "sha256sum");
+    let run = |args: &[&str], component_env: bool| {
+        let mut cmd = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
+        cmd.current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .arg("publish-assets")
+            .args(args);
+        cmd.env("GITHUB_REPOSITORY", "org/component")
+            .env("GITHUB_REF_NAME", "v1");
+        if component_env {
+            cmd.env("PRERELEASE", "false");
+        }
+        cmd.output().unwrap()
+    };
+    let asset = root.join("pack.zip");
+    fs::write(&asset, b"data").unwrap();
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"data")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let release = json!({"id":7,"tag_name":"content-123","draft":false});
+    let lookup = json!({
+        "query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+        "variables":{"owner":"org","repo":"repo","tag":"content-123"}
+    });
+    replies(
+        root,
+        &[
+            (
+                &["api", "--method", "POST", "graphql", "--input", "<input>"],
+                json!({"input":lookup,"stdout":json!({"data":{"repository":{"release":{"databaseId":7}}}}).to_string()}),
+            ),
+            (
+                &["api", "--method", "GET", "repos/org/repo/releases/7"],
+                json!({"stdout":release.to_string()}),
+            ),
+            (
+                &[
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/org/repo/releases/tags/content-123",
+                ],
+                json!({"stdout":release.to_string()}),
+            ),
+            (
+                &[
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/org/repo/releases/7/assets?per_page=100",
+                ],
+                json!({"stdout":json!([{"id":9,"name":"pack.zip","state":"uploaded","size":4,"digest":format!("sha256:{digest}")}]).to_string()}),
+            ),
+            (
+                &[
+                    "api",
+                    "repos/org/repo/releases/assets/9",
+                    "-H",
+                    "Accept: application/octet-stream",
+                ],
+                json!({"stdout":"data"}),
+            ),
+            (&["chrono-tool"], json!({"stdout":"manifest\n"})),
+            (
+                &[
+                    "release",
+                    "create",
+                    "v1",
+                    "--repo",
+                    "org/component",
+                    "--verify-tag",
+                    "--title",
+                    "v1",
+                    "--generate-notes",
+                    "--prerelease=false",
+                    "chrono-tool",
+                    "SHA256SUMS",
+                ],
+                json!({"stdout":""}),
+            ),
+        ],
+    );
+    let content = [
+        "org/repo",
+        "content-123",
+        "dev",
+        "pack.zip",
+        "--",
+        "/bin/test",
+        "-d",
+        "{dir}",
+    ];
+    fs::write(root.join("output"), "").unwrap();
+    let mut verification = vec!["--events", "events", "--branch-target-output", "output"];
+    verification.extend(content);
+    for (args, component_env) in [(&verification[..], false), (&content[..], true)] {
+        let out = run(args, component_env);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"reused content-123\n");
+    }
+    assert!(root.join("events").is_file());
+    let mut rejected = content;
+    rejected[6] = "-f";
+    let out = run(&rejected, true);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("validator rejected"),
+        "{out:?}"
+    );
+    for bad in [
+        &content[..4],
+        &content[..7],
+        &verification[2..],
+        &["chrono-tool", "--", "/bin/test", "{dir}"],
+        &["../chrono-tool"],
+        &[],
+    ] {
+        let out = run(bad, true);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{bad:?}: {out:?}"
+        );
+    }
+    let manifest = root.join("SHA256SUMS");
+    assert!(!manifest.exists());
+    let out = run(&["chrono-tool"], true);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(manifest).unwrap(), b"manifest\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_release_keeps_partial_checksums_and_forwards_exact_commands() {
     use chrono_host_release::verified_recipe::template_build::host::publish_assets;
     use std::io::Write;

@@ -79,7 +79,7 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5a55538ebc2687f1fc23e99ab42177577a5615afe70c341da08678b679699ad4 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
+// verus-boundary d2e4f54662c2473763fffc640c54f0a6c6db98160c9b8808795465c67224d181 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
@@ -163,15 +163,24 @@ fn run() -> Result<i32, String> {
             }
         };
     }
-    if args.first().is_some_and(|name| name == "publish-assets") {
+    if let Some(("publish-assets", request)) =
+        args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest))
+    {
+        // Content publication requires a validator separator. Component
+        // filenames cannot contain a standalone separator.
+        if request.iter().any(|arg| arg == "--") {
+            println!(
+                "{}",
+                chrono_host_release::publication::content::run(request)?
+            );
+            return Ok(0);
+        }
         return Ok(
-            chrono_host_release::verified_recipe::template_build::host::run_publish_assets(
-                &args[1..],
-            )
-            .unwrap_or_else(|message| {
-                eprintln!("{message}");
-                1
-            }),
+            chrono_host_release::verified_recipe::template_build::host::run_publish_assets(request)
+                .unwrap_or_else(|message| {
+                    eprintln!("{message}");
+                    1
+                }),
         );
     }
     if let [command] = args.as_slice() {
@@ -279,15 +288,6 @@ fn run() -> Result<i32, String> {
         .is_some_and(|cmd| cmd == "cleanup-created-assets")
     {
         chrono_host_release::publication::content::run_cleanup(&args[1..])?;
-        return Ok(0);
-    }
-    if let Some(("publish-assets", request)) =
-        args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest))
-    {
-        println!(
-            "{}",
-            chrono_host_release::publication::content::run(request)?
-        );
         return Ok(0);
     }
     if args.first().is_some_and(|cmd| cmd == "update-release-page") {
