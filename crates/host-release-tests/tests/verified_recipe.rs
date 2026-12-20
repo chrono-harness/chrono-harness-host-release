@@ -90,10 +90,38 @@ fn staged_owners_and_consumption() {
     expect_recipe(!covers(&dir, &sibling, true));
     expect_recipe(!covers(&child, &child, true));
     expect_recipe(covers(&child, &child, false));
+    let path: &[u8] = &dir;
+    let file: &[u8] = &child;
+    let unique = [(None, None), (Some(path), Some(false))];
+    let ambiguous = [(Some(path), Some(false)), (Some(file), Some(false))];
+    let tracked_rows = [(Some(path), Some(true))];
+    let exact = [(Some(file), Some(false))];
+    let accepted = policy::recipe::write_owner(&unique, file, false, false);
+    proof { assert(policy::recipe::sole_owner(&unique, file, false, 1)); }
+    assert(accepted == Some(1usize));
+    let denied = policy::recipe::write_owner(&ambiguous, file, false, false);
+    let guarded = policy::recipe::write_owner(&tracked_rows, file, false, false);
+    let directory_only = policy::recipe::write_owner(&exact, file, true, false);
+    assert(denied.is_none() && guarded.is_none() && directory_only.is_none());
     expect_recipe(matches!(consumption(false, 1, false, false, false), Consumption::Missing));
     expect_recipe(matches!(consumption(false, 0, false, false, false), Consumption::Unused));
     expect_recipe(matches!(consumption(true, 1, true, true, false), Consumption::Reject));
     expect_recipe(matches!(consumption(true, 1, true, true, true), Consumption::Declared));
+}
+
+#[cfg(verus_keep_ghost)]
+fn consumption_requires_exact_metadata_and_three_observations() {
+    use policy::receipt::{staged_identity, consumption_trace, StagedFile};
+    let planned = StagedFile { path: "bin/a", digest: Some("abc"), size: Some(4), mode: Some(493), clear: true };
+    let observed = StagedFile { path: "bin/a", digest: Some("abc"), size: Some(4), mode: Some(493), clear: true };
+    let mode = StagedFile { path: "bin/a", digest: Some("abc"), size: Some(4), mode: Some(420), clear: true };
+    let missing = StagedFile { path: "bin/a", digest: Some("abc"), size: Some(4), mode: Some(493), clear: false };
+    let ok = staged_identity(&observed, &planned);
+    let altered = staged_identity(&mode, &planned);
+    let failed = staged_identity(&missing, &planned);
+    assert(ok && !altered && !failed);
+    let empty = consumption_trace(&[], "verify", &[planned]);
+    assert(!empty);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

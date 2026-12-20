@@ -103,6 +103,55 @@ pub fn owner_allows_write(count: usize, is_tracked: Option<bool>, collides: bool
     ensures ok == (count == 1 && is_tracked == Some(false) && !collides),
 { count == 1 && is_tracked == Some(false) && !collides }
 
+pub open spec fn owns(entry: (Option<&[u8]>, Option<bool>), target: &[u8], dirs: bool) -> bool {
+    match entry.0 {
+        None => false,
+        Some(p) => p.len() <= target.len()
+            && (directory(p@) || (!dirs && p.len() == target.len()))
+            && forall|j:int| 0 <= j < p.len() ==> p@[j] == target@[j],
+    }
+}
+
+pub open spec fn sole_owner(rows: &[(Option<&[u8]>, Option<bool>)], target: &[u8], dirs: bool, i: int) -> bool {
+    0 <= i < rows.len() && owns(rows@[i], target, dirs) && rows@[i].1 == Some(false)
+        && forall|j:int| 0 <= j < rows.len() && j != i ==> !owns(rows@[j], target, dirs)
+}
+
+/// A tracked or ambiguous matching row cannot grant permission to write.
+pub fn write_owner(rows: &[(Option<&[u8]>, Option<bool>)], target: &[u8], dirs: bool, collides: bool)
+    -> (out: Option<usize>)
+    ensures
+        out.is_some() ==> !collides && sole_owner(rows, target, dirs, out.unwrap() as int),
+        forall|j:int| !collides && sole_owner(rows, target, dirs, j) ==> out == Some(j as usize),
+{
+    let mut i = 0;
+    let mut found: Option<usize> = None;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            found.is_some() ==> found.unwrap() < i && owns(rows@[found.unwrap() as int], target, dirs),
+            forall|j:int| 0 <= j < i && owns(rows@[j], target, dirs) ==> found == Some(j as usize),
+        decreases rows.len() - i,
+    {
+        if let Some(path) = rows[i].0 {
+            if covers(path, target, dirs) {
+                if let Some(k) = found {
+                    assert forall|j:int| sole_owner(rows, target, dirs, j) implies false by {
+                        if j != i { assert(!owns(rows@[i as int], target, dirs)); }
+                        else { assert(!owns(rows@[k as int], target, dirs)); }
+                    }
+                    return None;
+                }
+                found = Some(i);
+            }
+        }
+        i += 1;
+    }
+    match found {
+        Some(k) if owner_allows_write(1, rows[k].1, collides) => Some(k),
+        _ => None,
+    }
+}
+
 pub fn ordered_members(actual: &[&str], expected: &[&str]) -> (same: bool)
     ensures same == (actual.len() == expected.len() && forall|i:int| 0 <= i < actual.len()
         ==> actual@[i]@ == expected@[i]@),
@@ -524,7 +573,7 @@ impl Loaded {
         Self::load_from(root, |path| read_json(root, path))
     }
 
-    // verus-boundary 77b6df01fb8aac026f5df5df00bca819ec0c284da1c1dfbd2adddeb9868dd3a1 Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
+    // verus-boundary f03597094f0254e105856d241be5677a89b3c14713884790259294a2fa366d2a Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
     pub(crate) fn load_from(
         root: &Path,
         read: impl Fn(&str) -> Result<Value, String>,
@@ -568,6 +617,15 @@ impl Loaded {
         let artifacts = host["artifacts"]
             .as_array()
             .ok_or_else(|| error("missing host artifacts"))?;
+        let owners = artifacts
+            .iter()
+            .map(|row| {
+                (
+                    row["path"].as_str().map(str::as_bytes),
+                    row["tracked"].as_bool(),
+                )
+            })
+            .collect::<Vec<_>>();
         let mut rows = Vec::new();
         let mut bound_assets = BTreeSet::new();
         let mut destinations = Vec::<String>::new();
@@ -581,24 +639,14 @@ impl Loaded {
             }
             for destination in &binding.destinations {
                 no_symlink_parents(root, destination)?;
-                let owners: Vec<_> = artifacts
-                    .iter()
-                    .filter(|a| {
-                        a["path"]
-                            .as_str()
-                            .is_some_and(|p| covers(p.as_bytes(), destination.as_bytes(), false))
-                    })
-                    .collect();
-                if !owner_allows_write(
-                    owners.len(),
-                    owners.first().and_then(|v| v["tracked"].as_bool()),
-                    false,
-                ) {
-                    return Err(error("consumer destination needs one untracked artifact"));
-                }
+                let owner = write_owner(&owners, destination.as_bytes(), false, false)
+                    .ok_or_else(|| error("consumer destination needs one untracked artifact"))?;
                 no_symlink_parents(
                     root,
-                    owners[0]["path"].as_str().unwrap().trim_end_matches('/'),
+                    artifacts[owner]["path"]
+                        .as_str()
+                        .unwrap()
+                        .trim_end_matches('/'),
                 )?;
                 if destinations
                     .iter()
@@ -724,7 +772,18 @@ impl Loaded {
         for unit in tests.values() {
             if !verification_inputs(
                 names(unit.needs(), false),
-                unit.needs().iter().all(|n| builds.contains_key(n.as_str())),
+                policy::delivery::text_fields(
+                    &unit
+                        .needs()
+                        .iter()
+                        .map(|n| {
+                            (
+                                builds.get_key_value(n.as_str()).map(|(key, _)| *key),
+                                n.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
             ) {
                 return Err(error(
                     "verification needs must be unique declared build units",
@@ -755,7 +814,14 @@ impl Loaded {
         }
         ids.insert(collector.id.clone());
         if !capacity(
-            ids == recipe.unit_costs.keys().cloned().collect(),
+            ordered_members(
+                &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                &recipe
+                    .unit_costs
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
             recipe.unit_costs.values().all(|s| !s.is_empty()),
             recipe.units.len(),
             recipe.local_workers,
@@ -768,7 +834,10 @@ impl Loaded {
         }
         for bindings in recipe.native_jobs.values() {
             if !registered_jobs(
-                ids == bindings.keys().cloned().collect(),
+                ordered_members(
+                    &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &bindings.keys().map(String::as_str).collect::<Vec<_>>(),
+                ),
                 names(&bindings.values().cloned().collect::<Vec<_>>(), true),
             ) {
                 return Err(error(
@@ -837,19 +906,14 @@ impl Loaded {
                     .strip_suffix('/')
                     .ok_or_else(|| error("failure evidence needs directories ending in /"))?;
                 no_symlink_parents(root, relative)?;
-                let owners: Vec<_> = artifacts
-                    .iter()
-                    .filter(|a| {
-                        a["path"]
-                            .as_str()
-                            .is_some_and(|p| covers(p.as_bytes(), directory.as_bytes(), true))
-                    })
-                    .collect();
-                if !owner_allows_write(
-                    owners.len(),
-                    owners.first().and_then(|v| v["tracked"].as_bool()),
+                if write_owner(
+                    &owners,
+                    directory.as_bytes(),
+                    true,
                     selected.iter().any(|p| overlaps(relative, p)),
-                ) {
+                )
+                .is_none()
+                {
                     return Err(error(
                         "failure evidence needs nonoverlapping untracked artifact owners",
                     ));
@@ -857,11 +921,18 @@ impl Loaded {
                 selected.push(relative);
             }
         }
-        if recipe
-            .verification_consumers
-            .keys()
-            .any(|n| !tests.contains_key(n.as_str()))
-        {
+        if !policy::delivery::text_fields(
+            &recipe
+                .verification_consumers
+                .keys()
+                .map(|n| {
+                    (
+                        tests.get_key_value(n.as_str()).map(|(key, _)| *key),
+                        n.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ) {
             return Err("E_RELEASE_CONSUMPTION: unknown verification unit".into());
         }
         let mut contracts = BTreeMap::new();

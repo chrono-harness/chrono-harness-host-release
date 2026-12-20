@@ -62,12 +62,26 @@ pub struct Staging {
 #[cfg(not(verus_keep_ghost))]
 impl Staging {
     /// assets 来自所选 build 原件；只取这些资产登记的消费目的地。
-    // verus-boundary 8c27b34fd636cf1c1651b368e9a6f1c11c347314574b638b22de95c4fb5d6166 Read the selected JSON identities through selected_source and decode the executable metadata.
+    // verus-boundary 1f8d5671ec2dda82018cbac5c4bc1b22c5e4e2a4c52b16e88cc58ba2a4289b01 Read the selected JSON identities through selected_source and decode the executable metadata.
     pub fn selected(loaded: &Loaded, assets: &Value) -> Result<Self, String> {
         let assets = assets
             .as_object()
             .ok_or_else(|| error("missing selected asset vector"))?;
-        if assets.keys().any(|id| !loaded.plan.assets.contains_key(id)) {
+        if !crate::verified_recipe::delivery::text_fields(
+            &assets
+                .keys()
+                .map(|id| {
+                    (
+                        loaded
+                            .plan
+                            .assets
+                            .get_key_value(id)
+                            .map(|(key, _)| key.as_str()),
+                        id.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ) {
             return Err(error("unknown selected release asset"));
         }
         let mut bindings = Vec::new();
@@ -120,7 +134,7 @@ impl Staging {
     }
 
     /// 即使某个路径读取失败，也保留全部可取得的观察；调用方保留原 child 结果。
-    // verus-boundary 840964ec9c265237bb33d881543ed872fbad7e6b612229c4f931dea034878e20 Observe the actual staged executable metadata.
+    // verus-boundary b894e35de0482b70f5be166901cae175d06d3d8e8fd4191b0b0205ff53afbc2d Observe the actual staged executable metadata.
     pub fn observe(&mut self, root: &Path, phase: &str, operation: Option<&str>) -> bool {
         let mut files = BTreeMap::new();
         let mut matches = true;
@@ -130,10 +144,17 @@ impl Staging {
                     Ok(identity)=>identity.receipt(path),
                     Err(failure)=>json!({"path":path,"sha256":null,"size":null,"mode":null,"error":failure}),
                 });
-                matches &= observed.get("error") == Some(&Value::Null)
-                    && observed["sha256"] == binding.expected.sha256
-                    && observed["size"] == binding.expected.size
-                    && observed["mode"] == binding.expected.mode;
+                let expected = crate::receipt::StagedFile {
+                    path,
+                    digest: Some(&binding.expected.sha256),
+                    size: Some(binding.expected.size),
+                    mode: Some(u64::from(binding.expected.mode)),
+                    clear: true,
+                };
+                matches &= crate::receipt::staged_identity(
+                    &crate::receipt::staged_file(path, observed),
+                    &expected,
+                );
             }
         }
         self.observations.push(json!({"phase":phase,"operation":operation,"matches":matches,"files":files.values().collect::<Vec<_>>()}));
