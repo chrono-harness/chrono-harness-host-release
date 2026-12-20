@@ -540,7 +540,37 @@ fn local_output_keeps_the_exclusive_directory_result<E>(leaf: Result<(), E>) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn output_evidence_requires_both_streams() {
+    use policy::observed::{terminal, Terminal};
+    let trailing = terminal(1, 2, 3, 2, 3, || -> (x: bool) requires false { true });
+    let size = terminal(0, 2, 3, 2, 0, || -> (x: bool) requires false { true });
+    let bad = terminal(0, 2, 3, 2, 3, || -> (x: bool) ensures !x { false });
+    let ok = terminal(0, 2, 3, 2, 3, || -> (x: bool) ensures x { true });
+    assert(trailing is Trailing && size is Mismatch && bad is Mismatch && ok is Complete);
+    let mut file = Some(1u8);
+    let mut sink = Some(2u8);
+    let failure = policy::process::write_streams(&mut file, &mut sink,
+        |f: u8| -> (r: Result<u8, u8>) ensures r == Err(7u8) { Err(7u8) },
+        |s: u8| -> (r: Result<u8, u8>) ensures r == Ok(s) { Ok(s) });
+    assert(file.is_none() && sink == Some(2u8) && failure == (Some(7u8), None));
+    let second = policy::process::write_streams(&mut file, &mut sink,
+        |f: u8| -> (r: Result<u8, u8>) requires false { Ok(f) },
+        |s: u8| -> (r: Result<u8, u8>) ensures r == Err(9u8) { Err(9u8) });
+    assert(file.is_none() && sink.is_none() && second == (None, Some(9u8)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn only_git_regular_files_are_admitted(line: &[u8]) {
+    let expected = [97u8,98];
+    let actual = policy::committed::tree_line(&expected, &[97u8,98,10]);
+    let wrong = policy::committed::tree_line(&expected, &[97u8,99,10]);
+    let extra = policy::committed::tree_line(&expected, &[97u8,98,10,10]);
+    assert(actual && !wrong && !extra);
+    let absent = policy::files::check_component::<u8>(Ok(None));
+    let link = policy::files::check_component::<u8>(Ok(Some(true)));
+    let io = policy::files::check_component::<u8>(Err(5));
+    assert(absent.is_ok() && link == Err(policy::files::PathIssue::Symlink)
+        && io == Err(policy::files::PathIssue::Metadata(5u8)));
     let accepted = policy::committed::regular_blob_mode(line);
     let plain = [49u8, 48u8, 48u8, 54u8, 52u8, 52u8, 10u8];
     let executable = [49u8, 48u8, 48u8, 55u8, 53u8, 53u8, 10u8];

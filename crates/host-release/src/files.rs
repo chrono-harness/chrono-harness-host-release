@@ -5,6 +5,21 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum PathIssue<E> { Symlink, Metadata(E) }
+
+/// None represents NotFound, which permits creating an output later.
+pub fn check_component<E>(metadata: Result<Option<bool>, E>) -> (out: Result<(), PathIssue<E>>)
+    ensures
+        out.is_ok() == (metadata == Ok(None) || metadata == Ok(Some(false))),
+        (out == Err(PathIssue::Symlink)) == (metadata == Ok(Some(true))),
+        forall|e:E| (out == Err(PathIssue::Metadata(e))) == (metadata == Err(e)),
+{
+    match metadata {
+        Ok(Some(true)) => Err(PathIssue::Symlink),
+        Err(e) => Err(PathIssue::Metadata(e)),
+        _ => Ok(()),
+    }
+}
 pub open spec fn acceptable_at(p: Seq<u8>, i: int) -> bool {
     p[i] != 0 && p[i] != 10 && p[i] != 13 && p[i] != 92
     && !(p[i] == 46 && i + 1 < p.len() && p[i+1] == 46
@@ -157,19 +172,23 @@ pub fn relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae7b851d676bfd68b0bc79ffc9c4e7d66e7ce8d98348e42b7cc371d2240d7526 Inspect path components using filesystem symlink metadata.
+// verus-boundary c95adaf1e053aac6bf8dd7b1c79c503ba87be1f05d5f9f2081fe188d24bd4106 Inspect path components using filesystem symlink metadata.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut path = root.to_owned();
     for part in Path::new(relative).components() {
         path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
+        let observation = match fs::symlink_metadata(&path) {
+            Ok(m) => Ok(Some(m.file_type().is_symlink())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        match check_component(observation) {
+            Err(PathIssue::Symlink) => {
                 return Err(format!("symlink path is not allowed: {}", path.display()));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Ok(()) => {}
+            Err(PathIssue::Metadata(e)) => return Err(e.to_string()),
         }
     }
     Ok(path)

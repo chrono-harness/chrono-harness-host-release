@@ -36,6 +36,23 @@ pub fn stream_digests(stdout: &str, stderr: &str, expected_stdout: &str, expecte
     ensures ok == (stdout@ == expected_stdout@ && stderr@ == expected_stderr@),
 { same_text(stdout, expected_stdout) && same_text(stderr, expected_stderr) }
 
+pub enum Terminal { Trailing, Mismatch, Complete }
+
+pub fn terminal<F>(trailing: usize, out: usize, err: usize, expected_out: usize, expected_err: usize,
+    check_digests: F) -> (result: Terminal)
+    where F: FnOnce() -> bool,
+    requires trailing == 0 && out == expected_out && err == expected_err ==> check_digests.requires(()),
+    ensures
+        (result is Trailing) == (trailing != 0),
+        result is Complete ==> trailing == 0 && out == expected_out && err == expected_err,
+        trailing == 0 && out == expected_out && err == expected_err
+            ==> check_digests.ensures((), result is Complete),
+{
+    if trailing != 0 { return Terminal::Trailing; }
+    if out != expected_out || err != expected_err { return Terminal::Mismatch; }
+    if check_digests() { Terminal::Complete } else { Terminal::Mismatch }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -102,7 +119,7 @@ pub struct ProcessForward<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 132a3beaf80cef6052cc465416c9b6fbee960abcf193ae3bf62a5866a723fb38 Read captured process streams and native transport errors.
+// verus-boundary 155164a3b31c408037875519a0c535d7839445fb22c270fabe34758d8f91a1db Read captured process streams and native transport errors.
 fn receive(
     mut input: impl Read,
     limit: usize,
@@ -127,19 +144,28 @@ fn receive(
                 input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
                 let mut observed: Observation = decode(&bytes)?;
                 let mut trailing = [0u8; 1];
-                if input.read(&mut trailing).map_err(|e| e.to_string())? != 0 {
-                    return Err("trailing bytes after observed terminal record".into());
-                }
-                if stdout.len() != observed.stdout_size
-                    || stderr.len() != observed.stderr_size
-                    || !stream_digests(
-                        &sha256(&stdout),
-                        &sha256(&stderr),
-                        &observed.stdout_sha256,
-                        &observed.stderr_sha256,
-                    )
-                {
-                    return Err("observed terminal stream identity differs".into());
+                match terminal(
+                    input.read(&mut trailing).map_err(|e| e.to_string())?,
+                    stdout.len(),
+                    stderr.len(),
+                    observed.stdout_size,
+                    observed.stderr_size,
+                    || {
+                        stream_digests(
+                            &sha256(&stdout),
+                            &sha256(&stderr),
+                            &observed.stdout_sha256,
+                            &observed.stderr_sha256,
+                        )
+                    },
+                ) {
+                    Terminal::Trailing => {
+                        return Err("trailing bytes after observed terminal record".into());
+                    }
+                    Terminal::Mismatch => {
+                        return Err("observed terminal stream identity differs".into());
+                    }
+                    Terminal::Complete => (),
                 }
                 observed.stdout_bytes = stdout;
                 observed.stderr_bytes = stderr;

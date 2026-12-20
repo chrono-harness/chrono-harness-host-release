@@ -2335,6 +2335,42 @@ mod content_assets {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn output_failures_are_independent_and_disable_only_failed_writers() {
+    use chrono_host_release::process::write_streams;
+    use std::cell::RefCell;
+    let calls = RefCell::new(Vec::new());
+    let mut file = Some(1u8);
+    let mut sink = Some(2u8);
+    let failed = write_streams(
+        &mut file,
+        &mut sink,
+        |f| {
+            calls.borrow_mut().push(f);
+            Err("retention")
+        },
+        |s| {
+            calls.borrow_mut().push(s);
+            Err("forwarding")
+        },
+    );
+    assert_eq!(*calls.borrow(), vec![1, 2]);
+    assert_eq!(failed, (Some("retention"), Some("forwarding")));
+    assert_eq!((file, sink), (None, None));
+    let inactive = write_streams(
+        &mut file,
+        &mut sink,
+        |_| -> Result<u8, &str> { panic!("retention already stopped") },
+        |_| panic!("forwarding already stopped"),
+    );
+    assert_eq!(inactive, (None, None));
+    let mut file = Some(3);
+    let mut sink = Some(4);
+    let mixed = write_streams(&mut file, &mut sink, |_| Err(5), |s| Ok(s + 1));
+    assert_eq!((mixed, file, sink), ((Some(5), None), None, Some(5)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn temporary_install_refreshes_each_verified_release_url() {
     use chrono_host_release::template_run::resolve_mise_tool;
     let tmp = tempfile::tempdir().unwrap();
