@@ -50,6 +50,14 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn workflow_identity_reuse() {
+    use policy::workflow_identity::{same_workflow, selected_channel, Channel};
+    expect_recipe(matches!(same_workflow("a", "a", "id", || Err(1u8)), Ok(true)));
+    expect_recipe(matches!(selected_channel(2), Some(Channel::Stable)));
+    expect_recipe(selected_channel(3).is_none());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn only_resume_can_continue_after_draft_readback() {
     use policy::template_publish::resume_draft;
     proof {

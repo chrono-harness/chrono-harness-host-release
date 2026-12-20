@@ -129,6 +129,36 @@ pub fn workflow_path(path: &[u8]) -> (ok: bool)
         && matches_at(path, path.len()-suffix.len(), suffix)
 }
 
+pub fn same_workflow<E, F>(workflow: &str, source: &str, observed: &str, read_source: F)
+    -> (out: Result<bool, E>)
+    where F: FnOnce() -> Result<String, E>,
+    requires workflow@ != source@ ==> read_source.requires(()),
+    ensures
+        workflow@ == source@ ==> out == Ok(true),
+        workflow@ != source@ ==> exists|r: Result<String, E>| read_source.ensures((), r)
+            && out == match r { Ok(content) => Ok(content@ == observed@), Err(e) => Err(e) },
+{
+    if str::eq(workflow, source) { return Ok(true); }
+    let result = read_source();
+    assert(read_source.ensures((), result));
+    match result {
+        Ok(content) => Ok(str::eq(content.as_str(), observed)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn selected_channel(code: u8) -> (selected: Option<Channel>)
+    ensures selected == match code {
+        0 => Some(Channel::Build), 1 => Some(Channel::Preview),
+        2 => Some(Channel::Stable), _ => None,
+    },
+{
+    match code {
+        0 => Some(Channel::Build), 1 => Some(Channel::Preview),
+        2 => Some(Channel::Stable), _ => None,
+    }
+}
+
 pub fn fixed_revisions(workflow: &[u8], source: &[u8]) -> (ok: bool)
     ensures ok == (policy::release_oid(workflow@) && policy::release_oid(source@)),
 {
@@ -246,7 +276,7 @@ pub fn verify_workflow(
 
 /// 只读核对由 GitHub 原运行 API 取得的工作流提交与固定候选。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0cb941ca2bb27be38f832603dc82c65b4325838afc8c2b6096f33f85e806b693 Obtain Git source and workflow commit observations for fixed_revisions.
+// verus-boundary 1e49f28548e396e4284550348afb0ea11c593b8de52cb616ccaca08051460da7 Obtain Git source and workflow commit observations for fixed_revisions.
 pub(crate) fn verify_workflow_commits(
     path: &str,
     source_commit: &str,
@@ -286,12 +316,9 @@ pub(crate) fn verify_workflow_commits(
         String::from_utf8(value.to_vec()).map_err(error)
     };
     let workflow_blob = blob(workflow_commit)?;
-    let source_blob = if workflow_commit == source_commit {
-        workflow_blob.clone()
-    } else {
-        blob(source_commit)?
-    };
-    if workflow_blob != source_blob {
+    if !same_workflow(workflow_commit, source_commit, &workflow_blob, || {
+        blob(source_commit)
+    })? {
         return Err(error(format!(
             "executing workflow {workflow_commit}:{path} differs from candidate {source_commit}:{path}; dispatch from the fixed candidate ref"
         )));
@@ -328,7 +355,7 @@ fn core(version: &str) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary de70d2988b7fa161b9cf9a75fb6826d0e412567880e5452875c299ce773231fa Decode the release environment for channel, requested_version and workflow validation.
+// verus-boundary f723c9373fad82a2aa7d5dce80706f629d1de1df7b667cc4abd2b6f67ef9fb9c Decode the release environment for channel, requested_version and workflow validation.
 pub fn resolve(
     planned_version: &str,
     source_commit: &str,
@@ -343,12 +370,8 @@ pub fn resolve(
         ));
     }
     let selected_channel = policy::channel(text(environment, "CHRONO_RELEASE_CHANNEL")?);
-    let channel = match selected_channel {
-        0 => Channel::Build,
-        1 => Channel::Preview,
-        2 => Channel::Stable,
-        _ => return Err(error("unknown release channel")),
-    };
+    let channel =
+        self::selected_channel(selected_channel).ok_or_else(|| error("unknown release channel"))?;
     let mut identity = Identity {
         channel,
         version: planned_version.into(),
