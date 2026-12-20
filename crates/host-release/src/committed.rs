@@ -5,6 +5,28 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// rev-parse must return the requested tree, followed by exactly one LF.
+pub fn tree_line(expected: &[u8], line: &[u8]) -> (same: bool)
+    ensures same == (line.len() == expected.len() + 1 && line@[expected.len() as int] == 10
+        && forall|i:int| 0 <= i < expected.len() ==> expected@[i] == line@[i]),
+{
+    if line.len() <= expected.len() || line.len() - expected.len() != 1
+        || line[expected.len()] != 10 { return false; }
+    let mut i = 0;
+    while i < expected.len()
+        invariant i <= expected.len(), line.len() == expected.len() + 1,
+            forall|j:int| 0 <= j < i ==> expected@[j] == line@[j],
+        decreases expected.len() - i,
+    {
+        if expected[i] != line[i] {
+            assert(expected@[i as int] != line@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Git returns exactly one LF-terminated mode for a regular tree entry.
 pub fn regular_blob_mode(line: &[u8]) -> (accepted: bool)
     ensures accepted == (line@ == seq![49u8, 48, 48, 54, 52, 52, 10]
@@ -43,7 +65,7 @@ pub struct Committed<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Committed<'a> {
-    // verus-boundary 60646265781f5fe3486ebd80602ead8b0911dcb1c209ff4d5e50bcdb0505032f Bind the Git handle to a commit checked by valid_release_oid.
+    // verus-boundary 70c718f34bd2ef3d18cbbc5edf7373d0eeed40e3d1cbc632d8827b44093e77f6 Bind the Git handle to a commit checked by valid_release_oid.
     pub fn new(
         root: &'a Path,
         env: &'a Environment,
@@ -64,9 +86,8 @@ impl<'a> Committed<'a> {
             git,
             tree: tree.into(),
         };
-        if source.run(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?
-            != format!("{tree}\n").as_bytes()
-        {
+        let line = source.run(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+        if !tree_line(tree.as_bytes(), &line) {
             return Err("immutable producer tree differs".into());
         }
         Ok(source)

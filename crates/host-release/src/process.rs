@@ -5,6 +5,42 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Retention and forwarding are independent. Always attempt the second even
+/// when the first fails so an auxiliary error cannot stop the original reader.
+pub fn write_streams<T, U, E, A, B>(file: &mut Option<T>, sink: &mut Option<U>, retain: A, forward: B)
+    -> (out: (Option<E>, Option<E>))
+    where A: FnOnce(T) -> Result<T,E>, B: FnOnce(U) -> Result<U,E>,
+    requires
+        old(file).is_some() ==> retain.requires((old(file).unwrap(),)),
+        old(sink).is_some() ==> forward.requires((old(sink).unwrap(),)),
+    ensures
+        old(file).is_none() ==> final(file).is_none() && out.0.is_none(),
+        old(sink).is_none() ==> final(sink).is_none() && out.1.is_none(),
+        old(file).is_some() ==> match out.0 {
+            Some(e) => final(file).is_none() && retain.ensures((old(file).unwrap(),), Err(e)),
+            None => final(file).is_some() && retain.ensures((old(file).unwrap(),), Ok(final(file).unwrap())),
+        },
+        old(sink).is_some() ==> match out.1 {
+            Some(e) => final(sink).is_none() && forward.ensures((old(sink).unwrap(),), Err(e)),
+            None => final(sink).is_some() && forward.ensures((old(sink).unwrap(),), Ok(final(sink).unwrap())),
+        },
+{
+    let retained = match file.take() {
+        None => None,
+        Some(f) => match retain(f) {
+            Ok(f) => { *file = Some(f); None },
+            Err(e) => Some(e),
+        },
+    };
+    let forwarded = match sink.take() {
+        None => None,
+        Some(w) => match forward(w) {
+            Ok(w) => { *sink = Some(w); None },
+            Err(e) => Some(e),
+        },
+    };
+    (retained, forwarded)
+}
 
 /// Negative receipt exit codes encode signals; absent or invalid owner status is unknown.
 pub fn child_status(signal: Option<i32>, code: i32) -> (status: Option<i32>)
@@ -212,19 +248,26 @@ impl<W: Write> StreamWriter<W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<W: Write> Write for StreamWriter<W> {
-    // verus-boundary 92b053b1fbe9f21a73256be709d1da8a00d4f21b5db56f86cc6bdb607b3d8b98 Implement native stream capture and retain writer failures.
+    // verus-boundary d848a6e04251e7780c80f0f68da748ca01ced5a01eee953d4675b8999edee8c5 Implement native stream capture and retain writer failures.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Some(file) = self.file.as_mut() {
-            if let Err(error) = file.write_all(bytes) {
-                self.failures.push(format!("retention: {error}"));
-                self.file = None;
-            }
+        let (retention, forwarding) = write_streams(
+            &mut self.file,
+            &mut self.forward,
+            |mut file| -> io::Result<_> {
+                file.write_all(bytes)?;
+                Ok(file)
+            },
+            |mut out| -> io::Result<_> {
+                out.write_all(bytes)?;
+                out.flush()?;
+                Ok(out)
+            },
+        );
+        if let Some(error) = retention {
+            self.failures.push(format!("retention: {error}"));
         }
-        if let Some(forward) = self.forward.as_mut() {
-            if let Err(error) = forward.write_all(bytes).and_then(|()| forward.flush()) {
-                self.failures.push(format!("forwarding: {error}"));
-                self.forward = None;
-            }
+        if let Some(error) = forwarding {
+            self.failures.push(format!("forwarding: {error}"));
         }
         // Auxiliary errors must not interrupt either original reader or replace child failure.
         Ok(bytes.len())
