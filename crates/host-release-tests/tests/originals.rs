@@ -1,12 +1,7 @@
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn collector_checks_every_input_in_all_three_observations() {
-    use chrono_host_release::{
-        receipt::{Verified, verify_consumption},
-        recipe::{Loaded, ReleasePlan, StageRow},
-        staging::Staging,
-    };
-    let loaded = Loaded {
+fn release_inputs() -> chrono_host_release::recipe::Loaded {
+    use chrono_host_release::recipe::{Loaded, ReleasePlan, StageRow};
+    Loaded {
         recipe: serde_json::from_value(json!({
             "schema":"chrono-release-build/v5", "projects":"registry", "tools":{},
             "rust_toolchain":"1.100.1", "rust_components":[], "manifests":["Cargo.toml"],
@@ -35,22 +30,70 @@ fn collector_checks_every_input_in_all_three_observations() {
             source: "out/tool".into(),
             destination: "bin/tool".into(),
         }],
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recipe_checks_destination_owners_before_reading_projects() {
+    use chrono_host_release::recipe::{CONFIG, Loaded};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let loaded = release_inputs();
+    fs::create_dir_all(root.join(CONFIG).parent().unwrap()).unwrap();
+    fs::write(
+        root.join(CONFIG),
+        serde_json::to_vec(&loaded.recipe).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("plan"), serde_json::to_vec(&loaded.plan).unwrap()).unwrap();
+    let owner = json!({"path":"bin/","tracked":false});
+    for invalid in [
+        json!([]),
+        json!([{"path":"bin/","tracked":true}]),
+        json!([{"path":"bin/"}]),
+        json!([owner,{"path":"bin/tool","tracked":false}]),
+    ] {
+        fs::write(root.join("host"), json!({"artifacts":invalid}).to_string()).unwrap();
+        assert!(
+            Loaded::load(root)
+                .unwrap_err()
+                .contains("one untracked artifact")
+        );
+    }
+    // Missing projects input stops the loader before the external registration command.
+    fs::write(root.join("host"), json!({"artifacts":[owner]}).to_string()).unwrap();
+    assert!(Loaded::load(root).unwrap_err().contains("/registry:"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn collector_checks_every_input_in_all_three_observations() {
+    use chrono_host_release::{
+        receipt::{Verified, verify_consumption},
+        staging::Staging,
+        transport,
     };
+    use std::os::unix::fs::PermissionsExt;
+    let loaded = release_inputs();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("out")).unwrap();
+    fs::write(root.join("out/tool"), b"tool").unwrap();
+    fs::set_permissions(root.join("out/tool"), fs::Permissions::from_mode(0o755)).unwrap();
     let selection = json!({"job":"builder","artifact_id":"7"});
-    let source =
-        json!({"path":"out/tool","size":4,"mode":493,"sha256":"a".repeat(64),"error":null});
+    let source = transport::observe(root, "out/tool")
+        .unwrap()
+        .receipt("out/tool");
     let assets = json!({"tool":{"identity":source,"selection":selection}});
-    Staging::selected(&loaded, &assets).unwrap();
     assert!(Staging::selected(&loaded, &json!({"unknown":{}})).is_err());
-    let mut destination = source.clone();
-    destination["path"] = json!("bin/tool");
-    let files = json!([source, destination]);
+    let mut staging = Staging::selected(&loaded, &assets).unwrap();
+    staging.copy(root).unwrap();
+    assert!(staging.observe(root, "staged", None));
+    assert!(staging.observe(root, "before-verification", Some("check")));
+    assert!(staging.observe(root, "after-verification", Some("check")));
     let receipt = json!({"unit":{"id":"verify"},"assets":assets,"selected":{"build":selection},
-    "consumer_staging":{"observations":[
-        {"phase":"staged","operation":null,"matches":true,"files":files},
-        {"phase":"before-verification","operation":"check","matches":true,"files":files},
-        {"phase":"after-verification","operation":"check","matches":true,"files":files}
-    ]}});
+        "consumer_staging":staging.receipt()});
     let check = |receipt| {
         verify_consumption(
             &loaded,
@@ -63,6 +106,14 @@ fn collector_checks_every_input_in_all_three_observations() {
         )
     };
     check(receipt.clone()).unwrap();
+    let mut mutated = Staging::selected(&loaded, &assets).unwrap();
+    assert!(mutated.observe(root, "staged", None));
+    assert!(mutated.observe(root, "before-verification", Some("check")));
+    fs::set_permissions(root.join("bin/tool"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!mutated.observe(root, "after-verification", Some("check")));
+    let mut bad_mode = receipt.clone();
+    bad_mode["consumer_staging"] = mutated.receipt();
+    assert!(check(bad_mode).is_err());
     let mut changed = receipt.clone();
     changed["selected"]["build"]["artifact_id"] = json!("8");
     assert!(check(changed).unwrap_err().contains("lineage changed"));
@@ -89,7 +140,7 @@ fn collector_checks_every_input_in_all_three_observations() {
                 }
                 "operation" => row["operation"] = json!("other"),
                 "matches" => row["matches"] = json!(false),
-                "duplicate" => row["files"][0] = destination.clone(),
+                "duplicate" => row["files"][0] = row["files"][1].clone(),
                 "digest" => row["files"][0]["sha256"] = json!("b".repeat(64)),
                 "mode" => row["files"][1]["mode"] = json!(420),
                 "size" => row["files"][0]["size"] = json!(5),
