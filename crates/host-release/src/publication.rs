@@ -167,6 +167,115 @@ pub fn matches_cleanup_release(wanted: u64, observed: Option<u64>, same_tag: boo
     wanted > 0 && observed == Some(wanted) && same_tag && same_target
 }
 
+/// A replacement under the same tag prevents even the lookup by release ID.
+pub fn cleanup_candidate(id: u64, pending: Option<(u64, bool)>) -> (inspect: bool)
+    ensures inspect == (id > 0 && (pending.is_none() || pending == Some((id, true)))),
+{
+    id > 0 && match pending {
+        None => true,
+        Some((seen, target)) => seen == id && target,
+    }
+}
+
+pub enum Removal { Preserve, Gone, StillOwned(i32) }
+
+/// None means the release is already absent. A different owner stops tag cleanup.
+/// The callback returns the command status and the subsequent presence observation.
+pub fn remove_release<E, F>(id: u64, record: Option<(Option<u64>, bool, bool)>, remove: F)
+    -> (result: Result<Removal, E>)
+    where F: FnOnce() -> Result<(i32, bool), E>,
+    requires id > 0 && record == Some((Some(id), true, true)) ==> remove.requires(()),
+    ensures
+        record.is_none() ==> result == Ok(Removal::Gone),
+        record.is_some() && !(id > 0 && record == Some((Some(id), true, true)))
+            ==> result == Ok(Removal::Preserve),
+        id > 0 && record == Some((Some(id), true, true)) ==> match result {
+            Ok(Removal::Gone) => exists|code: i32| remove.ensures((), Ok((code, false))),
+            Ok(Removal::StillOwned(code)) => remove.ensures((), Ok((code, true))),
+            Ok(Removal::Preserve) => false,
+            Err(err) => remove.ensures((), Err(err)),
+        },
+{
+    match record {
+        None => Ok(Removal::Gone),
+        Some((observed, tag, target)) => {
+            if !matches_cleanup_release(id, observed, tag, target) {
+                return Ok(Removal::Preserve);
+            }
+            match remove() {
+                Err(err) => Err(err),
+                Ok((code, true)) => Ok(Removal::StillOwned(code)),
+                Ok((code, false)) => {
+                    assert(remove.ensures((), Ok((code, false))));
+                    Ok(Removal::Gone)
+                },
+            }
+        },
+    }
+}
+
+/// A tag can only be considered once the original release is gone.
+pub fn tag_after_release<'a>(release: Removal, reference: Option<&'a str>)
+    -> (next: Result<Option<&'a str>, i32>)
+    ensures next == match release {
+        Removal::Preserve => Ok(None),
+        Removal::StillOwned(code) => Err(code),
+        Removal::Gone => Ok(reference),
+    },
+{
+    match release {
+        Removal::Preserve => Ok(None),
+        Removal::StillOwned(code) => Err(code),
+        Removal::Gone => Ok(reference),
+    }
+}
+
+/// A new release can claim the tag between the delete and the ref lookup.
+pub fn inspect_tag<E, F>(replacement: bool, lookup: F) -> (inspect: Result<bool, E>)
+    where F: FnOnce() -> Result<bool, E>,
+    requires !replacement ==> lookup.requires(()),
+    ensures
+        replacement ==> inspect == Ok(false),
+        !replacement ==> lookup.ensures((), inspect),
+        inspect == Ok(true) ==> !replacement,
+{
+    if replacement { Ok(false) } else { lookup() }
+}
+
+/// A leased delete is authorized by the tag object, including the original
+/// release-specific message. Missing or wrongly typed fields cannot match.
+pub fn remove_tag<E, F>(fields: &[Option<&str>; 5], oid: &str, tag: &str, commit: &str,
+    message: &str, remove: F) -> (result: Result<Removal, E>)
+    where F: FnOnce() -> Result<(i32, bool), E>,
+    requires
+        policy::text_pair((fields@[0], oid)) && policy::text_pair((fields@[1], tag))
+        && policy::text_pair((fields@[2], "commit")) && policy::text_pair((fields@[3], commit))
+        && policy::text_pair((fields@[4], message)) ==> remove.requires(()),
+    ensures
+        (result == Ok(Removal::Preserve)) == !(policy::text_pair((fields@[0], oid))
+            && policy::text_pair((fields@[1], tag)) && policy::text_pair((fields@[2], "commit"))
+            && policy::text_pair((fields@[3], commit)) && policy::text_pair((fields@[4], message))),
+        result == Ok(Removal::Gone) ==> exists|code: i32| remove.ensures((), Ok((code, false))),
+        match result {
+            Ok(Removal::StillOwned(code)) => remove.ensures((), Ok((code, true))),
+            Err(err) => remove.ensures((), Err(err)),
+            _ => true,
+        },
+{
+    if !policy::text_fields(&[(fields[0], oid), (fields[1], tag), (fields[2], "commit"),
+        (fields[3], commit), (fields[4], message)]) {
+        return Ok(Removal::Preserve);
+    }
+    match remove() {
+        Err(err) => Err(err),
+        Ok((code, true)) => Ok(Removal::StillOwned(code)),
+        Ok((code, false)) => {
+            assert(remove.ensures((), Ok((code, false))));
+            Ok(Removal::Gone)
+        },
+    }
+}
+
 pub fn public_page_id(id: Option<u64>, draft: Option<bool>, observed_tag: Option<&str>, tag: &str) -> (selected: Option<u64>)
     ensures selected == match (id, observed_tag) {
         (Some(id), Some(observed)) if id > 0 && draft == Some(false) && observed@ == tag@ => Some(id),
@@ -1957,7 +2066,7 @@ pub mod content {
         cleanup(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
-    // verus-boundary 09c26d50daf12b4e7e36e275315f0c18b90510b2614f7dc33186e7c0b569238a Read the creation journal and current GitHub objects for ownership_step, matches_cleanup_release and text_fields before issuing scoped deletion commands.
+    // verus-boundary 3435f05ce41b79fc8e2df07ea67eb859fea774fbb25efaeccd307825828aa2e0 Read ownership and GitHub fields, provide the DELETE and leased push callbacks, and report failures from the verified cleanup steps.
     pub fn cleanup(args: &[String], commands: &mut impl Commands) -> Result<(), String> {
         let [path, repo, prefix, oid] = args else {
             return Err(error(
@@ -1977,22 +2086,26 @@ pub mod content {
         };
         let tag = &owned.tag;
         let id = owned.release;
-        if let Some(replacement) = release_by_pending_tag(repo, tag, commands)? {
-            if header(&replacement, tag)?.0 != id || replacement["target_commitish"] != oid.as_str()
-            {
-                return Ok(());
-            }
+        let pending = match release_by_pending_tag(repo, tag, commands)? {
+            Some(row) => Some((
+                header(&row, tag)?.0,
+                row["target_commitish"] == oid.as_str(),
+            )),
+            None => None,
+        };
+        if !cleanup_candidate(id, pending) {
+            return Ok(());
         }
         let endpoint = format!("repos/{repo}/releases/{id}");
-        if let Some(release) = api(commands, "GET", endpoint.clone(), None, true)? {
-            if !matches_cleanup_release(
-                id,
+        let observed = api(commands, "GET", endpoint.clone(), None, true)?;
+        let record = observed.as_ref().map(|release| {
+            (
                 release["id"].as_u64(),
                 release["tag_name"] == tag.as_str(),
                 release["target_commitish"] == oid.as_str(),
-            ) {
-                return Ok(());
-            }
+            )
+        });
+        let outcome = remove_release(id, record, || -> Result<_, String> {
             let deleted = commands.execute(
                 "gh",
                 &[
@@ -2002,88 +2115,94 @@ pub mod content {
                     endpoint.clone(),
                 ],
             )?;
-            if api(commands, "GET", endpoint, None, true)?.is_some() {
+            let remaining = api(commands, "GET", endpoint, None, true)?.is_some();
+            Ok((deleted.exit, remaining))
+        })?;
+        let ref_oid = match tag_after_release(outcome, owned.ref_oid.as_deref()) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(()),
+            Err(exit) => {
                 return Err(error(format!(
-                    "release {id} still exists after deletion (exit {})",
-                    deleted.exit
+                    "release {id} still exists after deletion (exit {exit})"
                 )));
             }
-        }
-        let Some(ref_oid) = owned.ref_oid else {
-            return Ok(());
         };
-        if release_by_pending_tag(repo, tag, commands)?.is_some() {
-            return Ok(());
-        }
+        let replacement = release_by_pending_tag(repo, tag, commands)?.is_some();
         let ref_endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
         let matches_owned = |row: &Value| {
             policy::text_fields(&[
                 (row["ref"].as_str(), &format!("refs/tags/{tag}")),
                 (row["object"]["type"].as_str(), "tag"),
-                (row["object"]["sha"].as_str(), ref_oid.as_str()),
+                (row["object"]["sha"].as_str(), ref_oid),
             ])
         };
-        if !api(commands, "GET", ref_endpoint.clone(), None, true)?
-            .as_ref()
-            .is_some_and(matches_owned)
-        {
+        if !inspect_tag(replacement, || -> Result<_, String> {
+            Ok(api(commands, "GET", ref_endpoint.clone(), None, true)?
+                .as_ref()
+                .is_some_and(matches_owned))
+        })? {
             return Ok(());
         }
         let obj = read_api(commands, format!("repos/{repo}/git/tags/{ref_oid}"))?;
-        if !policy::text_fields(&[
-            (obj["sha"].as_str(), ref_oid.as_str()),
-            (obj["tag"].as_str(), tag.as_str()),
-            (obj["object"]["type"].as_str(), "commit"),
-            (obj["object"]["sha"].as_str(), oid.as_str()),
-            (
-                obj["message"].as_str().map(str::trim_end),
-                &format!("Verified assets for GitHub release {id}"),
-            ),
-        ]) {
-            return Ok(());
-        }
-        let scratch = tempfile::tempdir().map_err(error)?;
-        let scratch = scratch
-            .path()
-            .to_str()
-            .ok_or_else(|| error("non UTF-8 Git directory"))?
-            .to_owned();
-        let status = commands.execute(
-            "git",
-            &[
-                "init".into(),
-                "--quiet".into(),
-                "--bare".into(),
-                scratch.clone(),
-            ],
+        let fields = [
+            obj["sha"].as_str(),
+            obj["tag"].as_str(),
+            obj["object"]["type"].as_str(),
+            obj["object"]["sha"].as_str(),
+            obj["message"].as_str().map(str::trim_end),
+        ];
+        let message = format!("Verified assets for GitHub release {id}");
+        let result = remove_tag(
+            &fields,
+            ref_oid,
+            tag,
+            oid,
+            &message,
+            || -> Result<_, String> {
+                let scratch = tempfile::tempdir().map_err(error)?;
+                let scratch = scratch
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| error("non UTF-8 Git directory"))?
+                    .to_owned();
+                let status = commands.execute(
+                    "git",
+                    &[
+                        "init".into(),
+                        "--quiet".into(),
+                        "--bare".into(),
+                        scratch.clone(),
+                    ],
+                )?;
+                if status.exit != 0 {
+                    return Err(error("could not prepare Git ref cleanup"));
+                }
+                let status = commands.execute(
+                    "git",
+                    &[
+                        "-C".into(),
+                        scratch,
+                        "-c".into(),
+                        "credential.helper=".into(),
+                        "-c".into(),
+                        "credential.helper=!gh auth git-credential".into(),
+                        "push".into(),
+                        format!("--force-with-lease=refs/tags/{tag}:{ref_oid}"),
+                        format!("https://github.com/{repo}.git"),
+                        format!(":refs/tags/{tag}"),
+                    ],
+                )?;
+                let remaining = api(commands, "GET", ref_endpoint, None, true)?
+                    .as_ref()
+                    .is_some_and(matches_owned);
+                Ok((status.exit, remaining))
+            },
         )?;
-        if status.exit != 0 {
-            return Err(error("could not prepare Git ref cleanup"));
+        match result {
+            Removal::StillOwned(exit) => Err(error(format!(
+                "owned tag still exists after compare-and-swap (exit {exit})"
+            ))),
+            Removal::Preserve | Removal::Gone => Ok(()),
         }
-        let status = commands.execute(
-            "git",
-            &[
-                "-C".into(),
-                scratch,
-                "-c".into(),
-                "credential.helper=".into(),
-                "-c".into(),
-                "credential.helper=!gh auth git-credential".into(),
-                "push".into(),
-                format!("--force-with-lease=refs/tags/{tag}:{ref_oid}"),
-                format!("https://github.com/{repo}.git"),
-                format!(":refs/tags/{tag}"),
-            ],
-        )?;
-        if api(commands, "GET", ref_endpoint, None, true)?
-            .as_ref()
-            .is_some_and(matches_owned)
-        {
-            return Err(error(format!(
-                "owned tag still exists after compare-and-swap (exit {})",
-                status.exit
-            )));
-        }
-        Ok(())
     }
 }
