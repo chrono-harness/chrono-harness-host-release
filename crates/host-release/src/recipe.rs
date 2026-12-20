@@ -7,6 +7,98 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn directory(p: Seq<u8>) -> bool {
+    p.len() > 0 && p[p.len()-1] == 47
+}
+
+pub fn covers(path: &[u8], target: &[u8], directories_only: bool) -> (ok: bool)
+    ensures ok == (path.len() <= target.len()
+        && (directory(path@) || (!directories_only && path.len() == target.len()))
+        && forall|j:int| 0 <= j < path.len() ==> path@[j] == target@[j]),
+{
+    if path.len() > target.len() { return false; }
+    let dir = path.len() != 0 && path[path.len()-1] == 47;
+    if !dir && (directories_only || path.len() != target.len()) { return false; }
+    let mut i = 0;
+    while i < path.len()
+        invariant i <= path.len() <= target.len(),
+            forall|j:int| 0 <= j < i ==> path@[j] == target@[j],
+        decreases path.len() - i,
+    {
+        if path[i] != target[i] {
+            assert(path@[i as int] != target@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub enum Consumption { Reject, Declared, Missing, Unused }
+
+pub fn consumption(present: bool, assets: usize, purpose: bool, distinct: bool, exact: bool)
+    -> (result: Consumption)
+    ensures
+        (result is Declared) == (present && purpose && distinct && exact),
+        (result is Reject) == (present && !(purpose && distinct && exact)),
+        (result is Missing) == (!present && assets > 0),
+        (result is Unused) == (!present && assets == 0),
+{
+    if present {
+        if consumer_binding(purpose, distinct, exact) { Consumption::Declared } else { Consumption::Reject }
+    } else if assets == 0 { Consumption::Unused } else { Consumption::Missing }
+}
+
+pub enum Admission { InvalidId, InvalidBuild, InvalidOperation, Build, Verify }
+
+pub fn admit_unit(valid: bool, dotted: bool, fresh: bool, build: bool, needs: usize,
+    manifest: bool, asset: bool, operation: bool) -> (out: Admission)
+    ensures
+        (out is InvalidId) == (!valid || dotted || !fresh),
+        (out is Build) == (valid && !dotted && fresh && build && needs == 0 && manifest && asset),
+        (out is InvalidBuild) == (valid && !dotted && fresh && build && !(needs == 0 && manifest && asset)),
+        (out is Verify) == (valid && !dotted && fresh && !build && operation),
+        (out is InvalidOperation) == (valid && !dotted && fresh && !build && !operation),
+{
+    if !valid || dotted || !fresh { Admission::InvalidId }
+    else if build {
+        if build_binding(needs, manifest, asset) { Admission::Build } else { Admission::InvalidBuild }
+    } else if operation { Admission::Verify } else { Admission::InvalidOperation }
+}
+
+pub enum Header { Schema, Inputs, Valid }
+
+pub fn recipe_header(schema: &str, manifests: bool, operations: bool, components: bool,
+    toolchain: &str, tools: bool) -> (out: Header)
+    ensures
+        (out is Schema) == (schema@ != "chrono-release-build/v5"@),
+        (out is Valid) == (schema@ == "chrono-release-build/v5"@ && manifests && operations
+            && components && toolchain@.len() > 0 && tools),
+        (out is Inputs) == (schema@ == "chrono-release-build/v5"@ && !(manifests && operations
+            && components && toolchain@.len() > 0 && tools)),
+{
+    if !str::eq(schema, "chrono-release-build/v5") { Header::Schema }
+    else if !manifests || !operations || !components || toolchain.is_empty() || !tools { Header::Inputs }
+    else { Header::Valid }
+}
+
+pub fn unique_methods(counts: &[usize]) -> (ok: bool)
+    ensures ok == (forall|i:int| 0 <= i < counts.len() ==> counts@[i] == 1),
+{
+    let mut i = 0;
+    while i < counts.len()
+        invariant i <= counts.len(), forall|j:int| 0 <= j < i ==> counts@[j] == 1,
+        decreases counts.len() - i,
+    {
+        if counts[i] != 1 {
+            assert(counts@[i as int] != 1);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn owner_allows_write(count: usize, is_tracked: Option<bool>, collides: bool) -> (ok: bool)
     ensures ok == (count == 1 && is_tracked == Some(false) && !collides),
 { count == 1 && is_tracked == Some(false) && !collides }
@@ -432,25 +524,28 @@ impl Loaded {
         Self::load_from(root, |path| read_json(root, path))
     }
 
-    // verus-boundary 2579196ad254ac6738a8157540254329f07b11603bccf90e48b930f3da89c5af Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
+    // verus-boundary 77b6df01fb8aac026f5df5df00bca819ec0c284da1c1dfbd2adddeb9868dd3a1 Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
     pub(crate) fn load_from(
         root: &Path,
         read: impl Fn(&str) -> Result<Value, String>,
     ) -> Result<Self, String> {
         let recipe: Recipe = serde_json::from_value(read(CONFIG)?).map_err(error)?;
-        if recipe.schema != "chrono-release-build/v5" {
-            return Err(error("unsupported release build schema"));
-        }
-        if !names(&recipe.manifests, true)
-            || !names(&recipe.verification_operations, true)
-            || !names(&recipe.rust_components, false)
-            || recipe.rust_toolchain.is_empty()
-            || recipe
+        match recipe_header(
+            &recipe.schema,
+            names(&recipe.manifests, true),
+            names(&recipe.verification_operations, true),
+            names(&recipe.rust_components, false),
+            &recipe.rust_toolchain,
+            recipe
                 .tools
                 .iter()
-                .any(|(n, p)| n.is_empty() || p.is_empty() || p.contains('\0'))
-        {
-            return Err(error("invalid manifests, operations, components or tools"));
+                .all(|(n, p)| !n.is_empty() && !p.is_empty() && !p.contains('\0')),
+        ) {
+            Header::Schema => return Err(error("unsupported release build schema")),
+            Header::Inputs => {
+                return Err(error("invalid manifests, operations, components or tools"));
+            }
+            Header::Valid => (),
         }
         for manifest in &recipe.manifests {
             no_symlink_parents(root, manifest)?;
@@ -489,13 +584,9 @@ impl Loaded {
                 let owners: Vec<_> = artifacts
                     .iter()
                     .filter(|a| {
-                        a["path"].as_str().is_some_and(|p| {
-                            if p.ends_with('/') {
-                                destination.starts_with(p)
-                            } else {
-                                destination == p
-                            }
-                        })
+                        a["path"]
+                            .as_str()
+                            .is_some_and(|p| covers(p.as_bytes(), destination.as_bytes(), false))
                     })
                     .collect();
                 if !owner_allows_write(
@@ -524,7 +615,10 @@ impl Loaded {
                 });
             }
         }
-        if bound_assets != plan.assets.keys().map(String::as_str).collect() {
+        if !ordered_members(
+            &bound_assets.into_iter().collect::<Vec<_>>(),
+            &plan.assets.keys().map(String::as_str).collect::<Vec<_>>(),
+        ) {
             return Err(error("release staging must cover every asset"));
         }
         let registered: BTreeMap<String, Vec<Method>> = registration_view(
@@ -533,7 +627,7 @@ impl Loaded {
             &read(&recipe.projects)?,
             recipe.limits.unit_seconds,
         )?;
-        if registered.values().any(|v| v.len() != 1) {
+        if !unique_methods(&registered.values().map(Vec::len).collect::<Vec<_>>()) {
             return Err(error("ambiguous registered operation"));
         }
         let mut actions = BTreeMap::new();
@@ -555,34 +649,43 @@ impl Loaded {
         let mut tests = BTreeMap::new();
         let mut handoffs = Vec::<String>::new();
         for unit in &recipe.units {
-            if !policy::delivery::job_id(unit.id().as_bytes())
-                || unit.id().contains('.')
-                || !ids.insert(unit.id().to_owned())
-            {
-                return Err(error("invalid or duplicate release unit"));
-            }
-            match unit {
+            let (build, manifest, asset, operation) = match unit {
                 Unit::Build {
-                    manifest,
-                    asset,
-                    needs,
-                    ..
-                } => {
-                    if !build_binding(
-                        needs.len(),
-                        recipe.manifests.contains(manifest),
-                        plan.assets.contains_key(asset),
-                    ) {
-                        return Err(error(
-                            "unknown build manifest/asset or nonempty build needs",
-                        ));
-                    }
+                    manifest, asset, ..
+                } => (
+                    true,
+                    recipe.manifests.contains(manifest),
+                    plan.assets.contains_key(asset),
+                    false,
+                ),
+                Unit::Verify { operation, .. } => (
+                    false,
+                    false,
+                    false,
+                    recipe.verification_operations.contains(operation),
+                ),
+            };
+            match admit_unit(
+                policy::delivery::job_id(unit.id().as_bytes()),
+                unit.id().contains('.'),
+                ids.insert(unit.id().to_owned()),
+                build,
+                unit.needs().len(),
+                manifest,
+                asset,
+                operation,
+            ) {
+                Admission::InvalidId => return Err(error("invalid or duplicate release unit")),
+                Admission::InvalidBuild => {
+                    return Err(error(
+                        "unknown build manifest/asset or nonempty build needs",
+                    ));
+                }
+                Admission::InvalidOperation => return Err(error("unknown verification operation")),
+                Admission::Build => {
                     builds.insert(unit.id(), unit);
                 }
-                Unit::Verify { operation, .. } => {
-                    if !recipe.verification_operations.contains(operation) {
-                        return Err(error("unknown verification operation"));
-                    }
+                Admission::Verify => {
                     tests.insert(unit.id(), unit);
                 }
             }
@@ -673,7 +776,18 @@ impl Loaded {
                 ));
             }
         }
-        if recipe.native_frontends.keys().ne(recipe.native_jobs.keys()) {
+        if !ordered_members(
+            &recipe
+                .native_frontends
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            &recipe
+                .native_jobs
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        ) {
             return Err(error("native frontends need exact platform membership"));
         }
         let business_jobs: BTreeSet<_> = recipe
@@ -728,7 +842,7 @@ impl Loaded {
                     .filter(|a| {
                         a["path"]
                             .as_str()
-                            .is_some_and(|p| p.ends_with('/') && directory.starts_with(p))
+                            .is_some_and(|p| covers(p.as_bytes(), directory.as_bytes(), true))
                     })
                     .collect();
                 if !owner_allows_write(
@@ -759,30 +873,29 @@ impl Loaded {
                 .collect();
             assets.sort_unstable();
             let contract = recipe.verification_consumers.get(*name);
-            let (status, need, findings) = if let Some(contract) = contract {
-                if !consumer_binding(
-                    !contract.need.trim().is_empty(),
-                    names(&contract.release_assets, false),
+            let observed = consumption(
+                contract.is_some(),
+                assets.len(),
+                contract.is_some_and(|c| !c.need.trim().is_empty()),
+                contract.is_some_and(|c| names(&c.release_assets, false)),
+                contract.is_some_and(|c| {
                     same_members(
-                        contract.release_assets.iter().map(String::as_str),
+                        c.release_assets.iter().map(String::as_str),
                         assets.iter().copied(),
-                    ),
-                ) {
+                    )
+                }),
+            );
+            let (status, need, findings) = match observed {
+                Consumption::Reject => {
                     return Err(format!(
                         "E_RELEASE_CONSUMPTION: execution dependencies differ from consumer assets: {name}"
                     ));
                 }
-                ("declared", Some(contract.need.as_str()), vec![])
-            } else {
-                (
-                    "unverified",
-                    None,
-                    if assets.is_empty() {
-                        vec![]
-                    } else {
-                        vec!["W_RELEASE_CONSUMPTION_UNVERIFIED"]
-                    },
-                )
+                Consumption::Declared => ("declared", contract.map(|c| c.need.as_str()), vec![]),
+                Consumption::Unused => ("unverified", None, vec![]),
+                Consumption::Missing => {
+                    ("unverified", None, vec!["W_RELEASE_CONSUMPTION_UNVERIFIED"])
+                }
             };
             contracts.insert(name.to_string(),json!({"operation":unit.operation(),"needs":unit.needs(),"release_assets":assets,"need":need,"status":status,"findings":findings}));
         }

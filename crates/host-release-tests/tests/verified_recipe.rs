@@ -50,6 +50,53 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn method_cardinality() {
+    use policy::recipe::{unique_methods, recipe_header, Header};
+    let zero = [1usize,0];
+    let duplicate = [2usize,1];
+    proof {
+        reveal_strlit("");
+        assert(zero@[1] == 0);
+        assert(duplicate@[0] == 2);
+    }
+    expect_recipe(!unique_methods(&zero));
+    expect_recipe(!unique_methods(&duplicate));
+    expect_recipe(matches!(recipe_header("chrono-release-build/v5",true,true,true,"",true), Header::Inputs));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn recipe_unit_admission() {
+    use policy::recipe::{admit_unit, Admission};
+    expect_recipe(matches!(admit_unit(true,false,false,true,0,true,true,false), Admission::InvalidId));
+    expect_recipe(matches!(admit_unit(true,false,true,true,1,true,true,false), Admission::InvalidBuild));
+    expect_recipe(matches!(admit_unit(true,false,true,true,0,true,true,false), Admission::Build));
+    expect_recipe(matches!(admit_unit(true,false,true,false,1,false,false,false), Admission::InvalidOperation));
+    expect_recipe(matches!(admit_unit(true,false,true,false,1,false,false,true), Admission::Verify));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn staged_owners_and_consumption() {
+    use policy::recipe::{covers, consumption, Consumption};
+    let dir = [97u8,47];
+    let child = [97u8,47,98];
+    let sibling = [97u8,98,47];
+    proof {
+        assert forall|i:int| 0 <= i < dir.len() implies dir@[i] == child@[i] by {
+            assert(i == 0 || i == 1);
+        }
+        assert(dir@[1] != sibling@[1]);
+    }
+    expect_recipe(covers(&dir, &child, true));
+    expect_recipe(!covers(&dir, &sibling, true));
+    expect_recipe(!covers(&child, &child, true));
+    expect_recipe(covers(&child, &child, false));
+    expect_recipe(matches!(consumption(false, 1, false, false, false), Consumption::Missing));
+    expect_recipe(matches!(consumption(false, 0, false, false, false), Consumption::Unused));
+    expect_recipe(matches!(consumption(true, 1, true, true, false), Consumption::Reject));
+    expect_recipe(matches!(consumption(true, 1, true, true, true), Consumption::Declared));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn workflow_identity_reuse() {
     use policy::workflow_identity::{same_workflow, selected_channel, Channel};
     expect_recipe(matches!(same_workflow("a", "a", "id", || Err(1u8)), Ok(true)));
