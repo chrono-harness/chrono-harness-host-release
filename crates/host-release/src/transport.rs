@@ -43,6 +43,7 @@ pub struct ExecutableIdentity {
 
 #[cfg(not(verus_keep_ghost))]
 impl ExecutableIdentity {
+    // verus-boundary 64ebce875211ed634ad013e36a7508af36c392c3e91c206870cf8040381e6022 Decode or serialize executable and transport receipt fields.
     pub fn from_receipt(value: &Value) -> Result<Self, String> {
         let sha256 = value["sha256"]
             .as_str()
@@ -62,6 +63,7 @@ impl ExecutableIdentity {
         Ok(Self { sha256, size, mode })
     }
 
+    // verus-boundary 6dd6c3ce07778e64df167f98e4665bc21b0254e6ff12b8e1e4f56250d4ec9e5a Decode or serialize executable and transport receipt fields.
     pub fn receipt(&self, path: &str) -> Value {
         json!({"path": path, "sha256": self.sha256, "size": self.size,
             "mode": self.mode, "error": null})
@@ -77,6 +79,7 @@ pub struct ArchiveIdentity {
 
 #[cfg(not(verus_keep_ghost))]
 impl ArchiveIdentity {
+    // verus-boundary d2b16c4fb8f29252466cd3c4a94d562ca274c3f301fdccae2fcdd86d69e04beb Decode or serialize executable and transport receipt fields.
     pub fn receipt(&self) -> Value {
         json!({"path": "executable.tar", "sha256": self.sha256, "size": self.size})
     }
@@ -89,12 +92,14 @@ pub struct PackedExecutable {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 195c27b14c3ad164239415d6165eed3c5a2b4fbbbfd7893563081e87fb7bfa98 Render an archive transport error.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_TRANSPORT: {message}")
 }
 
 /// 调用方提供自己的源码／clone 根与登记路径；不扫描或推断资产。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4eade3301fe64a1511eb7313cc158b6177d2f1890ff590f5447d0cf9f8e785c5 Read the filesystem identity of the source executable.
 pub fn observe(root: &Path, relative: &str) -> Result<ExecutableIdentity, String> {
     let path = crate::files::no_symlink_parents(root, relative)?;
     let metadata = fs::symlink_metadata(&path).map_err(error)?;
@@ -108,6 +113,7 @@ pub fn observe(root: &Path, relative: &str) -> Result<ExecutableIdentity, String
 
 /// archive 可以位于源码根外，必须不存在。失败的部分原件由发布单元保管。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 489ddcce3d3d0dfc1c4fc3695e10698b6090c7128eeb611aacb204dea303431d Write the executable and metadata to the native archive.
 pub fn pack(root: &Path, relative: &str, archive: &Path) -> Result<PackedExecutable, String> {
     let executable = observe(root, relative)?;
     let source = crate::files::no_symlink_parents(root, relative)?;
@@ -153,6 +159,7 @@ pub fn pack(root: &Path, relative: &str, archive: &Path) -> Result<PackedExecuta
 /// 先核完整归档，再流式核单一文件，最后原子替换登记的消费路径。
 /// 原生 artifact/run/attempt 和 receipt 由上层在调用前核对。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c66ba6c38242f1b3697b2a7cc31cf0bf5bfdd5288b113d77973eb80707581ae6 Decode archive entries for the verified executable and identity checks.
 fn read_archive(
     archive: &Path,
     expected_archive: &ArchiveIdentity,
@@ -209,6 +216,7 @@ fn read_archive(
 
 /// collector 只流式核归档内容，不暂存或执行工具。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3da8546e10fc394f46a4f4617b94c2fc26e6d5452b498ef8f7cd1a2df86f39af Read archive bytes and install or validate the extracted executable.
 pub fn validate(
     archive: &Path,
     expected_archive: &ArchiveIdentity,
@@ -218,6 +226,7 @@ pub fn validate(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9a42bbaadd6d7e6e0fede757735ef763ac006b754abfa60698d6fe962a1cbca9 Read archive bytes and install or validate the extracted executable.
 pub fn import(
     archive: &Path,
     expected_archive: &ArchiveIdentity,

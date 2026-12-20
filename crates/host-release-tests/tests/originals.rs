@@ -1494,6 +1494,10 @@ mod content_assets {
         replacement: bool,
         lose_create_response: bool,
         moved_on_push: bool,
+        keep_release: bool,
+        keep_tag: bool,
+        wrong_tag_message: bool,
+        replace_after_delete: bool,
         deletions: u32,
         ref_deletions: u32,
         branch_ref: Option<Value>,
@@ -1707,6 +1711,12 @@ mod content_assets {
                         self.tag = Some(OID.into());
                     }
                     if self.tag.as_deref() == Some(TAG_OID) {
+                        if self.keep_tag {
+                            return Ok(Reply {
+                                exit: 0,
+                                stdout: vec![],
+                            });
+                        }
                         self.tag = None;
                         self.ref_deletions += 1;
                     } else {
@@ -1729,6 +1739,10 @@ mod content_assets {
             let mut exit = 0;
             let json = match (method, endpoint.as_str()) {
                 ("POST", "graphql") => {
+                    if self.replace_after_delete && self.deletions > 0 {
+                        self.replacement = true;
+                        self.draft = Some(true);
+                    }
                     json!({"data":{"repository":{"release":self.draft.map(|_|json!({"databaseId":if self.replacement {8} else {7}}))}}})
                 }
                 ("GET", "repos/org/repo/commits/dev") => json!({"sha":OID}),
@@ -1739,13 +1753,22 @@ mod content_assets {
                     r
                 }
                 ("GET", "repos/org/repo/git/ref/tags/content-123") if self.tag.is_some() => {
+                    assert!(
+                        !self.replace_after_delete,
+                        "replacement must stop ref lookup"
+                    );
                     json!({"ref":"refs/tags/content-123","object":{"type":if self.tag.as_deref()==Some(TAG_OID) {"tag"} else {"commit"},"sha":self.tag}})
                 }
                 ("POST", "repos/org/repo/git/tags") => {
                     json!({"tag":"content-123","sha":TAG_OID,"object":{"type":"commit","sha":OID}})
                 }
                 ("GET", ep) if ep == format!("repos/org/repo/git/tags/{TAG_OID}") => {
-                    json!({"tag":"content-123","sha":TAG_OID,"message":"Verified assets for GitHub release 7","object":{"type":"commit","sha":OID}})
+                    let message = if self.wrong_tag_message {
+                        "Verified assets for GitHub release 8"
+                    } else {
+                        "Verified assets for GitHub release 7"
+                    };
+                    json!({"tag":"content-123","sha":TAG_OID,"message":message,"object":{"type":"commit","sha":OID}})
                 }
                 ("POST", "repos/org/repo/git/refs") => {
                     assert!(self.tag.is_none());
@@ -1759,8 +1782,10 @@ mod content_assets {
                 }
                 ("DELETE", "repos/org/repo/releases/7") => {
                     assert!(self.draft.is_some());
-                    self.draft = None;
-                    self.uploads.clear();
+                    if !self.keep_release {
+                        self.draft = None;
+                        self.uploads.clear();
+                    }
                     self.deletions += 1;
                     Value::Null
                 }
@@ -2059,6 +2084,45 @@ mod content_assets {
             assert_eq!(gh.deletions, u32::from(scenario == "new"));
         }
     }
+    #[test]
+    fn cleanup_respects_ownership_and_requires_actual_disappearance() {
+        for case in [
+            "release remains",
+            "tag remains",
+            "other release message",
+            "replacement after delete",
+        ] {
+            let (temp, args) = request();
+            let (publish, clean) = event_request(temp.path(), &args, "events");
+            let mut gh = Github::default();
+            publish_assets(&publish, &mut gh).unwrap();
+            gh.keep_release = case == "release remains";
+            gh.keep_tag = case == "tag remains";
+            gh.wrong_tag_message = case == "other release message";
+            gh.replace_after_delete = case == "replacement after delete";
+            let result = cleanup(&clean, &mut gh);
+            match case {
+                "release remains" => assert!(
+                    result
+                        .unwrap_err()
+                        .contains("release 7 still exists after deletion (exit 0)")
+                ),
+                "tag remains" => assert!(
+                    result
+                        .unwrap_err()
+                        .contains("owned tag still exists after compare-and-swap (exit 0)")
+                ),
+                _ => result.unwrap(),
+            }
+            assert_eq!(gh.deletions, 1);
+            assert_eq!(gh.ref_deletions, 0);
+            assert_eq!(gh.tag.as_deref(), Some(TAG_OID));
+            if gh.replace_after_delete {
+                assert!(gh.replacement && gh.draft == Some(true));
+            }
+        }
+    }
+
     #[test]
     fn cleans_owned_release_and_tag_and_preserves_preexisting_moved_or_replaced_objects() {
         for case in [

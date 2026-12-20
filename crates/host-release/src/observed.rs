@@ -102,6 +102,7 @@ pub struct ProcessForward<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 132a3beaf80cef6052cc465416c9b6fbee960abcf193ae3bf62a5866a723fb38 Read captured process streams and native transport errors.
 fn receive(
     mut input: impl Read,
     limit: usize,
@@ -158,6 +159,7 @@ fn receive(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 68f66a14680b6587879a6a7029e5f520573d4fb8e4838e54e38201b3aedce1ab Supply native program lookup, stream forwarding and process observation.
 pub fn run_process_observed(
     root: &Path,
     spec: &CommandSpec,
@@ -173,6 +175,7 @@ pub fn run_process_observed(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f68456675f3d5c2ff22d532507b7b957eacb054603a11f1d585465b67235c0a8 Supply native program lookup, stream forwarding and process observation.
 pub fn run_process_observed_for(
     root: &Path,
     spec: &CommandSpec,
@@ -193,6 +196,7 @@ pub fn run_process_observed_for(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ddcd5b7ad16a4bf553dfdc0d10e4ed33601b361988c5e874c6b684e1159595d6 Supply native program lookup, stream forwarding and process observation.
 pub fn run_process_observed_forwarded_for(
     root: &Path,
     spec: &CommandSpec,
@@ -207,6 +211,7 @@ pub fn run_process_observed_forwarded_for(
 #[cfg(not(verus_keep_ghost))]
 /// A caller with an explicit host tool environment can select the installed owner independently
 /// of PATH supplied to the business child.
+// verus-boundary 52b001b02f46f713cfb46658dba221ea53bec1b916e2078547557549d4f73ada Supply native program lookup, stream forwarding and process observation.
 pub(crate) fn observe_with_search(
     root: &Path,
     spec: &CommandSpec,

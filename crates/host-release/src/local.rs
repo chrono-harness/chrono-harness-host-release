@@ -5,6 +5,14 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn worker_slot(index: usize, pending: usize, active: usize, limit: usize) -> (start: bool)
+    ensures start == (index < pending && active < limit),
+{ index < pending && active < limit }
+
+pub fn accept_child(passed: bool, source: bool, lineage: bool) -> (ok: bool)
+    ensures ok == (passed && source && lineage),
+{ passed && source && lineage }
+
 /// Parent directory errors stop creation. Only the exclusive final creation grants the output.
 pub fn claim_output<E, F>(parents: Result<(), E>, final_directory: F) -> (result: Result<(), E>)
     where F: FnOnce() -> Result<(), E>,
@@ -45,16 +53,19 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ee4eb6aad25af288be566aa724688692900a71f844419a87969598a1c18ce8d Format a local execution error.
 fn error(value: impl std::fmt::Display) -> String {
     format!("E_RELEASE_LOCAL: {value}")
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b25d3d2071fa7806a64cdd57430b8ac3ac9e029aa19baa22c43a4e601c8c7b04 Read text from the local process configuration.
 fn text(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| error("non UTF-8 local release path"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe05d44c901d3eb90d70da264e640b8d432a1635c056440701168f7f7a8f9e34 Read the clock to timestamp local execution.
 fn timestamp() -> Result<u128, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -63,6 +74,7 @@ fn timestamp() -> Result<u128, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7fa843a786e3dfb9bea00be709f63025df9924cc45be71921037099ffa7a8b29 Persist the local execution report.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(error)?;
@@ -79,6 +91,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// 只运输本次实际产生的普通文件；复制原字节、权限并核对原始摘要。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6851cf25d658c1141d0e9a0bd55f4698e4be5071fb8356dbb729f621ddc6598 Copy filesystem entries into the local handoff directory.
 fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(source).map_err(error)?;
     if !metadata.is_dir() {
@@ -139,6 +152,7 @@ struct Driver<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Driver<'_> {
+    // verus-boundary 26de63f8891909dce1fcab0643c1446ca1108ba80d77e4e2236c4a689f8950f3 Launch the local child and record its streams and exit.
     fn process(
         &self,
         root: &Path,
@@ -226,6 +240,7 @@ impl Driver<'_> {
         Ok(observed.stdout_bytes)
     }
 
+    // verus-boundary c844323a60413434bfdae4d57127dc726df43c7d887b07d6ebff80b0f9727464 Create a detached local checkout, run the unit and decode its original receipt for accept_child.
     fn invoke(&self, id: &str, dependencies: Value, collect: bool) -> Value {
         let clone = self.output.join("roots").join(id);
         let logs = self.output.join("driver-processes").join(id);
@@ -306,11 +321,12 @@ impl Driver<'_> {
             self.process(&clone, &logs, &mut records, argv, &environment)?;
             let raw = fs::read(handoff.join("receipt.json")).map_err(error)?;
             let receipt = crate::codec::json(&raw)?;
-            if receipt["status"] != "passed"
-                || receipt["context"]["source_commit"] != self.source
-                || receipt["lineage"]
-                    != json!({"kind":"local","run_id":self.run_id,"attempt":"1","job":id})
-            {
+            if !accept_child(
+                receipt["status"] == "passed",
+                receipt["context"]["source_commit"] == self.source,
+                receipt["lineage"]
+                    == json!({"kind":"local","run_id":self.run_id,"attempt":"1","job":id}),
+            ) {
                 return Err(error(
                     "local child has no matching passing original receipt",
                 ));
@@ -333,6 +349,7 @@ impl Driver<'_> {
         result
     }
 
+    // verus-boundary 434b08e1731770b9eb70e9a2625cbbea609b86b2650404574588e7a1b1d86833 Wait on native worker handles and launch eligible units within worker_slot.
     fn units(&self, outcomes: &mut BTreeMap<String, Value>) -> Result<(), String> {
         thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel();
@@ -340,7 +357,12 @@ impl Driver<'_> {
             let mut pending = self.loaded.recipe.units.iter().collect::<Vec<_>>();
             while !pending.is_empty() || !running.is_empty() {
                 let mut index = 0;
-                while index < pending.len() && running.len() < self.loaded.recipe.local_workers {
+                while worker_slot(
+                    index,
+                    pending.len(),
+                    running.len(),
+                    self.loaded.recipe.local_workers,
+                ) {
                     let unit = pending[index];
                     if !unit.needs().iter().all(|need| outcomes.contains_key(need)) {
                         index += 1;
@@ -376,6 +398,7 @@ impl Driver<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c9a9b06ab39932a68d7a5fcc3c88b07942cf2c102874e40ba04e8717fd619f9 Create the local output directory on disk.
 pub fn create_output(output: &Path) -> Result<(), String> {
     let parent = output
         .parent()
@@ -389,6 +412,7 @@ pub fn create_output(output: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0acc584ddea34578085076462262726756eaa1133a6bdaabc566750ca04ac4ac Read the working tree, execute local units and persist the driver result.
 pub fn run(root: &Path, output: &Path, environment: Environment) -> Result<i32, String> {
     let root = fs::canonicalize(root).map_err(error)?;
     let loaded = Loaded::load(&root)?;
@@ -432,7 +456,7 @@ pub fn run(root: &Path, output: &Path, environment: Environment) -> Result<i32, 
         let process =
             crate::observed::run_process_observed(&root, &command, &[], &file_identity(&git)?.0)?;
         source_observations.push(json!({"argv":process.argv,"cwd":process.cwd,"pid":process.child_pid,"sha256":process.sha256,"environment_digest":process.environment_digest,"exit_code":process.exit_code,"failure":process.failure,"stdout":{"bytes":process.stdout_bytes,"sha256":process.stdout_sha256},"stderr":{"bytes":process.stderr_bytes,"sha256":process.stderr_sha256}}));
-        if process.exit_code != 0 || process.failure.is_some() {
+        if !crate::verified_recipe::passed(Some(process.exit_code), process.failure.is_some()) {
             return Err(error(format!(
                 "source observation failed: {} {:?}, original stdout {:?}, original stderr {:?}",
                 process.exit_code, process.failure, process.stdout_bytes, process.stderr_bytes

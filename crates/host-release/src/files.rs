@@ -5,6 +5,38 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn acceptable_at(p: Seq<u8>, i: int) -> bool {
+    p[i] != 0 && p[i] != 10 && p[i] != 13 && p[i] != 92
+    && !(p[i] == 46 && i + 1 < p.len() && p[i+1] == 46
+        && (i == 0 || p[i-1] == 47) && (i+2 == p.len() || p[i+2] == 47))
+}
+
+pub fn safe_relative(p: &[u8]) -> (ok: bool)
+    ensures ok == (p.len() > 0 && p@[0] != 47
+        && !(p@[0] == 46 && (p.len() == 1 || p@[1] == 47))
+        && forall|i:int| 0 <= i < p.len() ==> acceptable_at(p@, i)),
+{
+    if p.len() == 0 || p[0] == 47 || (p[0] == 46 && (p.len() == 1 || p[1] == 47)) {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len()
+        invariant i <= p.len(),
+            forall|j:int| 0 <= j < i ==> acceptable_at(p@, j),
+        decreases p.len() - i,
+    {
+        let c = p[i];
+        if c == 0 || c == 10 || c == 13 || c == 92
+            || (c == 46 && i + 1 < p.len() && p[i+1] == 46 && (i == 0 || p[i-1] == 47)
+                && (i+2 == p.len() || p[i+2] == 47)) {
+            assert(!acceptable_at(p@, i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub(crate) open spec fn hex_digit(value: int) -> int {
     if value < 10 { 48 + value } else { 87 + value }
 }
@@ -31,8 +63,17 @@ pub(crate) fn digest_ascii(digest: &[u8; 32]) -> (ascii: [u8; 64])
                 && ascii@[2*j+1] as int == hex_digit(digest@[j] as int % 16),
         decreases 32 - i,
     {
+        let ghost previous = ascii@;
         ascii[2*i] = digit(digest[i] / 16);
         ascii[2*i+1] = digit(digest[i] % 16);
+        assert forall|j: int| 0 <= j <= i implies
+            #[trigger] ascii@[2*j] as int == hex_digit(digest@[j] as int / 16)
+            && ascii@[2*j+1] as int == hex_digit(digest@[j] as int % 16) by {
+            if j < i {
+                assert(ascii@[2*j] == previous[2*j]);
+                assert(ascii@[2*j+1] == previous[2*j+1]);
+            }
+        }
         i += 1;
     }
     ascii
@@ -40,6 +81,7 @@ pub(crate) fn digest_ascii(digest: &[u8; 32]) -> (ascii: [u8; 64])
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 277595aabf8ec7ef3a0116e77ccd3d862b90d5feeee3b9b906e0c711b3e71dab Convert the proven hexadecimal digits to a UTF-8 string.
 fn digest_text(digest: [u8; 32]) -> String {
     String::from_utf8(digest_ascii(&digest).to_vec()).expect("lowercase hex is ASCII")
 }
@@ -54,10 +96,12 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96916c8fe014f3194c007f586fc58c48837e889374f5b9ce0ffd5083a8aea69a Compute SHA-256 with the sha2 library.
 pub fn sha256(data: &[u8]) -> String {
     digest_text(Sha256::digest(data).into())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 13d9eb4dd222c032aa6b8a954485d3e11c095323189a6eed0bcf9d95305ff9e2 Stream input through the external digest and output writer.
 pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, u64), String> {
     let mut buffer = [0; 65536];
     let mut hash = Sha256::new();
@@ -74,6 +118,7 @@ pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(Stri
     Ok((digest_text(hash.finalize().into()), total))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 80a0bb1ea9ab7c8a3c21d196c5904a1f890e4ae831e194d04952f979be112358 Open the file and observe its byte count and digest.
 pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     copy_hashed(
         fs::File::open(path).map_err(|e| e.to_string())?,
@@ -81,6 +126,7 @@ pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7cf3c36a6be5a53ebd9c8f12c7996a9df642d0bba4cff632a735369ac889b9b0 Resolve the configured program against OS paths.
 pub fn resolve_program(
     root: &Path,
     program: &str,
@@ -103,21 +149,15 @@ pub fn resolve_program(
 }
 /// Check the runner wire's lexical relative path before using native host filesystem APIs.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8f651f58afcd845dfc473398197a49bfa224e6ecc6ab3909b61bad38aff48276 Map the safe_relative byte verdict to a path diagnostic.
 pub fn relative_path(relative: &str) -> Result<(), String> {
-    if relative.is_empty()
-        || relative == "."
-        || relative.starts_with("./")
-        || relative.starts_with('/')
-        || relative.split('/').any(|part| part == "..")
-        || relative
-            .bytes()
-            .any(|b| matches!(b, 0 | b'\n' | b'\r' | b'\\'))
-    {
+    if !safe_relative(relative.as_bytes()) {
         return Err(format!("invalid relative path: {relative:?}"));
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ae7b851d676bfd68b0bc79ffc9c4e7d66e7ce8d98348e42b7cc371d2240d7526 Inspect path components using filesystem symlink metadata.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut path = root.to_owned();
@@ -137,6 +177,7 @@ pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String
 
 /// Prepare one release output, accepting only physical directories and regular destinations.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1cdbff31a374c003aeade29b70a4af1439f9014ab4842ea613aa983cd4d533b0 Prepare the destination on disk after the path and symlink checks.
 pub fn prepare_publication(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let target = no_symlink_parents(root, relative)?;
     match fs::symlink_metadata(&target) {

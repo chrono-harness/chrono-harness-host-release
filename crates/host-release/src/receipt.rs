@@ -3,8 +3,76 @@
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+use super::{delivery, same_text};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::{delivery, same_text};
 
 verus! {
+pub fn original_metadata(regular: bool, valid_digest: bool, length: u64, expected: u64) -> (ok: bool)
+    ensures ok == (regular && valid_digest && length == expected),
+{ regular && valid_digest && length == expected }
+
+pub fn executable_metadata(absolute: bool, size: u64, mode: u64) -> (ok: bool)
+    ensures ok == (absolute && size > 0 && mode <= 4095 && mode & 73u64 != 0),
+{ absolute && size != 0 && mode <= 0o7777 && mode & 0o111 != 0 }
+
+pub fn run_binding(run: &str, job: &str) -> (ok: bool)
+    ensures ok == (run@.len() > 0 && job@.len() > 0),
+{ !run.is_empty() && !job.is_empty() }
+
+pub fn passed_unit(schema: Option<&str>, status: Option<&str>, explicit_null: bool,
+    matched: bool, unit: bool) -> (accepted: bool)
+    ensures accepted == (delivery::text_pair((schema, "chrono-release-unit/v1"))
+        && delivery::text_pair((status, "passed"))
+        && explicit_null && matched && unit),
+{
+    match (schema, status) {
+        (Some(s), Some(r)) => same_text(s, "chrono-release-unit/v1") && same_text(r, "passed")
+            && explicit_null && matched && unit,
+        _ => false,
+    }
+}
+
+pub fn bound_source(identity: bool, commit: bool, tree: bool) -> (ok: bool)
+    ensures ok == (identity && commit && tree),
+{ identity && commit && tree }
+
+pub fn retained_producer(github: bool, skipped: bool, empty_outputs: bool, same_job: bool,
+    same_run: bool, id: &[u8], artifact: &[u8], attempt: &[u8]) -> (ok: bool)
+    ensures ok == (github && skipped && empty_outputs && same_job && !same_run
+        && delivery::decimal(id@, false) && delivery::decimal(artifact@, false)
+        && delivery::decimal(attempt@, false)),
+{
+    github && skipped && empty_outputs && same_job && !same_run
+        && delivery::decimal_text(id, false) && delivery::decimal_text(artifact, false)
+        && delivery::decimal_text(attempt, false)
+}
+
+fn decimal(value: &str) -> (ok: bool)
+    ensures ok == (value.spec_bytes().len() > 0 && forall|i:int| 0 <= i < value.spec_bytes().len()
+        ==> 48 <= #[trigger] value.spec_bytes()[i] <= 57),
+{
+    let bytes = value.as_bytes();
+    if bytes.len() == 0 { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), bytes.len() > 0, bytes@ == value.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            assert(value.spec_bytes()[i as int] < 48 || value.spec_bytes()[i as int] > 57);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn direct_compiler_binding(
     rustc_path: bool, cargo_identity: bool, rustc_identity: bool,
 ) -> (valid: bool)
@@ -35,11 +103,13 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cf35cd8bc3a0b37fb137071a08b4ecd13689b91cb2e786676cfd8184736da33a Format the consumer-facing receipt error.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_RECEIPT: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3599bb93e68b7ec6be3f2714898c48f747f2617036d981803825bf15308cebe1 Decode a required JSON field or decimal producing attempt.
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
     value[field]
         .as_str()
@@ -48,11 +118,7 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn decimal(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(not(verus_keep_ghost))]
+// verus-boundary 7de5eb7bdc06ca9a93fbfdddcc5900cc84120d2073d8ede5eba26ab3e95fe5ec Decode a required JSON field or decimal producing attempt.
 fn attempt(value: &str) -> Result<u64, String> {
     if !decimal(value) {
         return Err(error("invalid producing attempt"));
@@ -84,9 +150,10 @@ pub struct Lineage {
 
 #[cfg(not(verus_keep_ghost))]
 impl Lineage {
+    // verus-boundary 33f4c0b842fa88a1981377232cd34d0cc87ebf80d35ec21b0018fbac1e1ecf24 Decode the native lineage with run_binding and the attempt parser.
     pub fn validate(&self) -> Result<(), String> {
         attempt(&self.attempt)?;
-        if self.run_id.is_empty() || self.job.is_empty() {
+        if !run_binding(&self.run_id, &self.job) {
             return Err(error("missing original run/job binding"));
         }
         Ok(())
@@ -111,6 +178,7 @@ pub struct Dependencies {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eb7d28b898027629428023dc7477d3e928db77808cdb7bc613b42e07631fffd0 Translate GitHub output fields into the selected producer representation.
 fn select_row(job: &str, row: &Value, lineage: &Lineage) -> Result<Selection, String> {
     let result = match row["result"].as_str() {
         Some("success") => DependencyResult::Success,
@@ -144,6 +212,7 @@ fn select_row(job: &str, row: &Value, lineage: &Lineage) -> Result<Selection, St
 
 /// 原生 needs 精确等于登记的业务依赖与发布工具；工具选择独立保留。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 309f08bfd5b74ef0c85c1af80150f76d6617542ddb36feb977e4c8b0c553e48c Supply an empty retained input for direct dependency selection.
 pub fn select(
     loaded: &Loaded,
     scope: Scope<'_>,
@@ -155,6 +224,7 @@ pub fn select(
 
 /// 当前 needs 明确跳过并且沿用计划点名原生产者时，取原选择。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 598eeab5ab1cb9af898d72e0ec180e53131bcd36e226592cbd1dbaddfb61abbc Map GitHub job outputs into registered native bindings and supply skipped rows to retained_producer.
 pub(crate) fn select_retained(
     loaded: &Loaded,
     scope: Scope<'_>,
@@ -228,24 +298,16 @@ pub(crate) fn select_retained(
                 let outputs = row["outputs"]
                     .as_object()
                     .ok_or_else(|| error("missing skipped job outputs"))?;
-                if lineage.kind != Kind::Github
-                    || row["result"] != "skipped"
-                    || !outputs.values().all(|value| value == "")
-                    || origin.job != *job
-                    || origin.run_id == lineage.run_id
-                    || !crate::verified_recipe::delivery::decimal_text(
-                        origin.run_id.as_bytes(),
-                        false,
-                    )
-                    || !crate::verified_recipe::delivery::decimal_text(
-                        origin.artifact_id.as_bytes(),
-                        false,
-                    )
-                    || !crate::verified_recipe::delivery::decimal_text(
-                        origin.attempt.as_bytes(),
-                        false,
-                    )
-                {
+                if !retained_producer(
+                    lineage.kind == Kind::Github,
+                    row["result"] == "skipped",
+                    outputs.values().all(|value| value == ""),
+                    origin.job == *job,
+                    origin.run_id == lineage.run_id,
+                    origin.run_id.as_bytes(),
+                    origin.artifact_id.as_bytes(),
+                    origin.attempt.as_bytes(),
+                ) {
                     return Err(error(format!(
                         "skipped dependency differs from retained producer: {job}"
                     )));
@@ -272,6 +334,7 @@ pub(crate) fn select_retained(
 
 /// 只读普通、无链接的已登记原件；先核长度与摘要，再交给调用方读取。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5230f36ac322c030a16a36991c87d6364e6605f6fc05338a77b70117d2ebed91 Read original disk metadata and bytes for original_metadata and same_content.
 pub fn original(directory: &Path, declaration: &Value) -> Result<PathBuf, String> {
     let path = no_symlink_parents(directory, text(declaration, "path")?)?;
     let metadata = fs::symlink_metadata(&path).map_err(error)?;
@@ -279,19 +342,25 @@ pub fn original(directory: &Path, declaration: &Value) -> Result<PathBuf, String
         .as_u64()
         .ok_or_else(|| error("missing original size"))?;
     let expected_sha = text(declaration, "sha256")?;
-    if !metadata.is_file() || !digest(expected_sha) || metadata.len() != expected_size {
+    if !original_metadata(
+        metadata.is_file(),
+        digest(expected_sha),
+        metadata.len(),
+        expected_size,
+    ) {
         return Err(error(
             "original file type, length or digest declaration differs",
         ));
     }
     let (sha, size) = file_identity(&path)?;
-    if sha != expected_sha || size != expected_size {
+    if !policy::same_content(&sha, size, expected_sha, expected_size) {
         return Err(error("original process/input bytes changed"));
     }
     Ok(path)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c376103ef203e2db361231ea2030fa37761d06f089c0153f17af3179aa349520 Decode native tool metadata for executable_metadata and digest validation.
 fn executable(value: &Value) -> Result<(), String> {
     let path = text(value, "path")?;
     let size = value["size"]
@@ -300,10 +369,7 @@ fn executable(value: &Value) -> Result<(), String> {
     let mode = value["mode"]
         .as_u64()
         .ok_or_else(|| error("invalid executable mode"))?;
-    if !Path::new(path).is_absolute()
-        || size == 0
-        || mode > 0o7777
-        || mode & 0o111 == 0
+    if !executable_metadata(Path::new(path).is_absolute(), size, mode)
         || !digest(text(value, "sha256")?)
     {
         return Err(error("invalid original tool executable identity"));
@@ -312,6 +378,7 @@ fn executable(value: &Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9806934eb08b934404db98b02a815768f8a25b9fa890f301d8d29a4ba42d474f Extract recorded process rows, phase and argv from receipt JSON.
 fn process_list(receipt: &Value) -> Result<&[Value], String> {
     receipt["processes"]
         .as_array()
@@ -321,6 +388,7 @@ fn process_list(receipt: &Value) -> Result<&[Value], String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c846e1f9ae061f15bf97878c0f470f5d93e5a5ceafddc351326ab85b4a37c5ca Extract recorded process rows, phase and argv from receipt JSON.
 fn phase<'a>(receipt: &'a Value, name: &str, count: usize) -> Result<Vec<&'a Value>, String> {
     let rows: Vec<_> = process_list(receipt)?
         .iter()
@@ -335,6 +403,7 @@ fn phase<'a>(receipt: &'a Value, name: &str, count: usize) -> Result<Vec<&'a Val
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 346bd385920bdab5a562801664bc71f634f0627d9f900f737cf643214292c80f Extract recorded process rows, phase and argv from receipt JSON.
 fn argv(process: &Value, expected: &[String]) -> Result<(), String> {
     if process["argv"] != json!(expected) {
         return Err(error("original registered invocation differs"));
@@ -343,12 +412,14 @@ fn argv(process: &Value, expected: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b37ccea9e8c97b5489d3c71e7bda2f14436c6798b5c9ea129975bb814b47bd6e Read the original captured stream as UTF-8.
 fn observed_text(directory: &Path, process: &Value) -> Result<String, String> {
     String::from_utf8(fs::read(original(directory, &process["stdout"])?).map_err(error)?)
         .map_err(error)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1eb80ce13cdb51ecb1c2807bb88ac62b37775c78189979e2825ba3a504002aab Read original tool entries and match them against the configured executable paths.
 fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Value, String> {
     let mut required = BTreeSet::from(["git"]);
     if let Some(operation) = unit.operation() {
@@ -391,6 +462,7 @@ fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Val
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b008c251389116eb4248f89efb1453916ef4c8734b66727b9703af5889019ef6 Read original process arguments and version streams for direct_compiler_binding.
 fn verify_toolchain(
     loaded: &Loaded,
     unit: &Unit,
@@ -490,6 +562,7 @@ pub struct Imported {
 
 /// 所选原回执和 tar 共用一条消费路径；不另造未经回执校验的导入入口。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 683966ad1293df716a339ecc7b7e4619a5e13022c4510f34bb23306fb3790d46 Read and import the selected build bytes into the staging directory.
 pub fn import_build(
     loaded: &Loaded,
     root: &Path,
@@ -538,6 +611,7 @@ pub fn import_build(
 
 /// collector 核每项验证实际使用的资产向量，避免改换生产者后沿用旧成功。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 01b29491aa7a2965e995a1039ebc589253758a6c58ccebd08cfcbc74f208d121 Read staged input and original executable identities for consumption checks.
 pub fn verify_consumption(
     loaded: &Loaded,
     verified: &Verified,
@@ -631,6 +705,7 @@ pub fn verify_consumption(
 #[cfg(not(verus_keep_ghost))]
 impl Verified {
     /// Git 和 rustup 身份逐回执核验；rustup 的编译器代理按实际编译器比较。
+    // verus-boundary a3c514607ac218ff6b2cad6c6d8ab512746132b784bd7328b840860728d638b0 Serialize the observed compiler identity fields.
     pub fn compiler_fingerprint(&self) -> Option<Value> {
         let toolchain = self.receipt.get("toolchain")?;
         let content = |v: &Value| json!({"sha256":v["sha256"],"size":v["size"],"mode":v["mode"]});
@@ -659,6 +734,7 @@ impl Verified {
 
 /// parent 是当前消费任务，selection 已由当前 needs 选择；不读漂移 latest。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 56b36ad7fca6ebb6e77b0f1710ac3ec0f73d68c7d4929a2bbd8f339c9ff11313 Supply the filesystem frontend validator to the receipt reader.
 pub fn read(
     loaded: &Loaded,
     root: &Path,
@@ -690,6 +766,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 51895d57c775e9d188985243cefaf538570cd1574b93994e30f0d330d77b29b9 Load the original receipt and files for selected_producer, producer_lineage, passed_unit and same_executable.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -729,12 +806,13 @@ pub(crate) fn read_at(
         return Err(error("selected local original receipt digest mismatch"));
     }
     let receipt = crate::codec::json(&bytes)?;
-    if receipt["schema"] != "chrono-release-unit/v1"
-        || receipt["status"] != "passed"
-        || receipt.get("failure") != Some(&Value::Null)
-        || receipt["unit"] != unit.value()
-        || receipt["context"] != *context
-    {
+    if !passed_unit(
+        receipt["schema"].as_str(),
+        receipt["status"].as_str(),
+        receipt.get("failure") == Some(&Value::Null),
+        receipt["context"] == *context,
+        receipt["unit"] == unit.value(),
+    ) {
         return Err(error("incompatible or failed selected receipt"));
     }
     let lineage: Lineage = serde_json::from_value(receipt["lineage"].clone()).map_err(error)?;

@@ -50,6 +50,247 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn method_cardinality() {
+    use policy::recipe::{unique_methods, recipe_header, Header};
+    let zero = [1usize,0];
+    let duplicate = [2usize,1];
+    proof {
+        reveal_strlit("");
+        assert(zero@[1] == 0);
+        assert(duplicate@[0] == 2);
+    }
+    expect_recipe(!unique_methods(&zero));
+    expect_recipe(!unique_methods(&duplicate));
+    expect_recipe(matches!(recipe_header("chrono-release-build/v5",true,true,true,"",true), Header::Inputs));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn recipe_unit_admission() {
+    use policy::recipe::{admit_unit, Admission};
+    expect_recipe(matches!(admit_unit(true,false,false,true,0,true,true,false), Admission::InvalidId));
+    expect_recipe(matches!(admit_unit(true,false,true,true,1,true,true,false), Admission::InvalidBuild));
+    expect_recipe(matches!(admit_unit(true,false,true,true,0,true,true,false), Admission::Build));
+    expect_recipe(matches!(admit_unit(true,false,true,false,1,false,false,false), Admission::InvalidOperation));
+    expect_recipe(matches!(admit_unit(true,false,true,false,1,false,false,true), Admission::Verify));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn staged_owners_and_consumption() {
+    use policy::recipe::{covers, consumption, Consumption};
+    let dir = [97u8,47];
+    let child = [97u8,47,98];
+    let sibling = [97u8,98,47];
+    proof {
+        assert forall|i:int| 0 <= i < dir.len() implies dir@[i] == child@[i] by {
+            assert(i == 0 || i == 1);
+        }
+        assert(dir@[1] != sibling@[1]);
+    }
+    expect_recipe(covers(&dir, &child, true));
+    expect_recipe(!covers(&dir, &sibling, true));
+    expect_recipe(!covers(&child, &child, true));
+    expect_recipe(covers(&child, &child, false));
+    expect_recipe(matches!(consumption(false, 1, false, false, false), Consumption::Missing));
+    expect_recipe(matches!(consumption(false, 0, false, false, false), Consumption::Unused));
+    expect_recipe(matches!(consumption(true, 1, true, true, false), Consumption::Reject));
+    expect_recipe(matches!(consumption(true, 1, true, true, true), Consumption::Declared));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn workflow_identity_reuse() {
+    use policy::workflow_identity::{same_workflow, selected_channel, Channel};
+    expect_recipe(matches!(same_workflow("a", "a", "id", || Err(1u8)), Ok(true)));
+    expect_recipe(matches!(selected_channel(2), Some(Channel::Stable)));
+    expect_recipe(selected_channel(3).is_none());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn only_resume_can_continue_after_draft_readback() {
+    use policy::template_publish::resume_draft;
+    proof {
+        reveal_strlit("create"); reveal_strlit("resume");
+        reveal_strlit("replay"); reveal_strlit("unknown");
+        assert("create"@[0] != "resume"@[0]);
+        assert("replay"@[2] != "resume"@[2]);
+        assert("unknown"@[0] != "resume"@[0]);
+    }
+    expect_recipe(matches!(resume_draft("create", 5u8, || Ok(true)), Err(5)));
+    expect_recipe(matches!(resume_draft("replay", 5u8, || Ok(true)), Err(5)));
+    expect_recipe(matches!(resume_draft("unknown", 5u8, || Ok(true)), Err(5)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn ordered_members_preserve_multiplicity() {
+    use policy::recipe::ordered_members;
+    proof {
+        reveal_strlit("a"); reveal_strlit("b");
+        assert("a"@[0] != "b"@[0]);
+    }
+    expect_recipe(!ordered_members(&["a"], &["a","b"]));
+    let repeated = ["a","a"];
+    let expected = ["a","b"];
+    proof { assert(repeated@[1]@ != expected@[1]@); }
+    expect_recipe(!ordered_members(&repeated, &expected));
+    expect_recipe(ordered_members(&expected, &expected));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn public_releases_cannot_be_repaired_in_place() {
+    use policy::publication::{publish_validated, update_draft};
+    let rejected = update_draft(Some(false), 1, 2u8, 3u8, || Ok(4u8));
+    expect_recipe(matches!(rejected, Err(3)));
+    let reused = update_draft(Some(false), 0, 2u8, 3u8, || Ok(4u8));
+    expect_recipe(matches!(reused, Ok(2)));
+    let failed = publish_validated(true, true, false, true, 5u8, || Ok(true));
+    expect_recipe(matches!(failed, Err(5)));
+    let changed = publish_validated(true, true, true, false, 6u8, || Ok(true));
+    expect_recipe(matches!(changed, Err(6)));
+    let public = publish_validated(false, true, true, true, 7u8, || Ok(true));
+    expect_recipe(matches!(public, Ok(false)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn manifest_binds_the_installation() {
+    use policy::native_delivery::manifest_matches;
+    expect_recipe(manifest_matches(true,true,true,true,true,true));
+    expect_recipe(!manifest_matches(true,false,true,true,true,true));
+    expect_recipe(!manifest_matches(true,true,false,true,true,true));
+    expect_recipe(!manifest_matches(true,true,true,false,true,true));
+    expect_recipe(!manifest_matches(true,true,true,true,false,true));
+    expect_recipe(!manifest_matches(true,true,true,true,true,false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn readback_is_mandatory() {
+    expect_recipe(!policy::publication::release_confirmed(false, true));
+    expect_recipe(!policy::publication::release_confirmed(true, false));
+    expect_recipe(policy::publication::release_confirmed(true, true));
+    expect_recipe(!policy::execution::consistent_compiler(true, true));
+    expect_recipe(!policy::execution::import_asset(true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn ownership_must_follow_request_and_match_draft() {
+    use policy::publication::{ownership_step, OwnershipStep};
+    expect_recipe(matches!(ownership_step("draft-created", false, None, false,
+        Some(1), false, false), OwnershipStep::Refuse));
+    expect_recipe(matches!(ownership_step("draft-created", true, None, false,
+        Some(1), false, false), OwnershipStep::Draft));
+    expect_recipe(matches!(ownership_step("tag-created", true, Some(1), false,
+        Some(2), true, true), OwnershipStep::Refuse));
+    expect_recipe(matches!(ownership_step("tag-created", true, Some(1), false,
+        Some(1), true, true), OwnershipStep::Tag));
+    expect_recipe(!policy::native_delivery::publication_receipt(true, true, true, false, true, Some(true), true));
+    expect_recipe(!policy::local::worker_slot(0, 2, 2, 2));
+    expect_recipe(policy::source_history::deeper_history(u64::MAX, true).is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn release_paths_and_originals() {
+    use policy::files::safe_relative;
+    let parent = [46u8,46];
+    let embedded = [97u8,47,46,46,47,98];
+    let slash = [97u8,92,98];
+    proof {
+        assert(!policy::files::acceptable_at(parent@, 0));
+        assert(!policy::files::acceptable_at(embedded@, 2));
+        assert(!policy::files::acceptable_at(slash@, 1));
+    }
+    expect_recipe(!safe_relative(&parent));
+    expect_recipe(!safe_relative(&embedded));
+    expect_recipe(!safe_relative(&slash));
+    expect_recipe(!policy::staging::selected_source(None, "out", true));
+    expect_recipe(!policy::receipt::original_metadata(true, true, 7, 8));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn recipe_ownership_and_reuse() {
+    use policy::recipe::{owner_allows_write, collector_binding, preview::requires_build};
+    expect_recipe(owner_allows_write(1, Some(false), false));
+    expect_recipe(!owner_allows_write(1, None, false));
+    expect_recipe(!owner_allows_write(2, Some(false), false));
+    expect_recipe(!owner_allows_write(1, Some(false), true));
+    expect_recipe(!collector_binding(true, false, false, false, true));
+    expect_recipe(!requires_build(true, false, false, true));
+    expect_recipe(requires_build(false, false, false, true));
+    expect_recipe(requires_build(true, true, false, true));
+    expect_recipe(requires_build(true, false, true, true));
+    expect_recipe(requires_build(true, false, false, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn delivery_needs_the_original_and_unchanged_source() {
+    use policy::native_delivery::{route, Route, distribution_mode, release_matches};
+    use policy::workflow_identity::Channel;
+    use policy::receipt::{passed_unit, retained_producer};
+    expect_recipe(matches!(route(&Channel::Build, true), Route::AssembleOnly));
+    expect_recipe(matches!(route(&Channel::Stable, false), Route::Reject));
+    expect_recipe(matches!(route(&Channel::Preview, true), Route::PublishPreview));
+    expect_recipe(matches!(route(&Channel::Stable, true), Route::PromotePreview));
+    proof {
+        assert(493u64 & 73u64 == 73u64) by (bit_vector);
+        assert(420u64 & 73u64 == 0u64) by (bit_vector);
+    }
+    expect_recipe(!distribution_mode(0o644));
+    expect_recipe(distribution_mode(0o755));
+    expect_recipe(!distribution_mode(0o10755));
+    expect_recipe(!release_matches(true, true, true, false));
+    expect_recipe(passed_unit(Some("chrono-release-unit/v1"), Some("passed"), true, true, true));
+    expect_recipe(!passed_unit(Some("chrono-release-unit/v1"), Some("passed"), false, true, true));
+    expect_recipe(!passed_unit(Some("chrono-release-unit/v1"), None, true, true, true));
+    expect_recipe(!retained_producer(true, true, true, true, true, &[49], &[50], &[51]));
+    expect_recipe(!retained_producer(true, true, true, true, false, &[49], &[48], &[51]));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn component_segments_are_nonempty() {
+    let valid = [99u8,104,114,111,110,111,45,97];
+    let empty = [99u8,104,114,111,110,111,45];
+    let doubled = [99u8,104,114,111,110,111,45,45,97];
+    proof {
+        assert(valid@.take(7) =~= seq![99u8,104,114,111,110,111,45]);
+        assert forall|i:int| 7 <= i < valid.len() implies policy::component_pin::part_byte(valid@, i) by {
+            assert(i == 7 && valid@[7] == 97);
+        }
+        assert(doubled@[7] == 45);
+        assert(!policy::component_pin::part_byte(doubled@, 7));
+    }
+    expect_recipe(policy::component_pin::component(&valid));
+    expect_recipe(!policy::component_pin::component(&empty));
+    expect_recipe(!policy::component_pin::component(&doubled));
+    expect_recipe(!policy::graphic_token(&[65,32,66]));
+    expect_recipe(policy::graphic_token(&[33,126]));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn release_gates_reject_incomplete_inputs() {
+    use policy::template_publish::{publication, Publication};
+    proof {
+        reveal_strlit("upload"); reveal_strlit("create"); reveal_strlit("resume"); reveal_strlit("replay");
+        assert("upload"@[0] == 'u' && "replay"@[0] == 'r'
+            && "resume"@[0] == 'r' && "create"@[0] == 'c');
+    }
+    expect_recipe(matches!(publication("upload"), Publication::Invalid));
+    expect_recipe(matches!(publication("replay"), Publication::Replay));
+    expect_recipe(policy::execution::package_matches(true, true, true, true, 1, true));
+    expect_recipe(!policy::execution::package_matches(true, true, false, true, 1, true));
+    expect_recipe(!policy::execution::package_matches(true, true, true, true, 2, true));
+    expect_recipe(!policy::execution::package_matches(true, true, true, true, 1, false));
+    expect_recipe(!policy::recipe::preview::unaffected(1, true));
+    expect_recipe(!policy::recipe::preview::public_preview(None, Some(true), true, true));
+    expect_recipe(policy::recipe::build_binding(0, true, true));
+    expect_recipe(!policy::recipe::build_binding(1, true, true));
+    expect_recipe(policy::recipe::capacity(true, true, 4, 4, 60, 240));
+    expect_recipe(!policy::recipe::capacity(true, true, 4, 5, 60, 240));
+    expect_recipe(!policy::recipe::capacity(true, true, 1, 1, 0, 240));
+    expect_recipe(!policy::template_plan::recognized_workflow(false, false, true));
+    expect_recipe(policy::template_plan::recognized_workflow(false, true, true));
+    expect_recipe(policy::release_document::retry_delay(Some(2), Some(31), 0) == 31);
+    expect_recipe(policy::release_document::retry_delay(Some(-3), None, 2) == 1);
+    expect_recipe(policy::release_document::retry_delay(None, None, 6) == 480);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_precedes_publication() {
     use policy::template_build::{publication_args, publish_checked};
     let names = ["first", "second"];

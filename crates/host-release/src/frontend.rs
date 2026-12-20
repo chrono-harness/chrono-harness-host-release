@@ -35,11 +35,13 @@ use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write, path::Path};
 const INSTALLED: &str = ".chrono-harness/bin/chrono-host-release";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e7c11779bd1beb70e3b80c5611cf0e8207ab2c62fa91391d81e8614a27366acd Render frontend errors for the native caller.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_FRONTEND: {message}")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 07ed79143c964f86a972efaa66aaacf3cff5dac0cf3f6fa3fc806f675154d373 Extract required environment and bootstrap report fields.
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
     value[field]
         .as_str()
@@ -47,6 +49,7 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eb860f0e21e7d0ba7acc126158579382e6b0b51c72a045e1051e4465cb4fb70e Extract required environment and bootstrap report fields.
 fn variable<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
     environment
         .get(OsStr::new(name))
@@ -56,6 +59,7 @@ fn variable<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0560aa9123a53b81104ecaeb6df4f2dad4be7a2f28fee3e081af15c1085b04d9 Run the installed frontend and capture its actual response.
 fn qualify(report: &Summary, identity: &ExecutableIdentity) -> Result<(), String> {
     let planned = report.destinations.first();
     let installed = report.installed.first();
@@ -75,6 +79,7 @@ fn qualify(report: &Summary, identity: &ExecutableIdentity) -> Result<(), String
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4489ae59d112874cd9d2e7b5c6f982b96601b0f331d6bfcc48058e779582f371 Serialize frontend evidence to its registered file.
 fn write(directory: &Path, relative: &str, raw: &[u8]) -> Result<Value, String> {
     let path = crate::files::no_symlink_parents(directory, relative)?;
     fs::create_dir_all(path.parent().ok_or("missing original parent")?).map_err(error)?;
@@ -90,6 +95,7 @@ fn write(directory: &Path, relative: &str, raw: &[u8]) -> Result<Value, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ee83a98f16b86f32ce7a1f39c7d01ceedcaf666d69fe3390fa5da0e9a3e15523 Read the installed executable metadata from disk.
 fn actual(path: &Path) -> Result<ExecutableIdentity, String> {
     let parent = path.parent().ok_or("missing frontend parent")?;
     let name = path
@@ -100,11 +106,13 @@ fn actual(path: &Path) -> Result<ExecutableIdentity, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4a8640504a9e2b7a203f29fd9330e6456bce93545c244651da3620cd584c5303 Decode digest, mode and length for the verified identity comparisons.
 fn same_content(actual: &ExecutableIdentity, expected: &ExecutableIdentity) -> bool {
     policy::same_content(&actual.sha256, actual.size, &expected.sha256, expected.size)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dfbc0d7f2681d428f7439b36feaeb1b35500f8d8f0a960b3620b629c189046e2 Decode digest, mode and length for the verified identity comparisons.
 fn same(actual: &ExecutableIdentity, expected: &ExecutableIdentity) -> bool {
     policy::same_executable(
         &actual.sha256,
@@ -118,6 +126,7 @@ fn same(actual: &ExecutableIdentity, expected: &ExecutableIdentity) -> bool {
 
 /// 只导出已经成功构建并安装、且实际正在执行的工具；最后才发布清单。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe33ea050b8f8d3572c9a74a99673019294e31ef705164a027ea7c1743a0c22e Copy the registered frontend and its bootstrap evidence to the host output.
 pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(), String> {
     let root = fs::canonicalize(root).map_err(error)?;
     let loaded = Loaded::load(&root)?;
@@ -213,6 +222,7 @@ pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b22de16ab177ada0d85185de0c493aec83eb9f8b1adc68855634a4fd2c884de1 Decode the frontend registration associated with the native platform.
 pub fn declaration<'a>(
     loaded: &'a Loaded,
     selected: &Selection,
@@ -227,6 +237,7 @@ pub fn declaration<'a>(
 
 /// 单元保留自己的原工具生产者元数据；汇总不要求它来自当前 attempt。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 15a3b6ca59b3abb09f5e00cc706a4334df32e6b6deabb725f5a9e5a2988d62c0 Decode the recorded metadata for frontend_header and frontend_installation.
 pub fn validate_metadata(
     root: &Path,
     directory: &Path,
@@ -249,6 +260,7 @@ pub fn validate_metadata(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ac9da13557dd1286525370f8146c445a3f1f0c39f7bcbaa43efe12a12fd1dd05 Bind the native producer records and files to the metadata validator.
 pub(crate) fn validate_producer_metadata(
     root: &Path,
     directory: &Path,
@@ -321,6 +333,7 @@ pub(crate) fn validate_producer_metadata(
 /// needs 已选出原生产者；本边界另核原构建、工具字节和实际执行物。
 /// collector 不执行依赖工具，传 None；真正消费者传当前执行物路径。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ca35a0cd3480577b811ac4050f6bf92c8722150304a7c3a5785cb1f1d73aed4 Read bootstrap metadata and current executable identity for frontend checks.
 pub fn validate(
     root: &Path,
     directory: &Path,
@@ -367,6 +380,7 @@ pub fn validate(
 
 /// 逐个列出原元数据；不扫描目录，也不复制二进制或其归档。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5a34731b434173cffdee29dccef21c39fc1d7ea23f3b8af179449503ada06e5d Read and copy the retained frontend metadata files.
 pub fn metadata_files(
     directory: &Path,
     timeout_seconds: u64,
@@ -401,6 +415,7 @@ pub fn metadata_files(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0c23d07142d01a5f4d5f2318f300bd230add03cc349fd356730075689e84f1e1 Read and copy the retained frontend metadata files.
 pub fn retain_metadata(
     directory: &Path,
     output: &Path,

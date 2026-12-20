@@ -10,6 +10,31 @@ use super::super::same_text;
 use crate::verified_recipe::same_text;
 
 verus! {
+pub fn requires_build(platform: bool, current_changed: bool, previous_changed: bool,
+    same_contract: bool) -> (required: bool)
+    ensures !required == (platform && !current_changed && !previous_changed && same_contract),
+{ !platform || current_changed || previous_changed || !same_contract }
+
+pub fn retained_asset(receipt: bool, selection: bool, identity: bool, bytes: bool) -> (ok: bool)
+    ensures ok == (receipt && selection && identity && bytes),
+{ receipt && selection && identity && bytes }
+
+pub fn inherited_origin(selected: bool, preview: bool, job: bool, run: bool) -> (valid: bool)
+    ensures valid == (selected && preview && job && run),
+{ selected && preview && job && run }
+
+pub fn needs_recovery(github: bool, skipped: bool) -> (needed: bool)
+    ensures needed == (github && skipped),
+{ github && skipped }
+
+pub fn unaffected(selected_count: usize, files_only: bool) -> (ok: bool)
+    ensures ok == (selected_count == 0 && files_only),
+{ selected_count == 0 && files_only }
+
+pub fn public_preview(draft: Option<bool>, preview: Option<bool>, tag: bool, target: bool) -> (ok: bool)
+    ensures ok == (draft == Some(false) && preview == Some(true) && tag && target),
+{ draft == Some(false) && preview == Some(true) && tag && target }
+
 pub fn matching_predecessor(preview: bool, source: &str, base: &str) -> (matches: bool)
     ensures matches == (preview && source@ == base@),
 {
@@ -55,6 +80,7 @@ mod native {
     }
 
     impl Recovery {
+        // verus-boundary e9277f670a95879d283d5a6fb5b46f41e7d36504682f62d47fedb2c07a6785c4 Decode the needs document and read the persisted recovery record for needs_recovery.
         pub(crate) fn from_needs(
             root: &Path,
             loaded: &Loaded,
@@ -64,8 +90,10 @@ mod native {
         ) -> Result<Option<Self>, String> {
             let needs = crate::codec::json(raw)?;
             let rows = needs.as_object().ok_or("invalid release needs")?;
-            if lineage.kind != Kind::Github || !rows.values().any(|row| row["result"] == "skipped")
-            {
+            if !super::needs_recovery(
+                lineage.kind == Kind::Github,
+                rows.values().any(|row| row["result"] == "skipped"),
+            ) {
                 return Ok(None);
             }
             let (platform, _) = loaded
@@ -123,6 +151,7 @@ mod native {
             }))
         }
 
+        // verus-boundary 19e58dfcc9d8850443478a039c3b84cccbb60e10ac38263592a1b48dd3c063aa Read or import retained preview files and their metadata.
         pub(crate) fn verified(
             &self,
             unit: &Unit,
@@ -154,6 +183,7 @@ mod native {
             })
         }
 
+        // verus-boundary e1b28e88244680e1fd91cf6d863e5f73cc1b0876ede56997f6c9a452083a1d03 Read or import retained preview files and their metadata.
         pub(crate) fn import(
             &self,
             root: &Path,
@@ -191,6 +221,7 @@ mod native {
     }
 
     impl Original {
+        // verus-boundary f71c3b6883f318eeec3cf9c89c372bb981f318a1f8e80ebeb7088f879d5fbc3f Read or import retained preview files and their metadata.
         fn read(&self, collection: &Path) -> Result<Value, String> {
             let relative = self
                 .path
@@ -225,14 +256,16 @@ mod native {
     }
 
     impl Evidence {
+        // verus-boundary 954fe31e01882167a8111a2a1b6f8a31baa4e6ee868204bf803b82ccbe17cfa8 Project the changed-file report into the verified unaffected predicate.
         fn unaffected(&self) -> bool {
-            self.global_selected.is_empty()
-                && self
-                    .selection_explanation
+            super::unaffected(
+                self.global_selected.len(),
+                self.selection_explanation
                     .closure
                     .reached
                     .iter()
-                    .all(|node| node.starts_with("file:"))
+                    .all(|node| node.starts_with("file:")),
+            )
         }
     }
 
@@ -244,6 +277,7 @@ mod native {
         evidence: Evidence,
     }
 
+    // verus-boundary 1bf90f327d1cd0a86d84d6313f2200ac257a3f9f5e0e0b15349431877086954d Read the pinned GitHub landing workflow and its checked outputs.
     fn landing(
         collection: &Path,
         repository: &str,
@@ -340,6 +374,7 @@ mod native {
     }
 
     impl Snapshot {
+        // verus-boundary bbfac669a49f5d1ae93605268e72e92afeb359797f6c1d1494e90e2b23c66632 Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
@@ -432,6 +467,7 @@ mod native {
             })
         }
 
+        // verus-boundary 2bc5964db80c97bd587e3ddb6e0442ded8acc501c9ad6fdb61a89909a5dfa03b Obtain the operation inputs and unit contract from the snapshot registry.
         fn source_affected(
             &self,
             platform: &str,
@@ -470,6 +506,7 @@ mod native {
             }
         }
 
+        // verus-boundary b8867ed12dc18ec8e3decd35ab1547175c23ee73cc5b37d24aa6ad1af3ede180 Obtain the operation inputs and unit contract from the snapshot registry.
         fn contract(&self, platform: &str, unit: &Unit) -> Result<Value, String> {
             let recipe = &self.loaded.recipe;
             let job = recipe
@@ -547,6 +584,7 @@ mod native {
     }
 
     /// 发布工作流提交和产品源码可以不同。只读固定运行及其实际生成的工作流。
+    // verus-boundary 40fcf06a5ed6776d678dcecb4b84f4b8ee85b4b41e997b8126dd47630775f02e Extract workflow, artifact and release fields for promotion_artifact and public_preview.
     fn public_members(
         root: &Path,
         config: &crate::delivery::Config,
@@ -614,11 +652,12 @@ mod native {
             return Err("previous platform artifact differs from the fixed selection".into());
         }
         let release = recipe::read_json(root, &original.release)?;
-        if release["draft"] != false
-            || release["prerelease"] != true
-            || release["tag_name"] != previous.version
-            || release["target_commitish"] != previous.source_commit
-        {
+        if !super::public_preview(
+            release["draft"].as_bool(),
+            release["prerelease"].as_bool(),
+            release["tag_name"] == previous.version,
+            release["target_commitish"] == previous.source_commit,
+        ) {
             return Err("previous public Release identity differs".into());
         }
         let mut members = BTreeMap::new();
@@ -634,6 +673,7 @@ mod native {
         Ok(members)
     }
 
+    // verus-boundary 776d5603811525e65439db3e3812bbabdf13c0006c3478b5e5af048037cf1bde Read retained platform files, original receipts and producer metadata for inherited_origin and retained_asset.
     fn retained_origins(
         root: &Path,
         config: &crate::delivery::Config,
@@ -761,11 +801,12 @@ mod native {
             let inherited_parent;
             let (source_recipe, source_producer, source_context, collector) =
                 if let Some(origin) = inherited {
-                    if origin.selection != selected
-                        || origin.release.channel != Channel::Preview
-                        || origin.collector.job != parent.job
-                        || origin.collector.run_id != selected.run_id
-                    {
+                    if !super::inherited_origin(
+                        origin.selection == selected,
+                        origin.release.channel == Channel::Preview,
+                        origin.collector.job == parent.job,
+                        origin.collector.run_id == selected.run_id,
+                    ) {
                         return Err("previous collector retained a different original".into());
                     }
                     original_context =
@@ -847,13 +888,14 @@ mod native {
                 let expected = &verified.receipt["assets"][asset];
                 let packaged = &report["package"]["assets"][asset];
                 let used = &report["assets"][asset];
-                if used["receipt_sha256"] != verified.sha256
-                    || used["selection"] != serde_json::json!(selected)
-                    || used["identity"] != *expected
-                    || ["sha256", "size", "mode"]
-                        .iter()
-                        .any(|k| expected[k] != packaged[k])
-                {
+                if !super::retained_asset(
+                    used["receipt_sha256"] == verified.sha256,
+                    used["selection"] == serde_json::json!(selected),
+                    used["identity"] == *expected,
+                    ["sha256", "size", "mode"]
+                        .into_iter()
+                        .all(|k| expected[k] == packaged[k]),
+                ) {
                     return Err(format!(
                         "previous platform member differs from its producer: {asset}"
                     ));
@@ -876,6 +918,7 @@ mod native {
     }
 
     /// 从已发布的固定标签读取生产运行，并由原晋升读取器核对发布者及两个平台包。
+    // verus-boundary 6a3928ac7d662ab309ff9a269f675294f946098bf69a17643b55d0bb3a65601e Read the prior package origin link and retained filesystem records.
     fn prepare_previous(
         root: &Path,
         output: &Path,
@@ -929,6 +972,7 @@ mod native {
         )
     }
 
+    // verus-boundary 6dbed06c2efd7f715ee8787e64714867ee8476db4d3ae8f073ff2f279f8494fa Persist the original preview record on disk.
     fn store_record(
         root: &Path,
         output: &Path,
@@ -949,6 +993,7 @@ mod native {
             .ok_or("selection output outside checkout".into())
     }
 
+    // verus-boundary 0d2f077b5d9dac5a41674a9a66d135a3cd8a3ab2bc26af3773ea1f2125220c9d Read prior Git tag and tree objects and decode the previous identity.
     fn prior_tag(
         root: &Path,
         base: &str,
@@ -1007,6 +1052,7 @@ mod native {
     }
 
     /// 逐个沿落地原件给出的 base 寻址，只跨越没有发布使用方的提交。
+    // verus-boundary 8c2b4a959b6df89f54d1bb608e4d64b408a1fc8f1afba411f9fbc9674b5121bf Follow recorded GitHub runs and download the prior landing for the unaffected check.
     fn previous_release(
         root: &Path,
         output: &Path,
@@ -1081,6 +1127,7 @@ mod native {
         Ok((None, Vec::new()))
     }
 
+    // verus-boundary f2503dd5a732b76a61dabf0d817ca636783850d93bf67fb33f3e92dce7ea260f Supply platform snapshots and persist the workflow job selections.
     pub fn select_landing(
         root: &Path,
         output: &Path,
@@ -1189,6 +1236,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 27a5b32b09cc838322b84c60cdd8555c4cf22ae2023ef6700e3567df3ebc3ccb Serialize the selected preview plan and retained origins.
     pub fn write_plan(
         root: &Path,
         output: &Path,
@@ -1235,6 +1283,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary d5c88572036deca08ae88371532b51fea5884429d024b4bfcfbe0e67ccbce2fb Read both committed registration views and project requires_build decisions onto native job names.
     fn plan(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1321,11 +1370,19 @@ mod native {
                 {
                     None => true,
                     Some(old) => {
-                        !previous.loaded.recipe.native_jobs.contains_key(platform)
-                            || current.source_affected(platform, unit, impact)?
-                            || previous.source_affected(platform, old, impact)?
-                            || previous.contract(platform, old)?
-                                != current.contract(platform, unit)?
+                        let platform_bound =
+                            previous.loaded.recipe.native_jobs.contains_key(platform);
+                        let now =
+                            platform_bound && current.source_affected(platform, unit, impact)?;
+                        let before = platform_bound
+                            && !now
+                            && previous.source_affected(platform, old, impact)?;
+                        let same = platform_bound
+                            && !now
+                            && !before
+                            && previous.contract(platform, old)?
+                                == current.contract(platform, unit)?;
+                        super::requires_build(platform_bound, now, before, same)
                     }
                 },
             };

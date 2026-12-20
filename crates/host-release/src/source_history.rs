@@ -21,6 +21,17 @@ use verus_builtin_macros::verus;
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub fn deeper_history(depth: u64, shallow: bool) -> (next: Result<Option<u64>, ()>)
+    ensures
+        (next == Ok(None)) == !shallow,
+        next.is_err() == (shallow && depth * 2 > u64::MAX),
+        shallow && depth * 2 <= u64::MAX ==> next == Ok(Some((depth * 2) as u64)),
+{
+    if !shallow { Ok(None) }
+    else if depth > u64::MAX / 2 { Err(()) }
+    else { Ok(Some(depth * 2)) }
+}
+
 pub enum SourceTag { Other, Mismatch, Match }
 
 /// Classify the literal source claim from one advertised tag before walking the branch.
@@ -41,6 +52,7 @@ pub fn source_tag(source: &str, target: &str, peeled: bool) -> (result: SourceTa
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0907a3df0125ba2c1028584d5f36a5cab4fa7c8e58624acabd09c8475328bb77 Read tag and commit observations from Git output at the selected revision.
 fn output(cmd: &mut Command) -> Result<String, String> {
     let result = cmd.output().map_err(|err| format!("{cmd:?}: {err}"))?;
     if !result.status.success() {
@@ -54,6 +66,7 @@ fn output(cmd: &mut Command) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 30924328767009f913cbe67949dc6d857f9e4fd8f63088cdf415c61044f73606 Read tag and commit observations from Git output at the selected revision.
 fn source_tags(endpoint: &str, prefix: &str) -> Result<BTreeSet<String>, String> {
     let prefix = format!("refs/tags/{prefix}");
     let listing = output(Command::new("git").args([
@@ -86,6 +99,7 @@ fn source_tags(endpoint: &str, prefix: &str) -> Result<BTreeSet<String>, String>
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 93a0c1bd810b32980badf8fcb31a57ece5304ffa83736c5e95add36faeef50cb Read tag and commit observations from Git output at the selected revision.
 fn git_at(path: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.env_remove("GIT_DIR")
@@ -98,6 +112,7 @@ fn git_at(path: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9eda4e32728fd293650214a18c708623cbcfdc75cb20abf31d4839ed3fdf0610 Stream Git first-parent history and deepen a shallow fetch through deeper_history.
 fn write_history(
     endpoint: &str,
     tip: &str,
@@ -152,14 +167,16 @@ fn write_history(
             .lines()
             .next_back()
             .ok_or("empty first-parent history")?;
-        if !shallow.lines().any(|oid| oid == last) {
-            return Ok(());
+        match deeper_history(depth, shallow.lines().any(|oid| oid == last)) {
+            Ok(Some(next)) => depth = next,
+            Ok(None) => return Ok(()),
+            Err(()) => return Err("git history depth overflow".into()),
         }
-        depth = depth.checked_mul(2).ok_or("git history depth overflow")?;
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1733c21c7042e2e082d3f2e85fb16a8d7e7a6ac5959cc95c57255a97c303b8e6 Supply Git, command arguments and the history output writer.
 pub fn run(args: &[String], writer: &mut impl Write) -> Result<(), String> {
     let [repository, branch, prefix] = args else {
         return Err(

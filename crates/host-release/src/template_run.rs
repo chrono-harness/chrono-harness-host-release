@@ -9,6 +9,19 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn page_failure(status: u16, limited: bool) -> (out: Option<&'static str>)
+    ensures
+        out.is_none() == (status != 401 && status != 403 && status != 429),
+        status == 429 || (status == 403 && limited) ==>
+            out.is_some() && out.unwrap()@ == "GitHub API rate limit reached."@,
+        status == 401 || (status == 403 && !limited) ==>
+            out.is_some() && out.unwrap()@ == "GitHub API access denied."@,
+{
+    if status == 429 || (status == 403 && limited) { Some("GitHub API rate limit reached.") }
+    else if status == 401 || status == 403 { Some("GitHub API access denied.") }
+    else { None }
+}
+
 pub fn landing_event(branch: &str, event: &str, run: u64, attempt: u64, upstream: u64, upstream_attempt: u64) -> (ok: bool)
     ensures ok == (branch@ == "dev"@ && (event@ == "workflow_run"@ || event@ == "workflow_dispatch"@)
         && run > 0 && attempt > 0 && upstream > 0 && upstream_attempt > 0),
@@ -107,6 +120,7 @@ struct Acceptance {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b7b7e0e3cb06218fbd123951a7ca4f2e6f26f390fcdd20d0dc2ff6c34c46e63 Deserialize the input stream into the requested type.
 fn read<T: serde::de::DeserializeOwned>(mut input: impl Read) -> Result<T, String> {
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -143,6 +157,7 @@ enum LandingSource {
 
 #[cfg(not(verus_keep_ghost))]
 impl Landing {
+    // verus-boundary 6767fbbdd43ae815606d32e4e859a69be601f0b546187f2a3d10a0033ed632f8 Decode workflow, pull request and job observations for the checked run predicates.
     fn verify(
         &self,
         run: &Value,
@@ -252,6 +267,7 @@ impl Landing {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2eeac58daf52ff8f81fa3522d6472dab7471685e73c1964bccab7db7450ed253 Decode workflow, pull request and job observations for the checked run predicates.
 fn verify_pull_check(
     check: &Value,
     pr: &Value,
@@ -308,6 +324,7 @@ fn verify_pull_check(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6420f99bbdeaba06548ffcde32af66e8b9c12fea758e6a7793bd37c1acf783f5 Decode workflow evidence and supply the native job reader for consumer acceptance.
 pub fn check(input: impl Read) -> Result<(), String> {
     let request: Request = read(input)?;
     verify_check(
@@ -321,6 +338,7 @@ pub fn check(input: impl Read) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ddc93bd2222d71b7769351094d0202aa768515ef981adeb41991d3ee52025087 Decode workflow, pull request and job observations for the checked run predicates.
 fn verify_check(
     run: &Value,
     repository: &str,
@@ -354,11 +372,13 @@ fn verify_check(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 080eb41ecc057a1a589d2bfc6363335001da08c203e0e3c8816ca03bf7ab5a7b Decode workflow evidence and supply the native job reader for consumer acceptance.
 fn row_names(rows: &[Value]) -> Vec<Option<&str>> {
     rows.iter().map(|row| row["name"].as_str()).collect()
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 88694fb547b8f0be077b5612c0c2e7bd1be57f05d0223c4ab3b8d76310f50f52 Decode workflow evidence and supply the native job reader for consumer acceptance.
 fn job_evidence(job: &Value) -> JobEvidence<'_> {
     let steps: Vec<_> = job["steps"]
         .as_array()
@@ -375,6 +395,7 @@ fn job_evidence(job: &Value) -> JobEvidence<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d2f224062cc3f784c70b62d465aa1a6e5774a88bf3705f3b247fc89005acf44c Decode workflow evidence and supply the native job reader for consumer acceptance.
 pub fn acceptance(input: impl Read) -> Result<(), String> {
     let request: Acceptance = read(input)?;
     let required: Vec<_> = request.required_jobs.iter().map(String::as_str).collect();
@@ -402,6 +423,7 @@ struct VersionPlan {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f2ffbce36c388fbb72dbde97bf6c72608d3de0c58d27b1af5571b7f9372fc95d Decode release versions, call the version policy and format its result.
 fn components(core: &str) -> Result<[&[u8]; 3], String> {
     let parts: Vec<_> = core.split('.').collect();
     if !crate::verified_recipe::delivery::version_numbers(&parts) {
@@ -415,12 +437,14 @@ fn components(core: &str) -> Result<[&[u8]; 3], String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 376658da00f869c7ce3a6332197e30e111624367bd4b08ea0e2d26d892505c17 Decode release versions, call the version policy and format its result.
 pub fn next_version(input: impl Read) -> Result<String, String> {
     let request: VersionPlan = read(input)?;
     next_version_from(request.floor, request.latest.as_deref())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9c823a2d9e7f5669010d5e8072cc5faf4e1d1d1dea67f5a332a823fa1f80b7e1 Decode version and release rows for the version order and asset checks.
 pub(crate) fn next_version_from(
     floor_text: String,
     latest: Option<&str>,
@@ -452,6 +476,7 @@ struct Release {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 43f7c85c8fbc2c4ef8929ce0986561dc8b02d0015e145040685fe1e2ea403630 Decode version and release rows for the version order and asset checks.
 pub fn release(input: impl Read) -> Result<(), String> {
     use crate::verified_recipe::delivery::{boolean_fields, release_assets, text_fields};
     let request: Release = read(input)?;
@@ -499,12 +524,14 @@ struct ReleaseRow {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 61f5bcec31e8bb7abccf8b2f51b2bc86eed58bd323b5b87eef2369fbd7e95ebe Decode release versions, call the version policy and format its result.
 pub fn latest_stable(input: impl Read) -> Result<Option<String>, String> {
     let rows = read(input)?;
     latest_stable_rows(&rows)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 119ac2da21b820aa203d12775ff850dbbe9687adbd380b40bff82124a1f258b2 Decode version and release rows for the version order and asset checks.
 pub(crate) fn latest_stable_rows(input: &serde_json::Value) -> Result<Option<String>, String> {
     use serde::Deserialize;
     let rows = Vec::<ReleaseRow>::deserialize(input).map_err(|e| e.to_string())?;
@@ -520,6 +547,7 @@ pub(crate) fn latest_stable_rows(input: &serde_json::Value) -> Result<Option<Str
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cdfd847a1047d9137da3073f277b8d13c5dcff9fc30a5ae4100807a461b444e8 Decode release versions, call the version policy and format its result.
 pub(crate) fn latest_stable_from<'a>(
     rows: impl Iterator<Item = (&'a str, bool, bool, Option<&'a str>)>,
 ) -> Option<&'a str> {
@@ -566,6 +594,7 @@ struct InstallVersion<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> InstallVersion<'a> {
+    // verus-boundary ed75c6957add0a232afcc5efee1151f62f4858a7e02973dbd98908005b49bad9 Decode release versions, call the version policy and format its result.
     fn from_tag(tag: &'a str) -> Option<Self> {
         let version = tag.strip_prefix('v')?;
         let version = if let Some((raw, build)) = version.split_once('+') {
@@ -588,6 +617,7 @@ impl<'a> InstallVersion<'a> {
         })
     }
 
+    // verus-boundary 2d2f6f42e621c4b51288883451f3c2f4c6fcd6bdf3316033612ca24be177daa4 Decode release versions, call the version policy and format its result.
     fn compare(&self, other: &Self) -> std::cmp::Ordering {
         use crate::verified_recipe::version_order::above;
         use std::cmp::Ordering;
@@ -602,6 +632,7 @@ impl<'a> InstallVersion<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8819789ed75a9248e217b025df1df045e9580da7dde9a00720ca3b83dc979ebd Supply the release rows and asset names to the verified installer selection.
 fn install_release<'a>(selector: &str, releases: &'a [Value]) -> Result<&'a Value, String> {
     use crate::verified_recipe::{roadmap::published, version_order::install_channel};
     let preview = match selector {
@@ -663,6 +694,7 @@ struct InstallAsset<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8da141322f5d3440366bed8226e2676adfbf6839be591f0aa555174b187823e Supply the release rows and asset names to the verified installer selection.
 fn install_asset<'a>(
     repository: &str,
     tag: &str,
@@ -712,6 +744,7 @@ struct SelectedInstall<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e32f6f133b225a62cad89c654fed04c627033b2be5c638bc47cadc2573a959a3 Deserialize the installer request and render resolved release data.
 fn resolve_request(request: &InstallRequest) -> Result<SelectedInstall<'_>, String> {
     let row = install_release(&request.selector, &request.releases)?;
     let tag = row["tag_name"].as_str().ok_or("missing release tag")?;
@@ -741,6 +774,7 @@ fn resolve_request(request: &InstallRequest) -> Result<SelectedInstall<'_>, Stri
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4bee491cebe58b80f29f48ba6c59c85bad1769366750fa227f71419a9143a55a Deserialize the installer request and render resolved release data.
 pub fn resolve_install(input: impl Read) -> Result<Value, String> {
     let request: InstallRequest = read(input)?;
     serde_json::to_value(resolve_request(&request)?).map_err(|e| e.to_string())
@@ -749,6 +783,7 @@ pub fn resolve_install(input: impl Read) -> Result<Value, String> {
 #[cfg(not(verus_keep_ghost))]
 /// Read curl's final response block. GitHub's release endpoint uses Link
 /// entries of the form <url>; rel="next", with comma-separated entries.
+// verus-boundary 2047ff54f799fd28cba3d9df84a28cbd6a7a9f1b898bd78cc0edd49a479def15 Parse the last HTTP header block and feed Link relations to next_release_page.
 pub fn release_page_state(headers: &str) -> Result<bool, String> {
     let start = headers.rfind("\nHTTP/").map_or(0, |i| i + 1);
     let mut lines = headers[start..].lines();
@@ -813,6 +848,7 @@ pub fn release_page_state(headers: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 52bac2d3585a6ec8139b64a710fb2205f2b7b92db24a2d5c0f50277980dd8bbd Decode the install request and render the platform-specific mise recipe.
 pub fn resolve_mise_tool(
     command: &str,
     repository: &str,
@@ -825,6 +861,7 @@ pub fn resolve_mise_tool(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 404bdd97d8fbd901e83657b641bab3f3ac5974b50264546ae184cabe1ccf0be9 Decode the install request and render the platform-specific mise recipe.
 pub fn render_install_tool(
     command: &str,
     repository: &str,
@@ -926,6 +963,7 @@ enum Promotion {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 06f81f6b78ddd43af97bf0958eb795cb1f438255afa6f5811a15f259cc8ef274 Translate the typed promotion request to the event, version, tag and adoption predicates.
 pub fn promotion(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery as policy;
     match read(input)? {
@@ -1063,6 +1101,7 @@ enum ConsumerPin {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9a4ba6a6d2c62ca96a786f9f6718085b8f69cc76d32928d63de6db98e7ed6516 Decode the consumer pin request and supply version and checksum evidence.
 fn check_pin_version(value: &str, planned: &str, rolling: bool) -> Result<(), String> {
     let (core, serial) = match value.split_once("-alpha.") {
         Some((core, serial)) => (core, Some(serial)),
@@ -1077,6 +1116,7 @@ fn check_pin_version(value: &str, planned: &str, rolling: bool) -> Result<(), St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ea4d5e2b56da34ea1d910802d1a68b7f19af21d6af9cc0ff2c785fac9a0b6862 Decode the consumer pin request and supply version and checksum evidence.
 pub fn consumer_pin(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery::{installed_download, text_fields};
     match read(input)? {
@@ -1175,6 +1215,7 @@ struct PlatformOrigin {
 
 #[cfg(not(verus_keep_ghost))]
 impl OriginRequest {
+    // verus-boundary c9c97363d7252c11f0067c717995084adc912870224773eb352e1d195f6fe51e Read build jobs and archive metadata for producing_attempt, promotion_run and promotion_artifact.
     fn platform(&self, platform: &str, row: &PlatformOrigin) -> Result<(String, Value), String> {
         use crate::verified_recipe::delivery::{
             number_fields, positive, producing_attempt, promotion_artifact, promotion_run,
@@ -1283,6 +1324,7 @@ impl OriginRequest {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 37eb0346f7af3975b23402fc59e1bdef7d3bd5ce5bf2bd3dce7a60d267295cf7 Project GitHub jobs and refs into the origin and reference predicates.
 pub fn binary_origins(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery::{number_fields, positive};
     let request: OriginRequest = read(input)?;
@@ -1351,6 +1393,7 @@ enum Publication {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eec16693951ea433b99ec82466877ba4553a0ef3dd8c169fc63e5d2c2cce0841 Project GitHub jobs and refs into the origin and reference predicates.
 fn ref_status(reference: &Value, name: &str, source: &str) -> u8 {
     crate::verified_recipe::delivery::selected_ref(
         !reference.is_null(),
@@ -1366,12 +1409,14 @@ fn ref_status(reference: &Value, name: &str, source: &str) -> u8 {
 impl crate::verified_recipe::delivery::PendingAssets
     for std::collections::BTreeMap<String, String>
 {
+    // verus-boundary a8aff40a5421bb63d67213b5bb3c447ff0b592506521d351862e956c94d1828f Implement PendingAssets removal using the native map.
     fn take(&mut self, name: &str) -> Option<String> {
         self.remove(name)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 363887c8758a33a94c384d124b72a39c7df824535d9fb06d809c1b27b2eef9a2 Parse the checksum file for the verified line comparison.
 pub(crate) fn verify_manifest_lines(
     mut expected: Vec<String>,
     mut lines: Vec<String>,
@@ -1388,6 +1433,7 @@ pub(crate) fn verify_manifest_lines(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3b7d510bbb705b726ece076cbbab64da7f688faa350c3cf3fd99964214e1e294 Translate publication JSON into draft_notes, main_ref, consume_assets and publication_state inputs.
 pub fn publication(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery as policy;
     use serde_json::json;
@@ -1515,6 +1561,7 @@ pub fn publication(input: impl Read) -> Result<Value, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<E, F: FnMut(u64) -> Result<bool, E>> InstallPageReader<E> for F {
+    // verus-boundary 0ac8213249df7a8f1ec11979c2f2f360b3aa2d882f9892353e4237ef89ce8a4a Implement the install page reader against the supplied response source.
     fn read(&mut self, page: u64) -> Result<bool, E> {
         self(page)
     }
@@ -1523,6 +1570,7 @@ impl<E, F: FnMut(u64) -> Result<bool, E>> InstallPageReader<E> for F {
 /// Only the public GitHub API is used for installation. Do not use GH_HOST or
 /// forward gh diagnostics, since either stream might contain credential material.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 78f17f6e07c8c7cf5fb216529ece96ee12d37818e7b16a711abf45c58c58711e Read credentials from the host environment or gh and apply graphic_token.
 pub fn install_page_token(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     run: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Output>,
@@ -1531,8 +1579,9 @@ pub fn install_page_token(
         io::ErrorKind,
         process::{Command, Stdio},
     };
+    // verus-boundary f5f3e42dff7c45b9ab0c9d59ecdc21a070b04418ec6af5f2dcb898789154d04c Map the graphic_token verdict to CLI text.
     fn checked(value: &str) -> Result<Option<String>, String> {
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        if !crate::verified_recipe::graphic_token(value.as_bytes()) {
             return Err("invalid GitHub authentication header".into());
         }
         Ok(Some(value.to_owned()))
@@ -1563,6 +1612,7 @@ pub fn install_page_token(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f640f9d89ea373e69d60eb29f4ea2d720091ed92f6b997c8048aba5a97917fd4 Decode the last HTTP status and rate-limit header for page_failure.
 pub fn install_page_error(raw: &str) -> Option<&'static str> {
     use crate::verified_recipe::release_document::split;
     let start = raw.rfind("\nHTTP/").map_or(0, |i| i + 1);
@@ -1570,17 +1620,13 @@ pub fn install_page_error(raw: &str) -> Option<&'static str> {
     let limited = headers
         .get("x-ratelimit-remaining")
         .is_some_and(|v| v == "0");
-    match status {
-        429 => Some("GitHub API rate limit reached."),
-        403 if limited => Some("GitHub API rate limit reached."),
-        401 | 403 => Some("GitHub API access denied."),
-        _ => None,
-    }
+    page_failure(status, limited)
 }
 
 /// Collect the original response files in a fresh directory in the caller's private
 /// installation scratch. Only a complete, successfully parsed series is published.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 71610551cdfdb319226b5d251e3506608bbe975b82f6652e91b1e87472a2dac3 Execute curl and publish the downloaded files after collect_install_pages completes.
 pub fn download_install_pages(
     repository: &str,
     directory: &std::path::Path,
@@ -1679,6 +1725,7 @@ pub fn download_install_pages(
 /// Pass the optional authentication header on stdin. Always join curl so its
 /// transport failure takes precedence when the child exited before reading it.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d034639f3a2c54c833032b7c6f40e0d87ca43c6fc9356511afecf9b9f7c89e5d Run curl with the supplied native stdin and capture its status.
 pub fn run_page_curl(mut command: std::process::Command, input: &[u8]) -> Result<i32, String> {
     use std::{io::Write, os::unix::process::ExitStatusExt, process::Stdio};
     let mut child = command

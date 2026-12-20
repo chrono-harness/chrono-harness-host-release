@@ -11,6 +11,72 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn cleanup_preserves_foreign_records_and_uses_readback() {
+    use publication::{Removal, cleanup_candidate, remove_release, remove_tag};
+    let replaced = cleanup_candidate(7, Some((8, true)));
+    let retargeted = cleanup_candidate(7, Some((7, false)));
+    assert(!replaced && !retargeted);
+    let absent = remove_release(7, None, || -> (r: Result<(i32, bool), u8>) requires false { Err(1u8) });
+    let foreign = remove_release(7, Some((Some(8), true, true)), || -> (r: Result<(i32, bool), u8>) requires false { Err(2u8) });
+    let changed = remove_release(7, Some((Some(7), true, false)), || -> (r: Result<(i32, bool), u8>) requires false { Err(3u8) });
+    assert(absent == Ok(Removal::Gone));
+    assert(foreign == Ok(Removal::Preserve) && changed == Ok(Removal::Preserve));
+    let remaining = remove_release(7, Some((Some(7), true, true)), || -> (r: Result<(i32, bool), u8>) ensures r == Ok((0, true)) { Ok((0, true)) });
+    let removed = remove_release(7, Some((Some(7), true, true)), || -> (r: Result<(i32, bool), u8>) ensures r == Ok((1, false)) { Ok((1, false)) });
+    assert(remaining == Ok(Removal::StillOwned(0)));
+    assert(removed == Ok(Removal::Gone));
+
+    let failed = publication::tag_after_release(Removal::StillOwned(0), Some("tag"));
+    let replaced = publication::tag_after_release(Removal::Preserve, Some("tag"));
+    let no_ref = publication::tag_after_release(Removal::Gone, None);
+    let proceed = publication::tag_after_release(Removal::Gone, Some("tag"));
+    assert(failed == Err(0) && replaced == Ok(None) && no_ref == Ok(None));
+    assert(proceed == Ok(Some("tag")));
+
+    let claimed = publication::inspect_tag(true, || -> (r: Result<bool, u8>) requires false { Err(6u8) });
+    let moved = publication::inspect_tag(false, || -> (r: Result<bool, u8>) ensures r == Ok(false) { Ok(false) });
+    let unavailable = publication::inspect_tag(false, || -> (r: Result<bool, u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(claimed == Ok(false) && moved == Ok(false) && unavailable == Err(7u8));
+
+    let missing = remove_tag(&[Some("ref"), Some("tag"), Some("commit"), Some("oid"), None],
+        "ref", "tag", "oid", "receipt", || -> (r: Result<(i32, bool), u8>) requires false { Err(4u8) });
+    assert(missing == Ok(Removal::Preserve));
+    let fields = [Some("ref"), Some("tag"), Some("commit"), Some("oid"), Some("receipt")];
+    let refused = remove_tag(&fields, "ref", "tag", "oid", "receipt", || -> (r: Result<(i32, bool), u8>) ensures r == Err(5u8) { Err(5u8) });
+    let retained = remove_tag(&fields, "ref", "tag", "oid", "receipt", || -> (r: Result<(i32, bool), u8>) ensures r == Ok((0, true)) { Ok((0, true)) });
+    assert(refused == Err(5u8));
+    assert(retained == Ok(Removal::StillOwned(0)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn publishing_needs_complete_stable_evidence() {
+    let last = publication::validator_request(99, true, 1, true, true, true);
+    let next = publication::validator_request(100, true, 1, true, true, true);
+    let ambiguous = publication::validator_request(1, true, 2, true, true, true);
+    let build = publication::publication_request(true, true, 1);
+    let empty = publication::publication_request(false, true, 0);
+    assert(last && !next && !ambiguous && !build && !empty);
+
+    let pinned = publication::draft_target(Some("sha"), "sha", "dev", true);
+    let missing = publication::draft_target(None, "sha", "dev", false);
+    let branch = publication::draft_target(Some("dev"), "sha", "dev", true);
+    let mutable = publication::draft_target(Some("dev"), "sha", "dev", false);
+    proof { reveal_strlit("sha"); reveal_strlit("dev"); assert("sha"@[0] != "dev"@[0]); }
+    assert(pinned && !missing && !branch && mutable);
+
+    let changed = publication::stable_validation(7, 7, true, true, true, false);
+    let replaced = publication::stable_validation(7, 8, true, false, true, true);
+    let reverted = publication::stable_validation(7, 7, false, true, true, true);
+    let published = publication::stable_validation(7, 7, true, false, false, false);
+    assert(!changed && !replaced && !reverted && published);
+
+    let partial = publication::asset_bytes("x", 2, "x", 3);
+    let unknown = publication::public_readback(7, 7, Some(false), None);
+    let same = publication::public_readback(7, 7, Some(false), Some(false));
+    assert(!partial && !unknown && same);
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn original_run_and_attempt_must_both_be_positive_and_canonical() {
     let valid = publication::publication_attempt(4567, 3);

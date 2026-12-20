@@ -5,6 +5,26 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Retry-After and the rate reset are simultaneous lower bounds. Fall back only if both are absent.
+pub fn retry_delay(retry: Option<i128>, reset: Option<i128>, attempt: usize) -> (seconds: i128)
+    ensures
+        seconds >= 1,
+        retry is Some ==> seconds >= retry.unwrap(),
+        reset is Some ==> seconds >= reset.unwrap(),
+        retry is Some || reset is Some ==> seconds == 1 || Some(seconds) == retry || Some(seconds) == reset,
+        retry is None && reset is None ==> seconds == (if attempt == 0 { 60int }
+            else if attempt == 1 { 120int } else if attempt == 2 { 240int } else { 480int }),
+{
+    let delay = match (retry, reset) {
+        (Some(r), Some(s)) => if r > s { r } else { s },
+        (Some(r), None) => r,
+        (None, Some(s)) => s,
+        (None, None) => if attempt == 0 { 60 } else if attempt == 1 { 120 }
+            else if attempt == 2 { 240 } else { 480 },
+    };
+    if delay > 0 { delay } else { 1 }
+}
+
 pub enum Action { Document, Missing, Retry, Fail }
 
 pub fn response(status: u16, exited_ok: bool, throttled: bool, attempt: usize) -> (result: Action)
@@ -38,6 +58,7 @@ mod native {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
+    // verus-boundary 17c7d23f4f2c128543d807cb6b7382a8884798f9007f248fe019d3a568dddec6 Parse an HTTP time field to seconds.
     fn seconds(raw: &str) -> Option<u64> {
         if raw.len() > 18 || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -45,6 +66,7 @@ mod native {
         raw.parse().ok()
     }
 
+    // verus-boundary f2c63bcc0032acc66269005b0ce1905fb65ef1fe8d685ac22fa08879f99f6ebe Read wall-clock time for the retry deadline.
     fn epoch(time: SystemTime) -> i128 {
         match time.duration_since(UNIX_EPOCH) {
             Ok(d) => i128::from(d.as_secs()),
@@ -52,6 +74,7 @@ mod native {
         }
     }
 
+    // verus-boundary d88bf24458931b830a4e9d60452206e3a096f842342d71308fd4e262ec3a2e1f Read Retry-After, server time and reset headers for retry_delay.
     fn backoff(headers: &BTreeMap<String, String>, attempt: usize) -> Result<Duration, String> {
         let now = epoch(
             headers
@@ -74,21 +97,23 @@ mod native {
         let exhausted = headers
             .get("x-ratelimit-remaining")
             .is_some_and(|s| s == "0");
-        if let Some(raw) = headers
+        let reset = if let Some(raw) = headers
             .get("x-ratelimit-reset")
             .filter(|s| exhausted && !s.is_empty())
         {
             let after = i128::from(seconds(raw).ok_or("invalid GitHub X-RateLimit-Reset header")?)
                 - now
                 + 1;
-            wait = Some(wait.map_or(after, |current| current.max(after)));
-        }
-        let default = 60u64 << attempt.min(3);
+            Some(after)
+        } else {
+            None
+        };
         Ok(Duration::from_secs(
-            u64::try_from(wait.unwrap_or(i128::from(default)).max(1)).map_err(|e| e.to_string())?,
+            u64::try_from(super::retry_delay(wait, reset, attempt)).map_err(|e| e.to_string())?,
         ))
     }
 
+    // verus-boundary 4a52c81d679b1d198aab920d609bc220ca03a2f4a4c52ec2b665b691e5d4f6b8 Decode the HTTP status, header fields and body.
     pub(crate) fn split(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>, &[u8]), String> {
         let mut lines = raw.split_inclusive(|&b| b == b'\n');
         let first = std::str::from_utf8(lines.next().ok_or("missing GitHub response")?)
@@ -119,6 +144,7 @@ mod native {
         Err("incomplete GitHub response headers".into())
     }
 
+    // verus-boundary 97bef1a052b2074fe0a4ec3115d178ca303dd963163d7b402599e70a6ce93c28 Execute HTTP requests with the native clock and feed response and retry_delay.
     pub fn run(args: &[String], mut out: impl Write) -> Result<(), String> {
         let [repo, tag, millis] = args else {
             return Err(

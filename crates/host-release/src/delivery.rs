@@ -4,7 +4,58 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::workflow_identity::Channel;
+#[cfg(not(verus_keep_ghost))]
+use crate::identity::Channel;
+
 verus! {
+pub enum Route { AssembleOnly, PublishPreview, PromotePreview, Reject }
+
+pub fn route(channel: &Channel, unchanged: bool) -> (r: Route)
+    ensures
+        (r is Reject) == !unchanged,
+        (r is AssembleOnly) == (unchanged && channel is Build),
+        (r is PublishPreview) == (unchanged && channel is Preview),
+        (r is PromotePreview) == (unchanged && channel is Stable),
+{
+    if !unchanged { return Route::Reject; }
+    match channel {
+        Channel::Build => Route::AssembleOnly,
+        Channel::Preview => Route::PublishPreview,
+        Channel::Stable => Route::PromotePreview,
+    }
+}
+
+pub fn manifest_matches(schema: bool, version: bool, commit: bool, tree: bool, members: bool,
+    distribution: bool) -> (ok: bool)
+    ensures ok == (schema && version && commit && tree && members && distribution),
+{ schema && release_matches(version, commit, tree, members) && distribution }
+
+pub fn release_matches(version: bool, commit: bool, tree: bool, platforms: bool) -> (ok: bool)
+    ensures ok == (version && commit && tree && platforms),
+{ version && commit && tree && platforms }
+
+pub fn distribution_mode(mode: u64) -> (allowed: bool)
+    ensures allowed == (mode <= 4095 && (mode & 73u64) != 0),
+{ mode <= 0o7777 && mode & 0o111 != 0 }
+
+pub fn delivery_inputs(schema: bool, platforms: bool, tools: bool) -> (ok: bool)
+    ensures ok == (schema && platforms && tools),
+{ schema && platforms && tools }
+
+pub fn publication_receipt(schema: bool, passed: bool, identity: bool, build: bool,
+    build_mode: bool, draft: Option<bool>, tag: bool) -> (accepted: bool)
+    ensures accepted == (schema && passed && identity &&
+        if build { build_mode } else { draft == Some(false) && tag }),
+{
+    schema && passed && identity && if build { build_mode } else { draft == Some(false) && tag }
+}
+
+pub fn process_receipt(no_failure: bool, no_signal: bool, same_exit: bool) -> (accepted: bool)
+    ensures accepted == (no_failure && no_signal && same_exit),
+{ no_failure && no_signal && same_exit }
+
 pub fn canonical_positive(value: u64, canonical: bool) -> (valid: bool)
     ensures valid == (value > 0 && canonical),
 {
@@ -68,16 +119,19 @@ pub struct Installation {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 171c736e89658f451989bf0655be1067d8e8e1967e7af73133d2fc0841779e40 Format the delivery error reported by the CLI.
 fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_DELIVERY: {message}")
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary de08ddb1eb21792d487515bae1441ecd215bc4d19c6789d0d5ea1c16de326ef3 Read required JSON or environment text.
 fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
     value[name]
         .as_str()
         .ok_or_else(|| error(format!("missing {name}")))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 22549197c1f82e0634ba5332da92062be0a31d70d968906aca5f236014f46cba Read required JSON or environment text.
 fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
     environment
         .get(OsStr::new(name))
@@ -86,6 +140,7 @@ fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> 
         .ok_or_else(|| error(format!("missing {name}")))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dfe4ddb219bab6df217a27bb726dab59662e35cda5f50a714b58062ce28021a8 Parse the API identity and apply canonical_positive.
 fn positive(s: &str) -> Result<u64, String> {
     s.parse::<u64>()
         .ok()
@@ -94,6 +149,7 @@ fn positive(s: &str) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cbd1d96140c0ed2e71203c79bd2b7033665bd08ac2614cf28d1288a0f16f0d95 Read the GitHub needs row and decode the producer selection.
 pub fn select(
     job: &str,
     needs: &Value,
@@ -119,6 +175,7 @@ pub fn select(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fd7520e98e5c476b1a6eb3c65eb8029ea74b33cf27c24cbdfa50263b9e69e235 Open the platform package and original streams for passed_unit, original_spans, package_matches and file comparisons.
 pub fn verify_package(
     root: &Path,
     loaded: &Loaded,
@@ -142,23 +199,24 @@ pub fn verify_package(
     let finish = report["finished_ns"]
         .as_u64()
         .ok_or_else(|| error("missing collector finish"))?;
-    if report["schema"] != "chrono-release-unit/v1"
-        || report["status"] != "passed"
-        || report["failure"] != Value::Null
-        || lineage != expected
-        || !crate::verified_recipe::delivery::original_spans(
-            start,
-            finish,
-            report["platform_started_ns"].as_u64(),
-            report["platform_span_ns"].as_u64(),
-            loaded.recipe.limits.unit_seconds,
-            loaded.recipe.limits.platform_seconds,
-        )
-        || report["unit"] != serde_json::to_value(&loaded.recipe.collector).map_err(error)?
-        || report["context"]["release_identity"] != serde_json::to_value(identity).map_err(error)?
-        || report["context"]["source_commit"] != identity.source_commit
-        || report["context"]["source_tree"] != identity.source_tree
-    {
+    if !receipt::passed_unit(
+        report["schema"].as_str(),
+        report["status"].as_str(),
+        report.get("failure") == Some(&Value::Null),
+        lineage == expected,
+        report["unit"] == serde_json::to_value(&loaded.recipe.collector).map_err(error)?,
+    ) || !crate::verified_recipe::delivery::original_spans(
+        start,
+        finish,
+        report["platform_started_ns"].as_u64(),
+        report["platform_span_ns"].as_u64(),
+        loaded.recipe.limits.unit_seconds,
+        loaded.recipe.limits.platform_seconds,
+    ) || !receipt::bound_source(
+        report["context"]["release_identity"] == serde_json::to_value(identity).map_err(error)?,
+        report["context"]["source_commit"] == identity.source_commit,
+        report["context"]["source_tree"] == identity.source_tree,
+    ) {
         return Err(error(
             "collector source, identity, lineage or result mismatch",
         ));
@@ -167,14 +225,14 @@ pub fn verify_package(
     let members = release["platforms"][&package.platform]
         .as_object()
         .ok_or_else(|| error("missing declared platform"))?;
-    if release["schema"] != "chrono-release/v1"
-        || release["version"] != identity.version
-        || release["source_commit"] != identity.source_commit
-        || release["source_tree"] != identity.source_tree
-        || release["platforms"]
-            .as_object()
-            .is_none_or(|p| p.len() != 1)
-        || members.keys().collect::<BTreeSet<_>>() != loaded.plan.assets.keys().collect()
+    if !crate::execution::package_matches(
+        release["schema"] == "chrono-release/v1",
+        release["version"] == identity.version,
+        release["source_commit"] == identity.source_commit,
+        release["source_tree"] == identity.source_tree,
+        release["platforms"].as_object().map_or(0, |p| p.len()),
+        release["platforms"].get(&package.platform).is_some(),
+    ) || members.keys().collect::<BTreeSet<_>>() != loaded.plan.assets.keys().collect()
         || report["package"]["release_sha256"] != file_identity(&directory.join("release.json"))?.0
     {
         return Err(error(
@@ -186,13 +244,15 @@ pub fn verify_package(
         let file = no_symlink_parents(&directory, &name)?;
         let (sha, size) = file_identity(&file)?;
         let observed = &report["package"]["assets"][asset];
-        if declared["file"] != name
-            || declared["sha256"] != sha
-            || declared["size"] != size
-            || observed["path"] != name
-            || observed["sha256"] != sha
-            || observed["size"] != size
-        {
+        if !crate::verified_recipe::delivery::text_fields(&[
+            (declared["file"].as_str(), &name),
+            (observed["path"].as_str(), &name),
+            (declared["sha256"].as_str(), &sha),
+            (observed["sha256"].as_str(), &sha),
+        ]) || !crate::verified_recipe::delivery::number_fields(&[
+            (declared["size"].as_u64(), size),
+            (observed["size"].as_u64(), size),
+        ]) {
             return Err(error(format!("platform asset differs: {asset}")));
         }
     }
@@ -240,6 +300,7 @@ struct Executor<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Commands for Executor<'_> {
+    // verus-boundary 8e5b145fe0c525b025efdfcc3879b37b309dccb2636f49bc11e28c5217fcb005 Run the delivery subprocess and return its original exit and response bytes.
     fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
         let tool = program;
         let program = if let Some(tool) = self.tools.get(program) {
@@ -304,6 +365,7 @@ impl Commands for Executor<'_> {
             stdout: captured.stdout.bytes,
         })
     }
+    // verus-boundary 478524145db0a403268755048f7df8e4cf2c736a54bbb39322d5061225b51994 Run the delivery subprocess and return its original exit and response bytes.
     fn body(&mut self, value: &Value) -> Result<String, String> {
         let path = self.output.join(format!("request-{}.json", self.bodies));
         self.bodies += 1;
@@ -316,6 +378,7 @@ impl Commands for Executor<'_> {
 
 /// frontend 在导出前使用现有发布执行器观察工作流，失败原流也归该 artifact 保管。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0f292de7c55044a34a3a37221cb067c0e20877631fa1b0d87fd11b51c792b4da Obtain the workflow environment for identity verification.
 pub(crate) fn workflow_preflight(
     root: &Path,
     output: &Path,
@@ -358,6 +421,7 @@ pub(crate) fn workflow_preflight(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4889fff2e57747632534d4d14a8eec7dff2226383517f221dd9dc69e37c3646d Run the delivery subprocess and return its original exit and response bytes.
 fn checked(
     executor: &mut impl Commands,
     program: &str,
@@ -371,6 +435,7 @@ fn checked(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 32a75b03751e657c7c2365a4d009fce2841d131a46a497b97517492aa96a1046 Read the source commit and tree from Git.
 fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
     let mut query = |args: &[&str]| -> Result<String, String> {
         String::from_utf8(checked(
@@ -389,6 +454,7 @@ fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ee64ee76923f8494187d1754dee18b913a39a6d5ff20d01f2c6e605e6ac419da Supply the pinned Git source, filesystem packages and assembler response to delivery_inputs, release_matches and route.
 fn perform(
     root: &Path,
     output: &Path,
@@ -398,16 +464,17 @@ fn perform(
     executor: &mut Executor<'_>,
 ) -> Result<Value, String> {
     config.publication.validate()?;
-    if config.schema != "chrono-release-delivery/v1"
-        || config.packages.keys().collect::<BTreeSet<_>>()
-            != loaded.recipe.native_jobs.keys().collect()
-        || config
+    if !delivery_inputs(
+        config.schema == "chrono-release-delivery/v1",
+        config.packages.keys().collect::<BTreeSet<_>>()
+            == loaded.recipe.native_jobs.keys().collect(),
+        config
             .tools
             .keys()
             .map(String::as_str)
             .collect::<BTreeSet<_>>()
-            != BTreeSet::from(["gh", "git"])
-    {
+            == BTreeSet::from(["gh", "git"]),
+    ) {
         return Err(error("delivery platform or tool registration mismatch"));
     }
     let (commit, tree) = source(executor)?;
@@ -438,7 +505,7 @@ fn perform(
         Some(&std::env::current_exe().map_err(error)?),
         loaded.recipe.limits.unit_seconds,
     )?;
-    let promoted = if identity.channel == identity::Channel::Stable {
+    let promoted = if matches!(route(&identity.channel, true), Route::PromotePreview) {
         Some(promotion::prepare(
             root,
             output,
@@ -490,7 +557,7 @@ fn perform(
     let mode = reports[&config.frontend]["package"]["assets"]
         [&loaded.recipe.collector.package_asset]["mode"]
         .as_u64()
-        .filter(|m| *m <= 0o7777 && *m & 0o111 != 0)
+        .filter(|m| distribution_mode(*m))
         .ok_or("invalid distribution mode")?;
     fs::set_permissions(&program, fs::Permissions::from_mode(mode as u32)).map_err(error)?;
     let combined = output.join("release");
@@ -526,16 +593,17 @@ fn perform(
         &args,
     )?;
     let release = recipe::read_json(&combined, "release.json")?;
-    if release["version"] != identity.version
-        || release["source_commit"] != commit
-        || release["source_tree"] != tree
-        || release["platforms"]
+    if !release_matches(
+        release["version"] == identity.version,
+        release["source_commit"] == commit,
+        release["source_tree"] == tree,
+        release["platforms"]
             .as_object()
             .ok_or("missing combined platforms")?
             .keys()
             .collect::<BTreeSet<_>>()
-            != config.packages.values().map(|p| &p.platform).collect()
-    {
+            == config.packages.values().map(|p| &p.platform).collect(),
+    ) {
         return Err(error("assembled release identity mismatch"));
     }
     let mut names = BTreeSet::from(["release.json".to_owned(), "install.sh".to_owned()]);
@@ -557,25 +625,23 @@ fn perform(
             },
         );
     }
-    if source(executor)? != (commit, tree) {
-        return Err(error("source changed before publication"));
-    }
-    if identity.channel == identity::Channel::Build {
-        Ok(json!({"mode":"build","identity":identity,"assets":assets}))
-    } else {
-        publication::publish(
+    match route(&identity.channel, source(executor)? == (commit, tree)) {
+        Route::Reject => Err(error("source changed before publication")),
+        Route::AssembleOnly => Ok(json!({"mode":"build","identity":identity,"assets":assets})),
+        Route::PublishPreview | Route::PromotePreview => publication::publish(
             &config.publication,
             &identity,
             &assets,
             positive(run)?,
             positive(attempt)?,
             executor,
-        )
+        ),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 /// 自动预发布从固定落地集合选择组件。读取远端所用的 Git、gh 和原流沿用发布执行器。
+// verus-boundary b9c7d6024dfee9f172ddc8b7a97b391f451684895202a9a7a54a17a7717938d7 Supply the workflow environment and output path to the delivery entry point.
 pub fn select_preview(
     root: &Path,
     output: &Path,
@@ -640,6 +706,7 @@ pub fn select_preview(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c42863297aa0ceb74380a8587795a7ba23bb1a740578ccecd90df5aa55669b7 Supply the workflow environment and output path to the delivery entry point.
 pub fn run(
     root: &Path,
     output: &Path,
@@ -699,6 +766,7 @@ pub fn run(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 10ebcd312105c89c41d7eae636cd04d8b638598718e8d768e526ae56558711d1 Read the recorded process streams and feed process_receipt and original_absence.
 pub(crate) fn verify_publication_processes(
     publication: &Path,
     published: &Value,
@@ -725,10 +793,11 @@ pub(crate) fn verify_publication_processes(
             .and_then(|exit| i32::try_from(exit).ok())
             .ok_or_else(|| error("missing original publication exit"))?;
         let observation = &process["observation"];
-        if observation.get("failure") != Some(&Value::Null)
-            || observation.get("exit_signal") != Some(&Value::Null)
-            || observation["engine_exit_code"] != exit
-        {
+        if !process_receipt(
+            observation.get("failure") == Some(&Value::Null),
+            observation.get("exit_signal") == Some(&Value::Null),
+            observation["engine_exit_code"] == exit,
+        ) {
             return Err(error("failed original publication process"));
         }
         if exit == 0 {
@@ -744,6 +813,7 @@ pub(crate) fn verify_publication_processes(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 21fdd39e26008236994daafebcdca86d2964e5fffaffcdf009c8c9c68ef18738 Read the serialized adoption result from disk.
 fn adoption_result(bytes: &[u8], version: &str) -> Result<(), String> {
     let adopted = crate::codec::json(bytes)?;
     if !crate::verified_recipe::delivery::text_fields(&[
@@ -761,6 +831,7 @@ fn adoption_result(bytes: &[u8], version: &str) -> Result<(), String> {
 
 /// 安装使用原发布产物；命令边界在测试中模拟，安装结果由实际安装器产生。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 627a8d54a21477090f6772245316d6eaeb29fad7df5dad622580761b2e906f9f Read the publication and platform manifest for publication_receipt and manifest_matches and invoke the installer.
 pub fn install_release(
     publication: &Path,
     host: &Path,
@@ -774,14 +845,15 @@ pub fn install_release(
     commands: &mut impl Commands,
 ) -> Result<Value, String> {
     let published = recipe::read_json(publication, "receipt.json")?;
-    if published["schema"] != "chrono-release-publication/v1"
-        || published["status"] != "passed"
-        || published["identity"] != serde_json::to_value(identity).map_err(error)?
-        || (identity.channel == identity::Channel::Build && published["result"]["mode"] != "build")
-        || (identity.channel != identity::Channel::Build
-            && (published["result"]["release"]["draft"] != false
-                || published["result"]["release"]["tag_name"] != identity.version))
-    {
+    if !publication_receipt(
+        published["schema"] == "chrono-release-publication/v1",
+        published["status"] == "passed",
+        published["identity"] == serde_json::to_value(identity).map_err(error)?,
+        identity.channel == identity::Channel::Build,
+        published["result"]["mode"] == "build",
+        published["result"]["release"]["draft"].as_bool(),
+        published["result"]["release"]["tag_name"] == identity.version,
+    ) {
         return Err(error(
             "installation needs the matching successful publication",
         ));
@@ -792,13 +864,14 @@ pub fn install_release(
     let tools = release["platforms"][platform]
         .as_object()
         .ok_or_else(|| error("installation platform missing"))?;
-    if release["schema"] != "chrono-release/v1"
-        || release["version"] != identity.version
-        || release["source_commit"] != identity.source_commit
-        || release["source_tree"] != identity.source_tree
-        || tools.keys().cloned().collect::<BTreeSet<_>>() != *members
-        || !members.contains("chrono-distribution")
-    {
+    if !manifest_matches(
+        release["schema"] == "chrono-release/v1",
+        release["version"] == identity.version,
+        release["source_commit"] == identity.source_commit,
+        release["source_tree"] == identity.source_tree,
+        tools.keys().cloned().collect::<BTreeSet<_>>() == *members,
+        members.contains("chrono-distribution"),
+    ) {
         return Err(error("installation manifest or membership mismatch"));
     }
     let mut names = vec!["release.json".to_owned(), "install.sh".to_owned()];
@@ -889,6 +962,7 @@ pub fn install_release(
 
 /// A public launcher reports adoption and installation. An adopted launcher reports installation alone.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 574db6914a8fd41b65496a208f814e1e6eaa18696d19d4cf8437b148c45918ab Decode launcher stdout and measure installed files for text_fields and number_fields.
 pub fn verify_installation_stdout(
     stdout: &[u8],
     host: &Path,
@@ -949,6 +1023,7 @@ pub fn verify_installation_stdout(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aeba02cde7a1e7d8e6323d22fb8d157bb9b643f86a0575a9e1b88c4b80176d6e Bind the selected workflow receipt, Git observations and installer environment and write the original outcome.
 pub fn install(
     root: &Path,
     output: &Path,
@@ -1119,9 +1194,11 @@ pub mod promotion {
         pub observation: Value,
     }
 
+    // verus-boundary 4d893bb4802e46d538a053167156cabfb899af547463a5b3cd41ce35b1b5f5c9 Format the delivery error reported by the CLI.
     fn error(message: impl std::fmt::Display) -> String {
         format!("E_RELEASE_PROMOTION: {message}")
     }
+    // verus-boundary 8e455b74d02d8548421fd89ea5b003d3a21f1fdc9bb13cd56ebc7ca875d97bb2 Parse the API identity and apply canonical_positive.
     fn positive(value: &str) -> Result<u64, String> {
         value
             .parse::<u64>()
@@ -1129,6 +1206,7 @@ pub mod promotion {
             .filter(|n| *n > 0 && n.to_string() == value)
             .ok_or_else(|| error("explicit positive preview run and attempt required"))
     }
+    // verus-boundary 348e2a798c827c963c0ab688e413f0943bce1120212f3dd5925ecf3fae320f55 Read required JSON or environment text.
     fn env<'a>(environment: &'a Environment, key: &str) -> Result<&'a str, String> {
         environment
             .get(OsStr::new(key))
@@ -1137,6 +1215,7 @@ pub mod promotion {
     }
 
     /// 固定 attempt 的成功终态包括原发布及两平台安装；不能只核 source SHA。
+    // verus-boundary c0e95523ae6872afc6f2d9b1ea2ce2721fe360e6195fd633cd65370371890fd9 Feed the GitHub run observations to promotion_run.
     pub(crate) fn verify_run(
         run: &Value,
         repository: &str,
@@ -1168,6 +1247,7 @@ pub mod promotion {
     }
 
     /// API 精确名称查询必须只有一个未过期、不可变的工件，再按其同一 run/name 下载。
+    // verus-boundary bf7175643f1ae1319c570e589d21f2b78fffe3348e52e09430edc59266436f3c Extract the artifact response fields for single_original and promotion_artifact.
     fn select_artifact(
         list: &Value,
         name: &str,
@@ -1201,6 +1281,7 @@ pub mod promotion {
         Ok(artifact.clone())
     }
 
+    // verus-boundary f609af9992dbfe0a9df1d9b4e2e9370d64542cf70c718adc6600ec768eba25c3 Download the selected workflow artifact to its registered path.
     pub(crate) fn download(
         repository: &str,
         run: &Value,
@@ -1284,6 +1365,7 @@ pub mod promotion {
         Ok(Some(artifact))
     }
 
+    // verus-boundary bc43990fc091245ec9d48baf5adda1db3d4394fe25c736818d64f032e718731f Resolve the configured native job key from the decoded workflow.
     fn job<'a>(workflow: &'a Value, id: &str) -> Result<&'a Value, String> {
         let rows = workflow["jobs"]
             .as_array()
@@ -1297,6 +1379,7 @@ pub mod promotion {
         }
         Ok(found[0])
     }
+    // verus-boundary 1a03146a8a136dccfd54bfcdb5aeb98b1e310083e3c249c17eb28dccbcbaf9dc Render the registered artifact name for the download request.
     pub(crate) fn artifact_name(
         workflow: &Value,
         job_id: &str,
@@ -1316,6 +1399,7 @@ pub mod promotion {
         Ok(format!("{prefix}-{run}-{attempt}"))
     }
 
+    // verus-boundary 5586c40527b085e6a86bc3d10e2ef6ca3fb8b127dc67d467f92d951c6c770c93 Read the selected promotion configuration and workflow artifact.
     pub fn prepare(
         root: &Path,
         output: &Path,
@@ -1357,6 +1441,7 @@ pub mod promotion {
     }
 
     /// 晋升和增量预发布均从同一公开测试版的原发布记录中选平台包。
+    // verus-boundary 0a7d6711305935036f3105d80d67478f7c3a2f99200cc7353425ed95e9447af0 Read the original workflow archive, publication and package bytes for publication_receipt, release_matches and verify_package.
     pub(crate) fn read_preview_origin(
         root: &Path,
         output: &Path,
@@ -1424,14 +1509,17 @@ pub mod promotion {
             return Ok(None);
         };
         let published = recipe::read_json(&original_publication, "receipt.json")?;
-        if published["schema"] != "chrono-release-publication/v1"
-            || published["status"] != "passed"
-            || published["identity"] != serde_json::to_value(&preview).map_err(error)?
-            || published["lineage"]
-                != json!({"kind":"github","run_id":run_id,"attempt":attempt,"job":publisher})
-            || published["result"]["release"]["draft"] != false
+        if !delivery::publication_receipt(
+            published["schema"] == "chrono-release-publication/v1",
+            published["status"] == "passed",
+            published["identity"] == serde_json::to_value(&preview).map_err(error)?,
+            false,
+            false,
+            published["result"]["release"]["draft"].as_bool(),
+            published["result"]["release"]["tag_name"] == preview.version,
+        ) || published["lineage"]
+            != json!({"kind":"github","run_id":run_id,"attempt":attempt,"job":publisher})
             || published["result"]["release"]["prerelease"] != true
-            || published["result"]["release"]["tag_name"] != preview.version
         {
             return Err(error(
                 "original publication is not the matching successful preview",
@@ -1513,13 +1601,15 @@ pub mod promotion {
         }
         let release = recipe::read_json(&asset_root, "release.json")?;
         if release["schema"] != "chrono-release/v1"
-            || release["version"] != preview.version
-            || release["source_commit"] != preview.source_commit
-            || release["source_tree"] != preview.source_tree
-            || release["platforms"].as_object().is_none_or(|p| {
-                p.keys().collect::<BTreeSet<_>>()
-                    != config.packages.values().map(|p| &p.platform).collect()
-            })
+            || !delivery::release_matches(
+                release["version"] == preview.version,
+                release["source_commit"] == preview.source_commit,
+                release["source_tree"] == preview.source_tree,
+                release["platforms"].as_object().is_some_and(|p| {
+                    p.keys().collect::<BTreeSet<_>>()
+                        == config.packages.values().map(|p| &p.platform).collect()
+                }),
+            )
         {
             return Err(error(
                 "original public manifest identity or platforms differ",

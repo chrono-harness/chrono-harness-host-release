@@ -56,6 +56,7 @@ pub struct Method {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 16c758e6baf1d53e7a8dc5ceccc63d2c949d1630371e55becf4521d914e391be Serialize the registry request and decode the query process response.
 pub(crate) fn query<T: DeserializeOwned>(
     view: &str,
     projects: &Value,
