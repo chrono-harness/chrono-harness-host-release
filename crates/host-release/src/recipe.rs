@@ -11,6 +11,26 @@ pub fn owner_allows_write(count: usize, is_tracked: Option<bool>, collides: bool
     ensures ok == (count == 1 && is_tracked == Some(false) && !collides),
 { count == 1 && is_tracked == Some(false) && !collides }
 
+pub fn ordered_members(actual: &[&str], expected: &[&str]) -> (same: bool)
+    ensures same == (actual.len() == expected.len() && forall|i:int| 0 <= i < actual.len()
+        ==> actual@[i]@ == expected@[i]@),
+{
+    if actual.len() != expected.len() { return false; }
+    let mut i = 0;
+    while i < actual.len()
+        invariant i <= actual.len(), actual.len() == expected.len(),
+            forall|j:int| 0 <= j < i ==> actual@[j]@ == expected@[j]@,
+        decreases actual.len() - i,
+    {
+        if !str::eq(actual[i], expected[i]) {
+            assert(actual@[i as int]@ != expected@[i as int]@);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn verification_inputs(unique: bool, all_builds: bool) -> (ok: bool)
     ensures ok == (unique && all_builds),
 { unique && all_builds }
@@ -162,7 +182,7 @@ fn names(values: &[String], nonempty: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 38e3de241287df896d02cb886e933aa6c74e2cbaf739c84227f3d4197b77d461 Compare the two deserialized string multisets after sorting.
+// verus-boundary 4034e1806aa35d2d95648f23052a3ad7e2bb2e4bead33a414195f5f2a8067f5a Sort the registry iterators with the standard library for ordered_members.
 fn same_members<'a>(
     actual: impl Iterator<Item = &'a str>,
     expected: impl Iterator<Item = &'a str>,
@@ -171,7 +191,7 @@ fn same_members<'a>(
     let mut expected: Vec<_> = expected.collect();
     actual.sort_unstable();
     expected.sort_unstable();
-    actual == expected
+    ordered_members(&actual, &expected)
 }
 
 #[cfg(verus_keep_ghost)]

@@ -35,6 +35,8 @@ pub fn stream_failed(complete: bool, failures: usize) -> (failed: bool)
 
 }
 
+#[cfg(verus_keep_ghost)]
+use super as policy;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe as policy;
 #[cfg(not(verus_keep_ghost))]
@@ -47,8 +49,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct CapturedStream {
     pub bytes: Vec<u8>,
     pub path: Option<String>,
@@ -79,8 +80,7 @@ impl CapturedStream {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct CapturedProcess {
     pub pid: u32,
     pub argv: Vec<String>,
@@ -93,32 +93,51 @@ pub struct CapturedProcess {
     pub stdout: CapturedStream,
     pub stderr: CapturedStream,
     pub failures: Vec<String>,
+    #[cfg(not(verus_keep_ghost))]
     pub observation: Value,
+}
+
+verus! {
+impl CapturedProcess {
+    pub open spec fn captured(&self) -> bool {
+        self.failures@.len() == 0 && self.stdout.complete && self.stdout.failures@.len() == 0
+            && self.stderr.complete && self.stderr.failures@.len() == 0
+    }
+
+    pub fn auxiliary_failed(&self) -> (failed: bool)
+        ensures failed == !self.captured(),
+    {
+        capture_failed(self.failures.len(), self.stdout.complete, self.stdout.failures.len(),
+            self.stderr.complete, self.stderr.failures.len())
+    }
+
+    pub fn exit_code(&self) -> (code: i32)
+        ensures 0 <= code <= 255,
+            (code == 0) == (self.child_exit == Some(0i32) && self.captured()),
+            self.child_exit.is_none() ==> code == 2,
+            self.child_exit.is_some() && (self.child_exit.unwrap() < -127
+                || self.child_exit.unwrap() > 255) ==> code == 2,
+            self.child_exit.is_some() && 0 < self.child_exit.unwrap() <= 255 ==>
+                code == self.child_exit.unwrap(),
+            self.child_exit.is_some() && -127 <= self.child_exit.unwrap() < 0 ==>
+                code == 128 - self.child_exit.unwrap(),
+    {
+        if let Some(value) = self.child_exit {
+            if value < -127 || value > 255 { return 2; }
+        }
+        policy::result_exit(self.child_exit, self.auxiliary_failed())
+    }
+
+    pub fn passed(&self) -> (ok: bool)
+        ensures ok == (self.child_exit == Some(0i32) && self.captured()),
+    {
+        policy::passed(self.child_exit, self.auxiliary_failed())
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl CapturedProcess {
-    // verus-boundary 3b643d33350baa5cbf131f3a60d24778bf544bb47049341f4922340a25501e6c Project child status and stream observations into the verified capture and exit predicates.
-    pub fn auxiliary_failed(&self) -> bool {
-        capture_failed(
-            self.failures.len(),
-            self.stdout.complete,
-            self.stdout.failures.len(),
-            self.stderr.complete,
-            self.stderr.failures.len(),
-        )
-    }
-
-    // verus-boundary 2af06f24bfd37bd66b5ff4b8dc77cada77567032a3e6d26a78a188b2f233e679 Project child status and stream observations into the verified capture and exit predicates.
-    pub fn exit_code(&self) -> i32 {
-        policy::result_exit(self.child_exit, self.auxiliary_failed())
-    }
-
-    // verus-boundary fec1d5b3796f1bf6ded1dcbdb0d7a9cf8c9b5932b54a8b14620dcf07bcb59bdd Project child status and stream observations into the verified capture and exit predicates.
-    pub fn passed(&self) -> bool {
-        policy::passed(self.child_exit, self.auxiliary_failed())
-    }
-
     // verus-boundary 972f53e61e9354ac60b2801dad2317b9976edf38a71a0c6d343985dab27a7713 Serialize the captured command and streams into receipt JSON.
     pub fn receipt(&self, phase: &str, operation: Option<&str>) -> Value {
         json!({

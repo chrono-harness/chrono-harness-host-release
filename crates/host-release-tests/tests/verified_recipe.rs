@@ -50,6 +50,51 @@ mod tool_fixture;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn only_resume_can_continue_after_draft_readback() {
+    use policy::template_publish::resume_draft;
+    proof {
+        reveal_strlit("create"); reveal_strlit("resume");
+        reveal_strlit("replay"); reveal_strlit("unknown");
+        assert("create"@[0] != "resume"@[0]);
+        assert("replay"@[2] != "resume"@[2]);
+        assert("unknown"@[0] != "resume"@[0]);
+    }
+    expect_recipe(matches!(resume_draft("create", 5u8, || Ok(true)), Err(5)));
+    expect_recipe(matches!(resume_draft("replay", 5u8, || Ok(true)), Err(5)));
+    expect_recipe(matches!(resume_draft("unknown", 5u8, || Ok(true)), Err(5)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn ordered_members_preserve_multiplicity() {
+    use policy::recipe::ordered_members;
+    proof {
+        reveal_strlit("a"); reveal_strlit("b");
+        assert("a"@[0] != "b"@[0]);
+    }
+    expect_recipe(!ordered_members(&["a"], &["a","b"]));
+    let repeated = ["a","a"];
+    let expected = ["a","b"];
+    proof { assert(repeated@[1]@ != expected@[1]@); }
+    expect_recipe(!ordered_members(&repeated, &expected));
+    expect_recipe(ordered_members(&expected, &expected));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn public_releases_cannot_be_repaired_in_place() {
+    use policy::publication::{publish_validated, update_draft};
+    let rejected = update_draft(Some(false), 1, 2u8, 3u8, || Ok(4u8));
+    expect_recipe(matches!(rejected, Err(3)));
+    let reused = update_draft(Some(false), 0, 2u8, 3u8, || Ok(4u8));
+    expect_recipe(matches!(reused, Ok(2)));
+    let failed = publish_validated(true, true, false, true, 5u8, || Ok(true));
+    expect_recipe(matches!(failed, Err(5)));
+    let changed = publish_validated(true, true, true, false, 6u8, || Ok(true));
+    expect_recipe(matches!(changed, Err(6)));
+    let public = publish_validated(false, true, true, true, 7u8, || Ok(true));
+    expect_recipe(matches!(public, Ok(false)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn manifest_binds_the_installation() {
     use policy::native_delivery::manifest_matches;
     expect_recipe(manifest_matches(true,true,true,true,true,true));

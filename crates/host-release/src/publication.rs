@@ -116,6 +116,41 @@ pub fn asset_visibility_action(draft: bool, complete: bool, validated: bool, sam
     else if draft { 1 } else { 2 }
 }
 
+pub fn update_draft<T, E, F>(draft: Option<bool>, missing: usize, current: T, incomplete: E,
+    upload: F) -> (out: Result<T, E>)
+    where F: FnOnce() -> Result<T, E>,
+    requires draft == Some(true) ==> upload.requires(()),
+    ensures
+        draft == Some(true) ==> upload.ensures((), out),
+        draft == Some(false) && missing == 0 ==> out == Ok(current),
+        draft.is_none() || (draft == Some(false) && missing > 0) ==> out == Err(incomplete),
+{
+    match policy::draft_state(draft, missing) {
+        0 => Ok(current),
+        1 => upload(),
+        _ => Err(incomplete),
+    }
+}
+
+/// The write callback requires a validated draft. Reusing public data never calls it.
+pub fn publish_validated<E, F>(draft: bool, complete: bool, valid: bool, unchanged: bool,
+    rejected: E, write: F) -> (out: Result<bool, E>)
+    where F: FnOnce() -> Result<bool, E>,
+    requires draft && complete && valid && unchanged ==> write.requires(()),
+    ensures
+        !complete || !valid || !unchanged ==> out == Err(rejected),
+        !draft && complete && valid && unchanged ==> out == Ok(false),
+        draft && complete && valid && unchanged ==> write.ensures((), out),
+        out.is_ok() ==> complete && valid && unchanged,
+        out == Ok(true) ==> draft,
+{
+    match asset_visibility_action(draft, complete, valid, unchanged) {
+        1 => write(),
+        2 => Ok(false),
+        _ => Err(rejected),
+    }
+}
+
 /// A create response identifies an owned draft only when it confirms the requested identity.
 pub fn confirmed_draft_id(id: Option<u64>, draft: Option<bool>, same_tag: bool, same_target: bool) -> (owned: Option<u64>)
     ensures owned == (if draft == Some(true) && same_tag && same_target && id is Some && id.unwrap() > 0 { id } else { None }),
@@ -753,7 +788,7 @@ fn release_by_pending_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 28a17bd34c0fa7bf1de5252ae4785478b6b6955f2b3b83ce0834559d70a80f64 Execute GitHub reads and writes selected by publication_request, asset_admitted, draft_state and public_readback.
+// verus-boundary c3d86d0889c5e039c7a009ab03d78748bd38f2da9fe7851ed6b4c8d55ae4fd87 Execute GitHub reads and writes selected by publication_request, asset_admitted, update_draft and public_readback.
 pub fn publish(
     config: &Config,
     identity: &Identity,
@@ -807,7 +842,7 @@ pub fn publish(
             true,
         )?;
     }
-    let mut release = match existing {
+    let release = match existing {
         Some(release) => release,
         None => {
             api(commands,"POST",format!("repos/{}/releases",config.repository),Some(json!({
@@ -819,54 +854,54 @@ pub fn publish(
     };
     let id = release_header(&release, identity)?;
     let missing = remote_assets(config, id, assets, commands)?;
-    let action = policy::draft_state(release["draft"].as_bool(), missing.len());
-    if action == 2 {
-        return Err(error(
-            "published version has missing assets; cannot repair a public version",
-        ));
-    }
-    if action == 1 {
-        for name in missing {
-            let reply = commands.execute(
-                "gh",
-                &[
-                    "release".into(),
-                    "upload".into(),
-                    identity.version.clone(),
-                    assets[&name].path.clone(),
-                    "--repo".into(),
-                    config.repository.clone(),
-                ],
-            )?;
-            if reply.exit != 0 {
-                return Err(error(format!(
-                    "original asset upload exited {}: {name}",
-                    reply.exit
-                )));
+    let release = update_draft(
+        release["draft"].as_bool(),
+        missing.len(),
+        release,
+        error("published version has missing assets; cannot repair a public version"),
+        || {
+            for name in missing {
+                let reply = commands.execute(
+                    "gh",
+                    &[
+                        "release".into(),
+                        "upload".into(),
+                        identity.version.clone(),
+                        assets[&name].path.clone(),
+                        "--repo".into(),
+                        config.repository.clone(),
+                    ],
+                )?;
+                if reply.exit != 0 {
+                    return Err(error(format!(
+                        "original asset upload exited {}: {name}",
+                        reply.exit
+                    )));
+                }
             }
-        }
-        if !remote_assets(config, id, assets, commands)?.is_empty() {
-            return Err(error("draft upload incomplete"));
-        }
-        verify_tag(
-            &config.repository,
-            &identity.version,
-            &identity.source_commit,
-            commands,
-            true,
-        )?;
-        let note = format!(
-            "Source: {}\nLanding CI: {} attempt {}\nRelease run: https://github.com/{}/actions/runs/{run}/attempts/{attempt}",
-            identity.source_commit, ci["id"], ci["run_attempt"], config.repository,
-        );
-        release = api(
+            if !remote_assets(config, id, assets, commands)?.is_empty() {
+                return Err(error("draft upload incomplete"));
+            }
+            verify_tag(
+                &config.repository,
+                &identity.version,
+                &identity.source_commit,
+                commands,
+                true,
+            )?;
+            let note = format!(
+                "Source: {}\nLanding CI: {} attempt {}\nRelease run: https://github.com/{}/actions/runs/{run}/attempts/{attempt}",
+                identity.source_commit, ci["id"], ci["run_attempt"], config.repository,
+            );
+            api(
             commands,
             "PATCH",
             format!("repos/{}/releases/{id}", config.repository),
             Some(json!({"draft":false, "body":note, "make_latest":if identity.channel == Channel::Stable {"true"} else {"false"}})),
             false,
-        )?.ok_or("missing published release")?;
-    }
+        )?.ok_or_else(|| "missing published release".to_string())
+        },
+    )?;
     // 重新读取实际公开状态；PATCH 成功不能代替落地核验。
     let observed = api(commands, "GET", endpoint, None, false)?.ok_or("missing public release")?;
     if !public_readback(
@@ -1309,7 +1344,7 @@ pub mod content {
         Ok(())
     }
 
-    // verus-boundary fea0fd5f1dfcc78f9d7f047c23234f542be2a688d4eef2faf56b4e94c654eac4 Bind original files, validator exit and GitHub asset observations to draft_target, asset_bytes, stable_validation, asset_visibility_action and release_confirmed.
+    // verus-boundary d514e6dc8e5a0234b142cd492837295b0e088ccb4dea59d8abff85971bead847 Bind original files, validator exit and GitHub asset observations to draft_target, asset_bytes, stable_validation, publish_validated and release_confirmed.
     pub fn publish_assets(
         args: &[String],
         commands: &mut impl AssetCommands,
@@ -1557,15 +1592,13 @@ pub mod content {
             return Err(error("release identity changed during validation"));
         }
         let fresh = inventory(repo, id, &assets, commands)?;
-        let action = asset_visibility_action(
+        let published = publish_validated(
             still_draft,
             fresh.len() == assets.len(),
             validated,
             fresh == remote,
-        );
-        let mut published = false;
-        match action {
-            1 => {
+            error("release validator rejected downloads or inventory changed"),
+            || {
                 verify_tag(
                     repo,
                     tag,
@@ -1594,7 +1627,7 @@ pub mod content {
                     Some(json!({"draft":false,"make_latest":"false"})),
                     false,
                 );
-                published = matches!(result,Ok(Some(ref r)) if header(r,tag)==Ok((id,false)));
+                let published = matches!(result,Ok(Some(ref r)) if header(r,tag)==Ok((id,false)));
                 if !published
                     && !read_api(commands, format!("repos/{repo}/releases/{id}"))
                         .is_ok_and(|r| header(&r, tag) == Ok((id, false)))
@@ -1603,14 +1636,9 @@ pub mod content {
                         .err()
                         .unwrap_or_else(|| error("draft publication failed")));
                 }
-            }
-            2 => {}
-            _ => {
-                return Err(error(
-                    "release validator rejected downloads or inventory changed",
-                ));
-            }
-        }
+                Ok(published)
+            },
+        )?;
         let public = read_api(commands, format!("repos/{repo}/releases/tags/{tag}"))?;
         let header_matches = header(&public, tag)? == (id, false);
         let unchanged = header_matches && inventory(repo, id, &assets, commands)? == remote;

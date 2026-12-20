@@ -32,6 +32,26 @@ pub fn publication(action: &str) -> (step: Publication)
     else { Publication::Invalid }
 }
 
+/// A fresh observation must authorize the draft before notes, uploads or publication.
+pub fn resume_draft<T, E, F>(action: &str, invalid: E, resume: F) -> (out: Result<T, E>)
+    where F: FnOnce() -> Result<T, E>,
+    requires action@ == "resume"@ ==> resume.requires(()),
+    ensures
+        action@ != "resume"@ ==> out == Err(invalid),
+        action@ == "resume"@ ==> resume.ensures((), out),
+        out.is_ok() ==> action@ == "resume"@,
+{
+    proof {
+        reveal_strlit("resume"); reveal_strlit("replay"); reveal_strlit("create");
+        assert("resume"@[2] != "replay"@[2]);
+        assert("resume"@[0] != "create"@[0]);
+    }
+    match publication(action) {
+        Publication::Resume => resume(),
+        _ => Err(invalid),
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Existing { Unrelated, Verify, Unfinished }
 
@@ -595,7 +615,7 @@ pub mod host {
         publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
     }
 
-    // verus-boundary d29b0b644cb2b13447f38bbd3172d330d5018d5a862d01f038185a69a71031ac Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and typed publication actions.
+    // verus-boundary a86a237baa858a82f06dfd613ee43cb3385ddba4731f04aebbb9babd5ef3b872 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and typed publication actions.
     fn publish_from<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -776,51 +796,53 @@ pub mod host {
         let address = format!("releases/{}", number(&release, "id")?);
         let current = gh.get(&address).map_err(|e| e.at("main.current"))?;
         let decision = gh.state(tag, sha, !stable, &digests, &current, judge)?;
-        require(
-            publication(field(&decision, "action")?) == Publication::Resume,
-            "expected a verified draft",
-        )?;
-        let has_origins = origins.is_some() || landing;
-        if has_origins && draft_notes(&current, &notes, false, judge)? {
-            gh.write("PATCH", &address, json!({"body":notes}))?;
-        }
-        let missing = decision["missing"].as_array().ok_or("invalid upload set")?;
-        if !missing.is_empty() {
-            let mut args = vec!["upload".into(), tag.into()];
-            for asset in missing {
-                let path = dist.join(asset.as_str().ok_or("invalid asset name")?);
-                args.push(path.to_str().ok_or("invalid release directory")?.to_owned());
-            }
-            gh.release_command(&args)?;
-        }
-        let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
-        check_release(&draft, tag, !stable, true, &assets, judge)?;
-        if has_origins {
-            draft_notes(&draft, &notes, true, judge)?;
-        }
-        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
-        if stable {
-            let mut main = gh
-                .get("git/ref/heads/main")
-                .map_err(|e| e.at("main.head"))?;
-            if judge.judge(
-                "template-publication-v1",
-                json!({"kind":"main","source":sha,"reference":main}),
-            )? == true
-            {
-                main = gh.write(
-                    "PATCH",
-                    "git/refs/heads/main",
-                    json!({"sha":sha,"force":false}),
-                )?;
-            }
-            check_ref("heads/main", sha, main, judge)?;
-        }
-        let published = gh
-            .write("PATCH", &address, json!({"draft":false}))
-            .map_err(|e| e.at("main.publish"))?;
-        check_release(&published, tag, !stable, false, &assets, judge)?;
-        Ok(None)
+        super::resume_draft(
+            field(&decision, "action")?,
+            Failure::from("expected a verified draft".to_string()),
+            || {
+                let has_origins = origins.is_some() || landing;
+                if has_origins && draft_notes(&current, &notes, false, judge)? {
+                    gh.write("PATCH", &address, json!({"body":notes}))?;
+                }
+                let missing = decision["missing"].as_array().ok_or("invalid upload set")?;
+                if !missing.is_empty() {
+                    let mut args = vec!["upload".into(), tag.into()];
+                    for asset in missing {
+                        let path = dist.join(asset.as_str().ok_or("invalid asset name")?);
+                        args.push(path.to_str().ok_or("invalid release directory")?.to_owned());
+                    }
+                    gh.release_command(&args)?;
+                }
+                let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
+                check_release(&draft, tag, !stable, true, &assets, judge)?;
+                if has_origins {
+                    draft_notes(&draft, &notes, true, judge)?;
+                }
+                check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
+                if stable {
+                    let mut main = gh
+                        .get("git/ref/heads/main")
+                        .map_err(|e| e.at("main.head"))?;
+                    if judge.judge(
+                        "template-publication-v1",
+                        json!({"kind":"main","source":sha,"reference":main}),
+                    )? == true
+                    {
+                        main = gh.write(
+                            "PATCH",
+                            "git/refs/heads/main",
+                            json!({"sha":sha,"force":false}),
+                        )?;
+                    }
+                    check_ref("heads/main", sha, main, judge)?;
+                }
+                let published = gh
+                    .write("PATCH", &address, json!({"draft":false}))
+                    .map_err(|e| e.at("main.publish"))?;
+                check_release(&published, tag, !stable, false, &assets, judge)?;
+                Ok(None)
+            },
+        )
     }
     // verus-boundary 62eadf09793020c5a67d17016d3be72cb2a68445b1208da8733b316138e5db15 Bind template or component CLI inputs and the selected GitHub transport.
     pub fn run() -> Result<(), Failure> {
