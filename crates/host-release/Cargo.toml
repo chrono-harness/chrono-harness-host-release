@@ -12,11 +12,11 @@ doctest = false
 wait-timeout = "0.2.1"
 base64 = "0.23"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
-httpdate = "=1.0.3"
+httpdate = "=1.0.4"
 litrs = "=1.1.0"
 vstd = "=0.0.0-2026-12-06-0432"
 sha2 = "0.11"
-serde_jcs = "=0.4.0"
+serde_jcs = "=1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
