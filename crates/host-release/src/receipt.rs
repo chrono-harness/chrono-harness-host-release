@@ -12,6 +12,95 @@ use super::{delivery, same_text};
 use crate::verified_recipe::{delivery, same_text};
 
 verus! {
+pub struct StagedFile<'a> {
+    pub path: &'a str,
+    pub digest: Option<&'a str>,
+    pub size: Option<u64>,
+    pub mode: Option<u64>,
+    pub clear: bool,
+}
+
+pub open spec fn file_matches(actual: &StagedFile, expected: &StagedFile) -> bool {
+    actual.path@ == expected.path@ && actual.clear && expected.clear
+        && expected.digest.is_some() && delivery::text_pair((actual.digest, expected.digest.unwrap()))
+        && expected.size.is_some() && actual.size == expected.size
+        && expected.mode.is_some() && actual.mode == expected.mode
+}
+
+pub fn staged_identity(actual: &StagedFile, expected: &StagedFile) -> (ok: bool)
+    ensures ok == file_matches(actual, expected),
+{
+    if !actual.clear || !expected.clear || !same_text(actual.path, expected.path) {
+        return false;
+    }
+    match (actual.digest, expected.digest) {
+        (Some(a), Some(b)) => same_text(a, b) && expected.size.is_some()
+            && expected.mode.is_some() && actual.size == expected.size && actual.mode == expected.mode,
+        _ => false,
+    }
+}
+
+/// Both projections are sorted by path. The plan contains one entry per path.
+pub fn staged_files(files: &[StagedFile], expected: &[StagedFile]) -> (ok: bool)
+    ensures ok == (files.len() == expected.len() && forall|i: int| 0 <= i < files.len()
+        ==> file_matches(&files@[i], &expected@[i])),
+{
+    if files.len() != expected.len() { return false; }
+    let mut i = 0;
+    while i < files.len()
+        invariant i <= files.len(), files.len() == expected.len(),
+            forall|j: int| 0 <= j < i ==> file_matches(&files@[j], &expected@[j]),
+        decreases files.len() - i,
+    {
+        if !staged_identity(&files[i], &expected[i]) {
+            assert(!file_matches(&files@[i as int], &expected@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub struct Observation<'a> {
+    pub phase: Option<&'a str>,
+    pub matches: Option<bool>,
+    pub operation: Option<&'a str>,
+    pub null_operation: bool,
+    pub files: Vec<StagedFile<'a>>,
+}
+
+pub open spec fn observed(row: &Observation, phase: &str, op: Option<&str>, expected: &[StagedFile]) -> bool {
+    row.matches == Some(true) && delivery::text_pair((row.phase, phase))
+    && (match op {
+        None => row.null_operation,
+        Some(name) => delivery::text_pair((row.operation, name)),
+    })
+    && row.files.len() == expected.len() && forall|i:int| 0 <= i < expected.len()
+        ==> file_matches(&row.files@[i], &expected@[i])
+}
+
+fn observation(row: &Observation, phase: &str, op: Option<&str>, expected: &[StagedFile]) -> (ok: bool)
+    ensures ok == observed(row, phase, op, expected),
+{
+    let operation = match op {
+        None => row.null_operation,
+        Some(name) => delivery::text_fields(&[(row.operation, name)]),
+    };
+    row.matches == Some(true) && delivery::text_fields(&[(row.phase, phase)])
+        && operation && staged_files(row.files.as_slice(), expected)
+}
+
+pub fn consumption_trace(rows: &[Observation], operation: &str, expected: &[StagedFile]) -> (ok: bool)
+    ensures ok == (rows.len() == 3
+        && observed(&rows@[0], "staged", None, expected)
+        && observed(&rows@[1], "before-verification", Some(operation), expected)
+        && observed(&rows@[2], "after-verification", Some(operation), expected)),
+{
+    rows.len() == 3 && observation(&rows[0], "staged", None, expected)
+        && observation(&rows[1], "before-verification", Some(operation), expected)
+        && observation(&rows[2], "after-verification", Some(operation), expected)
+}
+
 pub fn original_metadata(regular: bool, valid_digest: bool, length: u64, expected: u64) -> (ok: bool)
     ensures ok == (regular && valid_digest && length == expected),
 { regular && valid_digest && length == expected }
@@ -609,9 +698,21 @@ pub fn import_build(
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e39893c09f0c78150bf49b7803ce4551be63eda1ed576ab249e9d6afcbe5df22 Project borrowed JSON fields and distinguish an explicit null error from a missing field.
+pub(crate) fn staged_file<'a>(path: &'a str, file: &'a Value) -> StagedFile<'a> {
+    StagedFile {
+        path,
+        digest: file["sha256"].as_str(),
+        size: file["size"].as_u64(),
+        mode: file["mode"].as_u64(),
+        clear: file.get("error") == Some(&Value::Null),
+    }
+}
+
 /// collector 核每项验证实际使用的资产向量，避免改换生产者后沿用旧成功。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 01b29491aa7a2965e995a1039ebc589253758a6c58ccebd08cfcbc74f208d121 Read staged input and original executable identities for consumption checks.
+// verus-boundary 776db6475bfd7c15efc672273929e5f2eeb0226bb67951ad5e5ae416fd14b8c8 Resolve producer records and sort borrowed JSON file projections for consumption_trace.
 pub fn verify_consumption(
     loaded: &Loaded,
     verified: &Verified,
@@ -646,58 +747,47 @@ pub fn verify_consumption(
     let observations = receipt["consumer_staging"]["observations"]
         .as_array()
         .ok_or_else(|| error("missing consumer staging observations"))?;
-    let phases = ["staged", "before-verification", "after-verification"];
-    if observations.len() != phases.len() {
-        return Err(error("incomplete before/after staging observations"));
-    }
     let mut expected_files = BTreeMap::new();
     for row in &loaded.staging {
         let Some(asset) = expected_assets.get(&row.asset) else {
             continue;
         };
         let identity = &asset["identity"];
-        if identity["path"] != row.source {
+        if !crate::staging::selected_source(
+            identity["path"].as_str(),
+            &row.source,
+            identity.get("error") == Some(&Value::Null),
+        ) {
             return Err(error("selected build source differs from staging"));
         }
         for path in [&row.source, &row.destination] {
-            let mut expected = identity.clone();
-            expected["path"] = json!(path);
-            expected_files.insert(path.as_str(), expected);
+            expected_files.insert(path.as_str(), staged_file(path, identity));
         }
     }
-    for (index, snapshot) in observations.iter().enumerate() {
-        let op = if index == 0 {
-            Value::Null
-        } else {
-            json!(operation)
-        };
-        if snapshot["phase"] != phases[index]
-            || snapshot["matches"] != true
-            || snapshot["operation"] != op
-        {
-            return Err(error("missing successful original staging observation"));
-        }
-        let files = snapshot["files"]
-            .as_array()
-            .ok_or_else(|| error("missing staging file vector"))?;
-        let paths = files
-            .iter()
-            .map(|f| text(f, "path"))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        if files.len() != expected_files.len() || paths != expected_files.keys().copied().collect()
-        {
-            return Err(error("verification staging vector membership differs"));
-        }
-        for file in files {
-            let expected = &expected_files[text(file, "path")?];
-            if file.get("error") != Some(&Value::Null)
-                || ["sha256", "size", "mode"]
-                    .iter()
-                    .any(|key| file[*key] != expected[*key])
-            {
-                return Err(error("verification staging identity differs"));
-            }
-        }
+    let expected = expected_files.into_values().collect::<Vec<_>>();
+    let rows = observations
+        .iter()
+        .map(|snapshot| {
+            let mut files = snapshot["files"]
+                .as_array()
+                .ok_or_else(|| error("missing staging file vector"))?
+                .iter()
+                .map(|file| Ok(staged_file(text(file, "path")?, file)))
+                .collect::<Result<Vec<_>, String>>()?;
+            files.sort_unstable_by_key(|file| file.path);
+            Ok(Observation {
+                phase: snapshot["phase"].as_str(),
+                operation: snapshot["operation"].as_str(),
+                null_operation: snapshot["operation"].is_null(),
+                matches: snapshot["matches"].as_bool(),
+                files,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if !consumption_trace(&rows, operation, &expected) {
+        return Err(error(
+            "verification staging phase, file membership or identity differs",
+        ));
     }
     Ok(())
 }
