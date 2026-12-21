@@ -1,10 +1,71 @@
 //! 发布单执行物的流式 tar。数据容量由文件系统承载，不经过 JSON 字节数组。
+#[cfg(verus_keep_ghost)]
+use super::{executable_entry, executable_file, same_executable};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::{executable_entry, executable_file, same_executable};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
+/// Bind the raw tar header to the declared executable before copying any bytes.
+pub fn admit_member(name: &[u8], regular: bool, size: u64, mode: u32,
+    declared_size: u64, declared_mode: u32) -> (out: Result<(), String>)
+    ensures out.is_ok() == (regular
+        && name@ == seq![101u8,120,101,99,117,116,97,98,108,101]
+        && size == declared_size && mode == declared_mode && mode <= 4095 && mode & 73 != 0),
+        out matches Err(e) ==> e@ == "E_RELEASE_TRANSPORT: invalid executable archive member/path/mode"@,
+{
+    if executable_entry(name, regular, size, mode, declared_size, declared_mode)
+        && executable_file(true, mode) {
+        Ok(())
+    } else {
+        Err("E_RELEASE_TRANSPORT: invalid executable archive member/path/mode".to_string())
+    }
+}
+
+/// The next header is only read after consuming the first entry. Its error
+/// takes precedence over any mismatch in the copied executable.
+pub fn single_member<T,C,N>(first: Option<Result<T,String>>, copy: C, end: N,
+    hash: &str, size: u64, mode: u32) -> (out: Result<(String,u64,u32),String>)
+    where C: FnOnce(T) -> Result<(String,u64,u32),String>, N: FnOnce() -> Result<bool,String>,
+    requires
+        forall|entry:T| first == Some(Ok::<T,String>(entry)) ==> copy.requires((entry,)),
+        forall|entry:T, bytes:(String,u64,u32)| first == Some(Ok::<T,String>(entry))
+            && copy.ensures((entry,),Ok(bytes)) ==> end.requires(()),
+    ensures match first {
+        None => out matches Err(e) && e@ == "E_RELEASE_TRANSPORT: missing executable entry"@,
+        Some(Err(e)) => out == Err(e),
+        Some(Ok(entry)) => exists|read:Result<(String,u64,u32),String>|
+            #[trigger] copy.ensures((entry,),read) && match read {
+                Err(e) => out == Err(e),
+                Ok(bytes) => exists|tail:Result<bool,String>| #[trigger] end.ensures((),tail)
+                    && match tail {
+                        Err(e) => out == Err(e),
+                        Ok(false) => out matches Err(e)
+                            && e@ == "E_RELEASE_TRANSPORT: multiple executable archive entries"@,
+                        Ok(true) => if bytes.0@ == hash@ && bytes.1 == size && bytes.2 == mode {
+                            out == Ok(bytes)
+                        } else { out matches Err(e)
+                            && e@ == "E_RELEASE_TRANSPORT: transported executable identity mismatch"@ },
+                    },
+            },
+    },
+{
+    let Some(entry) = first else {
+        return Err("E_RELEASE_TRANSPORT: missing executable entry".to_string());
+    };
+    let bytes = copy(entry?)?;
+    if !end()? {
+        return Err("E_RELEASE_TRANSPORT: multiple executable archive entries".to_string());
+    }
+    if !same_executable(&bytes.0, bytes.1, bytes.2, hash, size, mode) {
+        return Err("E_RELEASE_TRANSPORT: transported executable identity mismatch".to_string());
+    }
+    Ok(bytes)
+}
+
 /// Inspect the next member once. A tar reader failure keeps its original value.
 pub fn archive_finished<T, E>(next: Option<Result<T, E>>) -> (end: Result<bool, E>)
     ensures end == match next {
@@ -159,7 +220,7 @@ pub fn pack(root: &Path, relative: &str, archive: &Path) -> Result<PackedExecuta
 /// 先核完整归档，再流式核单一文件，最后原子替换登记的消费路径。
 /// 原生 artifact/run/attempt 和 receipt 由上层在调用前核对。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c66ba6c38242f1b3697b2a7cc31cf0bf5bfdd5288b113d77973eb80707581ae6 Decode archive entries for the verified executable and identity checks.
+// verus-boundary 7b64822ad73c73830932980dd6f960d2c4de55f38021c336c2b5b72981d69877 Supply tar entries, streamed bytes and the final header to admit_member and single_member.
 fn read_archive(
     archive: &Path,
     expected_archive: &ArchiveIdentity,
@@ -180,37 +241,26 @@ fn read_archive(
     }
     let mut package = tar::Archive::new(File::open(archive).map_err(error)?);
     let mut entries = package.entries().map_err(error)?;
-    let mut entry = entries
-        .next()
-        .ok_or_else(|| error("missing executable entry"))?
-        .map_err(error)?;
-    let mode = entry.header().mode().map_err(error)?;
-    if !policy::executable_entry(
-        entry.path_bytes().as_ref(),
-        entry.header().entry_type().is_file(),
-        entry.size(),
-        mode,
-        expected.size,
-        expected.mode,
-    ) || !policy::executable_file(true, mode)
-    {
-        return Err(error("invalid executable archive member/path/mode"));
-    }
-    let (sha256, size) = crate::files::copy_hashed(&mut entry, output)?;
-    drop(entry);
-    if !archive_finished(entries.next()).map_err(error)? {
-        return Err(error("multiple executable archive entries"));
-    }
-    if !policy::same_executable(
-        &sha256,
-        size,
-        mode,
+    let (sha256, size, mode) = single_member(
+        entries.next().map(|value| value.map_err(error)),
+        |mut entry| {
+            let mode = entry.header().mode().map_err(error)?;
+            admit_member(
+                entry.path_bytes().as_ref(),
+                entry.header().entry_type().is_file(),
+                entry.size(),
+                mode,
+                expected.size,
+                expected.mode,
+            )?;
+            let (sha256, size) = crate::files::copy_hashed(&mut entry, output)?;
+            Ok((sha256, size, mode))
+        },
+        || archive_finished(entries.next()).map_err(error),
         &expected.sha256,
         expected.size,
         expected.mode,
-    ) {
-        return Err(error("transported executable identity mismatch"));
-    }
+    )?;
     Ok(ExecutableIdentity { sha256, size, mode })
 }
 

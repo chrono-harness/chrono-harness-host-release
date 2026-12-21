@@ -933,6 +933,73 @@ fn failure_evidence_uses_the_first_stream_marker_and_shares_the_copy_budget() {
 }
 
 #[test]
+fn transport_checks_exactly_one_member_before_installing() {
+    use chrono_host_release::transport::{self, ArchiveIdentity};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source");
+    let archive = root.join("tool.tar");
+    let dest = root.join("dest");
+    fs::write(&source, b"payload").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    let packed = transport::pack(root, "source", &archive).unwrap();
+    let original = fs::read(&archive).unwrap();
+    let expected = &packed.executable;
+    let replace = |bytes: &[u8]| {
+        fs::write(&archive, bytes).unwrap();
+        ArchiveIdentity {
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        }
+    };
+    fs::write(&dest, b"prior").unwrap();
+    let reject = |identity: &ArchiveIdentity, reason: &str| {
+        let error = format!("E_RELEASE_TRANSPORT: {reason}");
+        assert_eq!(
+            transport::validate(&archive, identity, expected).unwrap_err(),
+            error
+        );
+        assert_eq!(
+            transport::import(&archive, identity, expected, root, "dest").unwrap_err(),
+            error
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"prior");
+    };
+    let empty = replace(&[0u8; 1024]);
+    reject(&packed.archive, "selected executable archive mismatch");
+    reject(&empty, "missing executable entry");
+
+    // A single header and one padded data block precede the end marker.
+    let mut changed = original.clone();
+    changed[512] ^= 1;
+    reject(
+        &replace(&changed),
+        "transported executable identity mismatch",
+    );
+    let duplicate = [&changed[..1024], original.as_slice()].concat();
+    reject(&replace(&duplicate), "multiple executable archive entries");
+    let wrong_mode = transport::ExecutableIdentity {
+        mode: 0o700,
+        ..expected.clone()
+    };
+    assert_eq!(
+        transport::validate(&archive, &replace(&original), &wrong_mode).unwrap_err(),
+        "E_RELEASE_TRANSPORT: invalid executable archive member/path/mode"
+    );
+    assert_eq!(
+        &transport::validate(&archive, &packed.archive, expected).unwrap(),
+        expected
+    );
+    assert_eq!(
+        &transport::import(&archive, &packed.archive, expected, root, "dest").unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"payload");
+}
+
+#[test]
 fn path_walk_checks_the_first_symlink_and_preserves_the_metadata_error() {
     use chrono_host_release::evidence::retain;
     use std::os::unix::fs::symlink;
