@@ -604,6 +604,21 @@ fn only_git_regular_files_are_admitted(line: &[u8]) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn capture_errors_preserve_the_reader_count_and_only_report_complete_paths(
+    path: String, first: String, second: String, len: usize,
+) {
+    use policy::process::{retained_path, record_writes};
+    let mut failures = Vec::new();
+    let count = record_writes(&mut failures, len, Some(first), Some(second));
+    let empty = record_writes(&mut failures, 0, None, None);
+    assert(count == len && empty == 0 && failures@ =~= seq![first, second]);
+    let incomplete = retained_path("partial".to_string(), true, false);
+    let no_file = retained_path("lost".to_string(), false, true);
+    let complete = retained_path(path, true, true);
+    assert(incomplete.is_none() && no_file.is_none() && complete == Some(path));
+}
+
+#[cfg(verus_keep_ghost)]
 fn archive_end_preserves_the_error_or_reports_the_member<T, E>(member: T, failure: E) {
     let complete = policy::transport::archive_finished::<T, E>(None);
     let extra = policy::transport::archive_finished::<T, E>(Some(Ok(member)));
