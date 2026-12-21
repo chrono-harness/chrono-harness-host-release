@@ -68,6 +68,99 @@ fn recipe_checks_destination_owners_before_reading_projects() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn dependency_selection_binds_local_and_native_producers_before_reading_rows() {
+    use chrono_host_release::{
+        receipt::{Kind, Lineage, select},
+        recipe::{NativeFrontend, Scope},
+    };
+    let mut loaded = release_inputs();
+    let mut source = Lineage {
+        kind: Kind::Local,
+        run_id: "50".into(),
+        attempt: "2".into(),
+        job: "verify".into(),
+    };
+    let scope = Scope::Unit("verify");
+    let row =
+        json!({"result":"success","outputs":{"artifact_id":"10","run_id":"50","attempt":"1"}});
+    let bytes = |rows: Value| serde_json::to_vec(&rows).unwrap();
+    let local = select(&loaded, scope, &source, &bytes(json!({"build":row}))).unwrap();
+    assert_eq!(local.units["build"].job, "build");
+    assert!(local.frontend.is_none());
+    source.job = "test".into();
+    let reject = |result: Result<_, String>, message: &str| {
+        assert!(result.unwrap_err().contains(message));
+    };
+    reject(
+        select(&loaded, scope, &source, b"?"),
+        "local producing job differs",
+    );
+    source.kind = Kind::Github;
+    reject(
+        select(&loaded, scope, &source, b"?"),
+        "ambiguous native producing job",
+    );
+    let bindings = std::collections::BTreeMap::from([
+        ("build".into(), "compile".into()),
+        ("verify".into(), "test".into()),
+    ]);
+    loaded
+        .recipe
+        .native_jobs
+        .insert("one".into(), bindings.clone());
+    loaded.recipe.native_jobs.insert("two".into(), bindings);
+    reject(
+        select(&loaded, scope, &source, b"?"),
+        "ambiguous native producing job",
+    );
+    loaded.recipe.native_jobs.remove("two");
+    loaded.recipe.native_frontends.insert(
+        "one".into(),
+        NativeFrontend {
+            job: "tool".into(),
+            directory: "bin".into(),
+            executable: "release".into(),
+            bootstrap_profile: "minimal".into(),
+            bootstrap_report: "report".into(),
+            cost: "read".into(),
+        },
+    );
+    for rows in [
+        json!({"compile":row}),
+        json!({"compile":row, "other":row}),
+        json!({"compile":row, "tool":row, "extra":row}),
+    ] {
+        reject(
+            select(&loaded, scope, &source, &bytes(rows)),
+            "membership differs",
+        );
+    }
+    let jobs = bytes(json!({"compile":row, "tool":row}));
+    let remote = select(&loaded, scope, &source, &jobs).unwrap();
+    assert_eq!(remote.units["build"].job, "compile");
+    assert_eq!(remote.frontend.unwrap().job, "tool");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn compiler_check_only_reads_the_selector_after_a_matching_version() {
+    use chrono_host_release::receipt::compiler_observations;
+    for observation in [Err("version"), Ok(false)] {
+        assert_eq!(
+            compiler_observations(|| observation, || panic!()),
+            observation
+        );
+    }
+    for observation in [Err("path"), Ok(false), Ok(true)] {
+        assert_eq!(
+            compiler_observations(|| Ok(true), || observation),
+            observation
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn collector_checks_every_input_in_all_three_observations() {
     use chrono_host_release::{
         receipt::{Verified, verify_consumption},

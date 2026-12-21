@@ -162,6 +162,63 @@ fn decimal(value: &str) -> (ok: bool)
     true
 }
 
+pub fn unique_binding<T>(matches: &[T]) -> (job: Result<&T, &'static str>)
+    ensures
+        matches.len() == 1 ==> job == Ok(&matches@[0]),
+        matches.len() != 1 ==> job == Err("unregistered or ambiguous native producing job"),
+{
+    if matches.len() == 1 { Ok(&matches[0]) }
+    else { Err("unregistered or ambiguous native producing job") }
+}
+
+/// Both the declared job set and the decoded JSON map have unique keys.
+pub fn exact_dependencies<F: FnOnce() -> bool>(jobs: usize, rows: usize, covered: F)
+    -> (ok: bool)
+    requires jobs == rows ==> covered.requires(()),
+    ensures
+        jobs != rows ==> !ok,
+        jobs == rows ==> covered.ensures((), ok),
+{
+    jobs == rows && covered()
+}
+
+pub fn incremental_matches(setting: Option<bool>, observed: Option<&str>) -> (ok: bool)
+    ensures ok == match setting {
+        None => true,
+        Some(enabled) => observed matches Some(s)
+            && s@ == if enabled { "1"@ } else { "0"@ },
+    },
+{
+    match setting {
+        None => true,
+        Some(enabled) => match observed {
+            Some(s) => same_text(s, if enabled { "1" } else { "0" }),
+            None => false,
+        }
+    }
+}
+
+pub fn compiler_members(count: usize, cargo: bool, rustc: bool) -> (ok: bool)
+    ensures ok == (count == 2 && cargo && rustc),
+{
+    count == 2 && cargo && rustc
+}
+
+/// Read the selector stream only after a matching version observation.
+pub fn compiler_observations<E, V: FnOnce() -> Result<bool, E>, P: FnOnce() -> Result<bool, E>>(
+    version: V, path: P,
+) -> (out: Result<bool, E>)
+    requires version.requires(()), version.ensures((), Ok(true)) ==> path.requires(()),
+    ensures
+        (version.ensures((), Ok(true)) && path.ensures((), out))
+        || (out != Ok(true) && version.ensures((), out)),
+{
+    match version() {
+        Ok(true) => path(),
+        other => other,
+    }
+}
+
 pub fn direct_compiler_binding(
     rustc_path: bool, cargo_identity: bool, rustc_identity: bool,
 ) -> (valid: bool)
@@ -313,7 +370,7 @@ pub fn select(
 
 /// 当前 needs 明确跳过并且沿用计划点名原生产者时，取原选择。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 598eeab5ab1cb9af898d72e0ec180e53131bcd36e226592cbd1dbaddfb61abbc Map GitHub job outputs into registered native bindings and supply skipped rows to retained_producer.
+// verus-boundary e37423781208af59cf69cf5bbb52bd0379f822976cd65a690d6deacac9fd296b Look up bindings and JSON keys for unique_binding and exact_dependencies. Supply skipped rows to retained_producer.
 pub(crate) fn select_retained(
     loaded: &Loaded,
     scope: Scope<'_>,
@@ -334,7 +391,7 @@ pub(crate) fn select_retained(
     };
     let (bindings, frontend): (BTreeMap<String, String>, Option<&str>) =
         if lineage.kind == Kind::Local {
-            if lineage.job != id {
+            if !same_text(&lineage.job, id) {
                 return Err(error("local producing job differs from selected unit"));
             }
             (
@@ -348,10 +405,7 @@ pub(crate) fn select_retained(
                 .iter()
                 .filter(|(_, b)| b.get(id) == Some(&lineage.job))
                 .collect();
-            if matching.len() != 1 {
-                return Err(error("unregistered or ambiguous native producing job"));
-            }
-            let (platform, bindings) = matching[0];
+            let &(platform, bindings) = unique_binding(&matching).map_err(error)?;
             (
                 bindings.clone(),
                 Some(loaded.recipe.native_frontends[platform].job.as_str()),
@@ -373,7 +427,9 @@ pub(crate) fn select_retained(
     if let Some(job) = frontend {
         jobs.insert(job);
     }
-    if rows.keys().map(String::as_str).collect::<BTreeSet<_>>() != jobs {
+    if !exact_dependencies(jobs.len(), rows.len(), || {
+        jobs.iter().all(|job| rows.contains_key(*job))
+    }) {
         return Err(error(
             "current dependency membership differs from registered needs",
         ));
@@ -551,7 +607,7 @@ fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Val
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b008c251389116eb4248f89efb1453916ef4c8734b66727b9703af5889019ef6 Read original process arguments and version streams for direct_compiler_binding.
+// verus-boundary c6c1ad11fb05bc682a2d57651fb5f01e5c413ef055782218e6916a176d79093d Decode receipt fields for incremental_matches, compiler_members and direct_compiler_binding. Read and compare the original streams through compiler_observations.
 fn verify_toolchain(
     loaded: &Loaded,
     unit: &Unit,
@@ -564,12 +620,13 @@ fn verify_toolchain(
     }
     let cfg = &loaded.recipe;
     let value = &receipt["toolchain"];
-    if let Some(incremental) = cfg.rust_incremental {
-        if receipt["environment"]["CARGO_INCREMENTAL"] != if incremental { "1" } else { "0" } {
-            return Err(error(
-                "selected incremental environment differs from recipe",
-            ));
-        }
+    if !incremental_matches(
+        cfg.rust_incremental,
+        receipt["environment"]["CARGO_INCREMENTAL"].as_str(),
+    ) {
+        return Err(error(
+            "selected incremental environment differs from recipe",
+        ));
     }
     if !text(&value["versions"], "rustc")?.starts_with(&format!("rustc {} ", cfg.rust_toolchain)) {
         return Err(error("selected compiler version differs"));
@@ -591,9 +648,11 @@ fn verify_toolchain(
     let active = value["active_compilers"]
         .as_object()
         .ok_or_else(|| error("missing original active compilers"))?;
-    if active.keys().map(String::as_str).collect::<BTreeSet<_>>()
-        != BTreeSet::from(["cargo", "rustc"])
-    {
+    if !compiler_members(
+        active.len(),
+        active.contains_key("cargo"),
+        active.contains_key("rustc"),
+    ) {
         return Err(error("active compiler membership differs"));
     }
     if let Some(rustc) = receipt["environment"].get("RUSTC") {
@@ -623,9 +682,20 @@ fn verify_toolchain(
             ],
         )?;
         executable(&active[*name])?;
-        if observed_text(directory, versions[index])?.trim() != text(&value["versions"], name)?
-            || observed_text(directory, selectors[index])?.trim() != text(&active[*name], "path")?
-        {
+        if !compiler_observations(
+            || {
+                Ok::<_, String>(same_text(
+                    observed_text(directory, versions[index])?.trim(),
+                    text(&value["versions"], name)?,
+                ))
+            },
+            || {
+                Ok(same_text(
+                    observed_text(directory, selectors[index])?.trim(),
+                    text(&active[*name], "path")?,
+                ))
+            },
+        )? {
             return Err(error(
                 "original compiler observation differs from selected receipt",
             ));
