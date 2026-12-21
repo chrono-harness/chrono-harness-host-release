@@ -27,6 +27,19 @@ pub fn tree_line(expected: &[u8], line: &[u8]) -> (same: bool)
     true
 }
 
+/// Only the handle whose tree was observed can leave this step.
+pub fn bind_tree<T>(source: T, expected: &[u8], line: &[u8]) -> (out: Result<T, &'static str>)
+    ensures out == if line@ == expected@.push(10u8) { Ok(source) }
+        else { Err("immutable producer tree differs") },
+{
+    if tree_line(expected, line) {
+        proof { assert(line@ =~= expected@.push(10u8)); }
+        Ok(source)
+    } else {
+        Err("immutable producer tree differs")
+    }
+}
+
 /// Git returns exactly one LF-terminated mode for a regular tree entry.
 pub fn regular_blob_mode(line: &[u8]) -> (accepted: bool)
     ensures accepted == (line@ == seq![49u8, 48, 48, 54, 52, 52, 10]
@@ -65,7 +78,7 @@ pub struct Committed<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Committed<'a> {
-    // verus-boundary 70c718f34bd2ef3d18cbbc5edf7373d0eeed40e3d1cbc632d8827b44093e77f6 Bind the Git handle to a commit checked by valid_release_oid.
+    // verus-boundary e59f3b4d64a7b1331e22bc2f17e61e2969e02ab86f23816ba443881f8259503c Resolve Git after checking both object names. Pass the original tree response to bind_tree before returning the handle.
     pub fn new(
         root: &'a Path,
         env: &'a Environment,
@@ -87,10 +100,7 @@ impl<'a> Committed<'a> {
             tree: tree.into(),
         };
         let line = source.run(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
-        if !tree_line(tree.as_bytes(), &line) {
-            return Err("immutable producer tree differs".into());
-        }
-        Ok(source)
+        bind_tree(source, tree.as_bytes(), &line).map_err(str::to_owned)
     }
 
     // verus-boundary 2eea034dfcfa58ee52995dbe5165a265a4986b8e538e3ec3644b3ee4d8586aa6 Execute Git with the pinned environment and capture its output.

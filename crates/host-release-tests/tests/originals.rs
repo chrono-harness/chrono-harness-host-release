@@ -496,8 +496,13 @@ fn release_reads_only_a_regular_file_from_the_requested_git_tree() {
     ]
     .concat();
     let blob = [flags.as_slice(), &["cat-file", "blob", &object]].concat();
-    replies(root, &[(&rev, json!({"stdout":format!("{commit}\n")}))]);
-    assert!(Committed::new(root, &env, &commit, &tree).is_err());
+    for output in [format!("{commit}\n"), tree.clone(), format!("{tree}\n\n")] {
+        replies(root, &[(&rev, json!({"stdout":output}))]);
+        assert_eq!(
+            Committed::new(root, &env, &commit, &tree).err().unwrap(),
+            "immutable producer tree differs"
+        );
+    }
     for mode in [
         "", "120000\n", "160000\n", "040000\n", "100644\n", "100755\n",
     ] {
