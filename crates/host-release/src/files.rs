@@ -240,21 +240,27 @@ pub fn relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5e1229f705595701ad4c3804e1343b51d139f55ddfe07a981804180d3029ac5c Supply native component order and symlink metadata to walk_components and render the first path error.
+// verus-boundary effda15ea8720e94225d31f8374c323bce3fdc004809f5a60aa719b58dd3eaac Supply native component order and symlink metadata to walk_components and render the first path error.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let parts = Path::new(relative).components();
     let count = parts.clone().count();
-    let result = walk_components((root.to_owned(), parts), count, |(mut path, mut parts), _| {
-        let part = parts.next().expect("counted component of an immutable path");
-        path.push(part);
-        let observation = match fs::symlink_metadata(&path) {
-            Ok(m) => Ok(Some(m.file_type().is_symlink())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        };
-        ((path, parts), observation)
-    });
+    let result = walk_components(
+        (root.to_owned(), parts),
+        count,
+        |(mut path, mut parts), _| {
+            let part = parts
+                .next()
+                .expect("counted component of an immutable path");
+            path.push(part);
+            let observation = match fs::symlink_metadata(&path) {
+                Ok(m) => Ok(Some(m.file_type().is_symlink())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            ((path, parts), observation)
+        },
+    );
     match result {
         Ok((path, _)) => Ok(path),
         Err(((path, _), PathIssue::Symlink)) => {

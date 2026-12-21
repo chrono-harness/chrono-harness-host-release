@@ -966,7 +966,10 @@ fn path_walk_checks_the_first_symlink_and_preserves_the_metadata_error() {
     assert!(!base.join("outer/missing").exists());
     let error = fs::symlink_metadata(base.join("outer/file/child")).unwrap_err();
     assert_eq!(sources[3]["reason"], error.to_string());
-    assert_eq!(sources[4]["reason"], "invalid relative path: \"outer/link/../forbidden\"");
+    assert_eq!(
+        sources[4]["reason"],
+        "invalid relative path: \"outer/link/../forbidden\""
+    );
 }
 
 #[test]
