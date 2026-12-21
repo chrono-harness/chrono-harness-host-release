@@ -161,6 +161,49 @@ fn compiler_check_only_reads_the_selector_after_a_matching_version() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn selected_assets_keep_all_destinations_in_plan_order_and_the_first_error() {
+    use chrono_host_release::{recipe::StageRow, staging::Staging};
+    let mut loaded = release_inputs();
+    loaded
+        .plan
+        .assets
+        .insert("other".into(), "out/other".into());
+    loaded.staging.push(StageRow {
+        asset: "other".into(),
+        source: "out/other".into(),
+        destination: "bin/other".into(),
+    });
+    let mut alias = loaded.staging[0].clone();
+    alias.destination = "bin/alias".into();
+    loaded.staging.push(alias);
+    let valid = json!({"path":"out/tool","error":null,"sha256":"a".repeat(64),"size":9,"mode":493});
+    let mut assets = json!({"tool":{"identity":valid}});
+    let chosen = Staging::selected(&loaded, &assets).unwrap();
+    assert_eq!(chosen.destinations(), ["bin/tool", "bin/alias"]);
+    assets["other"] = assets["tool"].clone();
+    assets["other"]["identity"]["path"] = json!("out/other");
+    let both = Staging::selected(&loaded, &assets).unwrap();
+    assert_eq!(both.destinations(), ["bin/tool", "bin/other", "bin/alias"]);
+    let failure = |v: &serde_json::Value| Staging::selected(&loaded, v).err().unwrap();
+    assets["other"]["identity"]["sha256"] = json!("");
+    assert_eq!(
+        failure(&assets),
+        "E_RELEASE_TRANSPORT: invalid executable digest"
+    );
+    assets["tool"]["identity"]["error"] = json!("read failed");
+    assert_eq!(
+        failure(&assets),
+        "E_RELEASE_STAGING: selected source identity differs from release plan"
+    );
+    assets["unknown"] = json!({});
+    assert_eq!(
+        failure(&assets),
+        "E_RELEASE_STAGING: unknown selected release asset"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn collector_checks_every_input_in_all_three_observations() {
     use chrono_host_release::{
         receipt::{Verified, verify_consumption},
