@@ -5,6 +5,103 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn digits(s: Seq<u8>) -> bool {
+    forall|i:int| 0 <= i < s.len() ==> 48 <= #[trigger] s[i] <= 57
+}
+
+fn all_digits(s: &[u8]) -> (ok: bool)
+    ensures ok == digits(s@),
+{
+    let mut i = 0;
+    while i < s.len()
+        invariant i <= s.len(), forall|j:int| 0 <= j < i ==> 48 <= #[trigger] s@[j] <= 57,
+        decreases s.len() - i,
+    {
+        if s[i] < 48 || s[i] > 57 { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// The caller split the part after the leading minus at the first decimal point.
+pub fn negative_value(whole: &[u8], fraction: Option<&[u8]>) -> (valid: bool)
+    ensures valid == (digits(whole@) && match fraction {
+        None => whole.len() != 0,
+        Some(f) => f.len() != 0 && digits(f@),
+    }),
+{
+    all_digits(whole) && match fraction {
+        None => !whole.is_empty(),
+        Some(f) => !f.is_empty() && all_digits(f),
+    }
+}
+
+pub open spec fn flag_prefix(flag: Seq<u8>, name: Seq<u8>) -> bool {
+    name.len() <= flag.len() && forall|i:int| 0 <= i < name.len() ==>
+        #[trigger] name[i] == flag[i]
+}
+
+fn begins_with(flag: &[u8], name: &[u8]) -> (ok: bool)
+    ensures ok == flag_prefix(flag@, name@),
+{
+    if flag.len() < name.len() { return false; }
+    let mut i = 0;
+    while i < name.len()
+        invariant i <= name.len() <= flag.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] name@[j] == flag@[j],
+        decreases name.len() - i,
+    {
+        if flag[i] != name[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn abbreviations(flags: Seq<&[u8]>, name: Seq<u8>, n: nat) -> Seq<usize>
+    decreases n
+{
+    if n == 0 { Seq::empty() }
+    else {
+        let prior = abbreviations(flags, name, (n-1) as nat);
+        if flag_prefix(flags[n-1]@, name) { prior.push((n-1) as usize) } else { prior }
+    }
+}
+
+/// Ambiguity diagnostics preserve every matching option in declaration order.
+pub fn matching_flags(flags: &[&[u8]], name: &[u8]) -> (indices: Vec<usize>)
+    ensures indices@ == abbreviations(flags@, name@, flags.len() as nat),
+        forall|j:int| 0 <= j < indices.len() ==> #[trigger] indices@[j] < flags.len(),
+{
+    let mut indices = Vec::new();
+    let mut i = 0;
+    while i < flags.len()
+        invariant i <= flags.len(), indices@ == abbreviations(flags@, name@, i as nat),
+            forall|j:int| 0 <= j < indices.len() ==> #[trigger] indices@[j] < flags.len(),
+        decreases flags.len() - i,
+    {
+        if begins_with(flags[i], name) { indices.push(i); }
+        i += 1;
+    }
+    indices
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FlagKind { Operand, Unknown, Unique(usize), Ambiguous }
+
+pub fn flag_kind(matches: &[usize], spaced: bool) -> (kind: FlagKind)
+    ensures
+        (kind is Operand) == (matches.len() == 0 && spaced),
+        (kind is Unknown) == (matches.len() == 0 && !spaced),
+        (kind is Unique) == (matches.len() == 1),
+        kind matches FlagKind::Unique(i) ==> i == matches@[0],
+        (kind is Ambiguous) == (matches.len() > 1),
+{
+    if matches.len() > 1 { FlagKind::Ambiguous }
+    else if matches.len() == 1 { FlagKind::Unique(matches[0]) }
+    else if spaced { FlagKind::Operand }
+    else { FlagKind::Unknown }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum OptionValue { TakeInline, TakeNext, Flag, Missing, Unexpected }
 
@@ -80,7 +177,9 @@ pub fn help_indent(width: usize) -> (indent: usize)
 pub mod host {
     use super::super::component_pin::host::{ComponentApi, Request, publish_component};
     use super::{ApiOutcome, api_outcome};
-    use super::{OptionValue, help_indent, option_value};
+    use super::{
+        FlagKind, OptionValue, flag_kind, help_indent, matching_flags, negative_value, option_value,
+    };
     use serde_json::Value;
     use std::path::Path;
     use std::{
@@ -696,7 +795,7 @@ pub mod host {
         Option(usize, Option<&'a str>),
     }
 
-    // verus-boundary d1dec5df2cd8dabe5d540515b5c8ae59b95de0e581517a20cda6c2eb757afb64 Decode OS argv and option abbreviations with short_help_value and option_value.
+    // verus-boundary 8fbdd4229aba5dfe871355b7dafc47209fdf93485041c943af6a86eecdade6cd Split argv strings for short_help_value, negative_value, matching_flags and flag_kind. Map indices to the original flags.
     fn token(arg: &str) -> Token<'_> {
         if arg == "--" {
             return Token::End;
@@ -708,15 +807,14 @@ pub mod host {
             );
         }
         if !arg.starts_with("--") {
-            let negative_number = arg.strip_prefix('-').is_some_and(|number| {
-                let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-                match number.split_once('.') {
-                    Some((whole, decimal)) => {
-                        digits(whole) && !decimal.is_empty() && digits(decimal)
-                    }
-                    None => !number.is_empty() && digits(number),
-                }
-            });
+            let negative_number =
+                arg.strip_prefix('-')
+                    .is_some_and(|number| match number.split_once('.') {
+                        Some((whole, decimal)) => {
+                            negative_value(whole.as_bytes(), Some(decimal.as_bytes()))
+                        }
+                        None => negative_value(number.as_bytes(), None),
+                    });
             return if !arg.starts_with('-') || arg == "-" || arg.contains(' ') || negative_number {
                 Token::Operand
             } else {
@@ -726,16 +824,12 @@ pub mod host {
         let (name, value) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
-        let matches: Vec<_> = FLAGS
-            .iter()
-            .enumerate()
-            .filter(|(_, flag)| flag.starts_with(name))
-            .collect();
-        match matches.as_slice() {
-            [] if arg.contains(' ') => Token::Operand,
-            [] => Token::Unknown,
-            [(index, _)] => Token::Option(*index, value),
-            _ => Token::Ambiguous(matches.iter().map(|(_, flag)| **flag).collect()),
+        let matches = matching_flags(&FLAGS.map(str::as_bytes), name.as_bytes());
+        match flag_kind(&matches, arg.contains(' ')) {
+            FlagKind::Operand => Token::Operand,
+            FlagKind::Unknown => Token::Unknown,
+            FlagKind::Unique(index) => Token::Option(index, value),
+            FlagKind::Ambiguous => Token::Ambiguous(matches.iter().map(|i| FLAGS[*i]).collect()),
         }
     }
 
