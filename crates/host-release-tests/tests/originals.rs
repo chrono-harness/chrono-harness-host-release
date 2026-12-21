@@ -950,7 +950,10 @@ fn transport_checks_exactly_one_member_before_installing() {
     let replace = |bytes: &[u8]| {
         fs::write(&archive, bytes).unwrap();
         ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
             size: bytes.len() as u64,
         }
     };
