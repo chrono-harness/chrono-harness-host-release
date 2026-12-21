@@ -15,6 +15,34 @@ verus! {
 /// prerelease suffix made of letters, digits, dots or hyphens.
 pub enum TagBranch { Main, Dev, Invalid }
 
+pub enum TagProbe { Exact(&'static str), Ancestor(&'static str) }
+
+pub fn tag_probe(branch: &TagBranch) -> (probe: Option<TagProbe>)
+    ensures
+        (branch is Invalid) == probe.is_none(),
+        (branch is Main) == (probe == Some(TagProbe::Exact("refs/remotes/origin/main"))),
+        (branch is Dev) == (probe == Some(TagProbe::Ancestor("refs/remotes/origin/dev"))),
+{
+    match branch {
+        TagBranch::Invalid => None,
+        TagBranch::Main => Some(TagProbe::Exact("refs/remotes/origin/main")),
+        TagBranch::Dev => Some(TagProbe::Ancestor("refs/remotes/origin/dev")),
+    }
+}
+
+pub enum RevisionFailure { Exit(i32), InvalidOid }
+
+pub fn checked_revision(exit: i32, raw: &str) -> (out: Result<&str, RevisionFailure>)
+    ensures
+        exit != 0 ==> out == Err(RevisionFailure::Exit(exit)),
+        exit == 0 && !policy::release_oid(raw.spec_bytes()) ==> out == Err(RevisionFailure::InvalidOid),
+        exit == 0 && policy::release_oid(raw.spec_bytes()) ==> out == Ok(raw),
+{
+    if exit != 0 { Err(RevisionFailure::Exit(exit)) }
+    else if !policy::valid_release_oid(raw.as_bytes()) { Err(RevisionFailure::InvalidOid) }
+    else { Ok(raw) }
+}
+
 /// Output for an admitted pushed tag. The ordinary admission command is silent.
 pub fn pushed_tag_output(branch: &TagBranch, requested: bool) -> (line: &'static str)
     ensures
@@ -443,7 +471,7 @@ pub fn check_pushed_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7bb10563f1b0378936f21e71a04dc35a92b218d0190ca462859711e505900c57 Execute Git ancestry and reference queries for tag_branch, pushed_dev and pushed_main.
+// verus-boundary a58d9716372b4c84503e6c34b204367a983b77f36d7afbbda4239565794cd3f7 Split the tag, execute the Git requests selected by tag_probe and supply trimmed stdout and exit status to checked_revision, pushed_main and pushed_dev.
 pub fn admitted_tag_branch(
     tag: &str,
     mut git: impl FnMut(&[&str]) -> Result<(i32, String), String>,
@@ -454,43 +482,33 @@ pub fn admitted_tag_branch(
     };
     let parts: Vec<_> = core.splitn(4, '.').map(str::as_bytes).collect();
     let branch = tag_branch(&parts, suffix);
-    if matches!(branch, TagBranch::Invalid) {
-        return Err(format!("Unsupported release tag: {tag}"));
-    }
+    let probe = tag_probe(&branch).ok_or_else(|| format!("Unsupported release tag: {tag}"))?;
     let mut revision = |reference: &str| {
         let (exit, raw) = git(&["rev-parse", reference])?;
-        if exit != 0 {
-            return Err(format!("git rev-parse {reference} exited {exit}"));
-        }
-        let oid = raw.trim_end_matches('\n').to_owned();
-        if !policy::valid_release_oid(oid.as_bytes()) {
-            return Err(format!("invalid Git OID for {reference}"));
-        }
-        Ok(oid)
+        checked_revision(exit, raw.trim_end_matches('\n'))
+            .map(str::to_owned)
+            .map_err(|error| match error {
+                RevisionFailure::Exit(code) => format!("git rev-parse {reference} exited {code}"),
+                RevisionFailure::InvalidOid => format!("invalid Git OID for {reference}"),
+            })
     };
     let source = revision("HEAD")?;
-    match branch {
-        TagBranch::Main => {
-            let main = revision("refs/remotes/origin/main")?;
+    match probe {
+        TagProbe::Exact(reference) => {
+            let main = revision(reference)?;
             if pushed_main(&source, &main) {
                 Ok(branch)
             } else {
                 Err("stable release source differs from main".into())
             }
         }
-        TagBranch::Dev => {
-            let (exit, _) = git(&[
-                "merge-base",
-                "--is-ancestor",
-                &source,
-                "refs/remotes/origin/dev",
-            ])?;
+        TagProbe::Ancestor(reference) => {
+            let (exit, _) = git(&["merge-base", "--is-ancestor", &source, reference])?;
             if pushed_dev(exit) {
                 Ok(branch)
             } else {
                 Err(format!("git merge-base --is-ancestor exited {exit}"))
             }
         }
-        TagBranch::Invalid => unreachable!(),
     }
 }

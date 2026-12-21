@@ -622,6 +622,24 @@ fn a_pushed_tag_checks_only_the_branch_required_by_its_exact_grammar() {
     }
     let head: &[&str] = &["rev-parse", "HEAD"];
     let main: &[&str] = &["rev-parse", "refs/remotes/origin/main"];
+    for tag in ["v1.2.3", "v1.2.3-alpha.1"] {
+        assert_eq!(
+            run(tag, &[(head, 128, "invalid")]).unwrap_err(),
+            "git rev-parse HEAD exited 128"
+        );
+        assert_eq!(
+            run(tag, &[(head, 0, "invalid")]).unwrap_err(),
+            "invalid Git OID for HEAD"
+        );
+    }
+    assert_eq!(
+        run("v1.2.3", &[(head, 0, SOURCE), (main, 4, SOURCE)]).unwrap_err(),
+        "git rev-parse refs/remotes/origin/main exited 4"
+    );
+    assert_eq!(
+        run("v1.2.3", &[(head, 0, SOURCE), (main, 0, "bad")]).unwrap_err(),
+        "invalid Git OID for refs/remotes/origin/main"
+    );
     let ancestry: &[&str] = &[
         "merge-base",
         "--is-ancestor",
