@@ -1,11 +1,56 @@
+#[cfg(verus_keep_ghost)]
+use super::policy;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn pushed_tags_separate_stable_main_from_dev_and_refuse_empty_suffixes() {
+    use policy::workflow_identity::{tag_branch, tag_probe, TagProbe, pushed_dev, pushed_tag_output};
+    let major=[118u8,48,49]; let minor=[50u8]; let patch=[51u8]; let suffix=[45u8,46,65];
+    proof { assert(major@ =~= seq![118u8,48,49]); assert(minor@ =~= seq![50u8]); assert(patch@ =~= seq![51u8]); assert(suffix@ =~= seq![45u8,46,65]); }
+    let parts: [&[u8];3]=[&major,&minor,&patch];
+    let good=tag_branch(&parts,None); let preview=tag_branch(&parts,Some(&suffix));
+    let bad=tag_branch(&parts,Some(&[]));
+    let ancestor=pushed_dev(0); let other=pushed_dev(1); let failed=pushed_dev(128);
+    assert(good is Main && preview is Dev && bad is Invalid && ancestor && !other && !failed);
+    let exact = tag_probe(&good);
+    let ancestor_ref = tag_probe(&preview);
+    let invalid_ref = tag_probe(&bad);
+    assert(exact == Some(TagProbe::Exact("refs/remotes/origin/main")));
+    assert(ancestor_ref == Some(TagProbe::Ancestor("refs/remotes/origin/dev")));
+    assert(invalid_ref.is_none());
+    let stable = pushed_tag_output(&good, true);
+    let prerelease = pushed_tag_output(&preview, true);
+    let quiet_stable = pushed_tag_output(&good, false);
+    let quiet_preview = pushed_tag_output(&preview, false);
+    let invalid = pushed_tag_output(&bad, true);
+    assert(stable@ == "false\n"@ && prerelease@ == "true\n"@);
+    assert(quiet_stable@ == ""@ && quiet_preview@ == ""@ && invalid@ == ""@);
+}
+
+fn git_failure_precedes_validation_of_its_output(raw: &str) {
+    use policy::workflow_identity::{checked_revision, RevisionFailure};
+    let failed = checked_revision(128, raw);
+    let empty = checked_revision(0, "");
+    proof { reveal_strlit(""); }
+    assert(failed == Err(RevisionFailure::Exit(128)));
+    assert(empty == Err(RevisionFailure::InvalidOid));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_host_release::{
     execution::Environment,
     identity::{Channel, VerifiedCi, resolve},
 };
 
+#[cfg(not(verus_keep_ghost))]
 const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+#[cfg(not(verus_keep_ghost))]
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+#[cfg(not(verus_keep_ghost))]
 fn delivery(channel: &str) -> Environment {
     [
         ("CHRONO_RELEASE_CHANNEL", channel),
@@ -131,10 +176,14 @@ fn source_observation_must_be_complete_lowercase_oids() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 const WORKFLOW: &str = ".github/workflows/chrono-release.yml";
+#[cfg(not(verus_keep_ghost))]
 const WORKFLOW_COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+#[cfg(not(verus_keep_ghost))]
 const BLOB: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
+#[cfg(not(verus_keep_ghost))]
 fn workflow_environment(commit: &str) -> Environment {
     [
         ("GITHUB_REPOSITORY", "owner/repository"),
@@ -149,12 +198,14 @@ fn workflow_environment(commit: &str) -> Environment {
     .collect()
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 struct WorkflowCommands {
     replies: std::collections::VecDeque<Result<chrono_host_release::publication::Reply, String>>,
     calls: Vec<(String, Vec<String>)>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl WorkflowCommands {
     fn blob(&mut self, blob: &str) {
         self.replies
@@ -165,6 +216,7 @@ impl WorkflowCommands {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl chrono_host_release::publication::Commands for WorkflowCommands {
     fn execute(
         &mut self,
@@ -180,6 +232,7 @@ impl chrono_host_release::publication::Commands for WorkflowCommands {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn expected_blob_query(commit: &str) -> (String, Vec<String>) {
     (
         "git".into(),
