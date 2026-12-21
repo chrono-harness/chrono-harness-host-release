@@ -5177,11 +5177,20 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
         )
     };
     assert!(parse_words("--help").unwrap().is_none());
-    for value in ["-1", "-.5", "-0.25", "-", "-has space", "--odd name"] {
+    for value in ["-1", "-.5", "-0.25", "-", "-with space", "--odd name"] {
         let args = ["--repo=x", "--source=y", "--tag", value].map(str::to_owned);
         assert_eq!(parse(file, &args).unwrap().unwrap().tag, value);
     }
-    for value in ["-1.", "-1.2.3", "-.", "-1e3", "--unknown", "--r", "--"] {
+    for value in [
+        "-1.",
+        "-1.2.3",
+        "-.",
+        "-1e3",
+        "-has space",
+        "--unknown",
+        "--r",
+        "--",
+    ] {
         let args = ["--tag", value].map(str::to_owned);
         assert_eq!(
             parse(file, &args).err().unwrap(),
