@@ -9,6 +9,75 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn selected_rows<B>(observations: Seq<Option<B>>) -> Seq<B>
+    decreases observations.len(),
+{
+    if observations.len() == 0 { seq![] } else {
+        let prefix = selected_rows(observations.drop_last());
+        match observations.last() { Some(binding) => prefix.push(binding), None => prefix }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn first_stage_error<'a,R,B,F>(rows: &'a [R], read:F, i:int, error:String, prefix: Seq<Option<B>>) -> bool
+    where F: Fn(&'a R) -> Result<Option<B>,String>,
+{
+    0 <= i < rows.len() && read.ensures((&rows[i],),Err(error))
+        && prefix.len() == i
+        && forall|j:int| 0 <= j < i ==> #[trigger] read.ensures((&rows[j],),Ok(prefix[j]))
+}
+
+/// Reject unknown assets before decoding. Preserve the order and multiplicity
+/// of every selected destination, stopping at the first invalid identity.
+pub(crate) fn select_bindings<'a,R,B,F>(known: bool, rows: &'a [R], read: F)
+    -> (result: Result<Vec<B>,String>)
+    where F: Fn(&'a R) -> Result<Option<B>,String>,
+    requires known ==> forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],)),
+    ensures
+        !known ==> (result matches Err(e) && e@ == "E_RELEASE_STAGING: unknown selected release asset"@),
+        result matches Ok(bindings) ==> known && exists|values: Seq<Option<B>>|
+            values.len() == rows.len() && bindings@ == #[trigger] selected_rows(values)
+            && forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.ensures((&rows[i],),Ok(values[i])),
+        known && result.is_err() ==> exists|i:int, p:Seq<Option<B>>| #[trigger]
+            first_stage_error::<R,B,F>(rows,read,i,result->Err_0,p),
+{
+    if !known { return Err("E_RELEASE_STAGING: unknown selected release asset".to_string()); }
+    let mut bindings = Vec::new();
+    let mut i = 0;
+    let ghost mut values = Seq::<Option<B>>::empty();
+    while i < rows.len()
+        invariant known, i <= rows.len(), values.len() == i,
+            bindings@ == selected_rows(values),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] read.requires((&rows[j],)),
+            forall|j:int| 0 <= j < i ==> #[trigger] read.ensures((&rows[j],),Ok(values[j])),
+        decreases rows.len() - i,
+    {
+        let observed = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),observed));
+        let next = match observed {
+            Err(e) => {
+                let failed: Result<Vec<B>,String> = Err(e);
+                assert(read.ensures((&rows[i as int],),Err(failed->Err_0)));
+                assert(first_stage_error::<R,B,F>(rows,read,i as int,failed->Err_0,values));
+                return failed;
+            },
+            Ok(value) => value,
+        };
+        if let Some(binding) = next { bindings.push(binding); }
+        proof {
+            let extended = values.push(next);
+            assert(extended.drop_last() =~= values);
+            assert(extended.last() == next);
+            assert(bindings@ == selected_rows(extended));
+            values = extended;
+        }
+        i += 1;
+    }
+    let result: Result<Vec<B>,String> = Ok(bindings);
+    assert((result->Ok_0)@ == selected_rows(values));
+    result
+}
+
 pub fn selected_source(path: Option<&str>, source: &str, explicit_null: bool) -> (ok: bool)
     ensures ok == (explicit_null && match path { Some(p) => p@ == source@, None => false }),
 {
@@ -62,12 +131,12 @@ pub struct Staging {
 #[cfg(not(verus_keep_ghost))]
 impl Staging {
     /// assets 来自所选 build 原件；只取这些资产登记的消费目的地。
-    // verus-boundary 1f8d5671ec2dda82018cbac5c4bc1b22c5e4e2a4c52b16e88cc58ba2a4289b01 Read the selected JSON identities through selected_source and decode the executable metadata.
+    // verus-boundary b9282382a2e26bae30c6bb18ea504dcd3b09dd00cf2777a79b1a76901a9356aa Supply the plan key comparison to select_bindings and decode the selected JSON identities through selected_source.
     pub fn selected(loaded: &Loaded, assets: &Value) -> Result<Self, String> {
         let assets = assets
             .as_object()
             .ok_or_else(|| error("missing selected asset vector"))?;
-        if !crate::verified_recipe::delivery::text_fields(
+        let known = crate::verified_recipe::delivery::text_fields(
             &assets
                 .keys()
                 .map(|id| {
@@ -81,13 +150,10 @@ impl Staging {
                     )
                 })
                 .collect::<Vec<_>>(),
-        ) {
-            return Err(error("unknown selected release asset"));
-        }
-        let mut bindings = Vec::new();
-        for row in &loaded.staging {
+        );
+        let bindings = select_bindings(known, &loaded.staging, |row| {
             let Some(asset) = assets.get(&row.asset) else {
-                continue;
+                return Ok(None);
             };
             let identity = &asset["identity"];
             if !selected_source(
@@ -97,13 +163,13 @@ impl Staging {
             ) {
                 return Err(error("selected source identity differs from release plan"));
             }
-            bindings.push(Binding {
+            Ok(Some(Binding {
                 asset: row.asset.clone(),
                 source: row.source.clone(),
                 destination: row.destination.clone(),
                 expected: ExecutableIdentity::from_receipt(identity)?,
-            });
-        }
+            }))
+        })?;
         Ok(Self {
             release_plan: loaded.recipe.consumer_staging.release_plan.clone(),
             host_config: loaded.recipe.consumer_staging.host_config.clone(),

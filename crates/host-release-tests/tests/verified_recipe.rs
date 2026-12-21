@@ -619,6 +619,13 @@ fn capture_errors_preserve_the_reader_count_and_only_report_complete_paths(
 }
 
 #[cfg(verus_keep_ghost)]
+fn unknown_asset_stops_before_decoding_its_staging_rows(rows: &[u8]) {
+    let bindings = policy::staging::select_bindings(false, rows,
+        |_:&u8| -> (r:Result<Option<u8>,String>) requires false { Ok(None) });
+    assert(bindings matches Err(e) && e@ == "E_RELEASE_STAGING: unknown selected release asset"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn failed_member_preserves_the_first_error() {
     use policy::transport::single_member;
     let absent = single_member(None,
