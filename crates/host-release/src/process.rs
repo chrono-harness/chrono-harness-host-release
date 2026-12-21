@@ -42,6 +42,26 @@ pub fn write_streams<T, U, E, A, B>(file: &mut Option<T>, sink: &mut Option<U>, 
     (retained, forwarded)
 }
 
+/// A writer failure is reported without shortening the reader's consumed count.
+pub fn record_writes(failures: &mut Vec<String>, count: usize,
+    retention: Option<String>, forwarding: Option<String>) -> (consumed: usize)
+    ensures consumed == count,
+        final(failures)@ == {
+            let prior = match retention { Some(e) => old(failures)@.push(e), None => old(failures)@ };
+            match forwarding { Some(e) => prior.push(e), None => prior }
+        },
+{
+    if let Some(e) = retention { failures.push(e); }
+    if let Some(e) = forwarding { failures.push(e); }
+    count
+}
+
+pub(crate) fn retained_path(path: String, stored: bool, complete: bool) -> (out: Option<String>)
+    ensures out == if stored && complete { Some(path) } else { None },
+{
+    if stored && complete { Some(path) } else { None }
+}
+
 /// Negative receipt exit codes encode signals; absent or invalid owner status is unknown.
 pub fn child_status(signal: Option<i32>, code: i32) -> (status: Option<i32>)
     ensures status == match signal {
@@ -229,7 +249,7 @@ impl<W: Write> StreamWriter<W> {
         }
     }
 
-    // verus-boundary 06f1cb323b8b80de2e9b8e9d58c0dbfe46b3bb5cb637e68f2c21b6ba3cb6c040 Implement native stream capture and retain writer failures.
+    // verus-boundary 2376f0d8583a041fb73039912420b8ae67292cae0e7e605cff2ebb1df936814a Observe flush failures and pass file availability and reader completion to retained_path.
     fn finish(mut self, bytes: Vec<u8>, complete: bool) -> CapturedStream {
         if let Some(file) = self.file.as_mut() {
             if let Err(error) = file.flush() {
@@ -239,7 +259,7 @@ impl<W: Write> StreamWriter<W> {
         }
         CapturedStream {
             bytes,
-            path: (self.file.is_some() && complete).then_some(self.relative),
+            path: retained_path(self.relative, self.file.is_some(), complete),
             failures: self.failures,
             complete,
         }
@@ -248,7 +268,7 @@ impl<W: Write> StreamWriter<W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<W: Write> Write for StreamWriter<W> {
-    // verus-boundary d848a6e04251e7780c80f0f68da748ca01ced5a01eee953d4675b8999edee8c5 Implement native stream capture and retain writer failures.
+    // verus-boundary 7b0b6e4e1093539c80ad624fd9cc0811b5c4c1c33ef4ba8c05bd4501d0dbe44a Supply writer callbacks to write_streams and original errors and length to record_writes.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let (retention, forwarding) = write_streams(
             &mut self.file,
@@ -263,14 +283,12 @@ impl<W: Write> Write for StreamWriter<W> {
                 Ok(out)
             },
         );
-        if let Some(error) = retention {
-            self.failures.push(format!("retention: {error}"));
-        }
-        if let Some(error) = forwarding {
-            self.failures.push(format!("forwarding: {error}"));
-        }
-        // Auxiliary errors must not interrupt either original reader or replace child failure.
-        Ok(bytes.len())
+        Ok(record_writes(
+            &mut self.failures,
+            bytes.len(),
+            retention.map(|error| format!("retention: {error}")),
+            forwarding.map(|error| format!("forwarding: {error}")),
+        ))
     }
     // verus-boundary 59b864887d118afab03a745e4e66878bb5f8ed718132c9e84d489cfba16b98b1 Implement native stream capture and retain writer failures.
     fn flush(&mut self) -> io::Result<()> {

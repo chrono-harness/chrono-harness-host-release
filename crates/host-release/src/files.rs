@@ -20,6 +20,74 @@ pub fn check_component<E>(metadata: Result<Option<bool>, E>) -> (out: Result<(),
         _ => Ok(()),
     }
 }
+#[verifier::prophetic]
+pub open spec fn traversed<S,E,F>(first: S, state: S, count: nat, step: F, path: Seq<S>) -> bool
+    where F: Fn(S, usize) -> (S, Result<Option<bool>, E>),
+{
+    path.len() == count + 1 && path[0] == first && path[count as int] == state
+        && forall|i:int| 0 <= i < count ==> (
+            #[trigger] step.ensures((path[i],i as usize), (path[i+1], Ok(None)))
+            || step.ensures((path[i],i as usize), (path[i+1], Ok(Some(false)))))
+}
+
+/// Carry the actual prefix forward. Only successful or missing components
+/// admit the next observation. A failure retains its own prefix and cause.
+pub(crate) fn walk_components<S, E, F>(initial: S, count: usize, step: F)
+    -> (out: Result<S, (S, PathIssue<E>)>)
+    where F: Fn(S, usize) -> (S, Result<Option<bool>, E>),
+    requires forall|s: S, i: usize| i < count ==> step.requires((s, i)),
+    ensures
+        out.is_ok() ==> exists|path: Seq<S>| #[trigger] traversed::<S,E,F>(initial, out->Ok_0, count as nat, step, path),
+        out.is_err() ==> exists|prev: S, i: usize, path: Seq<S>| i < count
+            && #[trigger] traversed::<S,E,F>(initial, prev, i as nat, step, path)
+            && step.ensures((prev,i), (out->Err_0.0, match out->Err_0.1 {
+                PathIssue::Symlink => Ok(Some(true)),
+                PathIssue::Metadata(e) => Err(e),
+            })),
+{
+    let mut state = initial;
+    let mut i = 0;
+    let ghost mut path = seq![initial];
+    while i < count
+        invariant i <= count, traversed::<S,E,F>(initial, state, i as nat, step, path),
+            forall|s: S, j: usize| j < count ==> step.requires((s, j)),
+        decreases count - i,
+    {
+        let ghost prev = state;
+        let (next, observation) = step(state, i);
+        match check_component(observation) {
+            Err(why) => {
+                assert(traversed::<S,E,F>(initial, prev, i as nat, step, path));
+                assert(step.ensures((prev, i), (next, match why {
+                    PathIssue::Symlink => Ok(Some(true)),
+                    PathIssue::Metadata(e) => Err(e),
+                })));
+                return Err((next, why));
+            },
+            Ok(()) => {
+                proof {
+                    let more = path.push(next);
+                    assert forall|j:int| 0 <= j <= i implies (
+                        #[trigger] step.ensures((more[j],j as usize), (more[j+1], Ok(None)))
+                        || step.ensures((more[j],j as usize), (more[j+1], Ok(Some(false))))) by {
+                        if j < i {
+                            assert(step.ensures((path[j],j as usize), (path[j+1], Ok(None)))
+                                || step.ensures((path[j],j as usize), (path[j+1], Ok(Some(false)))));
+                        }
+                    }
+                    path = more;
+                }
+                state = next;
+            },
+        }
+        i += 1;
+    }
+    let result: Result<S, (S, PathIssue<E>)> = Ok(state);
+    assert(traversed::<S,E,F>(initial, result->Ok_0, count as nat, step, path));
+    assert(exists|p: Seq<S>| #[trigger] traversed::<S,E,F>(initial, result->Ok_0, count as nat, step, p));
+    result
+}
+
 pub open spec fn acceptable_at(p: Seq<u8>, i: int) -> bool {
     p[i] != 0 && p[i] != 10 && p[i] != 13 && p[i] != 92
     && !(p[i] == 46 && i + 1 < p.len() && p[i+1] == 46
@@ -172,26 +240,28 @@ pub fn relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c95adaf1e053aac6bf8dd7b1c79c503ba87be1f05d5f9f2081fe188d24bd4106 Inspect path components using filesystem symlink metadata.
+// verus-boundary 5e1229f705595701ad4c3804e1343b51d139f55ddfe07a981804180d3029ac5c Supply native component order and symlink metadata to walk_components and render the first path error.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
-    let mut path = root.to_owned();
-    for part in Path::new(relative).components() {
+    let parts = Path::new(relative).components();
+    let count = parts.clone().count();
+    let result = walk_components((root.to_owned(), parts), count, |(mut path, mut parts), _| {
+        let part = parts.next().expect("counted component of an immutable path");
         path.push(part);
         let observation = match fs::symlink_metadata(&path) {
             Ok(m) => Ok(Some(m.file_type().is_symlink())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         };
-        match check_component(observation) {
-            Err(PathIssue::Symlink) => {
-                return Err(format!("symlink path is not allowed: {}", path.display()));
-            }
-            Ok(()) => {}
-            Err(PathIssue::Metadata(e)) => return Err(e.to_string()),
+        ((path, parts), observation)
+    });
+    match result {
+        Ok((path, _)) => Ok(path),
+        Err(((path, _), PathIssue::Symlink)) => {
+            Err(format!("symlink path is not allowed: {}", path.display()))
         }
+        Err((_, PathIssue::Metadata(e))) => Err(e.to_string()),
     }
-    Ok(path)
 }
 
 /// Prepare one release output, accepting only physical directories and regular destinations.

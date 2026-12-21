@@ -933,6 +933,43 @@ fn failure_evidence_uses_the_first_stream_marker_and_shares_the_copy_budget() {
 }
 
 #[test]
+fn path_walk_checks_the_first_symlink_and_preserves_the_metadata_error() {
+    use chrono_host_release::evidence::retain;
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let base = root.path();
+    fs::create_dir(base.join("outer")).unwrap();
+    let link = base.join("outer/link");
+    symlink("absent", &link).unwrap();
+    fs::write(base.join("outer/file"), b"file").unwrap();
+    let retained = retain(
+        base,
+        output.path(),
+        "verification",
+        &[
+            "outer/link/".into(),
+            "outer//./link/more/".into(),
+            "outer/missing/new/".into(),
+            "outer/file/child/leaf/".into(),
+            "outer/link/../forbidden/".into(),
+        ],
+        &[],
+        b"",
+    );
+    let registered = retained.registered.unwrap();
+    let sources = &registered["sources"];
+    let reason = format!("symlink path is not allowed: {}", link.display());
+    assert_eq!(sources[0]["reason"], reason);
+    assert_eq!(sources[1]["reason"], reason);
+    assert_eq!(sources[2]["status"], "absent");
+    assert!(!base.join("outer/missing").exists());
+    let error = fs::symlink_metadata(base.join("outer/file/child")).unwrap_err();
+    assert_eq!(sources[3]["reason"], error.to_string());
+    assert_eq!(sources[4]["reason"], "invalid relative path: \"outer/link/../forbidden\"");
+}
+
+#[test]
 fn registered_and_nested_read_errors_keep_the_source_and_original_reason() {
     use chrono_host_release::evidence::retain;
     use std::os::unix::fs::symlink;
@@ -2435,6 +2472,15 @@ mod content_assets {
 #[test]
 fn output_failures_are_independent_and_disable_only_failed_writers() {
     use chrono_host_release::process::write_streams;
+    let mut errors = vec!["earlier".to_string()];
+    let count = chrono_host_release::process::record_writes(
+        &mut errors,
+        4096,
+        Some("retention: full".into()),
+        Some("forwarding: closed".into()),
+    );
+    assert_eq!(count, 4096);
+    assert_eq!(errors, ["earlier", "retention: full", "forwarding: closed"]);
     use std::cell::RefCell;
     let calls = RefCell::new(Vec::new());
     let mut file = Some(1u8);
