@@ -1518,6 +1518,20 @@ fn release_fixture_cleanup_preserves_the_original_failure() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn compiler_inventory_and_incremental_mode_are_bound_to_the_recipe() {
+    use policy::receipt::{compiler_members, incremental_matches};
+    expect_recipe(compiler_members(2, true, true));
+    expect_recipe(!compiler_members(3, true, true));
+    expect_recipe(!compiler_members(2, false, true));
+    expect_recipe(!compiler_members(2, true, false));
+    expect_recipe(incremental_matches(None, None));
+    expect_recipe(incremental_matches(Some(true), Some("1")));
+    expect_recipe(incremental_matches(Some(false), Some("0")));
+    expect_recipe(!incremental_matches(Some(false), None));
+    expect_recipe(!incremental_matches(Some(true), Some("0")));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn direct_compiler_binding_requires_the_path_and_both_identities() {
     let valid = policy::receipt::direct_compiler_binding(true, true, true);
     let wrong_path = policy::receipt::direct_compiler_binding(false, true, true);
