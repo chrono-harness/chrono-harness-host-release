@@ -2646,6 +2646,8 @@ case "$MODE" in
   missing) printf 'HTTP/2.0 404 Not Found\n\n{}'; exit 1;;
   denied) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;;
   busy) printf 'HTTP/2.0 429 Rate limit\nRetry-After: 50\n\n{}'; exit 1;;
+  both_bad) printf 'HTTP/2.0 429 Busy\nRetry-After: bad\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
+  dated) printf 'HTTP/2.0 429 Busy\nDate: Fri, 01 Jan 2021 00:00:00 GMT\nRetry-After: Fri, 01 Jan 2021 00:01:00 GMT\nX-RateLimit-Remaining: 1\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
   reset) printf 'HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
   later) if test -f "$COUNT"; then printf 'HTTP/2.0 200 OK\n\n{"tag_name":"r/v1"}'; else touch "$COUNT"; printf 'HTTP/2.0 429 Busy\nRetry-After: 1\n\n{}'; exit 1; fi;;
   stalled) exec sleep 12;;
@@ -2663,6 +2665,8 @@ esac
         ("wrong", "5000", None),
         ("denied", "5000", None),
         ("busy", "5000", None),
+        ("both_bad", "5000", None),
+        ("dated", "5000", None),
         ("reset", "5000", None),
         ("later", "10000", Some("{\"tag_name\":\"r/v1\"}")),
         ("stalled", "100", None),
@@ -2674,6 +2678,16 @@ esac
             .env("COUNT", root.path().join("attempt"))
             .output()
             .unwrap();
+        let diagnostic = match mode {
+            "both_bad" => Some("invalid GitHub Retry-After header"),
+            "reset" => Some("invalid GitHub X-RateLimit-Reset header"),
+            "dated" | "busy" => Some("GitHub rate limit exceeds release read budget"),
+            _ => None,
+        };
+        if let Some(message) = diagnostic {
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains(message), "{mode}: {error}");
+        }
         assert_eq!(
             out.status.success(),
             expected.is_some(),

@@ -13,9 +13,9 @@ use policy::{DependencyResult, Invocation};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use vstd::vpanic as panic;
-#[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::vpanic as panic;
 
 #[cfg(verus_keep_ghost)]
 mod originals;
@@ -316,6 +316,28 @@ fn release_gates_reject_incomplete_inputs() {
     expect_recipe(policy::release_document::retry_delay(Some(2), Some(31), 0) == 31);
     expect_recipe(policy::release_document::retry_delay(Some(-3), None, 2) == 1);
     expect_recipe(policy::release_document::retry_delay(None, None, 6) == 480);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn release_retries_preserve_limits_and_leave_time_for_the_next_attempt() {
+    use policy::release_document::{RetryAfter, retry_bounds, retry_fits, seconds_field};
+    expect_recipe(seconds_field(&[48, 57]));
+    expect_recipe(!seconds_field(&[47]));
+    expect_recipe(!seconds_field(&[58]));
+    expect_recipe(!seconds_field(&[]));
+    expect_recipe(seconds_field(&[48; 18]));
+    expect_recipe(!seconds_field(&[48; 19]));
+    let both = retry_bounds(RetryAfter::Date(107), true, Some(Some(113)), 100);
+    expect_recipe(matches!(both, Ok((Some(7), Some(14)))));
+    let remaining = retry_bounds(RetryAfter::Seconds(4), false, Some(None), 100);
+    expect_recipe(matches!(remaining, Ok((Some(4), None))));
+    let reset = retry_bounds(RetryAfter::Absent, true, Some(None), 100);
+    expect_recipe(reset.is_err());
+    let invalid = retry_bounds(RetryAfter::Invalid, true, Some(None), 100);
+    expect_recipe(invalid.is_err());
+    expect_recipe(!retry_fits(9, 9, 0));
+    expect_recipe(retry_fits(9, 9, 1));
+    expect_recipe(!retry_fits(9, 8, 999_999_999));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
