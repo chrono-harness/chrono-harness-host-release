@@ -619,6 +619,28 @@ fn capture_errors_preserve_the_reader_count_and_only_report_complete_paths(
 }
 
 #[cfg(verus_keep_ghost)]
+fn failed_member_preserves_the_first_error() {
+    use policy::transport::single_member;
+    let absent = single_member(None,
+        |_:u8| -> (r:Result<(String,u64,u32),String>) requires false { Err(String::new()) },
+        || -> (r:Result<bool,String>) requires false { Ok(true) },
+        "a", 1, 73);
+    assert(absent matches Err(e) && e@ == "E_RELEASE_TRANSPORT: missing executable entry"@);
+    let failed = single_member(Some(Ok(2u8)),
+        |entry:u8| -> (r:Result<(String,u64,u32),String>)
+            requires entry==2, ensures r matches Err(e) && e@ == "copy"@ { Err("copy".to_string()) },
+        || -> (r:Result<bool,String>) requires false { Ok(true) },
+        "a", 1, 73);
+    assert(failed matches Err(e) && e@ == "copy"@);
+    let trailing = single_member(Some(Ok(1u8)),
+        |_:u8| -> (r:Result<(String,u64,u32),String>) ensures r.is_ok()
+            { Ok(("b".to_string(),2,73)) },
+        || -> (r:Result<bool,String>) ensures r matches Err(e) && e@ == "tail"@ { Err("tail".to_string()) },
+        "a", 1, 73);
+    assert(trailing matches Err(e) && e@ == "tail"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn archive_end_preserves_the_error_or_reports_the_member<T, E>(member: T, failure: E) {
     let complete = policy::transport::archive_finished::<T, E>(None);
     let extra = policy::transport::archive_finished::<T, E>(Some(Ok(member)));
