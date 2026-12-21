@@ -5,6 +5,72 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn seconds_field(raw: &[u8]) -> (valid: bool)
+    ensures valid == (0 < raw.len() <= 18 && forall |i:int| 0 <= i < raw.len()
+        ==> 48 <= #[trigger] raw@[i] <= 57),
+{
+    if raw.is_empty() || raw.len() > 18 { return false; }
+    let mut i = 0;
+    while i < raw.len()
+        invariant 0 < raw.len() <= 18, i <= raw.len(),
+            forall |j:int| 0 <= j < i ==> 48 <= #[trigger] raw@[j] <= 57,
+        decreases raw.len() - i,
+    {
+        if raw[i] < 48 || raw[i] > 57 { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Absolute dates are observed as signed seconds from the Unix epoch.
+pub enum RetryAfter { Absent, Seconds(u64), Date(i128), Invalid }
+
+pub fn retry_bounds(after: RetryAfter, exhausted: bool, reset: Option<Option<u64>>, now: i128)
+    -> (out: Result<(Option<i128>, Option<i128>), &'static str>)
+    requires
+        -(u64::MAX as int) <= now <= u64::MAX,
+        after matches RetryAfter::Date(t) ==> -(u64::MAX as int) <= t <= u64::MAX,
+    ensures
+        (out == Err("invalid GitHub Retry-After header")) == (after is Invalid),
+        (out == Err("invalid GitHub X-RateLimit-Reset header")) ==
+            (!(after is Invalid) && exhausted && reset == Some(None)),
+        out.is_ok() == (!(after is Invalid) && (!exhausted || reset != Some(None))),
+        out matches Ok((wait, limit)) ==> (
+            match after {
+                RetryAfter::Absent => wait.is_none(),
+                RetryAfter::Seconds(s) => wait == Some(s as i128),
+                RetryAfter::Date(t) => wait.is_some() && wait.unwrap() == t - now,
+                RetryAfter::Invalid => false,
+            }) && (
+                if exhausted && reset.is_some() {
+                    limit.is_some() && limit.unwrap() == reset.unwrap().unwrap() - now + 1
+                } else { limit.is_none() }
+            ),
+{
+    let wait = match after {
+        RetryAfter::Absent => None,
+        RetryAfter::Seconds(s) => Some(s as i128),
+        RetryAfter::Date(t) => Some(t - now),
+        RetryAfter::Invalid => return Err("invalid GitHub Retry-After header"),
+    };
+    let limit = match reset {
+        Some(value) if exhausted => match value {
+            Some(t) => Some(t as i128 - now + 1),
+            None => return Err("invalid GitHub X-RateLimit-Reset header"),
+        },
+        _ => None,
+    };
+    Ok((wait, limit))
+}
+
+/// The next attempt needs time strictly after the whole-second delay.
+pub fn retry_fits(delay: u64, seconds: u64, nanos: u32) -> (fits: bool)
+    requires nanos < 1_000_000_000,
+    ensures fits == (delay * 1_000_000_000 < seconds * 1_000_000_000 + nanos),
+{
+    delay < seconds || (delay == seconds && nanos > 0)
+}
+
 /// Retry-After and the rate reset are simultaneous lower bounds. Fall back only if both are absent.
 pub fn retry_delay(retry: Option<i128>, reset: Option<i128>, attempt: usize) -> (seconds: i128)
     ensures
@@ -44,7 +110,7 @@ pub fn response(status: u16, exited_ok: bool, throttled: bool, attempt: usize) -
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Action, response};
+    use super::{Action, RetryAfter, response, retry_bounds, retry_fits, seconds_field};
     use crate::{
         files::{file_identity, resolve_program},
         observed::{CommandSpec, MAX_OUTPUT_BYTES, run_process_observed_for},
@@ -58,9 +124,9 @@ mod native {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    // verus-boundary 17c7d23f4f2c128543d807cb6b7382a8884798f9007f248fe019d3a568dddec6 Parse an HTTP time field to seconds.
+    // verus-boundary 0d66dae0403d1a7a198c6319602e1fa602c79ca0f49572f449b0dc27460c5afd Use the Rust decimal parser after seconds_field checks the HTTP grammar and limit.
     fn seconds(raw: &str) -> Option<u64> {
-        if raw.len() > 18 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        if !seconds_field(raw.as_bytes()) {
             return None;
         }
         raw.parse().ok()
@@ -74,7 +140,7 @@ mod native {
         }
     }
 
-    // verus-boundary d88bf24458931b830a4e9d60452206e3a096f842342d71308fd4e262ec3a2e1f Read Retry-After, server time and reset headers for retry_delay.
+    // verus-boundary c72343093af7369b006ed3dc376cbdf4bdfcf5233602a29e1d0825f9dfbd5e26 Observe nonempty header values, HTTP dates and the clock for retry_bounds and retry_delay.
     fn backoff(headers: &BTreeMap<String, String>, attempt: usize) -> Result<Duration, String> {
         let now = epoch(
             headers
@@ -82,32 +148,24 @@ mod native {
                 .and_then(|s| httpdate::parse_http_date(s).ok())
                 .unwrap_or_else(SystemTime::now),
         );
-        let mut wait = None;
-        if let Some(raw) = headers.get("retry-after").filter(|s| !s.is_empty()) {
-            wait = Some(match seconds(raw) {
-                Some(value) => i128::from(value),
-                None => {
-                    epoch(
-                        httpdate::parse_http_date(raw)
-                            .map_err(|_| "invalid GitHub Retry-After header")?,
-                    ) - now
-                }
-            });
-        }
+        let after = match headers.get("retry-after").filter(|s| !s.is_empty()) {
+            None => RetryAfter::Absent,
+            Some(raw) => match seconds(raw) {
+                Some(value) => RetryAfter::Seconds(value),
+                None => match httpdate::parse_http_date(raw) {
+                    Ok(date) => RetryAfter::Date(epoch(date)),
+                    Err(_) => RetryAfter::Invalid,
+                },
+            },
+        };
         let exhausted = headers
             .get("x-ratelimit-remaining")
             .is_some_and(|s| s == "0");
-        let reset = if let Some(raw) = headers
+        let reset = headers
             .get("x-ratelimit-reset")
-            .filter(|s| exhausted && !s.is_empty())
-        {
-            let after = i128::from(seconds(raw).ok_or("invalid GitHub X-RateLimit-Reset header")?)
-                - now
-                + 1;
-            Some(after)
-        } else {
-            None
-        };
+            .filter(|s| !s.is_empty())
+            .map(|raw| seconds(raw));
+        let (wait, reset) = retry_bounds(after, exhausted, reset, now)?;
         Ok(Duration::from_secs(
             u64::try_from(super::retry_delay(wait, reset, attempt)).map_err(|e| e.to_string())?,
         ))
@@ -144,7 +202,7 @@ mod native {
         Err("incomplete GitHub response headers".into())
     }
 
-    // verus-boundary 97bef1a052b2074fe0a4ec3115d178ca303dd963163d7b402599e70a6ce93c28 Execute HTTP requests with the native clock and feed response and retry_delay.
+    // verus-boundary 631809d2404e4f0cec7c39f9f8e6372a4d37309a53d60f84a12d727b2cfe68ed Execute HTTP requests, observe response fields and check retry_fits against the remaining monotonic clock budget before sleeping.
     pub fn run(args: &[String], mut out: impl Write) -> Result<(), String> {
         let [repo, tag, millis] = args else {
             return Err(
@@ -234,7 +292,8 @@ mod native {
                 Action::Missing => return out.write_all(b"null\n").map_err(|e| e.to_string()),
                 Action::Retry => {
                     let delay = backoff(&headers, attempt)?;
-                    if delay >= end.saturating_duration_since(Instant::now()) {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if !retry_fits(delay.as_secs(), left.as_secs(), left.subsec_nanos()) {
                         return Err("GitHub rate limit exceeds release read budget".into());
                     }
                     thread::sleep(delay);
