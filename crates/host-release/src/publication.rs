@@ -1,6 +1,8 @@
 //! GitHub 发布状态机。命令边界可替换；同一版本只续传相同资产。
 #[cfg(verus_keep_ghost)]
-use super::{delivery as policy, same_text};
+use super::{delivery as policy, same_text, workflow_identity as identity};
+#[cfg(not(verus_keep_ghost))]
+use crate::identity;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{delivery as policy, same_text};
 #[cfg(not(verus_keep_ghost))]
@@ -43,6 +45,129 @@ pub fn cleanup_scope(repository: bool, target: bool, named: bool, suffix: bool, 
     -> (ok: bool)
     ensures ok == (repository && target && named && suffix && !different),
 { repository && target && named && suffix && !different }
+
+fn creation_scope(repository: &str, repo: &str, target: &str, oid: &str,
+    tag: &[u8], prefix: &[u8]) -> (ok: bool)
+    ensures ok == (repository@ == repo@ && target@ == oid@
+        && identity::segment(tag@, 0, prefix@) && tag.len() > prefix.len() + 1
+        && tag@[prefix.len() as int] == 45 && tag@ != seq![46u8,46]
+        && forall|i: int| 0 <= i < tag.len() ==> policy::name_byte(#[trigger] tag[i])),
+{
+    let suffix = identity::matches_at(tag, 0, prefix)
+        && tag.len() - prefix.len() > 1 && tag[prefix.len()] == b'-';
+    // The comparison with the first tag is made during replay.
+    cleanup_scope(same_text(repository,repo), same_text(target,oid), policy::name(tag), suffix, false)
+}
+
+// Bind every decoded line to earlier receipts before it can authorize cleanup.
+struct Creation {
+    event: String,
+    tag: String,
+    scoped: bool,
+    release_id: Option<u64>,
+    ref_oid: Option<String>,
+    valid_ref: bool,
+}
+
+struct Ownership {
+    tag: String,
+    release: u64,
+    ref_oid: Option<String>,
+}
+
+spec fn valid_history(rows: Seq<Creation>) -> bool {
+    &&& rows.len() <= 3
+    &&& rows.len() >= 1 ==> (rows[0].scoped && rows[0].event@ == "draft-create-requested"@
+        && rows[0].release_id.is_none() && rows[0].ref_oid.is_none())
+    &&& rows.len() >= 2 ==> (rows[1].scoped && rows[1].tag@ == rows[0].tag@
+        && rows[1].event@ == "draft-created"@ && rows[1].ref_oid.is_none()
+        && rows[1].release_id.is_some() && rows[1].release_id.unwrap() > 0)
+    &&& rows.len() == 3 ==> (rows[2].scoped && rows[2].tag@ == rows[0].tag@
+        && rows[2].event@ == "tag-created"@ && rows[2].release_id == rows[1].release_id
+        && rows[2].ref_oid.is_some() && rows[2].valid_ref)
+}
+
+#[verifier::prophetic]
+spec fn decoded_prefix<F: Fn(usize) -> Result<Creation,String>>(read: F, rows: Seq<Creation>) -> bool {
+    valid_history(rows) && forall|i: int| 0 <= i < rows.len() ==>
+        #[trigger] read.ensures((i as usize,), Ok(rows[i]))
+}
+
+/// Never grant ownership from a valid prefix followed by a bad record.
+fn replay_ownership<F: Fn(usize) -> Result<Creation,String>>(count: usize, read: F)
+    -> (out: Result<Option<Ownership>,String>)
+    requires forall|i: usize| i < count ==> read.requires((i,)),
+    ensures
+        out.is_ok() ==> exists|rows: Seq<Creation>| #[trigger] decoded_prefix(read, rows)
+            && rows.len() == count && match out.unwrap() {
+                None => count < 2,
+                Some(owner) => 2 <= count <= 3 && owner.tag == rows[0].tag
+                    && Some(owner.release) == rows[1].release_id
+                    && owner.ref_oid == (if count == 3 { rows[2].ref_oid } else { None }),
+            },
+        out.is_err() ==> exists|rows: Seq<Creation>| #[trigger] decoded_prefix(read, rows)
+            && rows.len() < count && (read.ensures((rows.len() as usize,), Err(out->Err_0))
+                || exists|bad: Creation| read.ensures((rows.len() as usize,), Ok(bad))
+                    && !valid_history(rows.push(bad))
+                    && out->Err_0@ == (if !bad.scoped || (rows.len() > 0 && bad.tag@ != rows[0].tag@) {
+                        "E_RELEASE_PUBLICATION: creation event is outside the requested cleanup scope"@
+                    } else { "E_RELEASE_PUBLICATION: invalid creation event sequence"@ })),
+{
+    let mut tag: Option<String> = None;
+    let mut release = None;
+    let mut ref_oid: Option<String> = None;
+    let mut i = 0usize;
+    let ghost mut rows = Seq::<Creation>::empty();
+    while i < count
+        invariant
+            i <= count, rows.len() == i, decoded_prefix(read, rows),
+            tag == (if i == 0 { None } else { Some(rows[0].tag) }),
+            release == (if i < 2 { None } else { rows[1].release_id }),
+            ref_oid == (if i < 3 { None } else { rows[2].ref_oid }),
+            forall|j: usize| j < count ==> read.requires((j,)),
+        decreases count - i,
+    {
+        let observed = read(i);
+        assert(read.ensures((i,),observed));
+        let row = match observed {
+            Err(e) => {
+                let failed: Result<Option<Ownership>,String> = Err(e);
+                assert(read.ensures((rows.len() as usize,), Err(failed->Err_0)));
+                return failed;
+            },
+            Ok(value) => value,
+        };
+        let same_tag = match &tag { Some(t) => same_text(t.as_str(),row.tag.as_str()), None => true };
+        if !row.scoped || !same_tag {
+            assert(!valid_history(rows.push(row)));
+            return Err("E_RELEASE_PUBLICATION: creation event is outside the requested cleanup scope".to_string());
+        }
+        let ghost next = rows.push(row);
+        match ownership_step(row.event.as_str(), tag.is_some(), release, ref_oid.is_some(),
+            row.release_id, row.ref_oid.is_some(), row.valid_ref) {
+            OwnershipStep::Request => tag = Some(row.tag),
+            OwnershipStep::Draft => release = row.release_id,
+            OwnershipStep::Tag => ref_oid = row.ref_oid,
+            OwnershipStep::Refuse => {
+                assert(!valid_history(next));
+                return Err("E_RELEASE_PUBLICATION: invalid creation event sequence".to_string());
+            },
+        }
+        proof {
+            assert(valid_history(next));
+            assert forall|j: int| 0 <= j < next.len() implies
+                #[trigger] read.ensures((j as usize,), Ok(next[j])) by {
+                if j < i { assert(read.ensures((j as usize,), Ok(rows[j]))); }
+            }
+            rows = next;
+        }
+        i += 1;
+    }
+    match release {
+        None => Ok(None),
+        Some(id) => Ok(Some(Ownership { tag: tag.unwrap(), release: id, ref_oid })),
+    }
+}
 
 pub fn asset_admitted(name: bool, digest: bool, size: u64) -> (ok: bool)
     ensures ok == (name && digest && size > 0),
@@ -1835,13 +1960,7 @@ pub mod content {
         release_id: Option<u64>,
         ref_oid: Option<String>,
     }
-    struct Ownership {
-        tag: String,
-        release: u64,
-        ref_oid: Option<String>,
-    }
-
-    // verus-boundary 5726390ac960b9977d13242a0a2d61659a87a3a3ae0ca45b37baacfc4f14d549 Read ownership JSON lines and apply cleanup_scope and ownership_step to each event.
+    // verus-boundary bbb4aa9a2726b6bdb5cef1229ec6a4ec6c926cef6171be38d4a36cf2703e95d2 Decode each requested JSON line and supply observed scope and OID validity to replay_ownership.
     fn read_ownership(
         path: &Path,
         repo: &str,
@@ -1853,46 +1972,32 @@ pub mod content {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(error(err)),
         };
-        let mut tag = None;
-        let mut release = None;
-        let mut ref_oid = None;
-        for line in contents.lines() {
-            let row: Event = serde_json::from_str(line).map_err(error)?;
-            if !cleanup_scope(
-                row.repository == repo,
-                row.target_commit == oid,
-                name(&row.tag),
-                row.tag
-                    .strip_prefix(prefix)
-                    .is_some_and(|s| s.starts_with('-') && s.len() > 1),
-                tag.as_ref().is_some_and(|t| t != &row.tag),
-            ) {
-                return Err(error(
-                    "creation event is outside the requested cleanup scope",
-                ));
-            }
-            match ownership_step(
-                &row.event,
-                tag.is_some(),
-                release,
-                ref_oid.is_some(),
-                row.release_id,
-                row.ref_oid.is_some(),
-                row.ref_oid
-                    .as_ref()
-                    .is_some_and(|oid| policy::valid_release_oid(oid.as_bytes())),
-            ) {
-                OwnershipStep::Request => tag = Some(row.tag),
-                OwnershipStep::Draft => release = row.release_id,
-                OwnershipStep::Tag => ref_oid = row.ref_oid,
-                OwnershipStep::Refuse => return Err(error("invalid creation event sequence")),
-            }
-        }
-        Ok(release.map(|release| Ownership {
-            tag: tag.expect("draft creation follows a request"),
-            release,
-            ref_oid,
-        }))
+        // No valid journal can have a fourth row. Keep it to reject any suffix,
+        // including malformed JSON, without parsing past the first error.
+        let lines: Vec<_> = contents.lines().take(4).collect();
+        replay_ownership(lines.len(), |i| {
+            let row: Event = serde_json::from_str(lines[i]).map_err(error)?;
+            let scoped = creation_scope(
+                &row.repository,
+                repo,
+                &row.target_commit,
+                oid,
+                row.tag.as_bytes(),
+                prefix.as_bytes(),
+            );
+            let valid_ref = row
+                .ref_oid
+                .as_ref()
+                .is_some_and(|oid| policy::valid_release_oid(oid.as_bytes()));
+            Ok(Creation {
+                event: row.event,
+                tag: row.tag,
+                scoped,
+                release_id: row.release_id,
+                ref_oid: row.ref_oid,
+                valid_ref,
+            })
+        })
     }
 
     /// Runs inside the temporary publication job. The workflow supplies the fixed
