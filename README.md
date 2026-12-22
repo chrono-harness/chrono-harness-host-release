@@ -20,9 +20,9 @@ The runner retains the local aggregate report, prepared inputs and original exec
 
 Run `mise run harness-maintain-checks` for check results and `mise exec -- chrono-worktree maintain` for worktree outputs.
 
-Install the pinned `chrono-judge-registration` on PATH. Release recipes read registered methods from `execution-methods`. Preview reads registration bytes at the pinned commit and obtains test ownership from `test-owners`. Both subprocesses use the host-selected `chrono-harness` directory as PATH to invoke the same runner.
+Install the host-selected `chrono-judge-registration` on PATH. Release recipes read registered methods from `execution-methods`. Preview reads registration bytes at the pinned commit and obtains test ownership from `test-owners`. Both subprocesses use the host-selected `chrono-harness` directory as PATH to invoke the same runner.
 
-The native release frontend uses `chrono-host-bootstrap` on PATH with `original-report-v1` to accept build originals. The installation manifest pins its version and both platform digests. Export reads registered build reports and operation streams at the host root. Historical verification supplies the producer with the original commit and tree. Release reads recipes and workflows directly from the host’s fixed Git tree.
+The native release frontend uses `chrono-host-bootstrap` on PATH with `original-report-v1` to accept build originals. [Setup](.chrono-harness/USAGE.md) records the selected version and both platform digests. Export reads registered build reports and operation streams at the host root. Historical verification supplies the producer with the original commit and tree. Release reads recipes and workflows directly from the host’s fixed Git tree.
 
 Cargo needs only this repository’s source and locked third-party dependencies. At runtime the registered `chrono-harness` supplies live output, execution identity, timeouts and terminal state through `observed-command-v1`. Each release unit retains both streams and receipts in its own output directory.
 

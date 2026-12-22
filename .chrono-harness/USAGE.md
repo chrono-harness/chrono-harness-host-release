@@ -15,7 +15,11 @@ mise run harness-setup
 
 Repeat setup at the start of a task. It refreshes the root instructions. After success reread [AGENTS.md](../AGENTS.md), the alias of [CLAUDE.md](../CLAUDE.md). On failure inspect the diagnostic and keep the last guide until setup succeeds.
 
-The default `pinned` strategy uses [the mise configuration](../.config/mise/conf.d/chrono-harness.toml). In [template answers](template-answers.yml), `tool_versions` selects `stable`, `preview` or an exact tag per tool. For a temporary switch run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` for the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag as needed. Run ordinary setup to restore the repository choices. [CI installation](ci/install.sh) installs registered check tools. The same rules apply on branches, tags and detached HEAD.
+Each setup resolves the latest public stable release of each Chrono command in the [installation request](installer/request.json). The request pins the version and platform checksums of the Host Release resolver used during installation. The `chrono-host-release` command you run after setup has its own `stable` selector. To identify it, compare the executable digest with the release asset and the selection in `.chrono-harness/state/tool-selection/versions.toml`.
+
+The [template answers](template-answers.yml) select `stable`. Keep the rendered request in sync with `tool_versions` overrides for individual tools. For a temporary switch run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` for the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag as needed. Run ordinary setup to restore the repository choices. The same rules apply on branches, tags and detached HEAD.
+
+Setup links the programs declared under `.chrono-harness/bin/` by the [platform configuration](config.json). Use `mise exec -- chrono-host-release template-next-version-v1` for the [first command](../README.md#install-and-run-a-first-command). The [mise configuration](../.config/mise/conf.d/chrono-harness.toml) supplies defaults before selection and pins the Rust and Verus pair. CI detection, unit execution and aggregation use [fixed component actions](ci/fixed-components/action.yml) and the [CI installer](ci/install.sh). Dependency PRs update the Action pins independently.
 
 <a id="本仓验证"></a>
 
