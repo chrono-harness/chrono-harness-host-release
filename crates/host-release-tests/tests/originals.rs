@@ -2611,6 +2611,30 @@ mod content_assets {
 
         let (temp, args) = request();
         let (publish, clean) = event_request(temp.path(), &args, "events");
+        assert!(
+            cleanup(&clean[..3], &mut NoCommands)
+                .unwrap_err()
+                .contains("usage:")
+        );
+        for (i, value) in [
+            (1, "org"),
+            (1, "/repo"),
+            (1, "../repo"),
+            (1, "org/."),
+            (1, "org/repo/sub"),
+            (2, ""),
+            (2, ".."),
+            (2, "bad prefix"),
+            (3, "0123"),
+            (3, "0000000000000000000000000000000000000000"),
+        ] {
+            let mut invalid = clean.clone();
+            invalid[i] = value.into();
+            assert_eq!(
+                cleanup(&invalid, &mut NoCommands).unwrap_err(),
+                "E_RELEASE_PUBLICATION: invalid cleanup scope"
+            );
+        }
         cleanup(&clean, &mut NoCommands).unwrap();
         publish_assets(&publish, &mut Github::default()).unwrap();
         let rows = events(&clean);
@@ -2650,6 +2674,122 @@ mod content_assets {
         let mut trailing = log;
         trailing.push("{".into());
         assert!(check(&trailing).unwrap_err().contains("EOF"));
+    }
+
+    #[test]
+    fn cleanup_binds_each_delete_to_its_readback_and_stops_at_the_first_error() {
+        const RELEASE: &str = "repos/org/repo/releases/7";
+        const REFERENCE: &str = "repos/org/repo/git/ref/tags/content-123";
+        const STEPS: [&str; 11] = [
+            "pending",
+            "by tag",
+            "by id",
+            "delete",
+            "release readback",
+            "replacement",
+            "reference",
+            "annotation",
+            "init",
+            "push",
+            "tag readback",
+        ];
+        struct Trace {
+            gh: Github,
+            stop: Option<usize>,
+            next: usize,
+            scratch: String,
+        }
+        impl Commands for Trace {
+            fn body(&mut self, value: &Value) -> Result<String, String> {
+                assert_eq!(
+                    value["variables"],
+                    json!({"owner":"org","repo":"repo","tag":"content-123"})
+                );
+                self.gh.body(value)
+            }
+            fn execute(&mut self, tool: &str, args: &[String]) -> Result<Reply, String> {
+                let i = self.next;
+                let step = STEPS[i];
+                self.next += 1;
+                match step {
+                    "init" => {
+                        assert_eq!(tool, "git");
+                        assert_eq!(args[..3], ["init", "--quiet", "--bare"]);
+                        assert_eq!(args.len(), 4);
+                        self.scratch = args[3].clone();
+                        assert!(Path::new(&self.scratch).is_dir());
+                    }
+                    "push" => {
+                        assert_eq!(tool, "git");
+                        assert_eq!(
+                            args,
+                            [
+                                "-C",
+                                &self.scratch,
+                                "-c",
+                                "credential.helper=",
+                                "-c",
+                                "credential.helper=!gh auth git-credential",
+                                "push",
+                                &format!("--force-with-lease=refs/tags/content-123:{TAG_OID}"),
+                                "https://github.com/org/repo.git",
+                                ":refs/tags/content-123"
+                            ]
+                        );
+                    }
+                    "pending" | "replacement" => {
+                        assert_eq!(tool, "gh");
+                        assert_eq!(
+                            args,
+                            ["api", "--method", "POST", "graphql", "--input", "body.json"]
+                        );
+                    }
+                    _ => {
+                        assert_eq!(tool, "gh");
+                        let annotation = format!("repos/org/repo/git/tags/{TAG_OID}");
+                        let path = match step {
+                            "reference" | "tag readback" => REFERENCE,
+                            "annotation" => &annotation,
+                            _ => RELEASE,
+                        };
+                        let method = if step == "delete" { "DELETE" } else { "GET" };
+                        assert_eq!(args, ["api", "--method", method, path]);
+                    }
+                }
+                if self.stop == Some(i) {
+                    return Err(format!("command failed: {step}"));
+                }
+                let mut reply = self.gh.execute(tool, args)?;
+                // The remote can apply a request even when the client reports failure.
+                if matches!(step, "delete" | "push") {
+                    reply.exit = 17;
+                }
+                Ok(reply)
+            }
+        }
+
+        for stop in (0..STEPS.len()).map(Some).chain([None]) {
+            let (temp, args) = request();
+            let (publish, clean) = event_request(temp.path(), &args, "events");
+            let mut gh = Github::default();
+            publish_assets(&publish, &mut gh).unwrap();
+            let mut trace = Trace {
+                gh,
+                stop,
+                next: 0,
+                scratch: String::new(),
+            };
+            let result = cleanup(&clean, &mut trace);
+            if let Some(i) = stop {
+                assert_eq!(result.unwrap_err(), format!("command failed: {}", STEPS[i]));
+                assert_eq!(trace.next, i + 1);
+            } else {
+                result.unwrap();
+                assert_eq!(trace.next, STEPS.len());
+            }
+            assert_eq!(trace.gh.deletions, u32::from(trace.next > 4));
+            assert_eq!(trace.gh.ref_deletions, u32::from(trace.next > 10));
+        }
     }
 
     #[test]

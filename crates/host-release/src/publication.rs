@@ -62,6 +62,13 @@ spec fn confirmed_reference(fields: [Option<&str>;3], reference: &str, object: &
         && policy::text_pair((fields@[2],object))
 }
 
+/// Creation and both cleanup observations must refer to the same annotated tag.
+fn matches_reference(fields: [Option<&str>;3], reference: &str, object: &str) -> (matched: bool)
+    ensures matched == confirmed_reference(fields, reference, object),
+{
+    policy::text_fields(&[(fields[0],reference),(fields[1],"tag"),(fields[2],object)])
+}
+
 /// A successful readback after a failed request permits use, but cannot prove creation.
 fn record_reference<R,V>(created: Result<[Option<&str>;3],String>, reference:&str, object:&str,
     record:R, verify:V) -> (out:Result<(),String>)
@@ -87,8 +94,7 @@ fn record_reference<R,V>(created: Result<[Option<&str>;3],String>, reference:&st
             }
         },
         Ok(fields) => {
-            let pairs = [(fields[0],reference),(fields[1],"tag"),(fields[2],object)];
-            if policy::text_fields(&pairs) { record() }
+            if matches_reference(fields, reference, object) { record() }
             else { Err("E_RELEASE_PUBLICATION: tag creation response differs from the requested ref".to_string()) }
         },
     }
@@ -365,6 +371,45 @@ pub fn matches_cleanup_release(wanted: u64, observed: Option<u64>, same_tag: boo
     ensures owned == (wanted > 0 && observed == Some(wanted) && same_tag && same_target),
 {
     wanted > 0 && observed == Some(wanted) && same_tag && same_target
+}
+
+spec fn cleanup_name(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && bytes != seq![46u8] && bytes != seq![46u8,46]
+        && forall|i: int| 0 <= i < bytes.len() ==> policy::name_byte(#[trigger] bytes[i])
+}
+
+fn valid_cleanup_request(prefix: &str, repository: Option<(&str,&str)>, oid: &str)
+    -> (ok: bool)
+    ensures ok == (cleanup_name(prefix.spec_bytes()) && policy::release_oid(oid.spec_bytes())
+        && repository is Some && cleanup_name(repository.unwrap().0.spec_bytes())
+        && cleanup_name(repository.unwrap().1.spec_bytes())),
+{
+    let Some((owner, repo)) = repository else { return false; };
+    policy::name(prefix.as_bytes()) && policy::name(owner.as_bytes())
+        && policy::name(repo.as_bytes()) && policy::valid_release_oid(oid.as_bytes())
+}
+
+/// A nonzero exit can still have removed the object. Observe it with the
+/// same command session and identifier. Return the first failed operation.
+fn delete_then_read<'a, C, D, R>(commands: C, resource: &'a str, delete: D, read: R)
+    -> (out: Result<(i32, bool), String>)
+    where D: FnOnce(C, &'a str) -> Result<(C, i32), String>,
+          R: FnOnce(C, &'a str) -> Result<bool, String>,
+    requires delete.requires((commands,resource)), forall|c:C| read.requires((c,resource)),
+    ensures
+        (out matches Err(e) && delete.ensures((commands,resource), Err(e))) ||
+        exists|after: C, code: i32| #[trigger] delete.ensures((commands,resource), Ok((after,code)))
+            && match out {
+                Err(e) => read.ensures((after,resource), Err(e)),
+                Ok((exit, present)) => exit == code && read.ensures((after,resource), Ok(present)),
+            },
+{
+    let response = delete(commands, resource);
+    assert(delete.ensures((commands,resource), response));
+    let (after, code) = response?;
+    let remaining = read(after, resource);
+    assert(read.ensures((after,resource), remaining));
+    Ok((code, remaining?))
 }
 
 /// A replacement under the same tag prevents even the lookup by release ID.
@@ -2261,19 +2306,14 @@ pub mod content {
         cleanup(args, &mut Github(tempfile::tempdir().map_err(error)?))
     }
 
-    // verus-boundary 3435f05ce41b79fc8e2df07ea67eb859fea774fbb25efaeccd307825828aa2e0 Read ownership and GitHub fields, provide the DELETE and leased push callbacks, and report failures from the verified cleanup steps.
+    // verus-boundary 0d809fa8c4fc9734919d5765033345965219bc7372655b78fd59bb16d28c7ef5 Project arguments and API fields, initialize Git and bind both delete_then_read calls to the original release or leased reference.
     pub fn cleanup(args: &[String], commands: &mut impl Commands) -> Result<(), String> {
         let [path, repo, prefix, oid] = args else {
             return Err(error(
                 "usage: cleanup-created-assets EVENTS REPOSITORY EXPECTED_TAG_PREFIX TARGET_COMMIT",
             ));
         };
-        if !name(prefix)
-            || !repo
-                .split_once('/')
-                .is_some_and(|(a, b)| name(a) && name(b))
-            || !policy::valid_release_oid(oid.as_bytes())
-        {
+        if !valid_cleanup_request(prefix, repo.split_once('/'), oid) {
             return Err(error("invalid cleanup scope"));
         }
         let Some(owned) = read_ownership(Path::new(path), repo, prefix, oid)? else {
@@ -2301,17 +2341,15 @@ pub mod content {
             )
         });
         let outcome = remove_release(id, record, || -> Result<_, String> {
-            let deleted = commands.execute(
-                "gh",
-                &[
-                    "api".into(),
-                    "--method".into(),
-                    "DELETE".into(),
-                    endpoint.clone(),
-                ],
-            )?;
-            let remaining = api(commands, "GET", endpoint, None, true)?.is_some();
-            Ok((deleted.exit, remaining))
+            delete_then_read(
+                &mut *commands,
+                &endpoint,
+                |session, path| {
+                    let deleted = api_request(session, "DELETE", path, None)?;
+                    Ok((session, deleted.exit))
+                },
+                |session, path| Ok(api(session, "GET", path.to_owned(), None, true)?.is_some()),
+            )
         })?;
         let ref_oid = match tag_after_release(outcome, owned.ref_oid.as_deref()) {
             Ok(Some(value)) => value,
@@ -2324,17 +2362,22 @@ pub mod content {
         };
         let replacement = release_by_pending_tag(repo, tag, commands)?.is_some();
         let ref_endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
-        let matches_owned = |row: &Value| {
-            policy::text_fields(&[
-                (row["ref"].as_str(), &format!("refs/tags/{tag}")),
-                (row["object"]["type"].as_str(), "tag"),
-                (row["object"]["sha"].as_str(), ref_oid),
-            ])
+        let reference = format!("refs/tags/{tag}");
+        let matches_owned = |row: &Value, expected: &str| {
+            matches_reference(
+                [
+                    row["ref"].as_str(),
+                    row["object"]["type"].as_str(),
+                    row["object"]["sha"].as_str(),
+                ],
+                expected,
+                ref_oid,
+            )
         };
         if !inspect_tag(replacement, || -> Result<_, String> {
             Ok(api(commands, "GET", ref_endpoint.clone(), None, true)?
                 .as_ref()
-                .is_some_and(matches_owned))
+                .is_some_and(|row| matches_owned(row, &reference)))
         })? {
             return Ok(());
         }
@@ -2372,25 +2415,33 @@ pub mod content {
                 if status.exit != 0 {
                     return Err(error("could not prepare Git ref cleanup"));
                 }
-                let status = commands.execute(
-                    "git",
-                    &[
-                        "-C".into(),
-                        scratch,
-                        "-c".into(),
-                        "credential.helper=".into(),
-                        "-c".into(),
-                        "credential.helper=!gh auth git-credential".into(),
-                        "push".into(),
-                        format!("--force-with-lease=refs/tags/{tag}:{ref_oid}"),
-                        format!("https://github.com/{repo}.git"),
-                        format!(":refs/tags/{tag}"),
-                    ],
-                )?;
-                let remaining = api(commands, "GET", ref_endpoint, None, true)?
-                    .as_ref()
-                    .is_some_and(matches_owned);
-                Ok((status.exit, remaining))
+                delete_then_read(
+                    commands,
+                    &reference,
+                    |session, reference| {
+                        let status = session.execute(
+                            "git",
+                            &[
+                                "-C".into(),
+                                scratch,
+                                "-c".into(),
+                                "credential.helper=".into(),
+                                "-c".into(),
+                                "credential.helper=!gh auth git-credential".into(),
+                                "push".into(),
+                                format!("--force-with-lease={reference}:{ref_oid}"),
+                                format!("https://github.com/{repo}.git"),
+                                format!(":{reference}"),
+                            ],
+                        )?;
+                        Ok((session, status.exit))
+                    },
+                    |session, reference| {
+                        Ok(api(session, "GET", ref_endpoint, None, true)?
+                            .as_ref()
+                            .is_some_and(|row| matches_owned(row, reference)))
+                    },
+                )
             },
         )?;
         match result {
