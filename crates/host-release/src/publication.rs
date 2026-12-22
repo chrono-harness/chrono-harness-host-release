@@ -9,6 +9,8 @@ use crate::verified_recipe::{delivery as policy, same_text};
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 fn line_break(character: char) -> (split: bool)
@@ -17,6 +19,79 @@ fn line_break(character: char) -> (split: bool)
 {
     matches!(character, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e'
         | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Only a new annotated object for this tag and commit can back a new ref.
+fn annotation_oid<'a>(sha: Option<&'a str>, tag: Option<&str>, expected: &str,
+    kind: Option<&str>, target: Option<&str>, commit: &str)
+    -> (out: Result<&'a str, &'static str>)
+    ensures out == match sha {
+        Some(id) if policy::release_oid(id.spec_bytes()) =>
+            if policy::text_pair((tag,expected)) && policy::text_pair((kind,"commit"))
+                && policy::text_pair((target,commit)) { Ok(id) }
+            else { Err("annotated tag response differs from the requested target") },
+        _ => Err("invalid annotated tag OID"),
+    },
+{
+    let id = match sha {
+        Some(id) if policy::valid_release_oid(id.as_bytes()) => id,
+        _ => return Err("invalid annotated tag OID"),
+    };
+    let fields = [(tag,expected),(kind,"commit"),(target,commit)];
+    if policy::text_fields(&fields) { Ok(id) }
+    else { Err("annotated tag response differs from the requested target") }
+}
+
+/// Existing tags require readback, never a new ownership event.
+fn claim_or_verify<C,E,V,N>(commands:C, lookup:Result<bool,E>, verify:V, create:N)
+    -> (out:Result<(),E>)
+    where V: FnOnce(C)->Result<(),E>, N: FnOnce(C)->Result<(),E>,
+    requires lookup == Ok(true) ==> verify.requires((commands,)),
+        lookup == Ok(false) ==> create.requires((commands,)),
+    ensures match lookup {
+        Err(e) => out == Err(e),
+        Ok(true) => verify.ensures((commands,),out),
+        Ok(false) => create.ensures((commands,),out),
+    },
+{
+    if lookup? { verify(commands) } else { create(commands) }
+}
+
+spec fn confirmed_reference(fields: [Option<&str>;3], reference: &str, object: &str) -> bool {
+    policy::text_pair((fields@[0],reference)) && policy::text_pair((fields@[1],"tag"))
+        && policy::text_pair((fields@[2],object))
+}
+
+/// A successful readback after a failed request permits use, but cannot prove creation.
+fn record_reference<R,V>(created: Result<[Option<&str>;3],String>, reference:&str, object:&str,
+    record:R, verify:V) -> (out:Result<(),String>)
+    where R:FnOnce()->Result<(),String>, V:FnOnce()->Result<(),String>,
+    requires created is Err ==> verify.requires(()),
+        created is Ok && confirmed_reference(created->Ok_0,reference,object) ==> record.requires(()),
+    ensures match created {
+        Ok(fields) => if confirmed_reference(fields,reference,object) { record.ensures((),out) }
+            else { out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: tag creation response differs from the requested ref"@ },
+        Err(original) => match out {
+            Ok(()) => verify.ensures((),out),
+            Err(e) => e == original && exists|ignored:String| verify.ensures((),Err(ignored)),
+        },
+    },
+{
+    match created {
+        Err(original) => {
+            let observed = verify();
+            assert(verify.ensures((),observed));
+            match observed {
+                Ok(_) => observed,
+                Err(_cause) => { assert(verify.ensures((),Err(_cause))); Err(original) },
+            }
+        },
+        Ok(fields) => {
+            let pairs = [(fields[0],reference),(fields[1],"tag"),(fields[2],object)];
+            if policy::text_fields(&pairs) { record() }
+            else { Err("E_RELEASE_PUBLICATION: tag creation response differs from the requested ref".to_string()) }
+        },
+    }
 }
 
 pub enum OwnershipStep { Request, Draft, Tag, Refuse }
@@ -1896,7 +1971,7 @@ pub mod content {
         ))
     }
 
-    // verus-boundary 0d666fd6e4a5e6bdd4bb76d6d2a14d4714ffcf7ce3849b058a175dad99ed3220 Create and read back the annotated tag and native GitHub reference.
+    // verus-boundary 4673b4868b8952290c57c9150e34e4b701305b568e6c6c9042fcf4135bedc1ef Supply GitHub fields and record_event to claim_or_verify, annotation_oid and record_reference.
     fn claim_tag(
         events: &mut Option<fs::File>,
         repo: &str,
@@ -1907,47 +1982,62 @@ pub mod content {
     ) -> Result<(), String> {
         let reference = format!("refs/tags/{tag}");
         let endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
-        if api(commands, "GET", endpoint, None, true)?.is_some() {
-            return verify_tag(repo, tag, oid, commands, false);
-        }
-        let object=api(commands,"POST",format!("repos/{repo}/git/tags"),Some(json!({
-            "tag":tag,"message":format!("Verified assets for GitHub release {id}"),"object":oid,"type":"commit"
-        })),false)?.ok_or_else(|| error("missing annotated tag object"))?;
-        let tag_oid = object["sha"]
-            .as_str()
-            .filter(|sha| policy::valid_release_oid(sha.as_bytes()))
-            .ok_or_else(|| error("invalid annotated tag OID"))?;
-        if object["tag"] != tag
-            || object["object"]["type"] != "commit"
-            || object["object"]["sha"] != oid
-        {
-            return Err(error(
-                "annotated tag response differs from the requested target",
-            ));
-        }
-        let created = api(
+        let existing = api(commands, "GET", endpoint, None, true).map(|row| row.is_some());
+        claim_or_verify(
             commands,
-            "POST",
-            format!("repos/{repo}/git/refs"),
-            Some(json!({"ref":reference,"sha":tag_oid})),
-            false,
-        );
-        match created {
-            Ok(Some(row))
-                if row["ref"] == reference
-                    && row["object"]["type"] == "tag"
-                    && row["object"]["sha"] == tag_oid =>
-            {
-                record_event(
-                    events,
-                    json!({"event":"tag-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id,"ref_oid":tag_oid}),
+            existing,
+            |commands| verify_tag(repo, tag, oid, commands, false),
+            |commands| {
+                let object = api(
+                    commands,
+                    "POST",
+                    format!("repos/{repo}/git/tags"),
+                    Some(json!({
+                        "tag":tag,"message":format!("Verified assets for GitHub release {id}"),
+                        "object":oid,"type":"commit"
+                    })),
+                    false,
+                )?
+                .ok_or_else(|| error("missing annotated tag object"))?;
+                let tag_oid = annotation_oid(
+                    object["sha"].as_str(),
+                    object["tag"].as_str(),
+                    tag,
+                    object["object"]["type"].as_str(),
+                    object["object"]["sha"].as_str(),
+                    oid,
                 )
-            }
-            Ok(_) => Err(error(
-                "tag creation response differs from the requested ref",
-            )),
-            Err(original) => verify_tag(repo, tag, oid, commands, false).map_err(|_| original),
-        }
+                .map_err(error)?;
+                let created = api(
+                    commands,
+                    "POST",
+                    format!("repos/{repo}/git/refs"),
+                    Some(json!({"ref":reference,"sha":tag_oid})),
+                    false,
+                );
+                let fields = match created {
+                    Ok(Some(ref row)) => Ok([
+                        row["ref"].as_str(),
+                        row["object"]["type"].as_str(),
+                        row["object"]["sha"].as_str(),
+                    ]),
+                    Ok(None) => Ok([None; 3]),
+                    Err(original) => Err(original),
+                };
+                record_reference(
+                    fields,
+                    &reference,
+                    tag_oid,
+                    || {
+                        record_event(
+                            events,
+                            json!({"event":"tag-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id,"ref_oid":tag_oid}),
+                        )
+                    },
+                    || verify_tag(repo, tag, oid, commands, false),
+                )
+            },
+        )
     }
 
     #[derive(Deserialize)]
