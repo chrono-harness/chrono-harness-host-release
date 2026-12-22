@@ -1967,8 +1967,8 @@ mod content_assets {
                 Reply { exit, stdout },
             )
         };
-        let mut mock = Mock {
-            calls: [call(
+        let fetch = |dir: &Path, exit, bytes: &[u8]| {
+            call(
                 "gh",
                 &[
                     "release",
@@ -1979,12 +1979,69 @@ mod content_assets {
                     "--pattern",
                     "tool",
                     "--dir",
-                    payload.to_str().unwrap(),
+                    dir.to_str().unwrap(),
                 ],
-                0,
-                vec![],
-            )]
-            .into(),
+                exit,
+                bytes.to_vec(),
+            )
+        };
+        for (exit, write_error) in [(0, false), (23, false), (23, true)] {
+            let other = tempfile::tempdir().unwrap();
+            let dir = other.path().join("payload");
+            let mut failed = Mock {
+                calls: [fetch(&dir, exit, b"original")].into(),
+                payload: dir.join("tool"),
+            };
+            let wrong_pin = |key: &str| match key {
+                "TARGET_COMMIT" => panic!("prepare must not require a publication target"),
+                "SHA256" => Ok("a".repeat(64)),
+                _ => env(key),
+            };
+            if write_error {
+                struct Full;
+                impl std::io::Write for Full {
+                    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                        assert_eq!(bytes, b"original");
+                        Err(std::io::Error::other("output full"))
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let err =
+                    qualification_step("prepare", other.path(), &wrong_pin, &mut failed, &mut Full)
+                        .unwrap_err();
+                assert_eq!(err, "E_RELEASE_PUBLICATION: output full");
+            } else {
+                let mut output = vec![];
+                let result = qualification_step(
+                    "prepare",
+                    other.path(),
+                    &wrong_pin,
+                    &mut failed,
+                    &mut output,
+                );
+                assert_eq!(output, b"original");
+                if exit == 0 {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .ends_with("downloaded qualification binary differs from SHA256")
+                    );
+                    assert_eq!(
+                        fs::metadata(&failed.payload).unwrap().permissions().mode() & 0o111,
+                        0
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), exit);
+                    assert!(!failed.payload.exists());
+                }
+            }
+            assert!(failed.calls.is_empty());
+            assert!(fs::read(&envfile).unwrap().is_empty());
+        }
+        let mut mock = Mock {
+            calls: [fetch(&payload, 0, &[])].into(),
             payload: fixture.clone(),
         };
         let mut output = vec![];
@@ -1998,9 +2055,52 @@ mod content_assets {
             0
         );
         assert_eq!(output, b"payload/tool: OK\n");
+        let missing_target = |key: &str| match key {
+            "TARGET_COMMIT" => Err("target unavailable".to_string()),
+            _ => env(key),
+        };
+        for step in ["cleanup", "readback", "other"] {
+            assert_eq!(
+                qualification_step(step, work, &missing_target, &mut mock, &mut output)
+                    .unwrap_err(),
+                "target unavailable"
+            );
+        }
+        assert!(
+            qualification_step("other", work, &env, &mut mock, &mut output)
+                .unwrap_err()
+                .ends_with("unknown qualification step")
+        );
         let ownership = work.join("ownership.jsonl");
         let events: String = [("draft-create-requested", None, None), ("draft-created", Some(7u64),None), ("tag-created", Some(7u64),Some(TAG_OID))].iter().map(|(event,release,reference)| format!("{}\n",json!({"repository":"org/repo","tag":"test-82-3","target_commit":OID,"event":event,"release_id":release,"ref_oid":reference}))).collect();
+        for incomplete in [
+            events.lines().take(2).collect::<Vec<_>>().join("\n"),
+            events.replace("test-82-3", "test-82-2"),
+        ] {
+            fs::write(&ownership, incomplete).unwrap();
+            assert!(
+                qualification_step("readback", work, &env, &mut mock, &mut output)
+                    .unwrap_err()
+                    .ends_with("missing confirmed temporary release and tag")
+            );
+        }
         fs::write(&ownership, &events).unwrap();
+        mock.calls.push_back(call(
+            "gh",
+            &["api", "repos/org/repo/releases/7"],
+            27,
+            b"partial JSON".to_vec(),
+        ));
+        output.clear();
+        assert_eq!(
+            qualification_step("readback", work, &env, &mut mock, &mut output).unwrap(),
+            27
+        );
+        assert_eq!(
+            fs::read(work.join("release.json")).unwrap(),
+            b"partial JSON"
+        );
+        assert!(output.is_empty() && mock.calls.is_empty());
         let row = json!({"id":6,"name":"tool","state":"uploaded","size":7,"digest":format!("sha256:{pin}")});
         let public = json!({"id":7,"tag_name":"test-82-3","draft":false,"assets":[row]});
         let metadata = |value: &Value| {

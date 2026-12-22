@@ -533,6 +533,79 @@ pub fn public_page_id(id: Option<u64>, draft: Option<bool>, observed_tag: Option
     }
 }
 
+/// Only preparation runs without a publication target. Keep the first error
+/// from the workflow environment, even when an unknown step was supplied.
+fn dispatch_qualification<C,P,T,L,R>(step:&str, context:C, prepare:P, target:T, cleanup:L, readback:R)
+    -> (out:Result<i32,String>)
+    where P:FnOnce(C)->Result<i32,String>, T:FnOnce()->Result<String,String>,
+          L:FnOnce(C,String)->Result<i32,String>, R:FnOnce(C,String)->Result<i32,String>,
+    requires
+        prepare.requires((context,)), target.requires(()),
+        forall|oid:String| cleanup.requires((context,oid)),
+        forall|oid:String| readback.requires((context,oid)),
+    ensures if step@ == "prepare"@ { prepare.ensures((context,),out) }
+        else {
+            (out matches Err(e) && target.ensures((),Err(e))) ||
+            exists|oid:String| #[trigger] target.ensures((),Ok(oid)) &&
+                if step@ == "cleanup"@ { cleanup.ensures((context,oid),out) }
+                else if step@ == "readback"@ { readback.ensures((context,oid),out) }
+                else { out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: unknown qualification step"@ }
+        },
+{
+    if same_text(step,"prepare") { return prepare(context); }
+    let observed = target();
+    assert(target.ensures((),observed));
+    let oid = observed?;
+    if same_text(step,"cleanup") { cleanup(context,oid) }
+    else if same_text(step,"readback") { readback(context,oid) }
+    else { Err("E_RELEASE_PUBLICATION: unknown qualification step".to_string()) }
+}
+
+/// Save command output even on a nonzero exit. A failed write has priority.
+fn after_qualification_output<F>(saved:Result<(),String>, exit:i32, next:F)
+    -> (out:Result<i32,String>)
+    where F:FnOnce()->Result<i32,String>,
+    requires saved is Ok && exit == 0 ==> next.requires(()),
+    ensures match saved {
+        Err(e) => out == Err(e),
+        Ok(()) => if exit != 0 { out == Ok(exit) } else { next.ensures((),out) },
+    },
+{
+    saved?;
+    if exit != 0 { Ok(exit) } else { next() }
+}
+
+/// Neither the executable bit nor the workflow tag may be set on a mismatch.
+fn activate_qualification<F>(identity:Result<(String,u64),String>, pin:&str, activate:F)
+    -> (out:Result<i32,String>)
+    where F:FnOnce()->Result<(),String>,
+    requires activate.requires(()),
+    ensures match identity {
+        Err(e) => out == Err(e),
+        Ok((actual,_)) => if actual@ != pin@ {
+            out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: downloaded qualification binary differs from SHA256"@
+        } else {
+            (out == Ok(0) && activate.ensures((),Ok(()))) ||
+            (out matches Err(e) && activate.ensures((),Err(e)))
+        },
+    },
+{
+    let (digest, _) = identity?;
+    if !same_text(digest.as_str(),pin) {
+        return Err("E_RELEASE_PUBLICATION: downloaded qualification binary differs from SHA256".to_string());
+    }
+    let activated = activate();
+    assert(activate.ensures((),activated));
+    activated?;
+    Ok(0)
+}
+
+fn qualification_owner(owned:&Ownership, tag:&str) -> (ok:bool)
+    ensures ok == (owned.tag@ == tag@ && owned.ref_oid.is_some()),
+{
+    same_text(owned.tag.as_str(),tag) && owned.ref_oid.is_some()
+}
+
 /// Qualification reads the public release created by this workflow attempt.
 pub fn qualification_release(owned: u64, actual: Option<u64>, draft: Option<bool>, observed_tag: Option<&str>, tag: &str) -> (valid: bool)
     ensures valid == (owned > 0 && actual == Some(owned) && draft == Some(false)
@@ -2137,7 +2210,7 @@ pub mod content {
 
     /// Runs inside the temporary publication job. The workflow supplies the fixed
     /// asset and keeps the cleanup step eligible after a failed readback.
-    // verus-boundary f538c45b8d5b0237c3b92496c169eb7caaf7245f5d49bb98690a80c3b15246ac Run the configured temporary publication commands and feed qualification_release and installation_asset.
+    // verus-boundary be050583cfe2aa17c9bddcfe1c47c44b1bf05b09a2fe8d50f81b8815d1bd2b2a Supply dispatch_qualification with environment, file, permission, command and GitHub observations for prepare, cleanup and readback.
     pub fn qualification_step(
         step: &str,
         work: &Path,
@@ -2157,137 +2230,138 @@ pub mod content {
         let payload = work.join("payload");
         let binary = payload.join(&asset);
         let ownership = work.join("ownership.jsonl");
-        if step == "prepare" {
-            let version = env("VERSION")?;
-            let expected = env("SHA256")?;
-            let run = env("GITHUB_RUN_ID")?.parse::<u64>().map_err(error)?;
-            let attempt = env("GITHUB_RUN_ATTEMPT")?.parse::<u64>().map_err(error)?;
-            if !publication_attempt(run, attempt) || !policy::valid_digest(&expected) {
-                return Err(error("invalid qualification attempt or digest"));
-            }
-            fs::create_dir(&payload).map_err(error)?;
-            let reply = commands.execute(
-                "gh",
-                &[
-                    "release".into(),
-                    "download".into(),
-                    version,
-                    "--repo".into(),
-                    repo,
-                    "--pattern".into(),
-                    asset.clone(),
-                    "--dir".into(),
-                    payload.to_string_lossy().into_owned(),
-                ],
-            )?;
-            output.write_all(&reply.stdout).map_err(error)?;
-            if reply.exit != 0 {
-                return Ok(reply.exit);
-            }
-            let (digest, _) = crate::files::file_identity(&binary)?;
-            if digest != expected {
-                return Err(error("downloaded qualification binary differs from SHA256"));
-            }
-            writeln!(output, "payload/{asset}: OK").map_err(error)?;
-            let mut permissions = fs::metadata(&binary).map_err(error)?.permissions();
-            permissions.set_mode(permissions.mode() | 0o111);
-            fs::set_permissions(binary, permissions).map_err(error)?;
-            let mut github_env = fs::OpenOptions::new()
-                .append(true)
-                .open(env("GITHUB_ENV")?)
-                .map_err(error)?;
-            writeln!(github_env, "TAG={prefix}-{run}-{attempt}").map_err(error)?;
-            return Ok(0);
-        }
-        let target = env("TARGET_COMMIT")?;
-        if step == "cleanup" {
-            let mut events = fs::File::open(&ownership).map_err(error)?;
-            std::io::copy(&mut events, output).map_err(error)?;
-            output.flush().map_err(error)?;
-            let reply = commands.execute(
-                binary
-                    .to_str()
-                    .ok_or_else(|| error("non-UTF-8 binary path"))?,
-                &[
-                    "cleanup-created-assets".into(),
-                    ownership.to_string_lossy().into_owned(),
-                    repo,
-                    prefix,
-                    target,
-                ],
-            )?;
-            output.write_all(&reply.stdout).map_err(error)?;
-            return Ok(reply.exit);
-        }
-        if step != "readback" {
-            return Err(error("unknown qualification step"));
-        }
-        let tag = env("TAG")?;
-        let pin = env("SHA256")?;
-        let consumer = env("GITHUB_SHA")?;
-        let owned = read_ownership(&ownership, &repo, &prefix, &target)?
-            .filter(|owned| owned.tag == tag && owned.ref_oid.is_some())
-            .ok_or_else(|| error("missing confirmed temporary release and tag"))?;
-        let response = commands.execute(
-            "gh",
-            &[
-                "api".into(),
-                format!("repos/{repo}/releases/{}", owned.release),
-            ],
-        )?;
-        fs::write(work.join("release.json"), &response.stdout).map_err(error)?;
-        if response.exit != 0 {
-            return Ok(response.exit);
-        }
-        let release = crate::codec::json(&response.stdout)?;
-        if !qualification_release(
-            owned.release,
-            release["id"].as_u64(),
-            release["draft"].as_bool(),
-            release["tag_name"].as_str(),
-            &tag,
-        ) {
-            return Err(error(
-                "temporary public release identity differs from ownership",
-            ));
-        }
-        let rows = release["assets"]
-            .as_array()
-            .ok_or_else(|| error("missing release assets"))?;
-        let names: Vec<_> = rows.iter().map(|row| row["name"].as_str()).collect();
-        let row = match policy::installation_asset(&names, &asset) {
-            policy::NamedAsset::Found(index) => &rows[index],
-            policy::NamedAsset::Missing => return Err(error("missing qualification asset")),
-            policy::NamedAsset::Duplicate => return Err(error("duplicate qualification asset")),
-        };
-        let id = row["id"]
-            .as_u64()
-            .filter(|id| policy::positive(Some(*id)))
-            .ok_or_else(|| error("invalid qualification asset ID"))?;
-        let downloaded = work.join("downloaded");
-        let reply = commands.execute(
-            "gh",
-            &[
-                "api".into(),
-                "-H".into(),
-                "Accept: application/octet-stream".into(),
-                format!("repos/{repo}/releases/assets/{id}"),
-            ],
-        )?;
-        fs::write(&downloaded, &reply.stdout).map_err(error)?;
-        if reply.exit != 0 {
-            return Ok(reply.exit);
-        }
-        let digest = verify_release_readback(
-            &[asset, pin, downloaded.to_string_lossy().into_owned()],
-            row.to_string().as_bytes(),
-        )?;
-        writeln!(
-            output,
-            "downloaded: OK\nasset_id={id} sha256={digest} consumer={consumer}"
+        dispatch_qualification(
+            step,
+            (commands, output, repo, asset, prefix),
+            |(commands, output, repo, asset, prefix)| {
+                let version = env("VERSION")?;
+                let expected = env("SHA256")?;
+                let run = env("GITHUB_RUN_ID")?.parse::<u64>().map_err(error)?;
+                let attempt = env("GITHUB_RUN_ATTEMPT")?.parse::<u64>().map_err(error)?;
+                if !publication_attempt(run, attempt) || !policy::valid_digest(&expected) {
+                    return Err(error("invalid qualification attempt or digest"));
+                }
+                fs::create_dir(&payload).map_err(error)?;
+                let reply = commands.execute(
+                    "gh",
+                    &[
+                        "release".into(),
+                        "download".into(),
+                        version,
+                        "--repo".into(),
+                        repo,
+                        "--pattern".into(),
+                        asset.clone(),
+                        "--dir".into(),
+                        payload.to_string_lossy().into_owned(),
+                    ],
+                )?;
+                let saved = output.write_all(&reply.stdout).map_err(error);
+                after_qualification_output(saved, reply.exit, || {
+                    activate_qualification(crate::files::file_identity(&binary), &expected, || {
+                        writeln!(output, "payload/{asset}: OK").map_err(error)?;
+                        let mut permissions = fs::metadata(&binary).map_err(error)?.permissions();
+                        permissions.set_mode(permissions.mode() | 0o111);
+                        fs::set_permissions(&binary, permissions).map_err(error)?;
+                        let mut github_env = fs::OpenOptions::new()
+                            .append(true)
+                            .open(env("GITHUB_ENV")?)
+                            .map_err(error)?;
+                        writeln!(github_env, "TAG={prefix}-{run}-{attempt}").map_err(error)
+                    })
+                })
+            },
+            || env("TARGET_COMMIT"),
+            |(commands, output, repo, _, prefix), target| {
+                let mut events = fs::File::open(&ownership).map_err(error)?;
+                std::io::copy(&mut events, output).map_err(error)?;
+                output.flush().map_err(error)?;
+                let reply = commands.execute(
+                    binary
+                        .to_str()
+                        .ok_or_else(|| error("non-UTF-8 binary path"))?,
+                    &[
+                        "cleanup-created-assets".into(),
+                        ownership.to_string_lossy().into_owned(),
+                        repo,
+                        prefix,
+                        target,
+                    ],
+                )?;
+                output.write_all(&reply.stdout).map_err(error)?;
+                Ok(reply.exit)
+            },
+            |(commands, output, repo, asset, prefix), target| {
+                let tag = env("TAG")?;
+                let pin = env("SHA256")?;
+                let consumer = env("GITHUB_SHA")?;
+                let owned = read_ownership(&ownership, &repo, &prefix, &target)?
+                    .filter(|owned| qualification_owner(owned, &tag))
+                    .ok_or_else(|| error("missing confirmed temporary release and tag"))?;
+                let response = commands.execute(
+                    "gh",
+                    &[
+                        "api".into(),
+                        format!("repos/{repo}/releases/{}", owned.release),
+                    ],
+                )?;
+                let saved = fs::write(work.join("release.json"), &response.stdout).map_err(error);
+                after_qualification_output(saved, response.exit, || {
+                    let release = crate::codec::json(&response.stdout)?;
+                    if !qualification_release(
+                        owned.release,
+                        release["id"].as_u64(),
+                        release["draft"].as_bool(),
+                        release["tag_name"].as_str(),
+                        &tag,
+                    ) {
+                        return Err(error(
+                            "temporary public release identity differs from ownership",
+                        ));
+                    }
+                    let rows = release["assets"]
+                        .as_array()
+                        .ok_or_else(|| error("missing release assets"))?;
+                    let names: Vec<_> = rows.iter().map(|row| row["name"].as_str()).collect();
+                    let row = match policy::installation_asset(&names, &asset) {
+                        policy::NamedAsset::Found(index) => &rows[index],
+                        policy::NamedAsset::Missing => {
+                            return Err(error("missing qualification asset"));
+                        }
+                        policy::NamedAsset::Duplicate => {
+                            return Err(error("duplicate qualification asset"));
+                        }
+                    };
+                    let id = row["id"]
+                        .as_u64()
+                        .filter(|id| policy::positive(Some(*id)))
+                        .ok_or_else(|| error("invalid qualification asset ID"))?;
+                    let downloaded = work.join("downloaded");
+                    let reply = commands.execute(
+                        "gh",
+                        &[
+                            "api".into(),
+                            "-H".into(),
+                            "Accept: application/octet-stream".into(),
+                            format!("repos/{repo}/releases/assets/{id}"),
+                        ],
+                    )?;
+                    let saved = fs::write(&downloaded, &reply.stdout).map_err(error);
+                    after_qualification_output(saved, reply.exit, || {
+                        let digest = verify_release_readback(
+                            &[asset, pin, downloaded.to_string_lossy().into_owned()],
+                            row.to_string().as_bytes(),
+                        )?;
+                        writeln!(
+                            output,
+                            "downloaded: OK\nasset_id={id} sha256={digest} consumer={consumer}"
+                        )
+                        .map_err(error)?;
+                        Ok(0)
+                    })
+                })
+            },
         )
-        .map_err(error)?;
-        Ok(0)
     }
 
     // verus-boundary d3a36a79c5df5bfb56f95abbc68d4e47422dc6f8a11f1caaf71a966719c7cd6e Bind native arguments, environment and streams for the publication command.
