@@ -10,7 +10,11 @@
 
 ## 准备工作区
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 由 `.chrono-harness/ci/install.sh` 安装登记的检查工具。各分支、标签和 detached HEAD 使用相同规则。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。每次普通安装为[安装请求](installer/request.json)中的每个 Chrono 命令解析最新公开正式版。请求单独固定安装期间使用的 Host Release 解析器版本和平台摘要。安装后运行的 `chrono-host-release` 使用自己的 `stable` 选择。核对版本时，将执行文件摘要与发行资产和 `.chrono-harness/state/tool-selection/versions.toml` 中的记录对照。
+
+[模板答案](template-answers.yml)默认选择 `stable`。用 `tool_versions` 逐项覆盖时须同步渲染后的安装请求。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 可选择各工具的最新测试版，也可换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。各分支、标签和 detached HEAD 使用相同规则。
+
+安装器按[平台配置](config.json)为登记在 `.chrono-harness/bin/` 下的程序建立链接。使用 `mise exec -- chrono-host-release template-next-version-v1` 运行[首次命令](../README.zh-CN.md#安装并首次运行)。[mise 配方](../.config/mise/conf.d/chrono-harness.toml)提供选版前的默认值，并固定 Rust 与 Verus 配对。CI 检测、单元和汇总使用[固定组件 Action](ci/fixed-components/action.yml)和 [CI 安装器](ci/install.sh)，固定引用由依赖更新 PR 独立维护。
 
 开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。失败时先看诊断，保留上次指南直到刷新成功。完整中文规则和本仓开发步骤见 [中文指南](../CLAUDE.zh-CN.md)。
 
