@@ -1908,6 +1908,10 @@ mod content_assets {
         ref_deletions: u32,
         branch_ref: Option<Value>,
         ref_denied: bool,
+        annotation_reply: Option<Value>,
+        reference_reply: Option<Value>,
+        lose_reference_reply: bool,
+        tag_posts: Vec<String>,
     }
     #[test]
     fn temporary_qualification_uses_the_owned_public_asset_and_preserves_cleanup_after_failure() {
@@ -2166,7 +2170,15 @@ mod content_assets {
                     json!({"ref":"refs/tags/content-123","object":{"type":if self.tag.as_deref()==Some(TAG_OID) {"tag"} else {"commit"},"sha":self.tag}})
                 }
                 ("POST", "repos/org/repo/git/tags") => {
-                    json!({"tag":"content-123","sha":TAG_OID,"object":{"type":"commit","sha":OID}})
+                    self.tag_posts.push("annotation".into());
+                    assert_eq!(
+                        self.request,
+                        json!({"tag":"content-123","message":"Verified assets for GitHub release 7",
+                            "object":OID,"type":"commit"})
+                    );
+                    self.annotation_reply.take().unwrap_or_else(|| {
+                        json!({"tag":"content-123","sha":TAG_OID,"object":{"type":"commit","sha":OID}})
+                    })
                 }
                 ("GET", ep) if ep == format!("repos/org/repo/git/tags/{TAG_OID}") => {
                     let message = if self.wrong_tag_message {
@@ -2178,12 +2190,24 @@ mod content_assets {
                 }
                 ("POST", "repos/org/repo/git/refs") => {
                     assert!(self.tag.is_none());
+                    self.tag_posts.push("ref".into());
+                    assert_eq!(
+                        self.request,
+                        json!({"ref":"refs/tags/content-123","sha":TAG_OID})
+                    );
                     if self.ref_denied {
                         exit = 1;
                         json!({"status":"403","message":"Resource not accessible by integration"})
                     } else {
                         self.tag = Some(TAG_OID.into());
-                        json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+                        if self.lose_reference_reply {
+                            exit = 1;
+                            Value::Null
+                        } else {
+                            self.reference_reply.take().unwrap_or_else(|| {
+                                json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+                            })
+                        }
                     }
                 }
                 ("DELETE", "repos/org/repo/releases/7") => {
@@ -2490,6 +2514,89 @@ mod content_assets {
             assert_eq!(gh.deletions, u32::from(scenario == "new"));
         }
     }
+    #[test]
+    fn only_a_confirmed_new_tag_can_grant_cleanup_ownership() {
+        for case in ["confirmed", "existing", "lost", "denied"] {
+            let (tmp, args) = request();
+            let (publish, clean) = event_request(tmp.path(), &args, "events");
+            let mut gh = Github {
+                tag: (case == "existing").then(|| TAG_OID.to_owned()),
+                lose_reference_reply: case == "lost",
+                ref_denied: case == "denied",
+                ..Default::default()
+            };
+            let result = publish_assets(&publish, &mut gh);
+            if case == "denied" {
+                assert!(result.unwrap_err().ends_with("repos/org/repo/git/refs"));
+            } else {
+                assert_eq!(result.unwrap(), "published content-123");
+            }
+            if case == "existing" {
+                assert!(gh.tag_posts.is_empty());
+            } else {
+                assert_eq!(gh.tag_posts, ["annotation", "ref"]);
+            }
+            let log = events(&clean);
+            if case == "confirmed" {
+                assert_eq!(log.len(), 3);
+                assert_eq!(
+                    log[2],
+                    json!({"event":"tag-created","repository":"org/repo","tag":"content-123",
+                        "target_commit":OID,"release_id":7,"ref_oid":TAG_OID})
+                );
+            } else {
+                assert_eq!(log.len(), 2);
+            }
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.ref_deletions, u32::from(case == "confirmed"));
+            assert_eq!(
+                gh.tag.as_deref(),
+                matches!(case, "existing" | "lost").then_some(TAG_OID)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_tag_replies_stop_before_publication_and_never_grant_ownership() {
+        for (annotation, path, value) in [
+            (true, "/sha", json!("0".repeat(40))),
+            (true, "/tag", json!("content-other")),
+            (true, "/object/type", json!("tree")),
+            (true, "/object/sha", json!(TAG_OID)),
+            (false, "/ref", json!("refs/tags/content-other")),
+            (false, "/object/type", json!("commit")),
+            (false, "/object/sha", json!(OID)),
+            (false, "/object", Value::Null),
+        ] {
+            let (tmp, args) = request();
+            let (publish, clean) = event_request(tmp.path(), &args, "events");
+            let mut gh = Github::default();
+            let mut reply = if annotation {
+                json!({"tag":"content-123","sha":TAG_OID,"object":{"type":"commit","sha":OID}})
+            } else {
+                json!({"ref":"refs/tags/content-123","object":{"type":"tag","sha":TAG_OID}})
+            };
+            *reply.pointer_mut(path).unwrap() = value;
+            if annotation {
+                gh.annotation_reply = Some(reply);
+            } else {
+                gh.reference_reply = Some(reply);
+            }
+            let err = publish_assets(&publish, &mut gh).unwrap_err();
+            if annotation {
+                assert_eq!(gh.tag_posts, ["annotation"]);
+                assert!(err.contains("annotated tag"), "{err}");
+            } else {
+                assert_eq!(gh.tag_posts, ["annotation", "ref"]);
+                assert!(err.contains("tag creation response differs"), "{err}");
+            }
+            assert_eq!(gh.patches, 0);
+            assert_eq!(events(&clean).len(), 2);
+            cleanup(&clean, &mut gh).unwrap();
+            assert_eq!(gh.ref_deletions, 0);
+        }
+    }
+
     #[test]
     fn cleanup_never_contacts_github_for_incomplete_or_inconsistent_journals() {
         struct NoCommands;
