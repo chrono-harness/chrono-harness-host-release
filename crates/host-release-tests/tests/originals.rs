@@ -2491,6 +2491,61 @@ mod content_assets {
         }
     }
     #[test]
+    fn cleanup_never_contacts_github_for_incomplete_or_inconsistent_journals() {
+        struct NoCommands;
+        impl Commands for NoCommands {
+            fn body(&mut self, value: &Value) -> Result<String, String> {
+                panic!("unexpected request body {value}")
+            }
+            fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+                panic!("unexpected {program} {args:?}")
+            }
+        }
+
+        let (temp, args) = request();
+        let (publish, clean) = event_request(temp.path(), &args, "events");
+        cleanup(&clean, &mut NoCommands).unwrap();
+        publish_assets(&publish, &mut Github::default()).unwrap();
+        let rows = events(&clean);
+        assert_eq!(rows.len(), 3);
+        let check = |lines: &[String]| {
+            fs::write(&clean[0], lines.join("\r\n")).unwrap();
+            cleanup(&clean, &mut NoCommands)
+        };
+        let log: Vec<_> = rows.iter().map(Value::to_string).collect();
+        check(&[]).unwrap();
+        check(&log[..1]).unwrap();
+        let sequence = "invalid creation event sequence";
+        let scope = "creation event is outside the requested cleanup scope";
+        for indices in [&[1][..], &[0, 2], &[0, 0], &[0, 1, 1], &[0, 1, 2, 2]] {
+            let lines: Vec<_> = indices.iter().map(|&i: &usize| log[i].clone()).collect();
+            assert!(check(&lines).unwrap_err().ends_with(sequence));
+        }
+        for (index, key, value, reason) in [
+            (0, "tag", json!("content-"), scope),
+            (0, "tag", json!("contentX123"), scope),
+            (0, "repository", json!("other/repo"), scope),
+            (1, "target_commit", json!(TAG_OID), scope),
+            (1, "tag", json!("content-456"), scope),
+            (1, "release_id", json!(0), sequence),
+            (2, "release_id", json!(8), sequence),
+            (2, "tag", json!("content-456"), scope),
+            (2, "ref_oid", json!("0".repeat(40)), sequence),
+        ] {
+            let mut altered = rows[index].clone();
+            altered[key] = value;
+            let mut lines = log.clone();
+            lines[index] = altered.to_string();
+            lines.push("{".into());
+            let message = check(&lines).unwrap_err();
+            assert!(message.ends_with(reason), "{index} {key}: {message}");
+        }
+        let mut trailing = log;
+        trailing.push("{".into());
+        assert!(check(&trailing).unwrap_err().contains("EOF"));
+    }
+
+    #[test]
     fn cleanup_respects_ownership_and_requires_actual_disappearance() {
         for case in [
             "release remains",

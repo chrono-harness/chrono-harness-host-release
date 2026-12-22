@@ -131,7 +131,7 @@ pub open spec fn segment(all: Seq<u8>, at: int, part: Seq<u8>) -> bool {
         && forall|i: int| 0 <= i < part.len() ==> all[at+i] == part[i]
 }
 
-fn matches_at(all: &[u8], at: usize, part: &[u8]) -> (ok: bool)
+pub(crate) fn matches_at(all: &[u8], at: usize, part: &[u8]) -> (ok: bool)
     ensures ok == segment(all@, at as int, part@),
 {
     if at > all.len() || part.len() > all.len() - at { return false; }
