@@ -1507,6 +1507,65 @@ fn milestone_release_selection_keeps_first_tie_and_last_final() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn roadmap_fixed_and_rolling_targets_use_different_sources() {
+    use policy::roadmap::version_target;
+    let fixed = version_target(0u8, Some("1.0.0"), false,
+        |_:u8, _:&'static str| -> (r:Result<(u8,Option<String>),String>)
+            requires false { Ok((2,None)) },
+        |_:u8, _:&'static str, _:&str, _:Option<String>| -> (r:Result<(u8,String),String>)
+            requires false { Err("unexpected".to_string()) });
+    assert(fixed is Ok && fixed->Ok_0.0 == 0
+        && fixed->Ok_0.1.unwrap()@ == "v"@ + "1.0.0"@);
+    let malformed = version_target(0u8, Some("1.0.0"), true,
+        |c:u8, cmd:&'static str| -> (r:Result<(u8,Option<String>),String>)
+            requires c == 0 && cmd@ == "template-latest-stable-v1"@,
+            ensures r is Err && r->Err_0@ == "missing flag"@ { Err("missing flag".to_string()) },
+        |_:u8, _:&'static str, _:&str, _:Option<String>| -> (r:Result<(u8,String),String>)
+            requires false { Err("unexpected".to_string()) });
+    assert(malformed is Err && malformed->Err_0@ == "missing flag"@);
+    let rolling = version_target(0u8, Some("1.0.0"), true,
+        |c:u8, cmd:&'static str| -> (r:Result<(u8,Option<String>),String>)
+            requires c == 0 && cmd@ == "template-latest-stable-v1"@,
+            ensures r is Ok && r->Ok_0.0 == 1 && r->Ok_0.1 is Some
+                && r->Ok_0.1.unwrap()@ == "v1.2.9"@
+        { Ok((1,Some("v1.2.9".to_string()))) },
+        |c:u8, cmd:&'static str, floor:&str, tag:Option<String>| -> (r:Result<(u8,String),String>)
+            requires c == 1 && cmd@ == "template-next-version-v1"@ && floor@ == "1.0.0"@
+                && tag is Some && tag.unwrap()@ == "v1.2.9"@,
+            ensures r is Ok && r->Ok_0.0 == 2 && r->Ok_0.1@ == "1.2.10"@
+        { Ok((2,"1.2.10".to_string())) });
+    assert(rolling is Ok && rolling->Ok_0.0 == 2 && rolling->Ok_0.1 is Some
+        && rolling->Ok_0.1.unwrap()@ == "v"@ + "1.2.10"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_failed_links_do_not_decode_milestones() {
+    let failed = policy::roadmap::decode_catalog(0u8, 9u8, 7u8,
+        |c:u8, cmd:&'static str, rows:u8| -> (r:Result<(u8,u8),String>)
+            requires c == 0 && cmd@ == "roadmap-v1"@ && rows == 9,
+            ensures r is Err && r->Err_0@ == "missing link"@
+        { Err("missing link".to_string()) },
+        |_:u8, _:&'static str, _:u8| -> (r:Result<(u8,u8),String>)
+            requires false { Ok((1,7)) });
+    assert(failed is Err && failed->Err_0@ == "missing link"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_unchanged_refresh_skips_patch_and_changed_refresh_propagates_rejection() {
+    use policy::roadmap::{client::Method, refresh_if_changed};
+    let same = refresh_if_changed(10, true, 0, "text", "text", "closed",
+        |_:Method, _:&'static str, _:&str| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(same == Ok(()));
+    proof { reveal_strlit("text"); reveal_strlit(""); }
+    let changed = refresh_if_changed(30, true, 2, "", "text", "open",
+        |method:Method, state:&'static str, description:&str| -> (r:Result<(),String>)
+            requires method == Method::UpdateMilestone(30) && state@ == "open"@ && description@ == "text"@,
+            ensures r is Err && r->Err_0@ == "denied"@
+        { Err("denied".to_string()) });
+    assert(changed is Err && changed->Err_0@ == "denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn roadmap_keeps_duplicates_and_rows_across_empty_pages() {
     use policy::roadmap::client::{flatten_pages, page_rows};
     let pages = vec![vec![2u8, 2u8], vec![], vec![4u8]];

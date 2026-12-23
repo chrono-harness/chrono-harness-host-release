@@ -6816,6 +6816,126 @@ mod injected_roadmap {
     }
 
     #[test]
+    fn roadmap_cli_attributes_version_and_link_errors_before_issues() {
+        let root = tempfile::tempdir().unwrap();
+        let start = json!({"operation":"sync-roadmap","plan":{
+            "version":"1.0.0","kind":"copier","version_policy":"next_patch"
+        }});
+        for (with_flag, field, command) in [
+            (false, "prerelease", "template-latest-stable-v1"),
+            (true, "html_url", "roadmap-v1"),
+        ] {
+            let mut release =
+                json!({"tag_name":"v1.0.0","draft":false,"published_at":"2025-01-01"});
+            if with_flag {
+                release["prerelease"] = json!(false);
+            }
+            let rows = json!({"data":[release]});
+            let milestones = json!({"data":[]});
+            let input = format!("{start}\n{rows}\n{milestones}\n");
+            let out = run_cli(root.path(), "roadmap-client-v1", &[], input.as_bytes(), &[]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("missing field `{field}`\n")
+            );
+            let frames: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(frames.len(), 3, "{frames:?}");
+            assert_eq!(frames[0]["method"], "listReleases");
+            assert_eq!(frames[1]["method"], "listMilestones");
+            assert_eq!(
+                frames[2],
+                json!({"failed_command":command,"error":{
+                    "message":format!("Command failed: chrono-host-release {command}"),
+                    "status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null
+                }})
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_assigns_then_ensures_and_refreshes_including_new_milestones() {
+        let release = |tag: &str, preview: bool| {
+            json!({
+                "tag_name":tag,"published_at":"2026-12-15","draft":false,
+                "prerelease":preview,"html_url":format!("https://example/{tag}")
+            })
+        };
+        let block = |label: &str, tag: &str| {
+            format!(
+                "<!-- chrono-harness release -->\n{label} [{tag}](https://example/{tag})\n<!-- /chrono-harness release -->"
+            )
+        };
+        for assign in [true, false] {
+            let issues = if assign {
+                json!([{"number":51,"state":"open"},{"number":52,"state":"open","pull_request":{}},
+                    {"number":53,"state":"open","milestone":{}},{"number":54,"state":"closed"},
+                    {"number":55,"state":"open"}])
+            } else {
+                json!([])
+            };
+            let mut replies = vec![
+                json!({"operation":"sync-roadmap","event_tag":"v1.2.9",
+                    "plan":{"version":"1.0.0","kind":"copier","version_policy":"next_patch"}}),
+                json!({"data":[release("v1.1.0",false),release("v1.2.10-beta",true),release("v1.2.9",false)]}),
+                json!({"data":[{"title":"unmanaged"},{"title":"v1.1.0","number":10}]}),
+                json!({"data":issues}),
+            ];
+            let mut steps = vec![(
+                "createMilestone",
+                json!({"title":"v1.2.10"}),
+                json!({"number":20,"title":"v1.2.10"}),
+            )];
+            if assign {
+                for issue in [51, 55] {
+                    steps.push((
+                        "update",
+                        json!({"issue_number":issue,"milestone":20}),
+                        json!({}),
+                    ));
+                }
+            }
+            steps.extend([
+                ("createMilestone",json!({"title":"v1.2.9"}),json!({"number":30,"title":"v1.2.9"})),
+                ("getMilestone",json!({"milestone_number":10}),
+                    json!({"number":10,"state":"closed","open_issues":0,"description":block("正式版","v1.1.0")})),
+                ("getMilestone",json!({"milestone_number":20}),
+                    json!({"number":20,"state":"closed","open_issues":0,"description":"note"})),
+                ("updateMilestone",json!({"milestone_number":20,"state":"open",
+                    "description":format!("note\n\n{}",block("测试版","v1.2.10-beta"))}),json!({})),
+                ("getMilestone",json!({"milestone_number":30}),
+                    json!({"number":30,"state":"closed","open_issues":2})),
+                ("updateMilestone",json!({"milestone_number":30,"state":"open",
+                    "description":block("正式版","v1.2.9")}),json!({})),
+            ]);
+            for (_, _, data) in &steps {
+                replies.push(json!({"data":data}));
+            }
+            let (result, frames) = exchange(replies.clone());
+            assert_eq!(result, Ok(0), "{frames:?}");
+            assert_eq!(frames.len(), steps.len() + 4);
+            assert_eq!(frames.last(), Some(&json!({"done":true})));
+            for (i, (method, params, _)) in steps.iter().enumerate() {
+                let mut expected =
+                    json!({"namespace":"issues","method":method,"params":params,"paginate":false});
+                if *method == "createMilestone" {
+                    expected["append_result_to"] = json!("milestones");
+                }
+                assert_eq!(frames[3 + i], expected);
+                let mut failed = replies[..4 + i].to_vec();
+                failed.push(json!({"error":{"status":403}}));
+                let (exit, stopped) = exchange(failed);
+                assert_eq!(exit, Ok(2));
+                assert_eq!(&stopped[..4 + i], &frames[..4 + i]);
+                assert_eq!(&stopped[4 + i..], &[json!({"rejected":true})]);
+            }
+        }
+    }
+
+    #[test]
     fn roadmap_rejections_stop_at_the_failed_list_or_first_assignment() {
         let mut replies = vec![json!({"operation":"sync-roadmap","plan":null})];
         let steps = [
