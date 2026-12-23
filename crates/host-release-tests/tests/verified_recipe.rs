@@ -571,6 +571,54 @@ fn component_refresh_requires_the_existing_component_set_and_digests() {
     expect_recipe(platform_status(true, true, true) matches PlatformStatus::Accept);
 }
 
+#[cfg(verus_keep_ghost)]
+fn history_final_source_never_reads<H: policy::source_history::History>(stream: &mut H)
+    requires old(stream).pending() == set!["tip"@],
+{
+    use policy::source_history::{scan, Event};
+    let ghost before = stream.trace();
+    let result = scan(stream, &["tip"]);
+    assert(set!["tip"@].remove("tip"@) =~= Set::<Seq<char>>::empty());
+    match result {
+        Ok(done) => {
+            assert(!done);
+            assert(stream.trace() == before.push(Event::Line("tip"@, Ok(()))));
+        }
+        Err(e) => assert(stream.trace() == before.push(Event::Line("tip"@, Err(e)))),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn history_boundary_choices() {
+    use policy::source_history::next_page;
+    let chain = ["tip", "first"];
+    let related = ["side", "first"];
+    let side = ["side", "tip"];
+    let missing = next_page(128, &chain, Ok(None));
+    let done = next_page(128, &chain, Ok(Some(&side)));
+    let deeper = next_page(128, &chain, Ok(Some(&related)));
+    let empty = next_page(128, &[], Ok(Some(&side)));
+    let failure = next_page(128, &chain, Err("unreadable".to_string()));
+    let overflow = next_page(u64::MAX, &chain, Ok(Some(&related)));
+    assert(missing == Ok(None) && done == Ok(None) && deeper == Ok(Some(256)));
+    assert(empty is Err && empty->Err_0@ == "empty first-parent history"@);
+    assert(failure is Err && failure->Err_0@ == "unreadable"@);
+    assert(overflow is Err && overflow->Err_0@ == "git history depth overflow"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn history_only_unmatched_sources<H: policy::source_history::History>(stream: &mut H)
+    requires !old(stream).pending().contains("tip"@), old(stream).pending().contains("other"@),
+{
+    let ghost before = stream.trace();
+    let scan = policy::source_history::scan(stream, &["tip"]);
+    reveal_with_fuel(policy::source_history::continued, 2);
+    reveal_with_fuel(policy::source_history::remaining, 2);
+    assert(scan == Ok(true));
+    assert(stream.trace() == before);
+    assert(stream.pending().contains("other"@));
+}
+
 #[test]
 fn exact_tag_claims_require_the_advertised_object() {
     use policy::source_history::{source_tag, SourceTag};
