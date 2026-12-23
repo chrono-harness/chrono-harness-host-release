@@ -48,9 +48,11 @@ use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Debug, PartialEq, Deserialize, Serialize)
+)]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct SourceObservation {
     pub commit: Option<String>,
     pub tree: Option<String>,

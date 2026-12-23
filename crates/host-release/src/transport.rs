@@ -94,8 +94,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub struct ExecutableIdentity {
     pub sha256: String,
     pub size: u64,
@@ -131,8 +130,7 @@ impl ExecutableIdentity {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub struct ArchiveIdentity {
     pub sha256: String,
     pub size: u64,
@@ -146,7 +144,6 @@ impl ArchiveIdentity {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub struct PackedExecutable {
     pub executable: ExecutableIdentity,
     pub archive: ArchiveIdentity,

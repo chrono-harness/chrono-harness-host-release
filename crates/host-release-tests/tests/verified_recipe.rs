@@ -1528,6 +1528,66 @@ fn scheduled_pages_requires_the_same_successful_workflow_and_commit() {
     expect_recipe(!delivery::landed_run(&fields, "repo", file_checks, "main", "sha"));
 }
 
+#[cfg(verus_keep_ghost)]
+fn export_success_keeps_the_original_producer<P,W,B,E: policy::frontend::Export<P,W,B>>(
+    io: &mut E, original: &policy::frontend::Producer<P>, running: &policy::transport::ExecutableIdentity)
+{
+    use policy::frontend::{export_checked, ExportEvent};
+    let ghost n = io.events().len() as int;
+    let result = export_checked(io, original, running, Ok(()));
+    if result.is_ok() {
+        assert(running.sha256@ == original.installed.sha256@);
+        assert(running.size == original.installed.size);
+        assert(io.events().len() == n + 4);
+        assert(io.events()[n] matches ExportEvent::Pack(source,Ok((_,packed)))
+            && source == original.source && packed.executable.mode == original.installed.mode);
+        assert(io.events()[n+1] matches ExportEvent::Retain(Ok(_)));
+        assert(io.events()[n+2] matches ExportEvent::Source(Ok(last))
+            && last.dirty == original.source.dirty);
+        assert(io.events()[n+3] matches ExportEvent::Manifest(written,_,_,_,None)
+            && written == *original);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn export_rejects_mode_drift_and_distinguishes_an_absent_field() {
+    use policy::{bootstrap::SourceObservation, transport::ExecutableIdentity};
+    let a = ExecutableIdentity {sha256:"same".to_string(), size:10, mode:493};
+    let b = ExecutableIdentity {sha256:"same".to_string(), size:10, mode:448};
+    assert(policy::frontend::content_matches(&a,&b));
+    let packed = policy::frontend::same(&a,&b);
+    assert(!packed);
+    let before = SourceObservation {commit:None,tree:None,dirty:Some(false),error:None};
+    let after = SourceObservation {commit:None,tree:None,dirty:Some(false),error:Some("".to_string())};
+    let matched = policy::frontend::same_source(&before,&after);
+    assert(!matched);
+}
+
+#[cfg(verus_keep_ghost)]
+struct ToolField(u8);
+
+#[cfg(verus_keep_ghost)]
+impl policy::receipt::Field for ToolField {
+    closed spec fn equals(&self, rhs: &Self) -> bool { self.0 == rhs.0 }
+    fn agrees(&self, rhs: &Self) -> bool { self.0 == rhs.0 }
+}
+
+#[cfg(verus_keep_ghost)]
+fn compiler_fingerprint_keeps_direct_tools_and_resolves_each_proxy() {
+    use policy::receipt::compiler_pair;
+    let x = ToolField(1);
+    let y = ToolField(2);
+    let z = ToolField(3);
+    let proxy = (&x,&x,&x);
+    let cargo = (&y,&y,&y);
+    let rustc = (&z,&z,&z);
+    let direct = (&x,&x,&z);
+    let both = compiler_pair(proxy,proxy,proxy,cargo,rustc);
+    assert(both == (cargo,rustc));
+    let mixed = compiler_pair(proxy,direct,proxy,cargo,rustc);
+    assert(mixed == (direct,rustc));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_recovery_checks_the_entrypoint_paths_and_copied_bytes() {
     proof {

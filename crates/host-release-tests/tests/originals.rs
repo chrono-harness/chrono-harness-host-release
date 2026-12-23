@@ -1502,15 +1502,213 @@ fn template_cli_preserves_json_lines_and_silent_acceptance() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let command = "template-next-version-v1";
-    let host = root.join(command);
-    fs::create_dir(&host).unwrap();
-    // With a second word the template command is a host path, not a stdin request.
-    let request = br#"{"floor":"0.1.2","latest":"0.1.11"}"#;
+fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manifest() {
+    use chrono_host_release::recipe::NativeFrontend;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let digest = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let mut loaded = release_inputs();
+    loaded.recipe.native_jobs.insert(
+        "test".into(),
+        [
+            ("build".into(), "compile".into()),
+            ("verify".into(), "verify_job".into()),
+            ("collect".into(), "aggregate".into()),
+        ]
+        .into(),
+    );
+    let profile = ".chrono-harness/ci/bootstrap.json";
+    loaded.recipe.tools.insert("git".into(), "git".into());
+    loaded.recipe.native_frontends.insert(
+        "test".into(),
+        NativeFrontend {
+            job: "producer".into(),
+            directory: "frontend".into(),
+            executable: "release".into(),
+            bootstrap_report: "original.json".into(),
+            bootstrap_profile: profile.into(),
+            cost: "registered".into(),
+        },
+    );
+    let methods = recipe_files(&root, loaded);
+    mock(&root, "chrono-judge-registration");
+    mock(&root, "chrono-host-bootstrap");
+    mock(&root, "git");
+    let workflow = ".github/workflows/chrono-release.yml";
+    fs::create_dir_all(root.join(".chrono-harness/ci")).unwrap();
+    fs::write(
+        root.join(".chrono-harness/ci/release.json"),
+        json!({"workflow_path":workflow}).to_string(),
+    )
+    .unwrap();
+    let executable = std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap();
+    let installed = ".chrono-harness/bin/chrono-host-release";
+    let path = root.join(installed);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let size = fs::copy(&executable, &path).unwrap();
+    let mode = if fs::metadata(&executable).unwrap().permissions().mode() & 0o7777 == 0o755 {
+        0o711
+    } else {
+        0o755
+    };
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    let hash = digest(&fs::read(&path).unwrap());
+    let source = json!({"commit":"a".repeat(40),"tree":"b".repeat(40),"dirty":false,"error":null});
+    let raw = "{\"build\":true}\n";
+    let bytes = b"out\x00log";
+    fs::write(root.join("stream"), bytes).unwrap();
+    let checkout = json!({"source":source,"platform":{"system":"Linux","machine":"x86_64"},
+        "report":raw,"summary":{"destinations":[installed],
+          "installed":[{"path":installed,"sha256":hash}],
+          "streams":[{"path":"stream","size":bytes.len(),"sha256":digest(bytes)}]}});
+    let blob = "d".repeat(40);
+    let run = |dir: &str, first: &Value, last: &Value, calls: &str, preflight: Option<&str>| {
+        let mut commands = json!({"sequence":[
+            {"program":"chrono-judge-registration","args":["execution-methods"],"stdin":{},"exit":0,
+                "stdout":methods.to_string(),"stderr":""},
+            {"program":"chrono-host-bootstrap","args":["original-report-v1"],"stdin":{"operation":"checkout","profile":profile},
+                "exit":0,"stdout":first.to_string(),"stderr":""},
+            {"program":"chrono-host-bootstrap","args":["original-report-v1"],"stdin":{"operation":"source"},
+                "exit":0,"stdout":last.to_string(),"stderr":""}]});
+        let mut vars = vec![
+            ("CHRONO_RELEASE_RUN", "42"),
+            ("CHRONO_RELEASE_ATTEMPT", "3"),
+            ("CHRONO_RELEASE_JOB", "producer"),
+        ];
+        if let Some(fault) = preflight {
+            let commit = source["commit"].as_str().unwrap();
+            commands["sequence"].as_array_mut().unwrap().insert(2,json!({"program":"git",
+                "args":["--no-replace-objects","rev-parse","--verify","--end-of-options",format!("{commit}:{workflow}")],
+                "stdout":format!("{blob}\n"),"stderr":"","exit":0,"fault":fault}));
+            vars.extend([
+                ("GITHUB_ACTIONS", "true"),
+                ("GITHUB_REPOSITORY", "owner/repository"),
+                ("GITHUB_WORKFLOW_SHA", commit),
+                (
+                    "GITHUB_WORKFLOW_REF",
+                    "owner/repository/.github/workflows/chrono-release.yml@refs/heads/dev",
+                ),
+            ]);
+        }
+        fs::write(root.join("mock.json"), commands.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(&root, ".", &[dir, "--export-frontend"], b"", &vars);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls,
+            "{dir}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if preflight.is_some() {
+            assert_eq!(out.stdout, format!("{blob}\n").as_bytes(), "{out:?}");
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+        out
+    };
+    let out = run("valid", &checkout, &source, "4", Some(""));
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let dir = root.join("valid");
+    assert_eq!(fs::read(dir.join("stream")).unwrap(), bytes);
+    assert_eq!(fs::read(dir.join("original.json")).unwrap(), raw.as_bytes());
+    let archive = fs::read(dir.join("executable.tar")).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("frontend.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest,
+        json!({"schema":"chrono-release-frontend/v1","source":source,
+        "system":"Linux","machine":"x86_64","workflow":{"path":workflow,
+            "workflow_commit":source["commit"],"source_commit":source["commit"],"blob":blob},
+        "lineage":{"kind":"github","job":"producer","run_id":"42","attempt":"3"},
+        "bootstrap":{"path":"original.json","sha256":digest(raw.as_bytes()),"size":raw.len()},
+        "archive":{"path":"executable.tar","size":archive.len(),"sha256":digest(&archive)},
+        "executable":{"path":"release","sha256":hash,"size":size,"mode":mode,"error":null}})
+    );
+    let mut changed = source.clone();
+    changed["tree"] = json!("c".repeat(40));
+    let out = run("drift", &checkout, &changed, "3", None);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_FRONTEND: frontend source changed during export\n"
+    );
+    assert!(root.join("drift/executable.tar").is_file());
+    assert_eq!(fs::read(root.join("drift/stream")).unwrap(), bytes);
+    assert!(!root.join("drift/frontend.json").exists());
+    let mut bad = checkout.clone();
+    bad["summary"]["installed"][0]["sha256"] = json!("0".repeat(64));
+    let out = run("bad", &bad, &source, "2", None);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_FRONTEND: original bootstrap installation differs from release frontend\n"
+    );
+    assert!(!root.join("bad").exists());
+    let out = run("changed-mode", &checkout, &source, "3", Some("mode"));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_FRONTEND: installed frontend changed during export\n"
+    );
+    assert!(root.join("changed-mode/executable.tar").is_file());
+    assert!(!root.join("changed-mode/original.json").exists());
+    assert!(!root.join("changed-mode/frontend.json").exists());
+    fs::write(path, b"other").unwrap();
+    let out = run("other", &bad, &source, "2", None);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_FRONTEND: executing frontend differs from bootstrap installation\n"
+    );
+    assert!(!root.join("other").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn compiler_fingerprint_projects_only_matching_proxies_to_their_own_active_compiler() {
+    use chrono_host_release::receipt::Verified;
+    let identity = |h: &str, size: u64, mode: u32| json!({"sha256":h,"size":size,"mode":mode});
+    let proxy = identity("shim", 10, 493);
+    let cargo = identity("cargo", 11, 493);
+    let rustc = identity("rustc", 12, 493);
+    let active = json!({"cargo":cargo,"rustc":rustc});
+    let mut row = Verified {
+        directory: Default::default(),
+        sha256: String::new(),
+        receipt: json!({}),
+    };
+    assert_eq!(row.compiler_fingerprint(), None);
+    row.receipt = json!({"environment":{"CARGO_INCREMENTAL":"0"},"toolchain":{
+      "versions":{"cargo":"1","rustc":"2"},"tools":{"rustup":proxy,"cargo":proxy,"rustc":proxy},
+      "active_compilers":active}});
+    row.receipt["toolchain"]["tools"]["cargo"]["path"] = json!("/bin/cargo");
+    let mut expected = json!({"versions":{"cargo":"1","rustc":"2"},"incremental":"0",
+        "active_compilers":active,"tools":active});
+    assert_eq!(row.compiler_fingerprint(), Some(expected.clone()));
+    for direct in [
+        identity("other", 10, 493),
+        identity("shim", 11, 493),
+        identity("shim", 10, 489),
+    ] {
+        for name in ["cargo", "rustc"] {
+            row.receipt["toolchain"]["tools"][name] = direct.clone();
+            expected["tools"][name] = direct.clone();
+            assert_eq!(row.compiler_fingerprint(), Some(expected.clone()));
+            row.receipt["toolchain"]["tools"][name] = proxy.clone();
+            expected["tools"][name] = active[name].clone();
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) -> Value {
     loaded.recipe.tools.insert("check".into(), "unused".into());
     for id in ["build", "verify", "collect"] {
         loaded
@@ -1528,8 +1726,22 @@ fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
     )
     .unwrap();
     fs::write(host.join("registry"), b"{}").unwrap();
-    mock(root, "chrono-judge-registration");
     let methods = json!({"check":[{"owner":"owner","operation":"check","tool":"check","argv":[]}]});
+    methods
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let command = "template-next-version-v1";
+    let host = root.join(command);
+    fs::create_dir(&host).unwrap();
+    // With a second word the template command is a host path, not a stdin request.
+    let request = br#"{"floor":"0.1.2","latest":"0.1.11"}"#;
+    let methods = recipe_files(&host, release_inputs());
+    mock(root, "chrono-judge-registration");
     replies(
         &host,
         &[(
