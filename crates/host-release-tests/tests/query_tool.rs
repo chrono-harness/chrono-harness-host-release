@@ -25,9 +25,59 @@ use std::{
     process::ExitCode,
 };
 #[cfg(not(verus_keep_ghost))]
+fn next_call<'a>(calls: &'a [Value], program: &str, args: &[String]) -> &'a Value {
+    let index: usize = fs::read_to_string("calls").unwrap().parse().unwrap();
+    fs::write("calls", (index + 1).to_string()).unwrap();
+    let call = &calls[index];
+    assert_eq!(call["program"], program);
+    assert_eq!(call["args"], json!(args));
+    call
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
+    use std::path::Path;
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    assert!(input.is_empty());
+    let program = env::current_exe().unwrap();
+    let program = program.file_name().unwrap().to_str().unwrap();
+    assert!(matches!(program, "git" | "gh"));
+    let directory = if args.first().is_some_and(|arg| arg == "-C") {
+        let dir = Path::new(&args[1]).canonicalize().unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(
+            dir.parent().unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        if args[2] == "init" {
+            fs::write("history", dir.to_str().unwrap()).unwrap();
+        } else {
+            assert_eq!(dir, Path::new(&fs::read_to_string("history").unwrap()));
+        }
+        args[1] = "<history>".into();
+        Some(dir)
+    } else {
+        None
+    };
+    let reply = next_call(calls, program, &args);
+    if let Some(boundary) = reply["shallow"].as_str() {
+        fs::write(directory.unwrap().join("shallow"), boundary).unwrap();
+    }
+    print!("{}", reply["stdout"].as_str().unwrap());
+    eprint!("{}", reply["stderr"].as_str().unwrap_or_default());
+    ExitCode::from(reply["exit"].as_u64().unwrap_or(0) as u8)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let replies: Value = serde_json::from_slice(&fs::read("mock.json").unwrap()).unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let Some(calls) = replies.as_array() {
+        if args != ["observed-command-v1"] {
+            return history(calls, args);
+        }
+    }
     if env::current_exe().unwrap().file_name().unwrap() == "curl" {
         assert_eq!(
             &args[..9],
@@ -85,43 +135,71 @@ fn main() -> ExitCode {
         std::io::stdin().read_to_end(&mut request).unwrap();
         let split = request.iter().position(|b| *b == b'\n').unwrap();
         let header: Value = serde_json::from_slice(&request[..split]).unwrap();
-        let spec = &header["command"];
-        let registration = spec["args"] == json!(["execution-methods"]);
-        let (program, seconds) = if registration {
-            assert_eq!(
-                std::path::Path::new(spec["program"].as_str().unwrap())
-                    .parent()
-                    .unwrap(),
-                std::path::Path::new(spec["env"]["PATH"].as_str().unwrap())
-            );
-            ("chrono-judge-registration", 10)
-        } else {
-            ("chrono-host-bootstrap", 20)
-        };
-        assert_eq!(
-            std::path::Path::new(spec["program"].as_str().unwrap())
-                .file_name()
-                .unwrap(),
-            program
-        );
-        for name in ["GH_TOKEN", "GIT_INDEX_FILE", "UNRELATED"] {
-            assert!(spec["env"].get(name).is_none());
-        }
-        assert_eq!(header["timeout"], json!({"secs":seconds,"nanos":0}));
-        let reply = &replies[serde_json::to_string(&spec["args"]).unwrap()];
-        assert_eq!(
-            serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
-            reply["stdin"]
-        );
-        let stdout = reply["stdout"].as_str().unwrap().as_bytes();
-        let stderr = reply["stderr"].as_str().unwrap().as_bytes();
         let hash = |b: &[u8]| {
             Sha256::digest(b)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         };
-        let mut receipt = json!({"argv":spec["args"],"cwd":env::current_dir().unwrap(),"launcher_pid":std::process::id(),"child_pid":78,"executable":spec["program"],"sha256":header["expected_sha256"],"environment_digest":"env","exit_signal":null,"exit_code":reply["exit"],"failure":null,"stdout_complete":true,"stderr_complete":true,"stdout_size":stdout.len(),"stderr_size":stderr.len(),"stdout_sha256":hash(stdout),"stderr_sha256":hash(stderr)});
+        let spec = &header["command"];
+        let reply = if let Some(calls) = replies.as_array() {
+            use std::{path::Path, time::Duration};
+            let gh = env::current_dir().unwrap().join("gh");
+            assert_eq!(
+                env::current_exe().unwrap().file_name().unwrap(),
+                "chrono-harness"
+            );
+            assert_eq!(
+                Path::new(spec["program"].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                gh.canonicalize().unwrap()
+            );
+            assert_eq!(spec["timeout_seconds"], 120);
+            assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
+            assert!(spec["env"].get("GH_TOKEN").is_none());
+            let digest = hash(&fs::read(gh).unwrap());
+            assert_eq!(header["expected_sha256"], digest);
+            assert!(request[split + 1..].is_empty());
+            let args: Vec<String> = serde_json::from_value(spec["args"].clone()).unwrap();
+            let reply = next_call(calls, "gh", &args);
+            let timeout: Duration = serde_json::from_value(header["timeout"].clone()).unwrap();
+            assert!(!timeout.is_zero());
+            assert!(timeout <= Duration::from_millis(reply["max_ms"].as_u64().unwrap()));
+            reply
+        } else {
+            let registration = spec["args"] == json!(["execution-methods"]);
+            let (program, seconds) = if registration {
+                assert_eq!(
+                    std::path::Path::new(spec["program"].as_str().unwrap())
+                        .parent()
+                        .unwrap(),
+                    std::path::Path::new(spec["env"]["PATH"].as_str().unwrap())
+                );
+                ("chrono-judge-registration", 10)
+            } else {
+                ("chrono-host-bootstrap", 20)
+            };
+            assert_eq!(
+                std::path::Path::new(spec["program"].as_str().unwrap())
+                    .file_name()
+                    .unwrap(),
+                program
+            );
+            for name in ["GH_TOKEN", "GIT_INDEX_FILE", "UNRELATED"] {
+                assert!(spec["env"].get(name).is_none());
+            }
+            assert_eq!(header["timeout"], json!({"secs":seconds,"nanos":0}));
+            let reply = &replies[serde_json::to_string(&spec["args"]).unwrap()];
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
+                reply["stdin"]
+            );
+            reply
+        };
+        let stdout = reply["stdout"].as_str().unwrap().as_bytes();
+        let stderr = reply["stderr"].as_str().unwrap().as_bytes();
+        let mut receipt = json!({"argv":spec["args"],"cwd":env::current_dir().unwrap(),"launcher_pid":std::process::id(),"child_pid":78,"executable":spec["program"],"sha256":header["expected_sha256"],"environment_digest":"env","exit_signal":null,"exit_code":reply["exit"],"failure":reply["failure"],"stdout_complete":true,"stderr_complete":true,"stdout_size":stdout.len(),"stderr_size":stderr.len(),"stdout_sha256":hash(stdout),"stderr_sha256":hash(stderr)});
         match reply["fault"].as_str() {
             Some("stdout-incomplete") => receipt["stdout_complete"] = json!(false),
             Some("stderr-incomplete") => receipt["stderr_complete"] = json!(false),

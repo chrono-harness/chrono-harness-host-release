@@ -1535,6 +1535,17 @@ fn install_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output
 
 #[cfg(not(verus_keep_ghost))]
 fn cli(root: &Path, command: &str, args: &[&str], input: &[u8]) -> std::process::Output {
+    run_cli(root, command, args, input, &[("GH_TOKEN", "example")])
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn run_cli(
+    root: &Path,
+    command: &str,
+    args: &[&str],
+    input: &[u8],
+    vars: &[(&str, &str)],
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -1542,7 +1553,7 @@ fn cli(root: &Path, command: &str, args: &[&str], input: &[u8]) -> std::process:
     let mut child = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
         .env_clear()
         .env("PATH", root)
-        .env("GH_TOKEN", "example")
+        .envs(vars.iter().copied())
         .current_dir(root)
         .arg(command)
         .args(args)
@@ -3827,200 +3838,269 @@ fn immutable_asset_upload_returns_the_verified_row_from_the_post_or_the_same_rel
     assert!(run(vec![]).is_err());
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn scripted_cli(
+    root: &Path,
+    command: &str,
+    args: &[&str],
+    input: &[u8],
+    calls: &[Value],
+) -> std::process::Output {
+    fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let out = run_cli(
+        root,
+        command,
+        args,
+        input,
+        &[("TMPDIR", root.to_str().unwrap())],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        calls.len().to_string(),
+        "{command} {args:?}: {out:?}"
+    );
+    out
+}
+
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries() {
-    use std::{
-        io::Write,
-        os::unix::fs::PermissionsExt,
-        process::{Command, Stdio},
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    mock(root, "git");
+    mock(root, "gh");
+    let endpoint = "https://github.com/example/host.git";
+    // 130 mainline commits and a merge. A tag on its other parent must never be emitted.
+    let oid = |n: u32| format!("{n:040x}");
+    let first = oid(1);
+    let tip = oid(132);
+    let side = oid(131);
+    let chain = std::iter::once(tip.clone())
+        .chain((1..=130).rev().map(oid))
+        .collect::<Vec<_>>();
+    let listing = format!(
+        "{first}\trefs/tags/cache-{first}\n{side}\trefs/tags/cache-other\n{side}\trefs/tags/cache-{side}\n{tip}\trefs/tags/cache-{tip}\n"
+    );
+    let git = |args: Value, stdout: &str| json!({"program":"git","args":args,"stdout":stdout});
+    let advertised = |prefix: &str, output: &str| {
+        vec![
+            git(
+                json!(["check-ref-format", format!("refs/tags/{prefix}{}", oid(0))]),
+                "",
+            ),
+            git(json!(["check-ref-format", "refs/heads/dev"]), ""),
+            git(
+                json!([
+                    "-c",
+                    "protocol.version=2",
+                    "ls-remote",
+                    "--tags",
+                    endpoint,
+                    format!("refs/tags/{prefix}*")
+                ]),
+                output,
+            ),
+        ]
     };
+    let branch = |protected: bool| {
+        json!({"program":"gh","args":["api","repos/example/host/branches/dev"],
+        "stdout":json!({"protected":protected,"commit":{"sha":tip}}).to_string()})
+    };
+    let run = |prefix, input: &[u8], calls: &[Value]| {
+        scripted_cli(
+            root,
+            "source-tag-history",
+            &["example/host", "dev", prefix],
+            input,
+            calls,
+        )
+    };
+    let mut calls = advertised("cache-", &listing);
+    calls.push(branch(true));
+    calls.push(git(
+        json!(["-C", "<history>", "init", "--bare", "--quiet"]),
+        "",
+    ));
+    let fetch = |depth| {
+        git(
+            json!([
+                "-C",
+                "<history>",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--filter=tree:0",
+                format!("--depth={depth}"),
+                endpoint,
+                tip
+            ]),
+            "",
+        )
+    };
+    let history = |rows: &[String]| {
+        git(
+            json!(["-C", "<history>", "rev-list", "--first-parent", tip]),
+            &format!("{}\n", rows.join("\n")),
+        )
+    };
+    let mut shallow = fetch(128);
+    shallow["shallow"] = json!(format!("{}\n", chain[127]));
+    calls.extend([shallow, history(&chain[..128])]);
+    let first_only = run("cache-", b"", &calls);
+    assert_eq!(first_only.status.code(), Some(0), "{first_only:?}");
+    assert!(first_only.stderr.is_empty());
+    assert_eq!(first_only.stdout, format!("{tip}\n").as_bytes());
+    let invalid = run("cache-", b"x", &calls);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(invalid.stdout, first_only.stdout);
+    assert_eq!(
+        invalid.stderr,
+        b"expected a newline to request the next source\n"
+    );
 
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
+    let mut deep = fetch(256);
+    deep["shallow"] = json!("");
+    calls.extend([deep, history(&chain)]);
+    let ok = run("cache-", b"\n\n", &calls);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    assert!(ok.stderr.is_empty());
+    assert_eq!(ok.stdout, format!("{tip}\n{first}\n").as_bytes());
+    calls.pop();
+    let failed = calls.last_mut().unwrap();
+    failed["exit"] = json!(23);
+    failed["stderr"] = json!("fetch refused");
+    let partial = run("cache-", b"\n", &calls);
+    assert_eq!(partial.status.code(), Some(2));
+    assert_eq!(partial.stdout, first_only.stdout);
+    assert!(partial.stderr.ends_with(b"fetch refused\n"));
+    let mut unprotected = advertised("cache-", &listing);
+    unprotected.push(branch(false));
+    let refused = run("cache-", b"", &unprotected);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        refused.stderr,
+        b"expected a protected branch with a fixed commit\n"
+    );
+    let empty = run("absent-", b"", &advertised("absent-", ""));
+    assert!(empty.status.success() && empty.stdout.is_empty() && empty.stderr.is_empty());
+    for invalid in [
+        format!("{tip}\trefs/tags/cache-{first}\n"),
+        format!(
+            "{}\trefs/tags/cache-{first}\n{first}\trefs/tags/cache-{first}^{{}}\n",
+            oid(133)
+        ),
+        format!("{first}\trefs/tags/cache-{first}^{{}}\n"),
+    ] {
+        let out = run("cache-", b"", &advertised("cache-", &invalid));
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
         assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            out.stderr
+                .starts_with(b"tag differs from its source: refs/tags/cache-")
         );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "--quiet"]);
-    // A side branch from the first commit and a merge after 130 mainline commits.
-    let mut history = String::new();
-    for index in 1..=130 {
-        history.push_str(&format!("commit refs/heads/dev\nmark :{index}\ncommitter CI <ci@example.invalid> {index} +0000\ndata 4\nmain\n"));
-        if index > 1 {
-            history.push_str(&format!("from :{}\n", index - 1));
-        }
-        history.push('\n');
     }
-    history.push_str("commit refs/heads/side\nmark :131\ncommitter CI <ci@example.invalid> 131 +0000\ndata 4\nside\nfrom :1\n\ncommit refs/heads/dev\ncommitter CI <ci@example.invalid> 132 +0000\ndata 5\nmerge\nfrom :130\nmerge :131\n\ndone\n");
-    let mut load = Command::new("git")
-        .args(["fast-import", "--quiet"])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    load.stdin
-        .take()
-        .unwrap()
-        .write_all(history.as_bytes())
-        .unwrap();
-    assert!(load.wait().unwrap().success());
-
-    let first = git(&["rev-parse", "dev~130"]);
-    let tip = git(&["rev-parse", "dev"]);
-    let side = git(&["rev-parse", "side"]);
-    for sha in [&first, &tip, &side] {
-        git(&["tag", &format!("cache-{sha}"), sha]);
-    }
-    git(&["tag", "cache-other", &side]);
-    let fake = root.join("gh");
-    fs::write(&fake, "#!/bin/sh\n[ \"$1\" = api ] && [ \"$2\" = repos/example/host/branches/dev ] || exit 2\nprintf '%s' \"$BRANCH_REPLY\"\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(root.to_owned())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let run = |prefix: &str, protected: bool, advance: &[u8]| {
-        let mut child = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
-            .args(["source-tag-history", "example/host", "dev", prefix])
-            .env("PATH", &path)
-            .env(
-                "BRANCH_REPLY",
-                json!({"protected":protected,"commit":{"sha":tip}}).to_string(),
-            )
-            .env("GIT_CONFIG_COUNT", "1")
-            .env(
-                "GIT_CONFIG_KEY_0",
-                format!("url.file://{}.insteadOf", root.display()),
-            )
-            .env("GIT_CONFIG_VALUE_0", "https://github.com/example/host.git")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(advance).unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let ok = run("cache-", true, b"\n\n");
-    assert!(
-        ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(ok.stdout).unwrap(),
-        format!("{tip}\n{first}\n")
-    );
-    let first_only = run("cache-", true, b"");
-    assert!(first_only.status.success());
-    assert_eq!(
-        String::from_utf8(first_only.stdout).unwrap(),
-        format!("{tip}\n")
-    );
-    assert!(!run("cache-", true, b"x").status.success());
-    assert!(!run("cache-", false, b"").status.success());
-    let empty = run("absent-", false, b"");
-    assert!(empty.status.success() && empty.stdout.is_empty());
-    git(&["tag", "-f", &format!("cache-{first}"), &tip]);
-    let mismatch = run("cache-", true, b"");
-    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
-    git(&[
-        "-c",
-        "user.name=CI",
-        "-c",
-        "user.email=ci@example.invalid",
-        "tag",
-        "-f",
-        "-a",
-        "-m",
-        "release",
-        &format!("cache-{first}"),
-        &first,
-    ]);
-    let annotated = run("cache-", true, b"");
-    assert!(!annotated.status.success() && annotated.stdout.is_empty());
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn release_document_observes_status_time_and_tag_on_the_cli() {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
-    let root = tempfile::tempdir().unwrap();
-    let gh = root.path().join("gh");
-    fs::write(&gh, r#"#!/bin/sh
-set -eu
-test "$1 $2 $3 $4 $5" = 'api --include --hostname github.com repos/example/host/releases/tags/r%2Fv1'
-case "$MODE" in
-  ok) printf 'HTTP/2.0 200 OK\r\nETag: 3\r\n\r\n{"tag_name":"r/v1"}';;
-  wrong) printf 'HTTP/2.0 200 OK\n\n{"tag_name":"other"}';;
-  missing) printf 'HTTP/2.0 404 Not Found\n\n{}'; exit 1;;
-  denied) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;;
-  busy) printf 'HTTP/2.0 429 Rate limit\nRetry-After: 50\n\n{}'; exit 1;;
-  both_bad) printf 'HTTP/2.0 429 Busy\nRetry-After: bad\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
-  dated) printf 'HTTP/2.0 429 Busy\nDate: Fri, 01 Jan 2021 00:00:00 GMT\nRetry-After: Fri, 01 Jan 2021 00:01:00 GMT\nX-RateLimit-Remaining: 1\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
-  reset) printf 'HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}'; exit 1;;
-  later) if test -f "$COUNT"; then printf 'HTTP/2.0 200 OK\n\n{"tag_name":"r/v1"}'; else touch "$COUNT"; printf 'HTTP/2.0 429 Busy\nRetry-After: 1\n\n{}'; exit 1; fi;;
-  stalled) exec sleep 12;;
-esac
-"#).unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        root.path().display(),
-        std::env::var("PATH").unwrap()
-    );
-    for (mode, budget, expected) in [
-        ("ok", "5000", Some("{\"tag_name\":\"r/v1\"}")),
-        ("missing", "5000", Some("null\n")),
-        ("wrong", "5000", None),
-        ("denied", "5000", None),
-        ("busy", "5000", None),
-        ("both_bad", "5000", None),
-        ("dated", "5000", None),
-        ("reset", "5000", None),
-        ("later", "10000", Some("{\"tag_name\":\"r/v1\"}")),
-        ("stalled", "100", None),
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    let reply = |exit: i32, stdout: &str, max_ms: u64| {
+        json!({
+            "program":"gh","args":["api","--include","--hostname","github.com","repos/example/host/releases/tags/r%2Fv1"],
+            "exit":exit,"stdout":stdout,"stderr":"","max_ms":max_ms
+        })
+    };
+    let document = r#"{"tag_name":"r/v1"}"#;
+    let over_budget = "GitHub rate limit exceeds release read budget\n";
+    for (exit, raw, expected, diagnostic) in [
+        (
+            0,
+            "HTTP/2.0 200 OK\r\nETag: 3\r\n\r\n{\"tag_name\":\"r/v1\"}",
+            document,
+            "",
+        ),
+        (1, "HTTP/2.0 404 Not Found\n\n{}", "null\n", ""),
+        (
+            0,
+            "HTTP/2.0 200 OK\n\n{\"tag_name\":\"other\"}",
+            "",
+            "release tag differs from request\n",
+        ),
+        (
+            1,
+            "HTTP/2.0 403 Forbidden\n\n{}",
+            "",
+            "gh release request failed (HTTP 403, exit 1)\n",
+        ),
+        (
+            1,
+            "HTTP/2.0 429 Rate limit\nRetry-After: 50\n\n{}",
+            "",
+            over_budget,
+        ),
+        (
+            1,
+            "HTTP/2.0 429 Busy\nRetry-After: bad\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}",
+            "",
+            "invalid GitHub Retry-After header\n",
+        ),
+        (
+            1,
+            "HTTP/2.0 429 Busy\nDate: Fri, 01 Jan 2021 00:00:00 GMT\nRetry-After: Fri, 01 Jan 2021 00:01:00 GMT\nX-RateLimit-Remaining: 1\nX-RateLimit-Reset: bad\n\n{}",
+            "",
+            over_budget,
+        ),
+        (
+            1,
+            "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}",
+            "",
+            "invalid GitHub X-RateLimit-Reset header\n",
+        ),
     ] {
-        let out = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
-            .args(["release-document", "example/host", "r/v1", budget])
-            .env("PATH", &path)
-            .env("MODE", mode)
-            .env("COUNT", root.path().join("attempt"))
-            .output()
-            .unwrap();
-        let diagnostic = match mode {
-            "both_bad" => Some("invalid GitHub Retry-After header"),
-            "reset" => Some("invalid GitHub X-RateLimit-Reset header"),
-            "dated" | "busy" => Some("GitHub rate limit exceeds release read budget"),
-            _ => None,
-        };
-        if let Some(message) = diagnostic {
-            let error = String::from_utf8_lossy(&out.stderr);
-            assert!(error.contains(message), "{mode}: {error}");
-        }
-        assert_eq!(
-            out.status.success(),
-            expected.is_some(),
-            "{mode}: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let out = scripted_cli(
+            root,
+            "release-document",
+            &["example/host", "r/v1", "5000"],
+            b"",
+            &[reply(exit, raw, 5000)],
         );
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            expected.unwrap_or(""),
-            "{mode}"
+            out.status.code(),
+            Some(if diagnostic.is_empty() { 0 } else { 2 }),
+            "{raw}: {out:?}"
         );
+        assert_eq!(out.stdout, expected.as_bytes());
+        assert_eq!(out.stderr, diagnostic.as_bytes());
     }
+    let success = format!("HTTP/2.0 200 OK\n\n{document}");
+    let retry = reply(1, "HTTP/2.0 429 Busy\nRetry-After: 1\n\n{}", 10000);
+    let later = scripted_cli(
+        root,
+        "release-document",
+        &["example/host", "r/v1", "10000"],
+        b"",
+        &[retry, reply(0, &success, 9000)],
+    );
+    assert_eq!(later.status.code(), Some(0), "{later:?}");
+    assert_eq!(later.stdout, document.as_bytes());
+    assert!(later.stderr.is_empty());
+    let mut stalled = reply(1, "", 100);
+    stalled["failure"] = json!("gh timed out");
+    let timeout = scripted_cli(
+        root,
+        "release-document",
+        &["example/host", "r/v1", "100"],
+        b"",
+        &[stalled],
+    );
+    assert_eq!(timeout.status.code(), Some(2));
+    assert!(timeout.stdout.is_empty());
+    assert_eq!(timeout.stderr, b"gh timed out\n");
 }
 
 #[cfg(not(verus_keep_ghost))]
