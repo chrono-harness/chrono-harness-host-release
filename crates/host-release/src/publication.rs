@@ -338,6 +338,215 @@ pub fn update_draft<T, E, F>(draft: Option<bool>, missing: usize, current: T, in
     }
 }
 
+/// Only stable publication requires a branch observation. A failed check
+/// must stop before even the pending-tag lookup.
+pub(crate) fn pending_release<C, B, T, V, L>(session: C, stable: bool, branch: V, lookup: L)
+    -> (out: Result<T, String>)
+    where V: FnOnce(C) -> Result<(C, B), String>,
+          L: FnOnce(C, Option<B>) -> Result<T, String>,
+    requires
+        stable ==> branch.requires((session,)),
+        !stable ==> lookup.requires((session, None)),
+        forall|next:C, record:B| stable && branch.ensures((session,), Ok((next, record)))
+            ==> #[trigger] lookup.requires((next, Some(record))),
+    ensures
+        !stable ==> lookup.ensures((session, None), out),
+        stable ==> (out matches Err(e) && branch.ensures((session,), Err(e)))
+            || exists|next:C, record:B| #[trigger] branch.ensures((session,), Ok((next, record)))
+                && lookup.ensures((next, Some(record)), out),
+{
+    if !stable { return lookup(session, None); }
+    let observed = branch(session);
+    assert(branch.ensures((session,), observed));
+    let (next, record) = observed?;
+    assert(branch.ensures((session,), Ok((next, record))));
+    lookup(next, Some(record))
+}
+
+/// Public records bypass all draft writes. Only an absent record permits
+/// creation, with draft=true and make_latest=false, after checking the tag.
+pub(crate) fn select_draft<C, T, V, P>(session: C, existing: Option<(T, bool)>,
+    preview: bool, verify: V, create: P) -> (out: Result<T, String>)
+    where V: FnOnce(C, bool) -> Result<C, String>,
+          P: FnOnce(C, bool, bool, &'static str) -> Result<T, String>,
+    requires
+        (existing is None || existing->Some_0.1) ==> verify.requires((session, true)),
+        forall|c:C| existing is None && verify.ensures((session, true), Ok(c))
+            ==> #[trigger] create.requires((c, true, preview, "false")),
+    ensures match existing {
+        Some((record, false)) => out == Ok(record),
+        _ => (out matches Err(e) && verify.ensures((session, true), Err(e)))
+            || exists|next:C| #[trigger] verify.ensures((session, true), Ok(next)) &&
+                match existing {
+                    Some((record, _)) => out == Ok(record),
+                    None => create.ensures((next, true, preview, "false"), out),
+                },
+    },
+{
+    if let Some((record, false)) = existing { return Ok(record); }
+    let checked = verify(session, true);
+    assert(verify.ensures((session, true), checked));
+    let next = checked?;
+    assert(verify.ensures((session, true), Ok(next)));
+    match existing {
+        Some((record, _)) => Ok(record),
+        None => create(next, true, preview, "false"),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn uploaded_prefix<'a, C, U>(first: C, names: &'a [String], upload: U,
+    path: Seq<C>, count: nat, last: C) -> bool
+    where U: Fn(C, &'a String) -> Result<(C, i32), String>,
+{
+    count <= names.len() && path.len() == count + 1 && path[0] == first
+        && path[count as int] == last && forall|j: int| 0 <= j < count ==>
+            #[trigger] upload.ensures((path[j], &names[j]), Ok((path[j+1], 0i32)))
+}
+
+/// Preserve the command session and the first failure. Even a successful
+/// prefix cannot authorize publication of an unattempted suffix.
+pub(crate) fn upload_missing<'a, C, U, E>(initial: C, names: &'a [String], upload: U, failed: E)
+    -> (out: Result<C, String>)
+    where U: Fn(C, &'a String) -> Result<(C, i32), String>,
+          E: FnOnce(&'a String, i32) -> String,
+    requires
+        forall|c: C, i: int| 0 <= i < names.len() ==> upload.requires((c, &names[i])),
+        forall|i: int, code: i32| 0 <= i < names.len() && code != 0
+            ==> failed.requires((&names[i], code)),
+    ensures
+        out is Ok ==> exists|path: Seq<C>|
+            #[trigger] uploaded_prefix(initial, names, upload, path, names@.len(), out->Ok_0),
+        out is Err ==> exists|path: Seq<C>, i: nat, prev: C| i < names.len()
+            && #[trigger] uploaded_prefix(initial, names, upload, path, i, prev)
+            && (upload.ensures((prev, &names[i as int]), Err(out->Err_0))
+                || exists|next: C, code: i32| code != 0
+                    && #[trigger] upload.ensures((prev, &names[i as int]), Ok((next, code)))
+                    && failed.ensures((&names[i as int], code), out->Err_0)),
+{
+    let mut session = initial;
+    let mut i = 0usize;
+    let ghost mut path = seq![initial];
+    while i < names.len()
+        invariant
+            i <= names.len(), uploaded_prefix(initial, names, upload, path, i as nat, session),
+            forall|c: C, j: int| 0 <= j < names.len() ==> upload.requires((c, &names[j])),
+            forall|j: int, code: i32| 0 <= j < names.len() && code != 0
+                ==> failed.requires((&names[j], code)),
+        decreases names.len() - i,
+    {
+        let ghost prev = session;
+        let observed = upload(session, &names[i]);
+        assert(upload.ensures((prev, &names[i as int]), observed));
+        let (next, code) = match observed {
+            Err(e) => {
+                assert(upload.ensures((prev, &names[i as int]), Err(e)));
+                return Err(e);
+            },
+            Ok(pair) => pair,
+        };
+        assert(upload.ensures((prev, &names[i as int]), Ok((next, code))));
+        if code != 0 {
+            let reason = failed(&names[i], code);
+            assert(failed.ensures((&names[i as int], code), reason));
+            return Err(reason);
+        }
+        proof {
+            let more = path.push(next);
+            assert forall|j:int| 0 <= j <= i implies
+                #[trigger] upload.ensures((more[j], &names[j]), Ok((more[j+1], 0i32))) by {
+                if j < i {
+                    assert(upload.ensures((path[j], &names[j]), Ok((path[j+1], 0i32))));
+                }
+            }
+            path = more;
+        }
+        session = next;
+        i += 1;
+    }
+    let result: Result<C, String> = Ok(session);
+    assert(uploaded_prefix(initial, names, upload, path, names@.len(), result->Ok_0));
+    assert(exists|p: Seq<C>| #[trigger] uploaded_prefix(initial, names, upload, p, names@.len(), result->Ok_0));
+    result
+}
+
+pub(crate) open spec fn latest_flag(stable: bool) -> &'static str {
+    if stable { "true" } else { "false" }
+}
+
+/// Both the fresh inventory and the PATCH must address the original ID.
+/// A tag may still be absent before publication, but must not have moved.
+pub(crate) fn finish_draft<C, T, R, V, P>(uploaded: Result<C, String>, id: u64,
+    stable: bool, inventory: R, verify: V, patch: P) -> (out: Result<T, String>)
+    where R: FnOnce(C, u64) -> Result<(C, usize), String>,
+          V: FnOnce(C, bool) -> Result<C, String>,
+          P: FnOnce(C, u64, bool, &'static str) -> Result<T, String>,
+    requires
+        uploaded is Ok ==> inventory.requires((uploaded->Ok_0, id)),
+        forall|c:C| uploaded is Ok && inventory.ensures((uploaded->Ok_0, id), Ok((c,0usize)))
+            ==> #[trigger] verify.requires((c, true)),
+        forall|c:C| uploaded is Ok && (exists|before:C|
+            inventory.ensures((uploaded->Ok_0, id), Ok((before,0usize)))
+            && verify.ensures((before,true), Ok(c)))
+            ==> #[trigger] patch.requires((c,id,false,latest_flag(stable))),
+    ensures match uploaded {
+        Err(e) => out == Err(e),
+        Ok(first) => (out matches Err(e) && inventory.ensures((first,id), Err(e))) ||
+            exists|c:C, n:usize| #[trigger] inventory.ensures((first,id), Ok((c,n))) &&
+                if n > 0 { out is Err && out->Err_0@ == "E_RELEASE_PUBLICATION: draft upload incomplete"@ }
+                else { (out matches Err(e) && verify.ensures((c,true), Err(e))) ||
+                    exists|after:C| #[trigger] verify.ensures((c,true), Ok(after)) &&
+                        patch.ensures((after,id,false,latest_flag(stable)), out) },
+    },
+{
+    let first = uploaded?;
+    let rows = inventory(first, id);
+    assert(inventory.ensures((first,id), rows));
+    let (session, remaining) = rows?;
+    assert(inventory.ensures((first,id), Ok((session,remaining))));
+    if remaining != 0 { return Err("E_RELEASE_PUBLICATION: draft upload incomplete".to_string()); }
+    let checked = verify(session, true);
+    assert(verify.ensures((session,true), checked));
+    let ready = checked?;
+    assert(verify.ensures((session,true), Ok(ready)));
+    assert(exists|before:C| inventory.ensures((first, id), Ok((before,0usize)))
+        && verify.ensures((before,true), Ok(ready)));
+    assert(patch.requires((ready,id,false,latest_flag(stable))));
+    let latest = if stable { "true" } else { "false" };
+    let result = patch(ready, id, false, latest);
+    assert(patch.ensures((ready,id,false,latest), result));
+    result
+}
+
+/// Neither a PATCH reply nor reuse alone establishes a complete public release.
+pub(crate) fn confirm_public<C, R, V>(session: C, id: u64, seen: u64,
+    reply: Option<bool>, observed: Option<bool>, inventory: R, verify: V)
+    -> (out: Result<(), String>)
+    where R: FnOnce(C, u64) -> Result<(C, usize), String>,
+          V: FnOnce(C, bool) -> Result<(), String>,
+    requires
+        id == seen && reply == Some(false) && observed == Some(false)
+            ==> inventory.requires((session,id)),
+        forall|c:C| id == seen && reply == Some(false) && observed == Some(false)
+            && inventory.ensures((session,id), Ok((c,0usize))) ==> #[trigger] verify.requires((c,false)),
+    ensures
+        if id == seen && reply == Some(false) && observed == Some(false) {
+            (out matches Err(e) && inventory.ensures((session,id), Err(e))) ||
+            exists|c:C, n:usize| #[trigger] inventory.ensures((session,id), Ok((c,n))) &&
+                if n == 0 { verify.ensures((c,false), out) }
+                else { out is Err && out->Err_0@ == "E_RELEASE_PUBLICATION: public release verification failed"@ }
+        } else { out is Err && out->Err_0@ == "E_RELEASE_PUBLICATION: public release verification failed"@ },
+{
+    if public_readback(id, seen, reply, observed) {
+        let rows = inventory(session, id);
+        assert(inventory.ensures((session,id), rows));
+        let (after, missing) = rows?;
+        assert(inventory.ensures((session,id), Ok((after,missing))));
+        if missing == 0 { return verify(after, false); }
+    }
+    Err("E_RELEASE_PUBLICATION: public release verification failed".to_string())
+}
+
 /// The write callback requires a validated draft. Reusing public data never calls it.
 pub fn publish_validated<E, F>(draft: bool, complete: bool, valid: bool, unchanged: bool,
     rejected: E, write: F) -> (out: Result<bool, E>)
@@ -1215,7 +1424,7 @@ fn release_by_pending_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c3d86d0889c5e039c7a009ab03d78748bd38f2da9fe7851ed6b4c8d55ae4fd87 Execute GitHub reads and writes selected by publication_request, asset_admitted, update_draft and public_readback.
+// verus-boundary 8dce80661edc8bf34c5e34ae426139e33c2da5901c9bc8161434abe1ce044423 Project GitHub records, asset paths and command results into pending_release, select_draft, update_draft, upload_missing, finish_draft and confirm_public.
 pub fn publish(
     config: &Config,
     identity: &Identity,
@@ -1247,38 +1456,55 @@ pub fn publish(
         }
     }
     let ci = verify_ci(config, identity, commands)?;
-    let release_branch = if identity.channel == Channel::Stable {
-        verify_stable_branch(config, identity, commands)?
-    } else {
-        Value::Null
-    };
+    let stable = identity.channel == Channel::Stable;
+    let (release_branch, existing) = pending_release(
+        &mut *commands,
+        stable,
+        |session| {
+            let branch = verify_stable_branch(config, identity, session)?;
+            Ok((session, branch))
+        },
+        |session, branch| {
+            let record = release_by_pending_tag(&config.repository, &identity.version, session)?;
+            Ok((branch, record))
+        },
+    )?;
     let endpoint = format!(
         "repos/{}/releases/tags/{}",
         config.repository, identity.version
     );
-    let existing = release_by_pending_tag(&config.repository, &identity.version, commands)?;
-    if existing
-        .as_ref()
-        .is_none_or(|release| release["draft"] == true)
-    {
-        verify_tag(
-            &config.repository,
-            &identity.version,
-            &identity.source_commit,
-            commands,
-            true,
-        )?;
-    }
-    let release = match existing {
-        Some(release) => release,
-        None => {
-            api(commands,"POST",format!("repos/{}/releases",config.repository),Some(json!({
-                "tag_name":identity.version,"target_commitish":identity.source_commit,
-                "name":identity.version,"body":format!("Source: {}\nLanding CI: {} attempt {}",identity.source_commit,ci["id"],ci["run_attempt"]),
-                "draft":true,"prerelease":identity.channel == Channel::Preview,"make_latest":"false"
-            })),false)?.ok_or("missing created draft")?
-        }
-    };
+    let release = select_draft(
+        &mut *commands,
+        existing.map(|record| {
+            let draft = record["draft"] == true;
+            (record, draft)
+        }),
+        identity.channel == Channel::Preview,
+        |session, allow_absent| {
+            verify_tag(
+                &config.repository,
+                &identity.version,
+                &identity.source_commit,
+                session,
+                allow_absent,
+            )?;
+            Ok(session)
+        },
+        |session, draft, prerelease, latest| {
+            api(
+                session,
+                "POST",
+                format!("repos/{}/releases", config.repository),
+                Some(json!({
+                    "tag_name":identity.version, "target_commitish":identity.source_commit,
+                    "name":identity.version, "body":format!("Source: {}\nLanding CI: {} attempt {}",identity.source_commit,ci["id"],ci["run_attempt"]),
+                    "draft":draft, "prerelease":prerelease, "make_latest":latest
+                })),
+                false,
+            )?
+            .ok_or_else(|| "missing created draft".to_string())
+        },
+    )?;
     let id = release_header(&release, identity)?;
     let missing = remote_assets(config, id, assets, commands)?;
     let release = update_draft(
@@ -1287,65 +1513,81 @@ pub fn publish(
         release,
         error("published version has missing assets; cannot repair a public version"),
         || {
-            for name in missing {
-                let reply = commands.execute(
-                    "gh",
-                    &[
-                        "release".into(),
-                        "upload".into(),
-                        identity.version.clone(),
-                        assets[&name].path.clone(),
-                        "--repo".into(),
-                        config.repository.clone(),
-                    ],
-                )?;
-                if reply.exit != 0 {
-                    return Err(error(format!(
-                        "original asset upload exited {}: {name}",
-                        reply.exit
-                    )));
-                }
-            }
-            if !remote_assets(config, id, assets, commands)?.is_empty() {
-                return Err(error("draft upload incomplete"));
-            }
-            verify_tag(
-                &config.repository,
-                &identity.version,
-                &identity.source_commit,
-                commands,
-                true,
-            )?;
-            let note = format!(
-                "Source: {}\nLanding CI: {} attempt {}\nRelease run: https://github.com/{}/actions/runs/{run}/attempts/{attempt}",
-                identity.source_commit, ci["id"], ci["run_attempt"], config.repository,
+            let uploaded = upload_missing(
+                &mut *commands,
+                &missing,
+                |session, name| {
+                    let reply = session.execute(
+                        "gh",
+                        &[
+                            "release".into(),
+                            "upload".into(),
+                            identity.version.clone(),
+                            assets[name].path.clone(),
+                            "--repo".into(),
+                            config.repository.clone(),
+                        ],
+                    )?;
+                    Ok((session, reply.exit))
+                },
+                |name, code| error(format!("original asset upload exited {code}: {name}")),
             );
-            api(
-            commands,
-            "PATCH",
-            format!("repos/{}/releases/{id}", config.repository),
-            Some(json!({"draft":false, "body":note, "make_latest":if identity.channel == Channel::Stable {"true"} else {"false"}})),
-            false,
-        )?.ok_or_else(|| "missing published release".to_string())
+            finish_draft(
+                uploaded,
+                id,
+                stable,
+                |session, id| {
+                    let remaining = remote_assets(config, id, assets, session)?;
+                    Ok((session, remaining.len()))
+                },
+                |session, allow_absent| {
+                    verify_tag(
+                        &config.repository,
+                        &identity.version,
+                        &identity.source_commit,
+                        session,
+                        allow_absent,
+                    )?;
+                    Ok(session)
+                },
+                |session, id, draft, latest| {
+                    let note = format!(
+                        "Source: {}\nLanding CI: {} attempt {}\nRelease run: https://github.com/{}/actions/runs/{run}/attempts/{attempt}",
+                        identity.source_commit, ci["id"], ci["run_attempt"], config.repository,
+                    );
+                    api(
+                        session,
+                        "PATCH",
+                        format!("repos/{}/releases/{id}", config.repository),
+                        Some(json!({"draft":draft, "body":note, "make_latest":latest})),
+                        false,
+                    )?
+                    .ok_or_else(|| "missing published release".to_string())
+                },
+            )
         },
     )?;
     // 重新读取实际公开状态；PATCH 成功不能代替落地核验。
     let observed = api(commands, "GET", endpoint, None, false)?.ok_or("missing public release")?;
-    if !public_readback(
+    confirm_public(
+        commands,
         id,
         release_header(&observed, identity)?,
         release["draft"].as_bool(),
         observed["draft"].as_bool(),
-    ) || !remote_assets(config, id, assets, commands)?.is_empty()
-    {
-        return Err(error("public release verification failed"));
-    }
-    verify_tag(
-        &config.repository,
-        &identity.version,
-        &identity.source_commit,
-        commands,
-        false,
+        |session, id| {
+            let remaining = remote_assets(config, id, assets, session)?;
+            Ok((session, remaining.len()))
+        },
+        |session, allow_absent| {
+            verify_tag(
+                &config.repository,
+                &identity.version,
+                &identity.source_commit,
+                session,
+                allow_absent,
+            )
+        },
     )?;
     Ok(json!({"release":observed,"verified_ci":ci,"release_branch":release_branch,"assets":assets}))
 }

@@ -1870,6 +1870,349 @@ fn updates_only_the_exact_public_release_page() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+mod landing_publication {
+    use chrono_host_release::{
+        identity::{Channel, Identity, VerifiedCi},
+        publication::{Asset, Commands, Config, Reply, publish},
+    };
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, VecDeque};
+
+    const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TAG: &str = "v1.2.3";
+    const INVENTORY: &str = "repos/org/project/releases/47/assets?per_page=100";
+    const PUBLIC: &str = "repos/org/project/releases/tags/v1.2.3";
+    const REFERENCE: &str = "repos/org/project/git/ref/tags/v1.2.3";
+
+    #[derive(Default)]
+    struct Github {
+        expected: VecDeque<(Vec<String>, Option<Value>, Result<Reply, String>)>,
+        body: Option<Value>,
+    }
+
+    impl Commands for Github {
+        fn body(&mut self, value: &Value) -> Result<String, String> {
+            assert!(self.body.replace(value.clone()).is_none());
+            Ok("request.json".into())
+        }
+
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            let Some((argv, body, reply)) = self.expected.pop_front() else {
+                panic!("unexpected command {args:?}");
+            };
+            assert_eq!(args, argv);
+            assert_eq!(self.body.take(), body);
+            reply
+        }
+    }
+
+    fn asset(name: &str) -> Value {
+        json!({"name":name,"state":"uploaded","size":7,"digest":format!("sha256:{}", "a".repeat(64))})
+    }
+
+    fn header(draft: bool, stable: bool) -> Value {
+        json!({"id":47,"tag_name":TAG,"target_commitish":SOURCE,"prerelease":!stable,"draft":draft})
+    }
+
+    fn tag(oid: &str) -> Value {
+        json!({"object":{"type":"commit","sha":oid}})
+    }
+
+    impl Github {
+        fn api(
+            &mut self,
+            method: &str,
+            endpoint: &str,
+            body: Option<Value>,
+            exit: i32,
+            value: Value,
+        ) {
+            let mut args = vec!["api", "--method", method, endpoint];
+            if body.is_some() {
+                args.extend(["--input", "request.json"]);
+            }
+            self.expected.push_back((
+                args.into_iter().map(String::from).collect(),
+                body,
+                Ok(Reply {
+                    exit,
+                    stdout: serde_json::to_vec(&value).unwrap(),
+                }),
+            ));
+        }
+        fn get(&mut self, endpoint: &str, value: Value) {
+            self.api("GET", endpoint, None, 0, value);
+        }
+        fn upload(&mut self, path: &str, status: Result<i32, &str>) {
+            let args = ["release", "upload", TAG, path, "--repo", "org/project"];
+            self.expected.push_back((
+                args.map(String::from).to_vec(),
+                None,
+                status
+                    .map(|exit| Reply {
+                        exit,
+                        stdout: vec![],
+                    })
+                    .map_err(String::from),
+            ));
+        }
+        fn ci(&mut self) {
+            self.get("repos/org/project/actions/runs/81/attempts/2",
+                json!({"id":81,"run_attempt":2,"workflow_id":11,"path":".github/workflows/check.yml",
+                    "event":"push","head_branch":"dev","head_sha":SOURCE,"status":"completed",
+                    "conclusion":"success","repository":{"full_name":"org/project"}}));
+        }
+        fn lookup(&mut self, release: Value) {
+            self.api("POST","graphql",Some(json!({
+                "query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+                "variables":{"owner":"org","repo":"project","tag":TAG}
+            })),0,json!({"data":{"repository":{"release":release}}}));
+        }
+        fn resume(&mut self, draft: bool, rows: Value) {
+            self.ci();
+            self.lookup(json!({"databaseId":47}));
+            self.get("repos/org/project/releases/47", header(draft, false));
+            if draft {
+                self.get(REFERENCE, tag(SOURCE));
+            }
+            self.get(INVENTORY, rows);
+        }
+        fn patch(&mut self, stable: bool, exit: i32) {
+            self.api("PATCH","repos/org/project/releases/47",Some(json!({
+                "draft":false, "make_latest":if stable {"true"} else {"false"},
+                "body":format!("Source: {SOURCE}\nLanding CI: 81 attempt 2\nRelease run: https://github.com/org/project/actions/runs/99/attempts/3")
+            })),exit,header(false,stable));
+        }
+        fn public(&mut self, stable: bool) {
+            self.get(PUBLIC, header(false, stable));
+            self.get(INVENTORY, json!([asset("c"), asset("a"), asset("b")]));
+            self.get(REFERENCE, tag(SOURCE));
+        }
+        fn run(mut self, stable: bool) -> Result<Value, String> {
+            let config = Config {
+                repository: "org/project".into(),
+                workflow_id: 11,
+                workflow_path: ".github/workflows/check.yml".into(),
+                branch: "dev".into(),
+                stable_branch: "main".into(),
+            };
+            let identity = Identity {
+                channel: if stable {
+                    Channel::Stable
+                } else {
+                    Channel::Preview
+                },
+                version: TAG.into(),
+                source_commit: SOURCE.into(),
+                source_tree: "b".repeat(40),
+                verified_ci: Some(VerifiedCi {
+                    run_id: 81,
+                    attempt: 2,
+                }),
+            };
+            let assets = ["c", "a", "b"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.to_owned(),
+                        Asset {
+                            path: format!("dist path/{name}"),
+                            sha256: "a".repeat(64),
+                            size: 7,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let result = publish(&config, &identity, &assets, 99, 3, &mut self);
+            assert!(
+                self.expected.is_empty() && self.body.is_none(),
+                "unconsumed commands: {}, {result:?}",
+                self.expected.len()
+            );
+            result
+        }
+    }
+
+    #[test]
+    fn stable_branch_precedes_new_draft_and_all_uploads() {
+        for oid in [SOURCE, "ffffffffffffffffffffffffffffffffffffffff"] {
+            let mut gh = Github::default();
+            gh.ci();
+            gh.get(
+                "repos/org/project/git/ref/heads/main",
+                json!({"ref":"refs/heads/main","object":{"type":"commit","sha":oid}}),
+            );
+            if oid != SOURCE {
+                assert!(
+                    gh.run(true)
+                        .unwrap_err()
+                        .ends_with("stable branch does not point at this fixed source")
+                );
+                continue;
+            }
+            gh.lookup(Value::Null);
+            gh.api(
+                "GET",
+                REFERENCE,
+                None,
+                1,
+                json!({"status":"404","message":"Not Found"}),
+            );
+            gh.api("POST","repos/org/project/releases",Some(json!({"tag_name":TAG,"target_commitish":SOURCE,"name":TAG,
+                "body":format!("Source: {SOURCE}\nLanding CI: 81 attempt 2"),"draft":true,"prerelease":false,"make_latest":"false"})),0,header(true,true));
+            gh.get(INVENTORY, json!([]));
+            gh.upload("dist path/a", Ok(0));
+            gh.upload("dist path/b", Ok(0));
+            gh.upload("dist path/c", Ok(0));
+            gh.get(INVENTORY, json!([asset("b"), asset("c"), asset("a")]));
+            gh.get(REFERENCE, tag(SOURCE));
+            gh.patch(true, 0);
+            gh.public(true);
+            let result = gh.run(true).unwrap();
+            assert_eq!(result["release"], header(false, true));
+            assert_eq!(result["release_branch"]["object"]["sha"], SOURCE);
+        }
+    }
+
+    #[test]
+    fn upload_stops_at_first_status_or_transport_error() {
+        for failure in [Ok(23), Err("original transport failure")] {
+            let mut gh = Github::default();
+            gh.resume(true, json!([]));
+            gh.upload("dist path/a", Ok(0));
+            gh.upload("dist path/b", failure);
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                failure
+                    .err()
+                    .unwrap_or("E_RELEASE_PUBLICATION: original asset upload exited 23: b")
+            );
+        }
+    }
+
+    #[test]
+    fn draft_requires_complete_fresh_inventory_and_unchanged_tag() {
+        let mut gh = Github::default();
+        gh.resume(true, json!([asset("b")]));
+        gh.upload("dist path/a", Ok(0));
+        gh.upload("dist path/c", Ok(0));
+        gh.get(INVENTORY, json!([asset("a"), asset("b")]));
+        assert_eq!(
+            gh.run(false).unwrap_err(),
+            "E_RELEASE_PUBLICATION: draft upload incomplete"
+        );
+
+        let mut gh = Github::default();
+        gh.resume(true, json!([asset("a"), asset("b"), asset("c")]));
+        gh.get(INVENTORY, json!([asset("a"), asset("b"), asset("c")]));
+        gh.get(REFERENCE, tag("ffffffffffffffffffffffffffffffffffffffff"));
+        assert!(
+            gh.run(false)
+                .unwrap_err()
+                .ends_with("release tag points at another source")
+        );
+    }
+
+    #[test]
+    fn partial_preview_rechecks_before_patch_and_reads_back_after_success() {
+        for exit in [0, 17] {
+            let mut gh = Github::default();
+            gh.resume(true, json!([asset("b")]));
+            gh.upload("dist path/a", Ok(0));
+            gh.upload("dist path/c", Ok(0));
+            gh.get(INVENTORY, json!([asset("c"), asset("a"), asset("b")]));
+            gh.get(REFERENCE, tag(SOURCE));
+            gh.patch(false, exit);
+            if exit == 0 {
+                gh.public(false);
+                assert_eq!(gh.run(false).unwrap()["release"], header(false, false));
+            } else {
+                assert!(gh.run(false).unwrap_err().contains("GitHub API exited 17"));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_conflicting_inventory_never_reaches_patch() {
+        let full = json!([asset("a"), asset("b"), asset("c")]);
+        let mut gh = Github::default();
+        gh.resume(true, full.clone());
+        gh.api("GET", INVENTORY, None, 17, Value::Null);
+        assert!(gh.run(false).unwrap_err().contains("GitHub API exited 17"));
+
+        let mut gh = Github::default();
+        gh.resume(true, full.clone());
+        let mut changed = full;
+        changed[2]["size"] = json!(8);
+        gh.get(INVENTORY, changed);
+        assert!(
+            gh.run(false)
+                .unwrap_err()
+                .ends_with("remote asset identity conflicts: c")
+        );
+    }
+
+    #[test]
+    fn patch_success_cannot_replace_public_id_assets_or_tag_readback() {
+        let full = json!([asset("a"), asset("b"), asset("c")]);
+        for fault in ["id", "inventory", "tag"] {
+            let mut gh = Github::default();
+            gh.resume(true, full.clone());
+            gh.get(INVENTORY, full.clone());
+            gh.api(
+                "GET",
+                REFERENCE,
+                None,
+                1,
+                json!({"status":"404","message":"Not Found"}),
+            );
+            gh.patch(false, 0);
+            let mut observed = header(false, false);
+            if fault == "id" {
+                observed["id"] = json!(48);
+            }
+            gh.get(PUBLIC, observed);
+            if fault == "inventory" {
+                gh.get(INVENTORY, json!([asset("a"), asset("b")]));
+            }
+            if fault == "tag" {
+                gh.get(INVENTORY, full.clone());
+                gh.api(
+                    "GET",
+                    REFERENCE,
+                    None,
+                    1,
+                    json!({"status":"404","message":"Not Found"}),
+                );
+                assert!(gh.run(false).unwrap_err().contains("GitHub API exited 1:"));
+            } else {
+                assert!(
+                    gh.run(false)
+                        .unwrap_err()
+                        .ends_with("public release verification failed")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn public_inventory_is_read_only_and_must_still_match_after_reuse() {
+        let mut gh = Github::default();
+        gh.resume(false, json!([asset("a")]));
+        assert!(
+            gh.run(false)
+                .unwrap_err()
+                .ends_with("cannot repair a public version")
+        );
+        let mut gh = Github::default();
+        gh.resume(false, json!([asset("a"), asset("b"), asset("c")]));
+        gh.public(false);
+        assert_eq!(gh.run(false).unwrap()["release"], header(false, false));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod content_assets {
     use super::*;
     use chrono_host_release::publication::{

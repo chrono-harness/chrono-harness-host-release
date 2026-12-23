@@ -50,6 +50,48 @@ fn cleanup_preserves_foreign_records_and_uses_readback() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_stops_before_lookup_creation_or_patch() {
+    let drift = publication::pending_release(0u8, true,
+        |s:u8| -> (r:Result<(u8,u8),String>) requires s == 0 ensures r is Err { Err("drift".to_string()) },
+        |s:u8, b:Option<u8>| -> (r:Result<u8,String>) requires false { Ok(1u8) });
+    assert(drift is Err);
+    let existing = publication::select_draft(0u8, Some((47u64, false)), true,
+        |s:u8, allow:bool| -> (r:Result<u8,String>) requires false { Ok(1u8) },
+        |s:u8, draft:bool, preview:bool, latest:&'static str| -> (r:Result<u64,String>)
+            requires false { Ok(48u64) });
+    assert(existing == Ok(47u64));
+    let failed = publication::finish_draft(Err("failed".to_string()), 47, true,
+        |s:u8, id:u64| -> (r:Result<(u8,usize),String>) requires false { Ok((2u8,0usize)) },
+        |s:u8, allow:bool| -> (r:Result<u8,String>) requires false { Ok(3u8) },
+        |s:u8, id:u64, draft:bool, latest:&'static str| -> (r:Result<u64,String>) requires false { Ok(47u64) });
+    assert(failed is Err && failed->Err_0@ == "failed"@);
+    let partial = publication::finish_draft(Ok(1u8), 47, false,
+        |s:u8, id:u64| -> (r:Result<(u8,usize),String>) requires s == 1 && id == 47
+            ensures r == Ok((2u8,1usize)) { Ok((2u8,1usize)) },
+        |s:u8, allow:bool| -> (r:Result<u8,String>) requires false { Ok(3u8) },
+        |s:u8, id:u64, draft:bool, latest:&'static str| -> (r:Result<u64,String>) requires false { Ok(47u64) });
+    assert(partial is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_rechecks_the_original_id_and_requires_the_public_tag() {
+    let published = publication::finish_draft(Ok(1u8), 47, true,
+        |s:u8, id:u64| -> (r:Result<(u8,usize),String>) requires s == 1 && id == 47
+            ensures r == Ok((2u8,0usize)) { Ok((2u8,0usize)) },
+        |s:u8, allow:bool| -> (r:Result<u8,String>) requires s == 2 && allow
+            ensures r == Ok(3u8) { Ok(3u8) },
+        |s:u8, id:u64, draft:bool, latest:&'static str| -> (r:Result<u64,String>)
+            requires s == 3 && id == 47 && !draft && latest == "true" ensures r == Ok(47u64) { Ok(id) });
+    assert(published == Ok(47u64));
+    let confirmed = publication::confirm_public(4u8, 47, 47, Some(false), Some(false),
+        |s:u8, id:u64| -> (r:Result<(u8,usize),String>) requires s == 4 && id == 47
+            ensures r == Ok((5u8,0usize)) { Ok((5u8,0usize)) },
+        |s:u8, allow:bool| -> (r:Result<(),String>) requires s == 5 && !allow
+            ensures r is Err { Err("missing tag".to_string()) });
+    assert(confirmed is Err);
+}
+
+#[cfg(verus_keep_ghost)]
 fn publishing_needs_complete_stable_evidence() {
     let last = publication::validator_request(99, true, 1, true, true, true);
     let next = publication::validator_request(100, true, 1, true, true, true);
