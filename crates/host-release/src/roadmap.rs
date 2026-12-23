@@ -455,6 +455,218 @@ pub(crate) fn assign_issue<T, W>(issue: u64, milestone: Result<u64, String>, upd
     let number = milestone?;
     update(Method::UpdateIssue(issue), number)
 }
+
+fn version_title(version: &str) -> (title: String)
+    ensures title@ == "v"@ + version@,
+{
+    let mut title = "v".to_string();
+    title.push_str(version);
+    title
+}
+
+/// A fixed floor bypasses both template commands. A rolling floor uses
+/// the latest stable release from this same catalog before computing next.
+pub(crate) fn version_target<'a, C, L, N>(client: C, floor: Option<&'a str>, rolling: bool,
+    latest: L, next: N) -> (out: Result<(C, Option<String>), String>)
+    where L: FnOnce(C, &'static str) -> Result<(C, Option<String>), String>,
+          N: FnOnce(C, &'static str, &'a str, Option<String>) -> Result<(C, String), String>,
+    requires
+        floor is Some && rolling ==> latest.requires((client, "template-latest-stable-v1")),
+        forall|after:C, tag:Option<String>| floor is Some && rolling
+            && #[trigger] latest.ensures((client, "template-latest-stable-v1"), Ok((after, tag)))
+            ==> next.requires((after, "template-next-version-v1", floor.unwrap(), tag)),
+    ensures match floor {
+        None => out == Ok((client, None)),
+        Some(base) if !rolling => out matches Ok((c, Some(title))) && c == client && title@ == "v"@ + base@,
+        Some(base) =>
+            (out matches Err(e) && latest.ensures((client, "template-latest-stable-v1"), Err(e)))
+            || exists|after:C, tag:Option<String>|
+                #[trigger] latest.ensures((client, "template-latest-stable-v1"), Ok((after, tag)))
+                && match out {
+                    Err(e) => next.ensures((after, "template-next-version-v1", base, tag), Err(e)),
+                    Ok((c, target)) => target is Some && exists|v:String|
+                        #[trigger] next.ensures((after, "template-next-version-v1", base, tag), Ok((c, v)))
+                        && target.unwrap()@ == "v"@ + v@,
+                },
+    },
+{
+    let Some(base) = floor else { return Ok((client, None)); };
+    if !rolling { return Ok((client, Some(version_title(base)))); }
+    let observed = latest(client, "template-latest-stable-v1");
+    assert(latest.ensures((client, "template-latest-stable-v1"), observed));
+    let (after, tag) = observed?;
+    assert(latest.ensures((client, "template-latest-stable-v1"), Ok((after, tag))));
+    let computed = next(after, "template-next-version-v1", base, tag);
+    assert(next.ensures((after, "template-next-version-v1", base, tag), computed));
+    let (last, version) = computed?;
+    assert(next.ensures((after, "template-next-version-v1", base, tag), Ok((last, version))));
+    let result: Result<(C, Option<String>), String> = Ok((last, Some(version_title(&version))));
+    proof {
+        let answer = result->Ok_0;
+        assert(next.ensures((after, "template-next-version-v1", base, tag), Ok((answer.0, version))));
+        assert(exists|v:String| #[trigger] next.ensures((after, "template-next-version-v1", base, tag), Ok((answer.0, v)))
+            && answer.1.unwrap()@ == "v"@ + v@);
+    }
+    result
+}
+
+/// The release links and milestone titles belong to roadmap-v1 even if
+/// the very same release rows were valid input to latest-stable.
+pub(crate) fn decode_catalog<C, V, T, M, R, D>(client: C, releases: V, milestones: V, links: R, titles: D)
+    -> (out: Result<(C, T, M), String>)
+    where R: FnOnce(C, &'static str, V) -> Result<(C, T), String>,
+          D: FnOnce(C, &'static str, V) -> Result<(C, M), String>,
+    requires
+        links.requires((client, "roadmap-v1", releases)),
+        forall|next:C, rows:T| #[trigger] links.ensures((client, "roadmap-v1", releases), Ok((next, rows)))
+            ==> titles.requires((next, "roadmap-v1", milestones)),
+    ensures
+        (out matches Err(e) && links.ensures((client, "roadmap-v1", releases), Err(e)))
+        || exists|next:C, rows:T| #[trigger] links.ensures((client, "roadmap-v1", releases), Ok((next, rows)))
+            && match out {
+                Err(e) => titles.ensures((next, "roadmap-v1", milestones), Err(e)),
+                Ok((last, facts, known)) => facts == rows
+                    && titles.ensures((next, "roadmap-v1", milestones), Ok((last, known))),
+            },
+{
+    let decoded = links(client, "roadmap-v1", releases);
+    assert(links.ensures((client, "roadmap-v1", releases), decoded));
+    let (next, facts) = decoded?;
+    assert(links.ensures((client, "roadmap-v1", releases), Ok((next, facts))));
+    let parsed = titles(next, "roadmap-v1", milestones);
+    assert(titles.ensures((next, "roadmap-v1", milestones), parsed));
+    let (last, known) = parsed?;
+    Ok((last, facts, known))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn visited<C, T, F>(first: C, rows: Seq<T>, step: F, path: Seq<C>,
+    count: nat, last: C) -> bool
+    where F: Fn(C, &T) -> Result<C, String>,
+{
+    count <= rows.len() && path.len() == count + 1 && path[0] == first
+        && path[count as int] == last && forall|i:int| 0 <= i < count ==>
+            #[trigger] step.ensures((path[i], &rows[i]), Ok(path[i+1]))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn stage_result<C, T, F>(first: C, rows: Seq<T>, step: F, result: Result<C, String>) -> bool
+    where F: Fn(C, &T) -> Result<C, String>,
+{
+    match result {
+        Ok(last) => exists|path:Seq<C>| #[trigger] visited(first, rows, step, path, rows.len(), last),
+        Err(e) => exists|path:Seq<C>, i:nat, prev:C| i < rows.len()
+            && #[trigger] visited(first, rows, step, path, i, prev)
+            && step.ensures((prev, &rows[i as int]), Err(e)),
+    }
+}
+
+/// Each callback receives the session left by the preceding row. On error,
+/// return that row's failure without starting the suffix.
+fn visit<C, T, F>(first: C, rows: &[T], step: F) -> (out: Result<C, String>)
+    where F: Fn(C, &T) -> Result<C, String>,
+    requires forall|c:C, row:&T| step.requires((c, row)),
+    ensures stage_result(first, rows@, step, out),
+{
+    let mut session = first;
+    let mut i = 0usize;
+    let ghost mut path = seq![first];
+    while i < rows.len()
+        invariant
+            i <= rows.len(), visited(first, rows@, step, path, i as nat, session),
+            forall|c:C, row:&T| step.requires((c, row)),
+        decreases rows.len() - i,
+    {
+        let ghost prev = session;
+        let observed = step(session, &rows[i]);
+        assert(step.ensures((prev, &rows[i as int]), observed));
+        let next = match observed {
+            Err(e) => {
+                assert(step.ensures((prev, &rows[i as int]), Err(e)));
+                return Err(e);
+            }
+            Ok(next) => next,
+        };
+        assert(step.ensures((prev, &rows[i as int]), Ok(next)));
+        proof {
+            let more = path.push(next);
+            assert forall|j:int| 0 <= j <= i implies
+                #[trigger] step.ensures((more[j], &rows[j]), Ok(more[j+1])) by {
+                if j < i { assert(step.ensures((path[j], &rows[j]), Ok(path[j+1]))); }
+            }
+            path = more;
+        }
+        session = next;
+        i += 1;
+    }
+    let result: Result<C, String> = Ok(session);
+    assert(visited(first, rows@, step, path, rows@.len(), result->Ok_0));
+    assert(exists|p:Seq<C>| #[trigger] visited(first, rows@, step, p, rows@.len(), result->Ok_0));
+    assert(stage_result(first, rows@, step, result));
+    result
+}
+
+/// Assign first, then ensure planned and released titles. Refresh the resulting
+/// collection, including milestones created by either preceding phase.
+pub(crate) fn maintain<C, I, M, A, E, R>(
+    initial: (C, Vec<M>), issues: &[I], titles: &[&str], assign: A, ensure: E, refresh: R,
+) -> (out: Result<C, String>)
+    where A: Fn((C, Vec<M>), &I) -> Result<(C, Vec<M>), String>,
+          E: Fn((C, Vec<M>), &&str) -> Result<(C, Vec<M>), String>,
+          R: Fn(C, &M) -> Result<C, String>,
+    requires
+        forall|c:(C, Vec<M>), row:&I| assign.requires((c, row)),
+        forall|c:(C, Vec<M>), title:&&str| ensure.requires((c, title)),
+        forall|c:C, row:&M| refresh.requires((c, row)),
+    ensures
+        (out matches Err(e) && stage_result(initial, issues@, assign, Err(e)))
+        || exists|assigned:(C, Vec<M>)| #[trigger] stage_result(initial, issues@, assign, Ok(assigned))
+            && ((out matches Err(e) && stage_result(assigned, titles@, ensure, Err(e)))
+                || exists|ready:(C, Vec<M>)| #[trigger] stage_result(assigned, titles@, ensure, Ok(ready))
+                    && stage_result(ready.0, ready.1@, refresh, out)),
+{
+    let assigned = visit(initial, issues, assign)?;
+    assert(stage_result(initial, issues@, assign, Ok(assigned)));
+    let ready = visit(assigned, titles, ensure)?;
+    assert(stage_result(assigned, titles@, ensure, Ok(ready)));
+    visit(ready.0, ready.1.as_slice(), refresh)
+}
+
+fn release_lines(preview: Option<usize>, stable: Option<usize>, english: bool)
+    -> (lines: [(Option<usize>, &'static str); 2])
+    ensures lines[0].0 == preview && lines[1].0 == stable,
+        lines[0].1@ == (if english { "Prerelease"@ } else { "测试版"@ }),
+        lines[1].1@ == (if english { "Stable release"@ } else { "正式版"@ }),
+{
+    [(preview, if english { "Prerelease" } else { "测试版" }),
+     (stable, if english { "Stable release" } else { "正式版" })]
+}
+
+/// Refresh the milestone returned by GET, only when the description or
+/// computed state differs. Do not lose an update rejection.
+pub(crate) fn refresh_if_changed<'a, W>(number: u64, stable: bool, open: u64, original: &str,
+    description: &'a str, state: &str, update: W) -> (out: Result<(), String>)
+    where W: FnOnce(Method, &'static str, &'a str) -> Result<(), String>,
+    requires
+        forall|desired:&'static str| desired@ == (if stable && open == 0 { "closed"@ } else { "open"@ })
+            && (original@ != description@ || state@ != desired@)
+            ==> update.requires((Method::UpdateMilestone(number), desired, description)),
+    ensures
+        if original@ == description@ && state@ == (if stable && open == 0 { "closed"@ } else { "open"@ }) {
+            out == Ok(())
+        } else {
+            exists|desired:&'static str| desired@ == (if stable && open == 0 { "closed"@ } else { "open"@ })
+                && #[trigger] update.ensures((Method::UpdateMilestone(number), desired, description), out)
+        },
+{
+    let desired = milestone_state(stable, open);
+    if !changed_milestone(original, description, state, desired) {
+        return Ok(());
+    }
+    let written = update(Method::UpdateMilestone(number), desired, description);
+    assert(update.ensures((Method::UpdateMilestone(number), desired, description), written));
+    written
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -978,7 +1190,7 @@ pub fn reconcile(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d1ebf63cff2817a65d3dc165929c0bee658a22442d0e0e16bdacc3e0659760aa Read GitHub releases, issues and milestones and execute the selected milestone updates.
+// verus-boundary 3943809323462b56cde4d14fa139e86ccafe9e471fa8d74d699d0905b50da716 Read GitHub releases, issues and milestones and execute the selected milestone updates.
 fn reconcile_with<'a, C: Client>(
     client: &'a mut C,
     plan: Option<&serde_json::Value>,
@@ -993,29 +1205,41 @@ fn reconcile_with<'a, C: Client>(
         Ok((client, rows))
     };
     let (client, raw_releases, raw_milestones) = read_catalog(client, read)?;
-    let target = match plan.and_then(|p| p["version"].as_str()) {
-        Some(floor) if rolling => {
-            let latest = client.decision(
-                "template-latest-stable-v1",
-                template_run::latest_stable_rows(&raw_releases),
-            )?;
-            let latest = latest.as_deref().and_then(|tag| tag.strip_prefix('v'));
+    let (client, target) = version_target(
+        client,
+        plan.and_then(|p| p["version"].as_str()),
+        rolling,
+        |client, command| {
+            let tag = client.decision(command, template_run::latest_stable_rows(&raw_releases))?;
+            Ok((client, tag))
+        },
+        |client, command, base, tag| {
+            let latest = tag.as_deref().and_then(|t| t.strip_prefix('v'));
             let next = client.decision(
-                "template-next-version-v1",
-                template_run::next_version_from(floor.to_owned(), latest),
+                command,
+                template_run::next_version_from(base.to_owned(), latest),
             )?;
-            Some(format!("v{next}"))
-        }
-        Some(explicit) => Some(format!("v{explicit}")),
-        None => None,
-    };
-    let releases: Vec<LinkedRelease> = client.decision(
-        "roadmap-v1",
-        serde_json::from_value(raw_releases).map_err(|e| e.to_string()),
+            Ok((client, next))
+        },
     )?;
-    let mut milestones: Vec<Milestone> = client.decision(
-        "roadmap-v1",
-        serde_json::from_value(raw_milestones).map_err(|e| e.to_string()),
+    let (client, releases, milestones) = decode_catalog(
+        client,
+        raw_releases,
+        raw_milestones,
+        |client, command, rows| {
+            let links: Vec<LinkedRelease> = client.decision(
+                command,
+                serde_json::from_value(rows).map_err(|e| e.to_string()),
+            )?;
+            Ok((client, links))
+        },
+        |client, command, rows| {
+            let known: Vec<Milestone> = client.decision(
+                command,
+                serde_json::from_value(rows).map_err(|e| e.to_string()),
+            )?;
+            Ok((client, known))
+        },
     )?;
     let (facts, links): (Vec<_>, Vec<_>) = releases
         .into_iter()
@@ -1034,63 +1258,71 @@ fn reconcile_with<'a, C: Client>(
             Ok((client, issues))
         },
         |client, unassigned| {
-            for issue in unassigned.into_iter().filter(|i| {
-                unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some())
-            }) {
-                let destination = ensure_milestone(client, &mut milestones, selection.destination);
-                assign_issue(issue.number, destination, |method, number| {
-                    client.call(method, Some(json!({"milestone":number})))
-                })?;
-            }
-            for title in &selection.ensure {
-                ensure_milestone(client, &mut milestones, title)?;
-            }
             let refresh = selection.refresh();
-            for known in milestones {
-                let Some(indices) = refresh.get(known.title.as_str()) else {
-                    continue;
-                };
-                let current = client.call(
-                    Method::GetMilestone(known.number.ok_or("missing milestone number")?),
-                    None,
-                )?;
-                let mut lines = Vec::new();
-                for (idx, label) in [
-                    (
-                        indices.preview,
-                        if english { "Prerelease" } else { "测试版" },
-                    ),
-                    (
-                        indices.final_release,
-                        if english {
-                            "Stable release"
-                        } else {
-                            "正式版"
-                        },
-                    ),
-                ] {
-                    if let Some(i) = idx {
-                        lines.push(format!("{label} [{}]({})", facts[i].tag_name, links[i]));
+            maintain(
+                (client, milestones),
+                &unassigned,
+                &selection.ensure,
+                |(client, mut known), issue| {
+                    if unassigned_issue(
+                        issue.pull_request.is_some(),
+                        &issue.state,
+                        issue.milestone.is_some(),
+                    ) {
+                        let destination =
+                            ensure_milestone(client, &mut known, selection.destination);
+                        assign_issue(issue.number, destination, |method, number| {
+                            client.call(method, Some(json!({"milestone":number})))
+                        })?;
                     }
-                }
-                let number = current["number"]
-                    .as_u64()
-                    .ok_or("missing milestone number")?;
-                let original = current["description"].as_str().unwrap_or("");
-                let description =
-                    client.decision("roadmap-v1", release_description(number, original, &lines))?;
-                let open = current["open_issues"]
-                    .as_u64()
-                    .ok_or("missing milestone open_issues")?;
-                let desired = milestone_state(indices.final_release.is_some(), open);
-                let state = current["state"].as_str().ok_or("missing milestone state")?;
-                if changed_milestone(original, &description, state, desired) {
-                    client.call(
-                        Method::UpdateMilestone(number),
-                        Some(json!({"state":desired,"description":description})),
+                    Ok((client, known))
+                },
+                |(client, mut known), title| {
+                    ensure_milestone(client, &mut known, title)?;
+                    Ok((client, known))
+                },
+                |client, known| {
+                    let Some(indices) = refresh.get(known.title.as_str()) else {
+                        return Ok(client);
+                    };
+                    let current = client.call(
+                        Method::GetMilestone(known.number.ok_or("missing milestone number")?),
+                        None,
                     )?;
-                }
-            }
+                    let mut lines = Vec::new();
+                    for (idx, label) in
+                        release_lines(indices.preview, indices.final_release, english)
+                    {
+                        if let Some(i) = idx {
+                            lines.push(format!("{label} [{}]({})", facts[i].tag_name, links[i]));
+                        }
+                    }
+                    let number = current["number"]
+                        .as_u64()
+                        .ok_or("missing milestone number")?;
+                    let original = current["description"].as_str().unwrap_or("");
+                    let description = client
+                        .decision("roadmap-v1", release_description(number, original, &lines))?;
+                    let open = current["open_issues"]
+                        .as_u64()
+                        .ok_or("missing milestone open_issues")?;
+                    let state = current["state"].as_str().ok_or("missing milestone state")?;
+                    refresh_if_changed(
+                        number,
+                        indices.final_release.is_some(),
+                        open,
+                        original,
+                        &description,
+                        state,
+                        |method, desired, text| {
+                            client
+                                .call(method, Some(json!({"state":desired,"description":text})))?;
+                            Ok(())
+                        },
+                    )?;
+                    Ok(client)
+                },
+            )?;
             Ok(())
         },
     )
