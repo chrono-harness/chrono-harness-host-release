@@ -1350,7 +1350,191 @@ fn incomplete_output_keeps_observed_bytes_and_prevents_a_successful_unit() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_cli_preserves_json_lines_and_silent_acceptance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |cmd, request: Value| cli(tmp.path(), cmd, &[], request.to_string().as_bytes());
+    let sha = "a".repeat(40);
+    let repo = "x/y";
+    let cases = [
+        (
+            "template-run-v1",
+            json!({"repository":repo,"branch":"dev","workflow":"check.yml","sha":sha,
+            "run":{"repository":{"full_name":repo},"head_repository":{"full_name":repo},
+            "path":".github/workflows/check.yml","head_branch":"dev","head_sha":sha,
+            "event":"push","status":"completed","conclusion":"success"}}),
+            "",
+        ),
+        (
+            "template-acceptance-v1",
+            json!({"sha":sha,"step":"exercise","required_jobs":["linux"],
+            "jobs":[{"name":"linux","head_sha":sha,"conclusion":"success",
+            "steps":[{"name":"exercise","conclusion":"success"}]}]}),
+            "",
+        ),
+        (
+            "template-release-v1",
+            json!({"tag":"v1.0.0","draft":false,"prerelease":false,
+            "assets":{},"release":{"tag_name":"v1.0.0","draft":false,"prerelease":false,"assets":[]}}),
+            "",
+        ),
+        (
+            "template-promotion-v1",
+            json!({"kind":"version-policy","config":{"kind":"binary"}}),
+            "false\n",
+        ),
+        (
+            "template-publication-v1",
+            json!({"kind":"notes","expected":"x","release":{"body":"x"}}),
+            "true\n",
+        ),
+        (
+            "template-consumer-pin-v1",
+            json!({"kind":"copier","repository":repo,"version":"1.0.0",
+            "rolling":false,"answers":{"_src_path":"gh:x/y","_commit":"v1.0.0-alpha.2"}}),
+            "[\"v1.0.0-alpha.2\",null]\n",
+        ),
+        ("template-latest-stable-v1", json!([]), "null\n"),
+        (
+            "template-next-version-v1",
+            json!({"floor":"0.1.2","latest":"0.1.11"}),
+            "\"0.1.12\"\n",
+        ),
+    ];
+    for (command, input, expected) in cases {
+        let out = run(command, input);
+        assert_eq!(out.status.code(), Some(0), "{command}: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout, expected.as_bytes(), "{command}");
+    }
+    let refused = run(
+        "template-acceptance-v1",
+        json!({"sha":sha,"step":"exercise","required_jobs":["linux"],"jobs":[]}),
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(refused.stderr, b"missing successful consumer on linux\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let command = "template-next-version-v1";
+    let host = root.join(command);
+    fs::create_dir(&host).unwrap();
+    // With a second word the template command is a host path, not a stdin request.
+    let request = br#"{"floor":"0.1.2","latest":"0.1.11"}"#;
+    let mut loaded = release_inputs();
+    loaded.recipe.tools.insert("check".into(), "unused".into());
+    for id in ["build", "verify", "collect"] {
+        loaded
+            .recipe
+            .unit_costs
+            .insert(id.into(), "registered".into());
+    }
+    let build = host.join(chrono_host_release::recipe::CONFIG);
+    fs::create_dir_all(build.parent().unwrap()).unwrap();
+    fs::write(build, serde_json::to_vec(&loaded.recipe).unwrap()).unwrap();
+    fs::write(host.join("plan"), serde_json::to_vec(&loaded.plan).unwrap()).unwrap();
+    fs::write(
+        host.join("host"),
+        br#"{"artifacts":[{"path":"bin/","tracked":false}]}"#,
+    )
+    .unwrap();
+    fs::write(host.join("registry"), b"{}").unwrap();
+    mock(root, "chrono-judge-registration");
+    let methods = json!({"check":[{"owner":"owner","operation":"check","tool":"check","argv":[]}]});
+    replies(
+        &host,
+        &[(
+            &["execution-methods"],
+            json!({"stdin":{},"exit":0,
+        "stdout":methods.to_string(),"stderr":""}),
+        )],
+    );
+    let config = json!({"schema":"unknown","publication":{"repository":"x/y","workflow_id":0,
+        "workflow_path":".github/workflows/check.yml","branch":"dev","stable_branch":"main"},
+        "packages":{},"frontend":"cli","tools":{},"curl":"curl",
+        "installation":{"publisher":"p","directory":"bin","shell":"sh"}});
+    fs::write(host.join("config"), config.to_string()).unwrap();
+    fs::create_dir(root.join("exists")).unwrap();
+    for (args, expected) in [
+        (
+            &["exists"][..],
+            "E_RELEASE_LOCAL: release output already exists",
+        ),
+        (
+            &["out", "--unit", "other job"],
+            "E_RELEASE_RECIPE: unknown explicit release unit: other job",
+        ),
+        (
+            &["out", "--collect"],
+            "E_RELEASE_RECIPE: missing tool binding: git",
+        ),
+        (
+            &["out", "--export-frontend"],
+            "E_RELEASE_FRONTEND: missing CHRONO_RELEASE_RUN",
+        ),
+        (
+            &["out", "--select-preview", "config", "collection"],
+            "E_RELEASE_PUBLICATION: invalid repository or landing workflow declaration",
+        ),
+        (
+            &["out", "--install", "config", "native"],
+            "E_RELEASE_DELIVERY: unknown installation delivery configuration",
+        ),
+        (
+            &["delivery", "--deliver", "config"],
+            "E_RELEASE_DELIVERY: missing CHRONO_RELEASE_RUN",
+        ),
+    ] {
+        let out = cli(root, command, args, request);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty() && !root.join("out").exists());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{expected}\n"),
+            "{args:?}"
+        );
+    }
+    assert!(root.join("delivery").is_dir());
+    let plan = cli(
+        root,
+        command,
+        &["out", "--plan-preview", "config", "request"],
+        request,
+    );
+    assert_eq!(plan.status.code(), Some(2));
+    assert!(plan.stdout.is_empty() && !root.join("out").exists());
+    assert!(
+        plan.stderr
+            .starts_with(b"E_RELEASE_RECIPE: template-next-version-v1/request: "),
+        "{plan:?}"
+    );
+    for args in [
+        &["out", "--unit"][..],
+        &["out", "--collect", "extra"],
+        &["out", "--deliver", "config", "extra"],
+        &["out", "--plan-preview", "config"],
+        &["out", "--install", "config"],
+        &["out", "--select-preview", "config"],
+        &["out", "--export-frontend", "extra"],
+    ] {
+        let out = cli(root, command, args, request);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty() && out.stderr.starts_with(b"usage: chrono-host-release "));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn install_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    cli(root, "resolve-install-v1", args, input)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn cli(root: &Path, command: &str, args: &[&str], input: &[u8]) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -1360,7 +1544,7 @@ fn install_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output
         .env("PATH", root)
         .env("GH_TOKEN", "example")
         .current_dir(root)
-        .arg("resolve-install-v1")
+        .arg(command)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4722,6 +4906,19 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
         "workflow_sha":workflow_sha,"run_id":5,"current_attempt":2,
         "macos":build("macos-aarch64",2,21),"linux":build("linux-x86_64",1,20)});
     let result = origins_from_workflow_metadata(&valid, &sha, &workflow_sha).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let out = cli(
+        temp.path(),
+        "template-binary-origins-v1",
+        &[],
+        valid.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(out.stdout.strip_suffix(b"\n").unwrap()).unwrap(),
+        result
+    );
     assert_eq!(result["builds"]["product-linux-x86_64"]["attempt"], 1);
     assert_eq!(result["builds"]["product-macos-aarch64"]["job"], 121);
     let mut expired = valid.clone();

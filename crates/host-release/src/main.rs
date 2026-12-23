@@ -173,18 +173,25 @@ pub fn dispatch_install<'a, T, S, H, D, M>(args: &'a [String], stdin: S, headers
     None
 }
 
-/// A parser failure must not emit a partial record. Propagate the writer's
-/// original error when the selected output cannot be delivered.
-pub fn write_install<T, W>(resolved: Result<T, String>, write: W) -> (out: Result<i32, String>)
-    where W: FnOnce(T) -> Result<(), String>,
-    requires resolved is Ok ==> write.requires((resolved->Ok_0,)),
-    ensures match resolved {
+#[verifier::prophetic]
+pub open spec fn delivered<T, W: FnOnce(T) -> Result<(), String>>(
+    resolved: Result<T, String>, write: W, out: Result<i32, String>,
+) -> bool {
+    match resolved {
         Err(e) => out == Err(e),
         Ok(value) => match out {
             Ok(code) => code == 0 && write.ensures((value,), Ok(())),
             Err(e) => write.ensures((value,), Err(e)),
         },
-    },
+    }
+}
+
+/// A parser failure must not emit a partial record. Propagate the writer's
+/// original error when the selected output cannot be delivered.
+pub fn write_resolved<T, W>(resolved: Result<T, String>, write: W) -> (out: Result<i32, String>)
+    where W: FnOnce(T) -> Result<(), String>,
+    requires resolved is Ok ==> write.requires((resolved->Ok_0,)),
+    ensures delivered(resolved, write, out),
 {
     let value = resolved?;
     let written = write(value);
@@ -212,6 +219,140 @@ pub fn select_preview_command(flag: &str) -> (selected: bool)
 {
     same_text(flag, "--select-preview")
 }
+/// A validator succeeds silently. A query always supplies one JSON value,
+/// including null (no stable release). Preserve the selected handler's error.
+pub enum Validation { Run, Acceptance, Release }
+pub enum Query { Promotion, Origins, Latest, Next, Pin, Publication }
+
+pub open spec fn validation(args: Seq<String>) -> Option<Validation> {
+    if args.len() != 1 { None }
+    else if args[0]@ == "template-run-v1"@ { Some(Validation::Run) }
+    else if args[0]@ == "template-acceptance-v1"@ { Some(Validation::Acceptance) }
+    else if args[0]@ == "template-release-v1"@ { Some(Validation::Release) }
+    else { None }
+}
+
+pub open spec fn query(args: Seq<String>) -> Option<Query> {
+    if args.len() != 1 { None }
+    else if args[0]@ == "template-promotion-v1"@ { Some(Query::Promotion) }
+    else if args[0]@ == "template-binary-origins-v1"@ { Some(Query::Origins) }
+    else if args[0]@ == "template-latest-stable-v1"@ { Some(Query::Latest) }
+    else if args[0]@ == "template-next-version-v1"@ { Some(Query::Next) }
+    else if args[0]@ == "template-consumer-pin-v1"@ { Some(Query::Pin) }
+    else if args[0]@ == "template-publication-v1"@ { Some(Query::Publication) }
+    else { None }
+}
+
+pub fn dispatch_template<T, V, Q, W>(args: &[String], validate: V, read: Q, write: W)
+    -> (out: Option<Result<i32, String>>)
+    where V: FnOnce(Validation) -> Result<(), String>, Q: FnOnce(Query) -> Result<T, String>,
+          W: FnOnce(T) -> Result<(), String>,
+    requires
+        validation(args@) is Some ==> validate.requires((validation(args@).unwrap(),)),
+        query(args@) is Some ==> read.requires((query(args@).unwrap(),)),
+        forall|value: T| query(args@) is Some && read.ensures((query(args@).unwrap(),), Ok(value))
+            ==> #[trigger] write.requires((value,)),
+    ensures
+        if validation(args@) is Some {
+            exists|checked: Result<(), String>|
+                #[trigger] validate.ensures((validation(args@).unwrap(),), checked)
+                && out == Some(match checked { Ok(()) => Ok(0i32), Err(e) => Err(e) })
+        } else if query(args@) is Some {
+            out is Some && exists|reply: Result<T, String>|
+                #[trigger] read.ensures((query(args@).unwrap(),), reply)
+                && delivered(reply, write, out.unwrap())
+        } else { out is None },
+{
+    if args.len() != 1 { return None; }
+    let cmd = args[0].as_str();
+    let check = if template_run_command(args) { Validation::Run }
+    else if same_text(cmd, "template-acceptance-v1") { Validation::Acceptance }
+    else if same_text(cmd, "template-release-v1") { Validation::Release }
+    else {
+        let request = if same_text(cmd, "template-promotion-v1") { Query::Promotion }
+        else if same_text(cmd, "template-binary-origins-v1") { Query::Origins }
+        else if same_text(cmd, "template-latest-stable-v1") { Query::Latest }
+        else if same_text(cmd, "template-next-version-v1") { Query::Next }
+        else if same_text(cmd, "template-consumer-pin-v1") { Query::Pin }
+        else if same_text(cmd, "template-publication-v1") { Query::Publication }
+        else { return None; };
+        assert(query(args@) == Some(request));
+        let reply = read(request);
+        assert(read.ensures((request,), reply));
+        let written = write_resolved(reply, write);
+        assert(exists|r: Result<T, String>| #[trigger] read.ensures((request,), r)
+            && delivered(r, write, written));
+        return Some(written);
+    };
+    assert(validation(args@) == Some(check));
+    let checked = validate(check);
+    assert(validate.ensures((check,), checked));
+    Some(match checked {
+        Ok(()) => Ok(0),
+        Err(e) => Err(e),
+    })
+}
+
+/// Positional recipe modes own their operands. Only the exact arity for a
+/// mode can reach its handler. A two-word request is always a local recipe
+/// here, even when the root happens to spell a one-word template command.
+pub enum RecipeMode<'a> {
+    Local,
+    Unit(&'a String),
+    Collect,
+    Export,
+    Deliver(&'a String),
+    Install(&'a String, &'a String),
+    Plan(&'a String, &'a String),
+    Select(&'a String, &'a String),
+}
+
+pub open spec fn recipe_mode<'a>(args: &'a [String]) -> Option<RecipeMode<'a>> {
+    if args.len() == 2 { Some(RecipeMode::Local) }
+    else if args.len() == 3 && args@[2]@ == "--collect"@ { Some(RecipeMode::Collect) }
+    else if args.len() == 3 && args@[2]@ == "--export-frontend"@ { Some(RecipeMode::Export) }
+    else if args.len() == 4 && args@[2]@ == "--unit"@ { Some(RecipeMode::Unit(&args[3])) }
+    else if args.len() == 4 && args@[2]@ == "--deliver"@ { Some(RecipeMode::Deliver(&args[3])) }
+    else if args.len() == 5 && args@[2]@ == "--install"@ {
+        Some(RecipeMode::Install(&args[3], &args[4]))
+    } else if args.len() == 5 && args@[2]@ == "--plan-preview"@ {
+        Some(RecipeMode::Plan(&args[3], &args[4]))
+    } else if args.len() == 5 && args@[2]@ == "--select-preview"@ {
+        Some(RecipeMode::Select(&args[3], &args[4]))
+    } else { None }
+}
+
+pub fn dispatch_recipe<'a, T, F>(args: &'a [String], execute: F) -> (out: Option<T>)
+    where F: FnOnce(&'a String, &'a String, RecipeMode<'a>) -> T,
+    requires
+        recipe_mode(args) is Some ==>
+            execute.requires((&args[0], &args[1], recipe_mode(args).unwrap())),
+    ensures
+        out.is_some() == recipe_mode(args).is_some(),
+        out is Some ==> args.len() >= 2 &&
+            execute.ensures((&args[0], &args[1], recipe_mode(args).unwrap()), out.unwrap()),
+{
+    if args.len() < 2 { return None; }
+    let mode = if args.len() == 2 { RecipeMode::Local }
+    else {
+        let flag = args[2].as_str();
+        if args.len() == 3 {
+            if same_text(flag, "--collect") { RecipeMode::Collect }
+            else if same_text(flag, "--export-frontend") { RecipeMode::Export }
+            else { return None; }
+        } else if args.len() == 4 {
+            if same_text(flag, "--unit") { RecipeMode::Unit(&args[3]) }
+            else if same_text(flag, "--deliver") { RecipeMode::Deliver(&args[3]) }
+            else { return None; }
+        } else if args.len() == 5 {
+            if same_text(flag, "--install") { RecipeMode::Install(&args[3], &args[4]) }
+            else if same_text(flag, "--plan-preview") { RecipeMode::Plan(&args[3], &args[4]) }
+            else if select_preview_command(flag) { RecipeMode::Select(&args[3], &args[4]) }
+            else { return None; }
+        } else { return None; }
+    };
+    Some(execute(&args[0], &args[1], mode))
+}
 }
 #[cfg(not(verus_keep_ghost))]
 use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
@@ -219,7 +360,7 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3ae67b912103dca3b2dab928d5938ebaa075146eb20a4733bfabdbafcf16ec50 Bind dispatch_install, write_install and dispatch_assets to process arguments and streams; retain native routing for other commands.
+// verus-boundary af704f52a983081399fe26822e288b0761e29d79486a091e5354928788d74b2f Connect typed template and recipe modes to native handlers and streams, and retain process argument routing for other commands.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
@@ -454,9 +595,34 @@ fn run() -> Result<i32, String> {
         println!();
         return Ok(0);
     }
-    if template_run_command(&args) {
-        chrono_host_release::template_run::check(std::io::stdin().lock())?;
-        return Ok(0);
+    use chrono_host_release::template_run;
+    if let Some(result) = dispatch_template(
+        &args,
+        |check| {
+            let input = std::io::stdin().lock();
+            match check {
+                Validation::Run => template_run::check(input),
+                Validation::Acceptance => template_run::acceptance(input),
+                Validation::Release => template_run::release(input),
+            }
+        },
+        |query| {
+            let input = std::io::stdin().lock();
+            match query {
+                Query::Promotion => template_run::promotion(input),
+                Query::Origins => template_run::binary_origins(input),
+                Query::Latest => template_run::latest_stable(input).map(serde_json::Value::from),
+                Query::Next => template_run::next_version(input).map(serde_json::Value::String),
+                Query::Pin => template_run::consumer_pin(input),
+                Query::Publication => template_run::publication(input),
+            }
+        },
+        |value| {
+            println!("{value}");
+            Ok(())
+        },
+    ) {
+        return result;
     }
     let github_output = matches!(args.as_slice(), [cmd, _, flag] if cmd == "check-pushed-tag" && flag == "--github-output");
     if let Some(requested) = pushed_tag_command(&args).or(github_output.then_some(true)) {
@@ -489,11 +655,10 @@ fn run() -> Result<i32, String> {
         }
         return Ok(0);
     }
-    use chrono_host_release::template_run;
     if let Some(result) = dispatch_install(
         &args,
         || {
-            write_install(
+            write_resolved(
                 template_run::resolve_install(std::io::stdin().lock()),
                 |release| {
                     println!("{release}");
@@ -504,7 +669,7 @@ fn run() -> Result<i32, String> {
         |headers| {
             use std::io::Write;
             let raw = std::fs::read_to_string(headers).map_err(|e| format!("{headers}: {e}"))?;
-            write_install(
+            write_resolved(
                 release_page_output(template_run::release_page_state(&raw)),
                 |output| {
                     writeln!(std::io::stdout().lock(), "{output}")
@@ -529,7 +694,7 @@ fn run() -> Result<i32, String> {
             let tool = template_run::render_install_tool(
                 binary, repo, selector, linux, macos, pages, fresh,
             );
-            write_install(tool, |text| {
+            write_resolved(tool, |text| {
                 print!("{text}");
                 Ok(())
             })
@@ -560,82 +725,32 @@ fn run() -> Result<i32, String> {
             chrono_host_release::verified_recipe::template_publish::host::run()?;
             Ok(0)
         },
-        [command] if command == "template-promotion-v1" => {
-            let decision = chrono_host_release::template_run::promotion(std::io::stdin().lock())?;
-            println!("{}", decision);
-            Ok(0)
-        },
-        [command] if command == "template-binary-origins-v1" => {
-            let origins = chrono_host_release::template_run::binary_origins(std::io::stdin().lock())?;
-            println!("{}", origins);
-            Ok(0)
-        },
-        [command] if command == "template-acceptance-v1" => {
-            chrono_host_release::template_run::acceptance(std::io::stdin().lock())?;
-            Ok(0)
-        },
-        [command] if command == "template-latest-stable-v1" => {
-            let tag = chrono_host_release::template_run::latest_stable(std::io::stdin().lock())?;
-            println!("{}", serde_json::to_string(&tag).map_err(|e| e.to_string())?);
-            Ok(0)
-        },
-        [command] if command == "template-next-version-v1" => {
-            let version = chrono_host_release::template_run::next_version(std::io::stdin().lock())?;
-            println!("{}", serde_json::to_string(&version).map_err(|e| e.to_string())?);
-            Ok(0)
-        },
-        [command] if command == "template-consumer-pin-v1" => {
-            let pin = chrono_host_release::template_run::consumer_pin(std::io::stdin().lock())?;
-            println!("{}", pin);
-            Ok(0)
-        },
-        [command] if command == "template-publication-v1" => {
-            let action = chrono_host_release::template_run::publication(std::io::stdin().lock())?;
-            println!("{}", action);
-            Ok(0)
-        },
-        [command] if command == "template-release-v1" => {
-            chrono_host_release::template_run::release(std::io::stdin().lock())?;
-            Ok(0)
-        },
         [command] if command == "roadmap-v1" => chrono_host_release::verified_recipe::roadmap::run(std::io::stdin().lock(), std::io::stdout().lock()),
-        [root, output, flag, config, collection] if select_preview_command(flag) => delivery::select_preview(
-            Path::new(root), Path::new(output), config, collection, &std::env::vars_os().collect(),
-        ),
-        [root, output, flag, config, request] if flag == "--plan-preview" => {
-            chrono_host_release::recipe::preview::write_plan(
-                Path::new(root), Path::new(output), config, request, &std::env::vars_os().collect()
-            )?;
-            Ok(0)
-        },
-        [root, output, flag, config, native] if flag == "--install" => delivery::install(
-            Path::new(root), Path::new(output), config, native, &std::env::vars_os().collect()
-        ),
-        [root, output, flag, config] if flag == "--deliver" => delivery::run(
-            Path::new(root), Path::new(output), config, &std::env::vars_os().collect()
-        ),
-        [root, output] => local::run(
-            Path::new(root),
-            Path::new(output),
-            std::env::vars_os().collect(),
-        ),
-        [root, output, flag, id] if flag == "--unit" => execution::scoped(
-            Path::new(root),
-            Path::new(output),
-            Scope::Unit(id),
-            std::env::vars_os().collect(),
-        ),
-        [root, output, flag] if flag == "--collect" => execution::scoped(
-            Path::new(root),
-            Path::new(output),
-            Scope::Collect,
-            std::env::vars_os().collect(),
-        ),
-        [root, output, flag] if flag == "--export-frontend" => {
-            frontend::export(Path::new(root), Path::new(output), &std::env::vars_os().collect())?;
-            Ok(0)
-        },
-        _ => Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1\nSee README.md (English) or README.zh-CN.md (简体中文) for commands and recovery.".into()),
+        _ => dispatch_recipe(&args, |root, output, mode| {
+            let root = Path::new(root);
+            let output = Path::new(output);
+            let env = std::env::vars_os().collect();
+            match mode {
+                RecipeMode::Local => local::run(root, output, env),
+                RecipeMode::Unit(id) => execution::scoped(root, output, Scope::Unit(id), env),
+                RecipeMode::Collect => execution::scoped(root, output, Scope::Collect, env),
+                RecipeMode::Export => frontend::export(root, output, &env).map(|()| 0),
+                RecipeMode::Deliver(config) => delivery::run(root, output, config, &env),
+                RecipeMode::Install(config, native) => {
+                    delivery::install(root, output, config, native, &env)
+                }
+                RecipeMode::Plan(config, request) => {
+                    chrono_host_release::recipe::preview::write_plan(
+                        root, output, config, request, &env,
+                    )
+                    .map(|()| 0)
+                }
+                RecipeMode::Select(config, collection) => {
+                    delivery::select_preview(root, output, config, collection, &env)
+                }
+            }
+        })
+        .unwrap_or_else(|| Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1\nSee README.md (English) or README.zh-CN.md (简体中文) for commands and recovery.".into())),
     }
 }
 

@@ -86,16 +86,28 @@ fn main() -> ExitCode {
         let split = request.iter().position(|b| *b == b'\n').unwrap();
         let header: Value = serde_json::from_slice(&request[..split]).unwrap();
         let spec = &header["command"];
+        let registration = spec["args"] == json!(["execution-methods"]);
+        let (program, seconds) = if registration {
+            assert_eq!(
+                std::path::Path::new(spec["program"].as_str().unwrap())
+                    .parent()
+                    .unwrap(),
+                std::path::Path::new(spec["env"]["PATH"].as_str().unwrap())
+            );
+            ("chrono-judge-registration", 10)
+        } else {
+            ("chrono-host-bootstrap", 20)
+        };
         assert_eq!(
             std::path::Path::new(spec["program"].as_str().unwrap())
                 .file_name()
                 .unwrap(),
-            "chrono-host-bootstrap"
+            program
         );
         for name in ["GH_TOKEN", "GIT_INDEX_FILE", "UNRELATED"] {
             assert!(spec["env"].get(name).is_none());
         }
-        assert_eq!(header["timeout"], json!({"secs":20,"nanos":0}));
+        assert_eq!(header["timeout"], json!({"secs":seconds,"nanos":0}));
         let reply = &replies[serde_json::to_string(&spec["args"]).unwrap()];
         assert_eq!(
             serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
