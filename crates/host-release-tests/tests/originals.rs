@@ -488,6 +488,90 @@ fn report_query_preserves_stdin_diagnostics_and_isolates_unrelated_environment()
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn interleaved_frames_forward_only_new_bytes_and_bind_both_originals() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let env = mock(&root, "chrono-host-bootstrap");
+    let request = json!({"operation":"streams"});
+    let script = |fault, exit| {
+        replies(
+            &root,
+            &[(
+                &["original-report-v1"],
+                json!({"stdin":request, "stdout":"[12]", "stderr":"abcd",
+                "exit":exit, "split":true, "fault":fault}),
+            )],
+        );
+    };
+    let capture = |fault, fail_flush| {
+        script(fault, 23);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-release-query-mock"));
+        child
+            .arg("capture-frames")
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root);
+        if fail_flush {
+            child.env("FAIL_FLUSH", "1");
+        }
+        let result = child.output().unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        serde_json::from_slice::<(Vec<Value>, Value)>(&result.stdout).unwrap()
+    };
+    let trace = [
+        json!(["O", b"[1"]),
+        json!(["E", b"ab"]),
+        json!(["O", b"2]"]),
+        json!(["E", b"cd"]),
+        json!(["O", []]),
+    ];
+    let (live, original) = capture("", false);
+    assert_eq!(live, trace);
+    assert_eq!(original, json!([b"[12]", b"abcd", 23]));
+    for (fault, expected) in [
+        ("out-limit", "observed output exceeds command limit"),
+        ("err-limit", "observed output exceeds command limit"),
+        ("terminal-limit", "oversize observed terminal record"),
+        ("unknown", "unknown observed command frame"),
+        ("missing", "truncated observed command"),
+        ("partial", "fill whole buffer"),
+        ("decode", "EOF"),
+        ("trailing", "trailing bytes after observed terminal record"),
+        ("digest", "observed terminal stream identity differs"),
+        ("err-digest", "observed terminal stream identity differs"),
+        ("out-size", "observed terminal stream identity differs"),
+        ("err-size", "observed terminal stream identity differs"),
+    ] {
+        let (live, failure) = capture(fault, false);
+        assert_eq!(live, trace, "{fault}");
+        assert!(
+            failure.as_str().is_some_and(|s| s.contains(expected)),
+            "{fault}: {failure}"
+        );
+    }
+    for fault in ["short-out", "short-err"] {
+        let (live, failure) = capture(fault, false);
+        assert_eq!(live, trace[..2]);
+        assert!(failure.as_str().unwrap().contains("fill whole buffer"));
+    }
+    let (live, failure) = capture("unknown", true);
+    assert_eq!(live, trace[..2]);
+    assert_eq!(failure, "stderr flush failed");
+
+    script("", 0);
+    let decoded: Vec<u8> = bootstrap::query(&root, &env, &request, 20).unwrap();
+    assert_eq!(decoded, [12]);
+    script("", 23);
+    let failure = bootstrap::query::<Vec<u8>>(&root, &env, &request, 20).unwrap_err();
+    assert_eq!(failure, "bootstrap original report exited 23: abcd");
+}
+
 #[test]
 fn bootstrap_report_rejects_changed_or_incomplete_process_evidence() {
     let dir = tempfile::tempdir().unwrap();

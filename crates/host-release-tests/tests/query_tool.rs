@@ -70,9 +70,78 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+// Run the public forwarding entry with a process-local PATH. Each flush
+// exposes exactly what a live consumer has received since the last flush.
+#[cfg(not(verus_keep_ghost))]
+fn capture_frames() {
+    use chrono_host_release::observed::{
+        CommandSpec, ProcessForward, run_process_observed_forwarded_for,
+    };
+    use std::{io, sync::Mutex, time::Duration};
+
+    struct Sink<'a>(&'static str, Vec<u8>, &'a Mutex<Vec<Value>>, bool);
+    impl Write for Sink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.2.lock().unwrap().push(json!([self.0, self.1]));
+            self.1.clear();
+            if self.3 {
+                Err(io::Error::other("stderr flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let root = env::current_dir().unwrap();
+    assert_eq!(env::var_os("PATH").unwrap(), root.as_os_str());
+    let program = root.join("chrono-host-bootstrap");
+    let spec = CommandSpec {
+        program: program.to_str().unwrap().into(),
+        args: vec!["original-report-v1".into()],
+        env: Default::default(),
+        timeout_seconds: 20,
+        output_limit_bytes: 4,
+    };
+    let digest = hash(&fs::read(program).unwrap());
+    let live = Mutex::new(Vec::new());
+    let observed = run_process_observed_forwarded_for(
+        &root,
+        &spec,
+        br#"{"operation":"streams"}"#,
+        &digest,
+        Duration::from_secs(20),
+        ProcessForward {
+            stdout: &mut Sink("O", vec![], &live, false),
+            stderr: &mut Sink("E", vec![], &live, env::var_os("FAIL_FLUSH").is_some()),
+        },
+    );
+    let result = match observed {
+        Ok(row) => json!([row.stdout_bytes, row.stderr_bytes, row.exit_code]),
+        Err(message) => json!(message),
+    };
+    println!("{}", json!([live.into_inner().unwrap(), result]));
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let replies: Value = serde_json::from_slice(&fs::read("mock.json").unwrap()).unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["capture-frames"] {
+        capture_frames();
+        return ExitCode::SUCCESS;
+    }
     if let Some(calls) = replies.as_array() {
         if args != ["observed-command-v1"] {
             return history(calls, args);
@@ -135,12 +204,6 @@ fn main() -> ExitCode {
         std::io::stdin().read_to_end(&mut request).unwrap();
         let split = request.iter().position(|b| *b == b'\n').unwrap();
         let header: Value = serde_json::from_slice(&request[..split]).unwrap();
-        let hash = |b: &[u8]| {
-            Sha256::digest(b)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
         let spec = &header["command"];
         let reply = if let Some(calls) = replies.as_array() {
             use std::{path::Path, time::Duration};
@@ -208,12 +271,61 @@ fn main() -> ExitCode {
                 receipt["failure"] = json!("bootstrap observation failed");
             }
             Some("digest") => receipt["stdout_sha256"] = json!("changed"),
+            Some("err-digest") => receipt["stderr_sha256"] = json!(hash(stdout)),
+            Some("out-size") => receipt["stdout_size"] = json!(3),
+            Some("err-size") => receipt["stderr_size"] = json!(3),
             Some("child") => receipt["child_pid"] = json!(0),
             Some("launcher") => receipt["launcher_pid"] = json!(0),
             _ => {}
         }
         let terminal = serde_json::to_vec(&receipt).unwrap();
         let mut out = std::io::stdout().lock();
+        if reply["split"] == true {
+            if spec["output_limit_bytes"] == 4 {
+                assert_eq!(spec["timeout_seconds"], 20);
+                assert_eq!(spec["args"], json!(["original-report-v1"]));
+                assert_eq!(
+                    header["expected_sha256"],
+                    hash(&fs::read("chrono-host-bootstrap").unwrap())
+                );
+            }
+            let mut wire = Vec::new();
+            let mut frame = |kind, len: u64, bytes: &[u8]| {
+                wire.push(kind);
+                wire.extend_from_slice(&len.to_be_bytes());
+                wire.extend_from_slice(bytes);
+            };
+            frame(b'O', 2, &stdout[..2]);
+            frame(b'E', 2, &stderr[..2]);
+            if reply["fault"] == "short-out" || reply["fault"] == "short-err" {
+                let tag = if reply["fault"] == "short-out" {
+                    b'O'
+                } else {
+                    b'E'
+                };
+                frame(tag, 2, b"x");
+                out.write_all(&wire).unwrap();
+                return ExitCode::SUCCESS;
+            }
+            frame(b'O', 2, &stdout[2..]);
+            frame(b'E', 2, &stderr[2..]);
+            frame(b'O', 0, &[]);
+            match reply["fault"].as_str() {
+                Some("out-limit") => frame(b'O', 1, &[]),
+                Some("err-limit") => frame(b'E', 1, &[]),
+                Some("terminal-limit") => frame(b'T', 2_097_153, &[]),
+                Some("unknown") => frame(b'?', 0, &[]),
+                Some("missing") => (),
+                Some("decode") => frame(b'T', 1, b"{"),
+                Some("partial") => frame(b'T', 3, b"{}"),
+                _ => frame(b'T', terminal.len() as u64, &terminal),
+            }
+            if reply["fault"] == "trailing" {
+                wire.push(b'x');
+            }
+            out.write_all(&wire).unwrap();
+            return ExitCode::SUCCESS;
+        }
         for (kind, bytes) in [(b'O', stdout), (b'E', stderr), (b'T', terminal.as_slice())] {
             out.write_all(&[kind]).unwrap();
             out.write_all(&(bytes.len() as u64).to_be_bytes()).unwrap();
