@@ -230,7 +230,31 @@ fn main() -> ExitCode {
             assert!(!timeout.is_zero());
             assert!(timeout <= Duration::from_millis(reply["max_ms"].as_u64().unwrap()));
             reply
+        } else if replies["sequence"].is_array() && spec["args"][0] == "--no-replace-objects" {
+            use std::{os::unix::fs::PermissionsExt, time::Duration};
+            let args: Vec<String> = serde_json::from_value(spec["args"].clone()).unwrap();
+            let reply = next_call(replies["sequence"].as_array().unwrap(), "git", &args);
+            assert_eq!(
+                spec["program"],
+                json!(env::current_dir().unwrap().join("git"))
+            );
+            assert_eq!(header["expected_sha256"], hash(&fs::read("git").unwrap()));
+            assert!(request[split + 1..].is_empty());
+            let timeout: Duration = serde_json::from_value(header["timeout"].clone()).unwrap();
+            assert!(!timeout.is_zero() && timeout <= Duration::from_secs(10));
+            assert_eq!(spec["timeout_seconds"], timeout.as_secs() + 1);
+            assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
+            // Workflow verification is after installation observation and before packing.
+            if reply["fault"] == "mode" {
+                fs::set_permissions(
+                    ".chrono-harness/bin/chrono-host-release",
+                    fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+            }
+            reply
         } else {
+            let scripted = replies["sequence"].as_array();
             let registration = spec["args"] == json!(["execution-methods"]);
             let (program, seconds) = if registration {
                 assert_eq!(
@@ -241,7 +265,10 @@ fn main() -> ExitCode {
                 );
                 ("chrono-judge-registration", 10)
             } else {
-                ("chrono-host-bootstrap", 20)
+                (
+                    "chrono-host-bootstrap",
+                    if scripted.is_some() { 10 } else { 20 },
+                )
             };
             assert_eq!(
                 std::path::Path::new(spec["program"].as_str().unwrap())
@@ -253,7 +280,15 @@ fn main() -> ExitCode {
                 assert!(spec["env"].get(name).is_none());
             }
             assert_eq!(header["timeout"], json!({"secs":seconds,"nanos":0}));
-            let reply = &replies[serde_json::to_string(&spec["args"]).unwrap()];
+            let reply = if let Some(calls) = scripted {
+                let args: Vec<String> = serde_json::from_value(spec["args"].clone()).unwrap();
+                assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
+                assert_eq!(spec["timeout_seconds"], 10);
+                assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
+                next_call(calls, program, &args)
+            } else {
+                &replies[serde_json::to_string(&spec["args"]).unwrap()]
+            };
             assert_eq!(
                 serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
                 reply["stdin"]

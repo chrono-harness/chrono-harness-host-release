@@ -1,8 +1,12 @@
 //! 发布工具自己的生产与消费证据；复用 bootstrap 原报告及现有单执行物运输。
 #[cfg(verus_keep_ghost)]
-use super::same_text;
+use super::{
+    bootstrap::SourceObservation,
+    same_content, same_executable, same_text,
+    transport::{ArchiveIdentity, ExecutableIdentity, PackedExecutable},
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::same_text;
+use crate::verified_recipe::{same_content, same_executable, same_text};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -15,6 +19,147 @@ pub fn artifact_paths(executable: &str, expected_executable: &str, report: &str,
     same_text(executable, expected_executable) && same_text(report, expected_report)
         && same_text(archive, "executable.tar")
 }
+
+/// Cargo can start the built copy with a different mode. Only the installed
+/// copy supplies the mode for the archive and the consumer manifest.
+pub(crate) struct Producer<P> {
+    pub source: SourceObservation,
+    pub installed: ExecutableIdentity,
+    pub metadata: P,
+}
+
+pub(crate) open spec fn content_matches(a: &ExecutableIdentity, b: &ExecutableIdentity) -> bool {
+    a.sha256@ == b.sha256@ && a.size == b.size
+}
+
+pub(crate) open spec fn executable_matches(a: &ExecutableIdentity, b: &ExecutableIdentity) -> bool {
+    content_matches(a,b) && a.mode == b.mode
+}
+
+pub(crate) fn same(a: &ExecutableIdentity, b: &ExecutableIdentity) -> (yes: bool)
+    ensures yes == executable_matches(a,b),
+{
+    same_executable(&a.sha256, a.size, a.mode, &b.sha256, b.size, b.mode)
+}
+
+pub(crate) open spec fn field(a: &Option<String>) -> Option<Seq<char>> {
+    match a { Some(s) => Some(s@), None => None }
+}
+
+fn same_field(a: &Option<String>, b: &Option<String>) -> (yes: bool)
+    ensures yes == (field(a) == field(b)),
+{
+    match (a,b) {
+        (Some(x), Some(y)) => same_text(x,y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub(crate) open spec fn unchanged(a: &SourceObservation, b: &SourceObservation) -> bool {
+    field(&a.commit) == field(&b.commit) && field(&a.tree) == field(&b.tree)
+        && a.dirty == b.dirty && field(&a.error) == field(&b.error)
+}
+
+pub(crate) fn same_source(a: &SourceObservation, b: &SourceObservation) -> (yes: bool)
+    ensures yes == unchanged(a,b),
+{
+    same_field(&a.commit,&b.commit) && same_field(&a.tree,&b.tree)
+        && a.dirty == b.dirty && same_field(&a.error,&b.error)
+}
+
+/// Events are proof-only. A completed write is the final observation.
+#[cfg(verus_keep_ghost)]
+pub(crate) enum ExportEvent<P,W,B> {
+    Pack(SourceObservation, Result<(W,PackedExecutable),String>),
+    Retain(Result<B,String>),
+    Source(Result<SourceObservation,String>),
+    Manifest(Producer<P>,W,ArchiveIdentity,B,Option<String>),
+}
+
+pub(crate) open spec fn failure(result: Result<(),String>) -> Option<String> {
+    match result { Ok(()) => None, Err(e) => Some(e) }
+}
+
+pub(crate) trait Export<P,W,B> {
+    spec fn events(&self) -> Seq<ExportEvent<P,W,B>>;
+
+    fn pack(&mut self, source: &SourceObservation) -> (r: Result<(W,PackedExecutable),String>)
+        ensures final(self).events() == old(self).events().push(ExportEvent::Pack(*source,r));
+
+    fn retain(&mut self) -> (r: Result<B,String>)
+        ensures final(self).events() == old(self).events().push(ExportEvent::Retain(r));
+
+    fn source(&mut self) -> (r: Result<SourceObservation,String>)
+        ensures final(self).events() == old(self).events().push(ExportEvent::Source(r));
+
+    fn manifest(&mut self, producer: &Producer<P>, workflow: W, archive: ArchiveIdentity, report: B)
+        -> (r: Result<(),String>)
+        ensures final(self).events() == old(self).events().push(
+            ExportEvent::Manifest(*producer,workflow,archive,report,failure(r)));
+}
+
+/// The manifest is unreachable until both the transported identity and the
+/// final source observation have matched. Every failing operation is last.
+pub(crate) open spec fn export_trace<P,W,B>(before: Seq<ExportEvent<P,W,B>>,
+    after: Seq<ExportEvent<P,W,B>>, producer: &Producer<P>, running: &ExecutableIdentity,
+    installation: Result<(),String>, result: Result<(),String>) -> bool
+{
+    if !content_matches(running, &producer.installed) {
+        after == before && (result matches Err(e) && e@ == "E_RELEASE_FRONTEND: executing frontend differs from bootstrap installation"@)
+    } else if installation is Err {
+        after == before && result == installation
+    } else {
+        exists|packed: Result<(W,PackedExecutable),String>| {
+            let a = #[trigger] before.push(ExportEvent::Pack(producer.source,packed));
+            match packed {
+                Err(e) => after == a && result == Err(e),
+                Ok((workflow, package)) => if !executable_matches(&package.executable, &producer.installed) {
+                    after == a && (result matches Err(e) && e@ == "E_RELEASE_FRONTEND: installed frontend changed during export"@)
+                } else {
+                    exists|report: Result<B,String>| {
+                        let b = #[trigger] a.push(ExportEvent::Retain(report));
+                        match report {
+                            Err(e) => after == b && result == Err(e),
+                            Ok(original) => exists|source: Result<SourceObservation,String>| {
+                                let c = #[trigger] b.push(ExportEvent::Source(source));
+                                match source {
+                                    Err(e) => after == c && result == Err(e),
+                                    Ok(last) => if unchanged(&last,&producer.source) {
+                                        after == c.push(ExportEvent::Manifest(*producer,workflow,package.archive,original,failure(result)))
+                                    } else {
+                                        after == c && (result matches Err(e) && e@ == "E_RELEASE_FRONTEND: frontend source changed during export"@)
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub(crate) fn export_checked<P,W,B,E: Export<P,W,B>>(io: &mut E, producer: &Producer<P>,
+    running: &ExecutableIdentity, installation: Result<(),String>) -> (result: Result<(),String>)
+    ensures export_trace(old(io).events(), final(io).events(), producer, running, installation, result),
+{
+    let installed = &producer.installed;
+    if !same_content(&running.sha256, running.size, &installed.sha256, installed.size) {
+        return Err("E_RELEASE_FRONTEND: executing frontend differs from bootstrap installation".to_string());
+    }
+    installation?;
+    let (workflow, packed) = io.pack(&producer.source)?;
+    if !same(&packed.executable,installed) {
+        return Err("E_RELEASE_FRONTEND: installed frontend changed during export".to_string());
+    }
+    let report = io.retain()?;
+    let after = io.source()?;
+    if !same_source(&after,&producer.source) {
+        return Err("E_RELEASE_FRONTEND: frontend source changed during export".to_string());
+    }
+    io.manifest(producer,workflow,packed.archive,report)
+}
 }
 #[cfg(not(verus_keep_ghost))]
 use crate::bootstrap::{self, Checkout, NativePlatform, SourceObservation, Summary};
@@ -23,7 +168,7 @@ use crate::{
     execution::Environment,
     receipt::{self, Kind, Lineage, Selection},
     recipe::{Loaded, NativeFrontend},
-    transport::{self, ExecutableIdentity},
+    transport::{self, ArchiveIdentity, ExecutableIdentity, PackedExecutable},
     verified_recipe as policy,
 };
 #[cfg(not(verus_keep_ghost))]
@@ -105,28 +250,9 @@ fn actual(path: &Path) -> Result<ExecutableIdentity, String> {
     transport::observe(parent, name)
 }
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 4a8640504a9e2b7a203f29fd9330e6456bce93545c244651da3620cd584c5303 Decode digest, mode and length for the verified identity comparisons.
-fn same_content(actual: &ExecutableIdentity, expected: &ExecutableIdentity) -> bool {
-    policy::same_content(&actual.sha256, actual.size, &expected.sha256, expected.size)
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary dfbc0d7f2681d428f7439b36feaeb1b35500f8d8f0a960b3620b629c189046e2 Decode digest, mode and length for the verified identity comparisons.
-fn same(actual: &ExecutableIdentity, expected: &ExecutableIdentity) -> bool {
-    policy::same_executable(
-        &actual.sha256,
-        actual.size,
-        actual.mode,
-        &expected.sha256,
-        expected.size,
-        expected.mode,
-    )
-}
-
 /// 只导出已经成功构建并安装、且实际正在执行的工具；最后才发布清单。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fe33ea050b8f8d3572c9a74a99673019294e31ef705164a027ea7c1743a0c22e Copy the registered frontend and its bootstrap evidence to the host output.
+// verus-boundary d90f3d345a2c35d01aa1d7f6b9622db81ac15d9e780bf45ceed864d5627d09d3 Read the registered producer and installation and supply the native export operations.
 pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(), String> {
     let root = fs::canonicalize(root).map_err(error)?;
     let loaded = Loaded::load(&root)?;
@@ -155,70 +281,121 @@ pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(
         loaded.recipe.limits.unit_seconds,
     )?;
     let identity = transport::observe(&root, INSTALLED)?;
-    // Cargo may execute the freshly built frontend with a different mode from
-    // the bootstrap installation. The installed identity remains the source
-    // for archive and consumer mode checks below.
-    if !same_content(
-        &actual(&std::env::current_exe().map_err(error)?)?,
-        &identity,
-    ) {
-        return Err(error(
-            "executing frontend differs from bootstrap installation",
-        ));
-    }
-    qualify(&summary, &identity)?;
-    // create_dir 拒绝任何已有输出，包括链接；失败的部分输出保留供诊断。
-    fs::create_dir(output).map_err(error)?;
-    let workflow = if environment
-        .get(OsStr::new("GITHUB_ACTIONS"))
-        .is_some_and(|value| value == "true")
-    {
-        let config = crate::recipe::read_json(&root, ".chrono-harness/ci/release.json")?;
-        Some(crate::delivery::workflow_preflight(
-            &root,
-            output,
-            &loaded,
-            text(&config, "workflow_path")?,
-            source
-                .commit
-                .as_deref()
-                .ok_or("missing frontend source commit")?,
-            environment,
-        )?)
-    } else {
-        None
+    let producer = Producer {
+        source,
+        installed: identity,
+        metadata: (native, lineage),
     };
-    let packed = transport::pack(&root, INSTALLED, &output.join("executable.tar"))?;
-    if !same(&packed.executable, &identity) {
-        return Err(error("installed frontend changed during export"));
-    }
-    let bootstrap = write(output, &declared.bootstrap_report, raw.as_bytes())?;
-    for stream in summary.streams {
-        let path = receipt::original(&root, &stream)?;
-        write(
-            output,
-            text(&stream, "path")?,
-            &fs::read(path).map_err(error)?,
-        )?;
-    }
-    let after: SourceObservation = bootstrap::query(
-        &root,
-        environment,
-        &json!({"operation":"source"}),
-        loaded.recipe.limits.unit_seconds,
-    )?;
-    if after != source {
-        return Err(error("frontend source changed during export"));
-    }
-    let manifest = json!({"schema":"chrono-release-frontend/v1", "source":source,
-        "system":native.system,"machine":native.machine,"lineage":lineage,
-        "executable":identity.receipt(&declared.executable),"archive":packed.archive.receipt(),"bootstrap":bootstrap,"workflow":workflow});
-    write(
+    let running = actual(&std::env::current_exe().map_err(error)?)?;
+    let mut io = Files {
+        root: &root,
+        loaded: &loaded,
         output,
-        "frontend.json",
-        &serde_json::to_vec_pretty(&manifest).map_err(error)?,
-    )?;
-    Ok(())
+        environment,
+        declared,
+        raw: &raw,
+        streams: &summary.streams,
+    };
+    export_checked(
+        &mut io,
+        &producer,
+        &running,
+        qualify(&summary, &producer.installed),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Files<'a> {
+    root: &'a Path,
+    loaded: &'a Loaded,
+    output: &'a Path,
+    environment: &'a Environment,
+    declared: &'a NativeFrontend,
+    raw: &'a str,
+    streams: &'a [Value],
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Export<(NativePlatform, Lineage), Option<crate::identity::WorkflowIdentity>, Value>
+    for Files<'_>
+{
+    // verus-boundary ff262a9867bd619af3cc3e5bf29eed31aef3d2e90d67cea0a4f778eea03ca6be Create the absent output, run any required workflow preflight and write the registered archive.
+    fn pack(
+        &mut self,
+        source: &SourceObservation,
+    ) -> Result<(Option<crate::identity::WorkflowIdentity>, PackedExecutable), String> {
+        fs::create_dir(self.output).map_err(error)?;
+        let workflow = if self
+            .environment
+            .get(OsStr::new("GITHUB_ACTIONS"))
+            .is_some_and(|value| value == "true")
+        {
+            let config = crate::recipe::read_json(self.root, ".chrono-harness/ci/release.json")?;
+            Some(crate::delivery::workflow_preflight(
+                self.root,
+                self.output,
+                self.loaded,
+                text(&config, "workflow_path")?,
+                source
+                    .commit
+                    .as_deref()
+                    .ok_or("missing frontend source commit")?,
+                self.environment,
+            )?)
+        } else {
+            None
+        };
+        let packed = transport::pack(self.root, INSTALLED, &self.output.join("executable.tar"))?;
+        Ok((workflow, packed))
+    }
+
+    // verus-boundary a0ba20445901efd1f4b25f89c608e40e76c5e3320849aacec31d8b0560434679 Copy the raw bootstrap report and each declared original stream after reading its receipt.
+    fn retain(&mut self) -> Result<Value, String> {
+        let bootstrap = write(
+            self.output,
+            &self.declared.bootstrap_report,
+            self.raw.as_bytes(),
+        )?;
+        for stream in self.streams {
+            let path = receipt::original(self.root, stream)?;
+            write(
+                self.output,
+                text(stream, "path")?,
+                &fs::read(path).map_err(error)?,
+            )?;
+        }
+        Ok(bootstrap)
+    }
+
+    // verus-boundary 66246edf280c634ff6ffa914cc7927b2fa47dd46ed40c1ad7b162346881ceb64 Query the installed bootstrap for the final source observation.
+    fn source(&mut self) -> Result<SourceObservation, String> {
+        bootstrap::query(
+            self.root,
+            self.environment,
+            &json!({"operation":"source"}),
+            self.loaded.recipe.limits.unit_seconds,
+        )
+    }
+
+    // verus-boundary 0be325dd79fadd5602abcb8258d4aaa50805369cd9003ef9eb0ab0faad26af70 Serialize the checked producer, archive, retained report and workflow to the final manifest.
+    fn manifest(
+        &mut self,
+        producer: &Producer<(NativePlatform, Lineage)>,
+        workflow: Option<crate::identity::WorkflowIdentity>,
+        archive: ArchiveIdentity,
+        bootstrap: Value,
+    ) -> Result<(), String> {
+        let (native, lineage) = &producer.metadata;
+        let manifest = json!({"schema":"chrono-release-frontend/v1","source":producer.source,
+            "system":native.system,"machine":native.machine,"lineage":lineage,
+            "executable":producer.installed.receipt(&self.declared.executable),"archive":archive.receipt(),"bootstrap":bootstrap,"workflow":workflow});
+        write(
+            self.output,
+            "frontend.json",
+            &serde_json::to_vec_pretty(&manifest).map_err(error)?,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

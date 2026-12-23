@@ -227,6 +227,40 @@ pub fn direct_compiler_binding(
     rustc_path && cargo_identity && rustc_identity
 }
 
+/// JSON field equality belongs to the decoder. Compare each component before
+/// substituting a proxy, including mode and size even when the digests match.
+pub(crate) trait Field {
+    spec fn equals(&self, rhs: &Self) -> bool;
+    fn agrees(&self, rhs: &Self) -> (yes: bool)
+        ensures yes == self.equals(rhs);
+}
+
+pub(crate) type Content<'a, T> = (&'a T, &'a T, &'a T);
+
+pub(crate) open spec fn proxy<T: Field>(tool: Content<T>, rustup: Content<T>) -> bool {
+    tool.0.equals(rustup.0) && tool.1.equals(rustup.1) && tool.2.equals(rustup.2)
+}
+
+fn compiler<'a, T: Field>(observed: Content<'a,T>, rustup: Content<'a,T>, active: Content<'a,T>)
+    -> (result: Content<'a,T>)
+    ensures result == if proxy(observed, rustup) { active } else { observed },
+{
+    if observed.0.agrees(rustup.0) && observed.1.agrees(rustup.1) && observed.2.agrees(rustup.2) {
+        active
+    } else {
+        observed
+    }
+}
+
+pub(crate) fn compiler_pair<'a, T: Field>(rustup: Content<'a,T>, cargo: Content<'a,T>,
+    rustc: Content<'a,T>, active_cargo: Content<'a,T>, active_rustc: Content<'a,T>)
+    -> (result: (Content<'a,T>, Content<'a,T>))
+    ensures
+        result.0 == if proxy(cargo, rustup) { active_cargo } else { cargo },
+        result.1 == if proxy(rustc, rustup) { active_rustc } else { rustc },
+{
+    (compiler(cargo, rustup, active_cargo), compiler(rustc, rustup, active_rustc))
+}
 }
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{file_identity, no_symlink_parents};
@@ -863,32 +897,41 @@ pub fn verify_consumption(
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl Field for Value {
+    // verus-boundary 9409d04c6fb6bc222d9bf34555c7329fa7579ee3cd3650d9bc57e34267048522 Compare original JSON values including missing fields projected as null.
+    fn agrees(&self, rhs: &Self) -> bool {
+        self == rhs
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a62b851368e206ab75ae5f2b116f07c3ad9baee73f7e8fe57ed6ea7ccaac9009 Borrow the digest, size and mode from a decoded tool receipt without interpreting the path.
+fn content(value: &Value) -> Content<'_, Value> {
+    (&value["sha256"], &value["size"], &value["mode"])
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Verified {
     /// Git 和 rustup 身份逐回执核验；rustup 的编译器代理按实际编译器比较。
-    // verus-boundary a3c514607ac218ff6b2cad6c6d8ab512746132b784bd7328b840860728d638b0 Serialize the observed compiler identity fields.
+    // verus-boundary 8baf42f909feee419aa4503b94a52474ac63363f3c2cfb4486a2e1d600627c4b Serialize the observed compiler identity fields.
     pub fn compiler_fingerprint(&self) -> Option<Value> {
         let toolchain = self.receipt.get("toolchain")?;
-        let content = |v: &Value| json!({"sha256":v["sha256"],"size":v["size"],"mode":v["mode"]});
-        let active: BTreeMap<_, _> = ["cargo", "rustc"]
-            .into_iter()
-            .map(|n| (n, content(&toolchain["active_compilers"][n])))
-            .collect();
-        let rustup = content(&toolchain["tools"]["rustup"]);
-        let tools: BTreeMap<_, _> = ["cargo", "rustc"]
-            .into_iter()
-            .map(|name| {
-                let observed = content(&toolchain["tools"][name]);
-                let compiler = if observed == rustup {
-                    active[name].clone()
-                } else {
-                    observed
-                };
-                (name, compiler)
-            })
-            .collect();
-        Some(
-            json!({"versions":toolchain["versions"],"incremental":self.receipt["environment"]["CARGO_INCREMENTAL"],"tools":tools,"active_compilers":active}),
-        )
+        let observed = &toolchain["tools"];
+        let active = &toolchain["active_compilers"];
+        let cargo = content(&active["cargo"]);
+        let rustc = content(&active["rustc"]);
+        let (cargo_tool, rustc_tool) = compiler_pair(
+            content(&observed["rustup"]),
+            content(&observed["cargo"]),
+            content(&observed["rustc"]),
+            cargo,
+            rustc,
+        );
+        let fields = |(sha256, size, mode): Content<'_, Value>| json!({"sha256":sha256,"size":size,"mode":mode});
+        Some(json!({"versions":toolchain["versions"],
+            "incremental":self.receipt["environment"]["CARGO_INCREMENTAL"],
+            "tools":{"cargo":fields(cargo_tool),"rustc":fields(rustc_tool)},
+            "active_compilers":{"cargo":fields(cargo),"rustc":fields(rustc)}}))
     }
 }
 
