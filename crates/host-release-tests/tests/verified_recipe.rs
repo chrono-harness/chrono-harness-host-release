@@ -1239,6 +1239,72 @@ fn release_probe_rejects_wrong_exit_and_missing_text(stderr: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn template_validation_is_silent_and_preserves_failure(args: &[String])
+    requires args.len() == 1, args@[0]@ == "template-run-v1"@,
+{
+    use command::{Validation, Query};
+    proof {
+        reveal_strlit("template-run-v1");
+        reveal_strlit("template-promotion-v1"); reveal_strlit("template-binary-origins-v1");
+        reveal_strlit("template-latest-stable-v1"); reveal_strlit("template-next-version-v1");
+        reveal_strlit("template-consumer-pin-v1"); reveal_strlit("template-publication-v1");
+        assert(command::query(args@) is None);
+    }
+    let result = command::dispatch_template(args,
+        |check:Validation| -> (r:Result<(),String>)
+            requires check is Run,
+            ensures r is Err && r->Err_0@ == "wrong run"@ { Err("wrong run".to_string()) },
+        |_:Query| -> (r:Result<u8,String>) requires false { Ok(7u8) },
+        |_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(result is Some && result.unwrap() is Err && result.unwrap()->Err_0@ == "wrong run"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_query_delivers_the_selected_value(args: &[String])
+    requires args.len() == 1, args@[0]@ == "template-promotion-v1"@,
+{
+    use command::{Validation, Query};
+    proof {
+        reveal_strlit("template-promotion-v1"); reveal_strlit("template-run-v1");
+        reveal_strlit("template-acceptance-v1"); reveal_strlit("template-release-v1");
+        assert(command::validation(args@) is None);
+    }
+    let result = command::dispatch_template(args,
+        |_:Validation| -> (r:Result<(),String>) requires false { Ok(()) },
+        |request:Query| -> (r:Result<u8,String>)
+            requires request is Promotion, ensures r == Ok(23u8) { Ok(23u8) },
+        |value:u8| -> (r:Result<(),String>)
+            requires value == 23, ensures r == Ok(()) { Ok(()) });
+    assert(result == Some(Ok(0i32)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_unit_preserves_paths_id_and_status(args: &[String])
+    requires args.len() == 4, args@[0]@ == "root"@, args@[1]@ == "out"@,
+        args@[2]@ == "--unit"@, args@[3]@ == "other job"@,
+{
+    let result = command::dispatch_recipe(args,
+        |root:&String, output:&String, mode:command::RecipeMode| -> (r:i32)
+            requires root@ == "root"@, output@ == "out"@,
+                mode is Unit && mode->Unit_0@ == "other job"@,
+            ensures r == 23 { 23 });
+    assert(result == Some(23i32));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_rejects_a_missing_preview_operand(args: &[String])
+    requires args.len() == 4, args@[2]@ == "--plan-preview"@,
+{
+    proof {
+        reveal_strlit("--plan-preview"); reveal_strlit("--deliver"); reveal_strlit("--unit");
+        assert(command::recipe_mode(args) is None);
+    }
+    let result = command::dispatch_recipe(args,
+        |_:&String, _:&String, _:command::RecipeMode| -> (r:i32) requires false { 0 });
+    assert(result is None);
+}
+
+#[cfg(verus_keep_ghost)]
 fn installer_download_keeps_transport_status(cmd:String, mode:String, repo:String, dir:String)
     requires cmd@ == "resolve-install-v1"@, mode@ == "--download-pages"@,
         repo@ == "x/y"@, dir@ == "pages here"@,
@@ -1280,11 +1346,11 @@ fn installer_distinguishes_disposable_tool_and_preserves_both_pages(args:&[Strin
 
 #[cfg(verus_keep_ghost)]
 fn installer_no_partial_output_and_no_truncated_success(reason:String) {
-    let failed = command::write_install(Err(reason),
+    let failed = command::write_resolved(Err(reason),
         |_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
     let exit = command::cli_completion(failed);
     assert(exit == (2u8, Some(reason)));
-    let broken = command::write_install(Ok(7u8),
+    let broken = command::write_resolved(Ok(7u8),
         |v:u8| -> (r:Result<(),String>) requires v == 7
             ensures r is Err && r->Err_0@ == "broken pipe"@ { Err("broken pipe".to_string()) });
     assert(broken is Err && broken->Err_0@ == "broken pipe"@);
