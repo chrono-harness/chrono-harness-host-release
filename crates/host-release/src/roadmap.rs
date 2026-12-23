@@ -380,6 +380,81 @@ pub fn release_issue(
     }
     IssueAction::None
 }
+
+/// Both clients request releases before milestones. Preserve the session returned
+/// by each successful read, including any Octokit result references.
+pub(crate) fn read_catalog<C, T, R>(client: C, read: R) -> (out: Result<(C, T, T), String>)
+    where R: Fn(C, Method) -> Result<(C, T), String>,
+    requires
+        read.requires((client, Method::Releases)),
+        forall|next:C, rows:T| #[trigger] read.ensures((client, Method::Releases), Ok((next, rows)))
+            ==> read.requires((next, Method::Milestones)),
+    ensures
+        (out matches Err(e) && read.ensures((client, Method::Releases), Err(e)))
+        || exists|next:C, rows:T| #[trigger] read.ensures((client, Method::Releases), Ok((next, rows)))
+            && match out {
+                Err(e) => read.ensures((next, Method::Milestones), Err(e)),
+                Ok((last, releases, milestones)) => releases == rows
+                    && read.ensures((next, Method::Milestones), Ok((last, milestones))),
+            },
+{
+    let first = read(client, Method::Releases);
+    assert(read.ensures((client, Method::Releases), first));
+    let (next, releases) = first?;
+    assert(read.ensures((client, Method::Releases), Ok((next, releases))));
+    let second = read(next, Method::Milestones);
+    assert(read.ensures((next, Method::Milestones), second));
+    let (last, milestones) = second?;
+    Ok((last, releases, milestones))
+}
+
+/// Even an empty list may require milestone writes. A failed list or a
+/// malformed issue, however, must never be interpreted as an empty list.
+pub(crate) fn reconcile_issues<C, T, I, R, D, W>(client: C, read: R, decode: D, write: W)
+    -> (out: Result<(), String>)
+    where R: FnOnce(C, Method) -> Result<(C, T), String>,
+          D: FnOnce(C, T) -> Result<(C, Vec<I>), String>,
+          W: FnOnce(C, Vec<I>) -> Result<(), String>,
+    requires
+        read.requires((client, Method::OpenIssues)),
+        forall|next:C, raw:T| read.ensures((client, Method::OpenIssues), Ok((next, raw)))
+            ==> #[trigger] decode.requires((next, raw)),
+        forall|next:C, raw:T, last:C, rows:Vec<I>|
+            #[trigger] read.ensures((client, Method::OpenIssues), Ok((next, raw)))
+            && #[trigger] decode.ensures((next, raw), Ok((last, rows)))
+            ==> write.requires((last, rows)),
+    ensures
+        (out matches Err(e) && read.ensures((client, Method::OpenIssues), Err(e)))
+        || exists|next:C, raw:T| #[trigger] read.ensures((client, Method::OpenIssues), Ok((next, raw)))
+            && ((out matches Err(e) && decode.ensures((next, raw), Err(e)))
+                || exists|last:C, rows:Vec<I>| #[trigger] decode.ensures((next, raw), Ok((last, rows)))
+                    && write.ensures((last, rows), out)),
+{
+    let listed = read(client, Method::OpenIssues);
+    assert(read.ensures((client, Method::OpenIssues), listed));
+    let (next, raw) = listed?;
+    assert(read.ensures((client, Method::OpenIssues), Ok((next, raw))));
+    let parsed = decode(next, raw);
+    assert(decode.ensures((next, raw), parsed));
+    let (last, rows) = parsed?;
+    assert(decode.ensures((next, raw), Ok((last, rows))));
+    write(last, rows)
+}
+
+/// A failed milestone lookup or creation leaves the issue untouched. The
+/// returned milestone belongs in the body, never in the issue path.
+pub(crate) fn assign_issue<T, W>(issue: u64, milestone: Result<u64, String>, update: W)
+    -> (out: Result<T, String>)
+    where W: FnOnce(Method, u64) -> Result<T, String>,
+    requires milestone is Ok ==> update.requires((Method::UpdateIssue(issue), milestone->Ok_0)),
+    ensures match milestone {
+        Err(e) => out == Err(e),
+        Ok(number) => update.ensures((Method::UpdateIssue(issue), number), out),
+    },
+{
+    let number = milestone?;
+    update(Method::UpdateIssue(issue), number)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -731,8 +806,9 @@ struct WorkflowRun {
 
 #[path = "roadmap_client.rs"]
 pub mod client;
+use client::Method;
 #[cfg(not(verus_keep_ghost))]
-use client::{Client, Gh, Method};
+use client::{Client, Gh};
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary e89c34b60bb31c345da35049c2828ba5e4020972a4ef36ffdeae0696b15dd105 Fetch or create the GitHub failure label using label_response.
@@ -902,9 +978,9 @@ pub fn reconcile(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4bdf9f36f908a869548520b0a56a868e0a24508ee971f62b688bc889f5be4558 Read GitHub releases, issues and milestones and execute the selected milestone updates.
-fn reconcile_with(
-    client: &mut impl Client,
+// verus-boundary d1ebf63cff2817a65d3dc165929c0bee658a22442d0e0e16bdacc3e0659760aa Read GitHub releases, issues and milestones and execute the selected milestone updates.
+fn reconcile_with<'a, C: Client>(
+    client: &'a mut C,
     plan: Option<&serde_json::Value>,
     event_tag: Option<&str>,
     english: bool,
@@ -912,8 +988,11 @@ fn reconcile_with(
     use crate::template_run;
     use serde_json::json;
     let rolling = client.decision("roadmap-v1", rolling_plan(plan))?;
-    let raw_releases = client.call(Method::Releases, None)?;
-    let raw_milestones = client.call(Method::Milestones, None)?;
+    let read = |client: &'a mut C, method| {
+        let rows = client.call(method, None)?;
+        Ok((client, rows))
+    };
+    let (client, raw_releases, raw_milestones) = read_catalog(client, read)?;
     let target = match plan.and_then(|p| p["version"].as_str()) {
         Some(floor) if rolling => {
             let latest = client.decision(
@@ -944,71 +1023,77 @@ fn reconcile_with(
         .unzip();
     let titles: Vec<_> = milestones.iter().map(|m| m.title.clone()).collect();
     let selection = select_milestones(&facts, event_tag, target.as_deref(), &titles);
-    let rows = client.call(Method::OpenIssues, None)?;
-    let unassigned: Vec<Issue> = client.decision(
-        "roadmap-v1",
-        serde_json::from_value(rows).map_err(|e| e.to_string()),
-    )?;
-    for issue in unassigned
-        .into_iter()
-        .filter(|i| unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some()))
-    {
-        let number = ensure_milestone(client, &mut milestones, selection.destination)?;
-        client.call(
-            Method::UpdateIssue(issue.number),
-            Some(json!({"milestone":number})),
-        )?;
-    }
-    for title in &selection.ensure {
-        ensure_milestone(client, &mut milestones, title)?;
-    }
-    let refresh = selection.refresh();
-    for known in milestones {
-        let Some(indices) = refresh.get(known.title.as_str()) else {
-            continue;
-        };
-        let current = client.call(
-            Method::GetMilestone(known.number.ok_or("missing milestone number")?),
-            None,
-        )?;
-        let mut lines = Vec::new();
-        for (idx, label) in [
-            (
-                indices.preview,
-                if english { "Prerelease" } else { "测试版" },
-            ),
-            (
-                indices.final_release,
-                if english {
-                    "Stable release"
-                } else {
-                    "正式版"
-                },
-            ),
-        ] {
-            if let Some(i) = idx {
-                lines.push(format!("{label} [{}]({})", facts[i].tag_name, links[i]));
-            }
-        }
-        let number = current["number"]
-            .as_u64()
-            .ok_or("missing milestone number")?;
-        let original = current["description"].as_str().unwrap_or("");
-        let description =
-            client.decision("roadmap-v1", release_description(number, original, &lines))?;
-        let open = current["open_issues"]
-            .as_u64()
-            .ok_or("missing milestone open_issues")?;
-        let desired = milestone_state(indices.final_release.is_some(), open);
-        let state = current["state"].as_str().ok_or("missing milestone state")?;
-        if changed_milestone(original, &description, state, desired) {
-            client.call(
-                Method::UpdateMilestone(number),
-                Some(json!({"state":desired,"description":description})),
+    reconcile_issues(
+        client,
+        read,
+        |client, rows| {
+            let issues: Vec<Issue> = client.decision(
+                "roadmap-v1",
+                serde_json::from_value(rows).map_err(|e| e.to_string()),
             )?;
-        }
-    }
-    Ok(())
+            Ok((client, issues))
+        },
+        |client, unassigned| {
+            for issue in unassigned.into_iter().filter(|i| {
+                unassigned_issue(i.pull_request.is_some(), &i.state, i.milestone.is_some())
+            }) {
+                let destination = ensure_milestone(client, &mut milestones, selection.destination);
+                assign_issue(issue.number, destination, |method, number| {
+                    client.call(method, Some(json!({"milestone":number})))
+                })?;
+            }
+            for title in &selection.ensure {
+                ensure_milestone(client, &mut milestones, title)?;
+            }
+            let refresh = selection.refresh();
+            for known in milestones {
+                let Some(indices) = refresh.get(known.title.as_str()) else {
+                    continue;
+                };
+                let current = client.call(
+                    Method::GetMilestone(known.number.ok_or("missing milestone number")?),
+                    None,
+                )?;
+                let mut lines = Vec::new();
+                for (idx, label) in [
+                    (
+                        indices.preview,
+                        if english { "Prerelease" } else { "测试版" },
+                    ),
+                    (
+                        indices.final_release,
+                        if english {
+                            "Stable release"
+                        } else {
+                            "正式版"
+                        },
+                    ),
+                ] {
+                    if let Some(i) = idx {
+                        lines.push(format!("{label} [{}]({})", facts[i].tag_name, links[i]));
+                    }
+                }
+                let number = current["number"]
+                    .as_u64()
+                    .ok_or("missing milestone number")?;
+                let original = current["description"].as_str().unwrap_or("");
+                let description =
+                    client.decision("roadmap-v1", release_description(number, original, &lines))?;
+                let open = current["open_issues"]
+                    .as_u64()
+                    .ok_or("missing milestone open_issues")?;
+                let desired = milestone_state(indices.final_release.is_some(), open);
+                let state = current["state"].as_str().ok_or("missing milestone state")?;
+                if changed_milestone(original, &description, state, desired) {
+                    client.call(
+                        Method::UpdateMilestone(number),
+                        Some(json!({"state":desired,"description":description})),
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

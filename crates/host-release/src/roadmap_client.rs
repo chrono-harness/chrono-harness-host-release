@@ -4,7 +4,63 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 verus! {
+pub open spec fn page_rows<T>(pages: Seq<Vec<T>>) -> Seq<T>
+    decreases pages.len(),
+{
+    if pages.len() == 0 { seq![] }
+    else { pages[0]@ + page_rows(pages.drop_first()) }
+}
+
+/// Empty pages do not terminate a slurped collection. Move rows in wire order.
+pub(crate) fn flatten_pages<T>(pages: Vec<Vec<T>>) -> (rows: Vec<T>)
+    ensures rows@ == page_rows(pages@),
+{
+    let mut rows = Vec::new();
+    let mut iter = pages.into_iter();
+    loop
+        invariant rows@ + page_rows(iter.remaining()) == page_rows(pages@),
+        decreases iter.remaining().len(),
+    {
+        let ghost before = iter.remaining();
+        let Some(mut page) = iter.next() else { return rows; };
+        assert(page_rows(before) == page@ + page_rows(iter.remaining()));
+        rows.append(&mut page);
+    }
+}
+
+/// A failed gh command may still have emitted well-formed pages. Its exit
+/// takes precedence over every decoder, including the history request.
+pub(crate) fn page_response<'a, T, R, M, I, F>(
+    method: Method, exit: i32, bytes: &'a [u8], releases: R, milestones: M, issues: I, failure: F,
+) -> (out: Result<T, String>)
+    where R: FnOnce(&'a [u8]) -> Result<T, String>,
+          M: FnOnce(&'a [u8]) -> Result<T, String>,
+          I: FnOnce(&'a [u8]) -> Result<T, String>,
+          F: FnOnce(bool, i32) -> String,
+    requires
+        exit != 0 ==> failure.requires((method is History, exit)),
+        exit == 0 && method is Releases ==> releases.requires((bytes,)),
+        exit == 0 && method is Milestones ==> milestones.requires((bytes,)),
+        exit == 0 && !(method is Releases) && !(method is Milestones) ==> issues.requires((bytes,)),
+    ensures
+        if exit != 0 { out matches Err(e) && failure.ensures((method is History, exit), e) }
+        else if method is Releases { releases.ensures((bytes,), out) }
+        else if method is Milestones { milestones.ensures((bytes,), out) }
+        else { issues.ensures((bytes,), out) },
+{
+    if exit != 0 {
+        return Err(failure(matches!(method, Method::History), exit));
+    }
+    match method {
+        Method::Releases => releases(bytes),
+        Method::Milestones => milestones(bytes),
+        _ => issues(bytes),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Method {
     Releases,
@@ -162,8 +218,16 @@ mod native {
         pub repo: &'a str,
     }
 
+    // verus-boundary 4909f8e7bfd767655e5cf9b422096b9e70744e853671bbbace6f1e4425285666 Deserialize every gh REST row in the selected schema and serialize its projected fields.
+    fn decode_pages<T: serde::de::DeserializeOwned + serde::Serialize>(
+        bytes: &[u8],
+    ) -> Result<Value, String> {
+        let pages: Vec<Vec<T>> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        serde_json::to_value(super::flatten_pages(pages)).map_err(|e| e.to_string())
+    }
+
     impl<C: Commands> Client for Gh<'_, C> {
-        // verus-boundary 87162d9efe8d55f6bfc287216650f888576ff038cca49094ece92f33f1807c22 Exchange issue and label requests with the native GitHub client.
+        // verus-boundary 5c2df9371a41cff7bbdbbba4f94eecf90496e8b18458b58e784e6e070bf9efc1 Exchange issue and label requests with the native GitHub client.
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String> {
             let (verb, suffix) = method.route();
             let endpoint = format!("repos/{}/{suffix}", self.repo);
@@ -177,37 +241,28 @@ mod native {
                         endpoint.clone(),
                     ],
                 )?;
-                if reply.exit != 0 {
-                    let target = if matches!(method, Method::History) {
-                        "issue history"
-                    } else {
-                        &endpoint
-                    };
-                    return Err(format!("GitHub {target} exited {}", reply.exit));
+                // gh supplies complete REST rows. Octokit has its own result-reference protocol.
+                #[derive(Deserialize, serde::Serialize)]
+                struct NumberedMilestone {
+                    title: String,
+                    number: u64,
                 }
-                if matches!(method, Method::Releases) {
-                    // The CLI validates the full REST page before making another request.
-                    let pages: Vec<Vec<super::super::LinkedRelease>> =
-                        serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
-                    return serde_json::to_value(pages.into_iter().flatten().collect::<Vec<_>>())
-                        .map_err(|e| e.to_string());
-                }
-                if matches!(method, Method::Milestones) {
-                    // gh supplies a full REST collection. Preserve its eager schema check
-                    // even if no milestone needs refreshing in the current release plan.
-                    #[derive(Deserialize, serde::Serialize)]
-                    struct NumberedMilestone {
-                        title: String,
-                        number: u64,
-                    }
-                    let pages: Vec<Vec<NumberedMilestone>> =
-                        serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
-                    return serde_json::to_value(pages.into_iter().flatten().collect::<Vec<_>>())
-                        .map_err(|e| e.to_string());
-                }
-                let pages: Vec<Vec<Value>> =
-                    serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
-                return Ok(Value::Array(pages.into_iter().flatten().collect()));
+                return super::page_response(
+                    method,
+                    reply.exit,
+                    &reply.stdout,
+                    decode_pages::<super::super::LinkedRelease>,
+                    decode_pages::<NumberedMilestone>,
+                    |bytes| {
+                        let pages: Vec<Vec<Value>> =
+                            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                        Ok(Value::Array(super::flatten_pages(pages)))
+                    },
+                    |history, code| {
+                        let target = if history { "issue history" } else { &endpoint };
+                        format!("GitHub {target} exited {code}")
+                    },
+                );
             }
             let value = api(self.commands, verb, endpoint, body, false)?
                 .ok_or("missing original API result")?;
