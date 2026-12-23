@@ -28,6 +28,20 @@ use std::{
 fn main() -> ExitCode {
     let replies: Value = serde_json::from_slice(&fs::read("mock.json").unwrap()).unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if env::current_exe().unwrap().file_name().unwrap() == "validate-pack" {
+        let [mode, directory] = args.as_slice() else {
+            panic!("unexpected validator arguments: {args:?}")
+        };
+        assert!(matches!(
+            mode.as_str(),
+            "accept-download" | "reject-download"
+        ));
+        let path = std::path::Path::new(directory);
+        assert_ne!(path.canonicalize().unwrap(), env::current_dir().unwrap());
+        assert_eq!(fs::read(path.join("pack.zip")).unwrap(), b"data");
+        fs::write("validated", mode).unwrap();
+        return ExitCode::from(if mode == "accept-download" { 0 } else { 17 });
+    }
     if args == ["observed-command-v1"] {
         let mut request = Vec::new();
         std::io::stdin().read_to_end(&mut request).unwrap();
@@ -105,6 +119,9 @@ fn main() -> ExitCode {
     let reply = replies
         .get(&key)
         .unwrap_or_else(|| panic!("unexpected command {args:?}"));
+    if let Some(program) = reply["program"].as_str() {
+        assert_eq!(env::current_exe().unwrap().file_name().unwrap(), program);
+    }
     if let Some(bytes) = input {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),

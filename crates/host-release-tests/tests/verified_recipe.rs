@@ -343,6 +343,42 @@ fn release_retries_preserve_limits_and_leave_time_for_the_next_attempt() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn component_manifest_rejects_before_open() {
+    use policy::template_build::publish_components;
+    let invalid = publish_components("org/repo", "v1", "true", &[],
+        |_: &[&str]| -> (out: Result<i32, String>) requires false { Ok(0) },
+        |_: Vec<&str>| -> (s: i32) requires false { 0 });
+    expect_recipe(invalid.is_err());
+    let flag = publish_components("org/repo", "v1", "TRUE", &[],
+        |_: &[&str]| -> (out: Result<i32, String>) requires false { Ok(0) },
+        |_: Vec<&str>| -> (s: i32) requires false { 0 });
+    expect_recipe(policy::same_text(flag.unwrap_err().as_str(), "invalid source job prerelease output"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn dispatch_requires_a_whole_separator(cmd: String, file: String, sep: String)
+    requires cmd@ == "publish-assets"@, file@ != "--"@, sep@ == "--"@,
+{
+    let args = [cmd, file, sep];
+    assert(args@.skip(1)[1]@ == "--"@);
+    assert(command::has_separator(args@.skip(1)));
+    let full = command::dispatch_assets(&args,
+        |_: &[String]| -> (s: i32) requires false { 0 },
+        |tail: &[String]| -> (s: i32)
+            requires tail.len() == 2, tail@[0]@ != "--"@, tail@[1]@ == "--"@,
+            ensures s == 2,
+        { 2 });
+    expect_recipe(matches!(full, Some(2)));
+    let component = command::dispatch_assets(&args[..2],
+        |tail: &[String]| -> (s: i32)
+            requires tail.len() == 1, tail@[0]@ != "--"@,
+            ensures s == 19,
+        { 19 },
+        |_: &[String]| -> (s: i32) requires false { 0 });
+    expect_recipe(matches!(component, Some(19)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_precedes_publication() {
     use policy::template_build::{publication_args, publish_checked};
     let names = ["first", "second"];
