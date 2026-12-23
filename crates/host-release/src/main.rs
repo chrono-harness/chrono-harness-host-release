@@ -110,6 +110,103 @@ pub fn release_page_output(observed: Result<bool, String>) -> (out: Result<&'sta
     }
 }
 
+pub open spec fn install_command(args: Seq<String>) -> bool {
+    args.len() > 0 && args[0]@ == "resolve-install-v1"@
+}
+
+pub open spec fn install_tool_request(args: Seq<String>) -> bool {
+    install_command(args) && args.len() >= 7
+        && (args[1]@ == "--mise-tool"@ || args[1]@ == "--fresh-mise-tool"@)
+}
+
+pub open spec fn fresh_install(mode: String) -> bool {
+    mode@ == "--fresh-mise-tool"@
+}
+
+/// Keep the original handler result, including nonzero curl statuses. A
+/// seven-word mise request still reaches the renderer's missing-page error.
+/// Other shapes must remain available to the positional recipe commands.
+pub fn dispatch_install<'a, T, S, H, D, M>(args: &'a [String], stdin: S, headers: H,
+    download: D, render: M) -> (out: Option<T>)
+    where S: FnOnce() -> T,
+          H: FnOnce(&'a str) -> T,
+          D: FnOnce(&'a String, &'a String) -> T,
+          M: FnOnce(&'a String, &'a String, &'a String, &'a String, &'a String, &'a [String], bool) -> T,
+    requires
+        install_command(args@) && args.len() == 1 ==> stdin.requires(()),
+        forall|path:&'a str| install_command(args@) && args.len() == 3
+            && args@[1]@ == "--page-state"@ && path@ == args@[2]@
+            ==> #[trigger] headers.requires((path,)),
+        install_command(args@) && args.len() == 4 && args@[1]@ == "--download-pages"@
+            ==> download.requires((&args[2], &args[3])),
+        forall|pages:&'a [String]| install_tool_request(args@) && pages@ == args@.skip(7)
+            ==> #[trigger] render.requires((&args[2], &args[3], &args[4], &args[5], &args[6],
+                pages, fresh_install(args@[1]))),
+    ensures
+        if !install_command(args@) { out is None }
+        else if args.len() == 1 { out is Some && stdin.ensures((), out.unwrap()) }
+        else if args.len() == 3 && args@[1]@ == "--page-state"@ {
+            out is Some && exists|path:&'a str| #[trigger] path@ == args@[2]@
+                && headers.ensures((path,), out.unwrap())
+        } else if args.len() == 4 && args@[1]@ == "--download-pages"@ {
+            out is Some && download.ensures((&args[2], &args[3]), out.unwrap())
+        } else if install_tool_request(args@) {
+            out is Some && exists|pages:&'a [String]| #[trigger] pages@ == args@.skip(7)
+                && render.ensures((&args[2], &args[3], &args[4], &args[5], &args[6],
+                    pages, args@[1]@ == "--fresh-mise-tool"@), out.unwrap())
+        } else { out is None },
+{
+    if args.is_empty() || !same_text(args[0].as_str(), "resolve-install-v1") { return None; }
+    if args.len() == 1 { return Some(stdin()); }
+    if let Some(path) = release_page_headers(args) { return Some(headers(path)); }
+    let mode = args[1].as_str();
+    if args.len() == 4 && same_text(mode, "--download-pages") {
+        return Some(download(&args[2], &args[3]));
+    }
+    let fresh = same_text(mode, "--fresh-mise-tool");
+    if args.len() >= 7 && (fresh || same_text(mode, "--mise-tool")) {
+        let pages = &args[7..];
+        assert(render.requires((&args[2], &args[3], &args[4], &args[5], &args[6],
+            pages, fresh_install(args@[1]))));
+        return Some(render(&args[2], &args[3], &args[4], &args[5], &args[6], pages, fresh));
+    }
+    None
+}
+
+/// A parser failure must not emit a partial record. Propagate the writer's
+/// original error when the selected output cannot be delivered.
+pub fn write_install<T, W>(resolved: Result<T, String>, write: W) -> (out: Result<i32, String>)
+    where W: FnOnce(T) -> Result<(), String>,
+    requires resolved is Ok ==> write.requires((resolved->Ok_0,)),
+    ensures match resolved {
+        Err(e) => out == Err(e),
+        Ok(value) => match out {
+            Ok(code) => code == 0 && write.ensures((value,), Ok(())),
+            Err(e) => write.ensures((value,), Err(e)),
+        },
+    },
+{
+    let value = resolved?;
+    let written = write(value);
+    assert(write.ensures((value,), written));
+    written?;
+    Ok(0)
+}
+
+/// A process exit is a byte. Do not truncate an invalid code to success.
+pub fn cli_completion(result: Result<i32, String>) -> (out: (u8, Option<String>))
+    ensures match result {
+        Ok(code) => out.1 is None && out.0 == if 0 <= code <= 255 { code as u8 } else { 2u8 },
+        Err(message) => out == (2u8, Some(message)),
+    },
+{
+    match result {
+        Ok(code) if code >= 0 && code <= 255 => (code as u8, None),
+        Ok(_) => (2, None),
+        Err(message) => (2, Some(message)),
+    }
+}
+
 pub fn select_preview_command(flag: &str) -> (selected: bool)
     ensures selected == (flag@ == "--select-preview"@),
 {
@@ -122,7 +219,7 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 46459173645a46e90d2953056819c440a8972f4fe1511ba8f6d1f174e6148bc9 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
+// verus-boundary 3ae67b912103dca3b2dab928d5938ebaa075146eb20a4733bfabdbafcf16ec50 Bind dispatch_install, write_install and dispatch_assets to process arguments and streams; retain native routing for other commands.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
@@ -392,15 +489,53 @@ fn run() -> Result<i32, String> {
         }
         return Ok(0);
     }
-    if let Some(headers) = release_page_headers(&args) {
-        use std::io::Write;
-
-        let raw = std::fs::read_to_string(headers).map_err(|e| format!("{headers}: {e}"))?;
-        let output =
-            release_page_output(chrono_host_release::template_run::release_page_state(&raw))?;
-        writeln!(std::io::stdout().lock(), "{output}")
-            .map_err(|error| format!("failed printing to stdout: {error}"))?;
-        return Ok(0);
+    use chrono_host_release::template_run;
+    if let Some(result) = dispatch_install(
+        &args,
+        || {
+            write_install(
+                template_run::resolve_install(std::io::stdin().lock()),
+                |release| {
+                    println!("{release}");
+                    Ok(())
+                },
+            )
+        },
+        |headers| {
+            use std::io::Write;
+            let raw = std::fs::read_to_string(headers).map_err(|e| format!("{headers}: {e}"))?;
+            write_install(
+                release_page_output(template_run::release_page_state(&raw)),
+                |output| {
+                    writeln!(std::io::stdout().lock(), "{output}")
+                        .map_err(|error| format!("failed printing to stdout: {error}"))
+                },
+            )
+        },
+        |repo, directory| {
+            template_run::download_install_pages(
+                repo,
+                Path::new(directory),
+                || {
+                    template_run::install_page_token(
+                        |key| std::env::var_os(key),
+                        |mut cmd| cmd.output(),
+                    )
+                },
+                template_run::run_page_curl,
+            )
+        },
+        |binary, repo, selector, linux, macos, pages, fresh| {
+            let tool = template_run::render_install_tool(
+                binary, repo, selector, linux, macos, pages, fresh,
+            );
+            write_install(tool, |text| {
+                print!("{text}");
+                Ok(())
+            })
+        },
+    ) {
+        return result;
     }
     match args.as_slice() {
         [cmd] if cmd == "roadmap-client-v1" => {
@@ -437,24 +572,6 @@ fn run() -> Result<i32, String> {
         },
         [command] if command == "template-acceptance-v1" => {
             chrono_host_release::template_run::acceptance(std::io::stdin().lock())?;
-            Ok(0)
-        },
-        [command, flag, repo, directory] if command == "resolve-install-v1" && flag == "--download-pages" => {
-            use chrono_host_release::template_run::{download_install_pages, install_page_token, run_page_curl};
-            download_install_pages(
-                repo, Path::new(directory),
-                || install_page_token(|key| std::env::var_os(key), |mut cmd| cmd.output()),
-                run_page_curl,
-            )
-        }
-        [command, flag, binary, repo, selector, linux, macos, pages @ ..] if command == "resolve-install-v1" && matches!(flag.as_str(),"--mise-tool"|"--fresh-mise-tool") => {
-            let tool = chrono_host_release::template_run::render_install_tool(binary,repo,selector,linux,macos,pages,flag=="--fresh-mise-tool")?;
-            print!("{tool}");
-            Ok(0)
-        },
-        [command] if command == "resolve-install-v1" => {
-            let release = chrono_host_release::template_run::resolve_install(std::io::stdin().lock())?;
-            println!("{release}");
             Ok(0)
         },
         [command] if command == "template-latest-stable-v1" => {
@@ -523,14 +640,11 @@ fn run() -> Result<i32, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0c10edda8fdcb04967079574f2ec64784edc86fad152b7883d25d9e5221ae888 Translate CLI completion to the process exit status.
+// verus-boundary f0a3303021c5e073b1a55823ac559b6ee7265db0d3945f1fd96eaf55c08f8785 Write the diagnostic and return the process status selected by cli_completion.
 fn main() -> ExitCode {
-    let code = match run() {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("{error}");
-            2
-        }
-    };
-    ExitCode::from(u8::try_from(code).unwrap_or(2))
+    let (code, diagnostic) = cli_completion(run());
+    if let Some(error) = diagnostic {
+        eprintln!("{error}");
+    }
+    ExitCode::from(code)
 }
