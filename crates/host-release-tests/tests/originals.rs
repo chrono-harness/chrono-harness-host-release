@@ -1349,6 +1349,118 @@ fn incomplete_output_keeps_observed_bytes_and_prevents_a_successful_unit() {
     assert_eq!(child.exit_code(), 2);
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn install_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+        .env_clear()
+        .env("PATH", root)
+        .env("GH_TOKEN", "example")
+        .current_dir(root)
+        .arg("resolve-install-v1")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_cli_preserves_transport_status_and_publishes_only_complete_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    mock(root, "curl");
+    let args = ["--download-pages", "x/y", "pages here"];
+    let pages = root.join(args[2]);
+    fs::write(root.join("mock.json"), br#"{"exit":23}"#).unwrap();
+    let failed = install_cli(root, &args, b"");
+    assert_eq!(failed.status.code(), Some(23), "{failed:?}");
+    assert!(failed.stdout.is_empty() && !pages.exists());
+    assert_eq!(
+        failed.stderr,
+        b"transfer failed\nFailed to read releases for x/y (page 1).\n"
+    );
+    fs::write(root.join("mock.json"), br#"{"exit":0}"#).unwrap();
+    let done = install_cli(root, &args, b"");
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert!(done.stdout.is_empty() && done.stderr.is_empty());
+    assert_eq!(
+        fs::read(pages.join("00000000000000000001.json")).unwrap(),
+        b"[]"
+    );
+    let headers = "pages here/00000000000000000001.headers";
+    let state = install_cli(root, &["--page-state", headers], b"");
+    assert_eq!(state.status.code(), Some(0));
+    assert_eq!(state.stdout, b"done\n");
+    assert!(state.stderr.is_empty());
+    let conflict = install_cli(root, &args, b"");
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
+    assert_eq!(
+        conflict.stderr,
+        b"page directory already exists: pages here\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_cli_page_state_uses_the_named_final_response_and_rejects_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = "input headers";
+    let args = ["--page-state", file];
+    let header = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nLink: <page2>; rel=\"next\"\r\n";
+    fs::write(root.join(file), header).unwrap();
+    let short = install_cli(root, &args, b"");
+    assert_eq!(short.status.code(), Some(2));
+    assert!(short.stdout.is_empty());
+    assert_eq!(short.stderr, b"incomplete GitHub response headers\n");
+
+    fs::write(root.join(file), format!("{header}\r\n")).unwrap();
+    let next = install_cli(root, &args, b"");
+    assert_eq!(next.status.code(), Some(0), "{next:?}");
+    assert_eq!(next.stdout, b"next\n");
+    assert!(next.stderr.is_empty());
+    let extra = install_cli(root, &["--page-state", file, "unexpected"], b"");
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(extra.stdout.is_empty() && extra.stderr.starts_with(b"usage: chrono-host-release "));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_cli_stdin_returns_one_json_line_with_platform_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let digest = format!("sha256:{}", "f".repeat(64));
+    let prefix = "https://github.com/x/y/releases/download/v1.0.0";
+    let assets = ["one", "two"].map(|name| {
+        json!({"name":name,"state":"uploaded",
+        "browser_download_url":format!("{prefix}/{name}"),"digest":digest})
+    });
+    let request = json!({"repository":"x/y","selector":"stable",
+        "assets":{"linux-x64":"one","macos-arm64":"two"},
+        "releases":[{"tag_name":"v1.0.0","draft":false,"prerelease":false,
+            "published_at":"2026-02-10","assets":assets}]});
+    let out = install_cli(tmp.path(), &[], request.to_string().as_bytes());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty());
+    let line = out.stdout.strip_suffix(b"\n").expect("one complete line");
+    assert!(!line.contains(&b'\n'));
+    assert_eq!(
+        serde_json::from_slice::<Value>(line).unwrap(),
+        json!({
+        "tag":"v1.0.0","version":"1.0.0","platforms":{
+            "linux-x64":{"url":format!("{prefix}/one"),"checksum":digest},
+            "macos-arm64":{"url":format!("{prefix}/two"),"checksum":digest}}})
+    );
+}
+
 #[test]
 fn downloaded_install_pages_feed_the_existing_release_resolver() {
     use chrono_host_release::template_run::resolve_mise_tool;
@@ -3389,6 +3501,26 @@ fn temporary_install_refreshes_each_verified_release_url() {
         "tool", "x/y", "preview", "one", "two", &pages, true,
     )
     .unwrap();
+    fs::write(tmp.path().join("empty page"), b"[]").unwrap();
+    for (flag, expected) in [("--mise-tool", &actual), ("--fresh-mise-tool", &fresh)] {
+        let mut args = vec![flag, "tool", "x/y", "preview", "one", "two"];
+        let missing = install_cli(tmp.path(), &args, b"");
+        assert_eq!(missing.status.code(), Some(2));
+        assert_eq!(
+            missing.stderr,
+            b"expected at least one GitHub Release page\n"
+        );
+        assert!(missing.stdout.is_empty());
+        args.extend(["empty page", "page.json"]);
+        let out = install_cli(tmp.path(), &args, b"");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), *expected);
+        args[6] = "missing first page";
+        let absent = install_cli(tmp.path(), &args, b"");
+        assert_eq!(absent.status.code(), Some(2));
+        assert!(absent.stdout.is_empty() && absent.stderr.starts_with(b"missing first page: "));
+    }
     let mut fresh: toml::Value = toml::from_str(&fresh).unwrap();
     let baseline: toml::Value = toml::from_str(&actual).unwrap();
     let record = fresh["tools"]["http:tool"].as_table_mut().unwrap();

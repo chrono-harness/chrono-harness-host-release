@@ -1239,6 +1239,62 @@ fn release_probe_rejects_wrong_exit_and_missing_text(stderr: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn installer_download_keeps_transport_status(cmd:String, mode:String, repo:String, dir:String)
+    requires cmd@ == "resolve-install-v1"@, mode@ == "--download-pages"@,
+        repo@ == "x/y"@, dir@ == "pages here"@,
+{
+    let args = [cmd, mode, repo, dir];
+    let result = command::dispatch_install(&args,
+        || -> (code:i32) requires false { 0 },
+        |_:&str| -> (code:i32) requires false { 0 },
+        |r:&String, d:&String| -> (code:i32)
+            requires r@ == "x/y"@ && d@ == "pages here"@,
+            ensures code == 23,
+        { 23 },
+        |_:&String, _:&String, _:&String, _:&String, _:&String, _:&[String], _:bool|
+            -> (code:i32) requires false { 0 });
+    assert(result == Some(23i32));
+    let exit = command::cli_completion(Ok(result.unwrap()));
+    assert(exit == (23u8, None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installer_distinguishes_disposable_tool_and_preserves_both_pages(args:&[String])
+    requires args.len() == 9, args@[0]@ == "resolve-install-v1"@,
+        args@[1]@ == "--fresh-mise-tool"@, args@[4]@ == "preview"@,
+        args@[5]@ == "linux"@, args@[6]@ == "macos"@,
+        args@[7]@ == "first"@, args@[8]@ == "last"@,
+{
+    let rendered = command::dispatch_install(args,
+        || -> (code:i32) requires false { 0 },
+        |_:&str| -> (code:i32) requires false { 0 },
+        |_:&String, _:&String| -> (code:i32) requires false { 0 },
+        |_:&String, _:&String, selector:&String, linux:&String, mac:&String,
+            pages:&[String], fresh:bool| -> (code:i32)
+            requires fresh, selector@ == "preview"@, linux@ == "linux"@, mac@ == "macos"@,
+                pages.len() == 2, pages@[0]@ == "first"@, pages@[1]@ == "last"@,
+            ensures code == 17,
+        { 17 });
+    assert(rendered == Some(17i32));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installer_no_partial_output_and_no_truncated_success(reason:String) {
+    let failed = command::write_install(Err(reason),
+        |_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    let exit = command::cli_completion(failed);
+    assert(exit == (2u8, Some(reason)));
+    let broken = command::write_install(Ok(7u8),
+        |v:u8| -> (r:Result<(),String>) requires v == 7
+            ensures r is Err && r->Err_0@ == "broken pipe"@ { Err("broken pipe".to_string()) });
+    assert(broken is Err && broken->Err_0@ == "broken pipe"@);
+    let valid = command::cli_completion(Ok(255));
+    let large = command::cli_completion(Ok(256));
+    let negative = command::cli_completion(Ok(-1));
+    assert(valid == (255u8, None) && large == (2u8, None) && negative == (2u8, None));
+}
+
+#[cfg(verus_keep_ghost)]
 fn installer_receives_the_complete_page_result(error: String) {
     let more = command::release_page_output(Ok(true));
     let last = command::release_page_output(Ok(false));

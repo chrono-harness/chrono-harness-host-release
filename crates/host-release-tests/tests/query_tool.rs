@@ -28,6 +28,44 @@ use std::{
 fn main() -> ExitCode {
     let replies: Value = serde_json::from_slice(&fs::read("mock.json").unwrap()).unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if env::current_exe().unwrap().file_name().unwrap() == "curl" {
+        assert_eq!(
+            &args[..9],
+            [
+                "--disable",
+                "--proto",
+                "=https",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "-H",
+                "@-",
+                "-D"
+            ]
+        );
+        assert_eq!(args.len(), 13);
+        assert_eq!(args[10], "-o");
+        assert_eq!(
+            args[12],
+            "https://api.github.com/repos/x/y/releases?per_page=100&page=1"
+        );
+        assert!(env::var_os("GH_TOKEN").is_none() && env::var_os("GITHUB_TOKEN").is_none());
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        assert_eq!(input, "Authorization: Bearer example\n");
+        let headers = std::path::Path::new(&args[9]);
+        let body = std::path::Path::new(&args[11]);
+        assert_eq!(headers.parent(), body.parent());
+        assert_eq!(headers.file_name().unwrap(), "00000000000000000001.headers");
+        assert_eq!(body.file_name().unwrap(), "00000000000000000001.json");
+        if replies["exit"] == 23 {
+            eprintln!("transfer failed");
+            return ExitCode::from(23);
+        }
+        fs::write(headers, b"HTTP/2 200\r\n\r\n").unwrap();
+        fs::write(body, b"[]").unwrap();
+        return ExitCode::SUCCESS;
+    }
     if env::current_exe().unwrap().file_name().unwrap() == "validate-pack" {
         let [mode, directory] = args.as_slice() else {
             panic!("unexpected validator arguments: {args:?}")
