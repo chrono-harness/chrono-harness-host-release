@@ -1588,6 +1588,49 @@ fn compiler_fingerprint_keeps_direct_tools_and_resolves_each_proxy() {
     assert(mixed == (direct,rustc));
 }
 
+#[cfg(verus_keep_ghost)]
+proof fn only_selected_builds_supply_keys(build:policy::recipe::Unit,
+    verifier:policy::recipe::Unit, other:policy::recipe::Unit,
+    keys:Set<Seq<char>>, a:ToolField,b:ToolField)
+    requires
+        (build matches policy::recipe::Unit::Build{id,..} && keys.contains(id@)),
+        (other matches policy::recipe::Unit::Build{id,..} && !keys.contains(id@)),
+        (verifier matches policy::recipe::Unit::Verify{rust_toolchain:true,..}),
+        a.0 != b.0,
+{
+    use policy::execution::{required,conflict};
+    assert(required(build,keys,true));
+    assert(!required(other,keys,true));
+    assert(!required(verifier,keys,true));
+    assert(required(verifier,keys,false));
+    assert(conflict(build,None,Some(a)).is_none());
+    assert(conflict(build,Some(a),None).is_some());
+    assert(conflict(build,Some(a),Some(b)) == Some("E_RELEASE_EXECUTION: selected producer toolchain versions differ"@));
+    assert(conflict(verifier,Some(a),Some(b)) == Some("E_RELEASE_EXECUTION: selected verification toolchain differs from producers"@));
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn failed_package_keeps_the_after_snapshot_and_original_exit<F,T,S>(
+    stage:S, last:S, argv:Vec<String>, error:String)
+{
+    use policy::execution::{attempted, Event};
+    let log:Seq<Event<F,T,S>> = Seq::empty();
+    let after=log.push(Event::Run("package"@,argv,None,Err(error)))
+        .push(Event::Observe(stage,"after-package"@,None,false,last))
+        .push(Event::Save(last));
+    assert(attempted(log,stage,argv,None,after,Err(error)));
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn changed_package_input_stops_before_plan<F,T,S>(stage:S, bad:S, error:String)
+    requires error@ == "E_RELEASE_EXECUTION: changed consumer before package"@,
+{
+    use policy::execution::{consumed,Event};
+    let log:Seq<Event<F,T,S>> = Seq::empty();
+    let after=log.push(Event::Observe(stage,"before-package"@,None,false,bad)).push(Event::Save(bad));
+    assert(consumed(log,stage,None,after,Err(error)));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_recovery_checks_the_entrypoint_paths_and_copied_bytes() {
     proof {

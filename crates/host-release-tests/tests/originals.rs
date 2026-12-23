@@ -1708,6 +1708,341 @@ fn compiler_fingerprint_projects_only_matching_proxies_to_their_own_active_compi
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn units_check_each_producer_before_staging_and_each_consumer_after_execution() {
+    use chrono_host_release::recipe::{Binding, Consumer, Unit};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut loaded = release_inputs();
+    for name in ["git", "rustup"] {
+        loaded.recipe.tools.insert(name.into(), name.into());
+    }
+    // All external commands terminate at the Rust observed-command-v1 double.
+    mock(&root, "chrono-judge-registration");
+    for name in ["git", "rustup", "cargo", "rustc", "unused"] {
+        fs::write(root.join(name), name).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for manifest in ["Cargo.toml", "other.toml"] {
+        fs::write(root.join(manifest), b"").unwrap();
+    }
+    loaded.recipe.manifests.push("other.toml".into());
+    loaded
+        .plan
+        .assets
+        .insert("other".into(), "out/other".into());
+    loaded.recipe.consumer_staging.bindings.push(Binding {
+        asset: "other".into(),
+        destinations: vec!["bin/other".into()],
+    });
+    loaded.recipe.units.insert(
+        1,
+        Unit::Build {
+            id: "second".into(),
+            manifest: "other.toml".into(),
+            asset: "other".into(),
+            needs: vec![],
+            handoff: "second-out".into(),
+        },
+    );
+    let Unit::Verify {
+        needs,
+        rust_toolchain,
+        ..
+    } = &mut loaded.recipe.units[2]
+    else {
+        unreachable!()
+    };
+    *rust_toolchain = true;
+    needs.push("second".into());
+    loaded.recipe.verification_consumers.insert(
+        "verify".into(),
+        Consumer {
+            need: "check both tools".into(),
+            release_assets: vec!["tool".into(), "other".into()],
+        },
+    );
+    loaded.recipe.collector.needs.push("second".into());
+    loaded
+        .recipe
+        .unit_costs
+        .insert("second".into(), "registered".into());
+    let methods = recipe_files(&root, loaded);
+    let source = "a".repeat(40);
+    let tree = "b".repeat(40);
+    let call = |program: &str, args: &[&str], stdout: &str| json!({"program":program,"args":args,"stdout":stdout,"stderr":"","exit":0});
+    let git = || {
+        [
+            call("git", &["rev-parse", "HEAD"], &source),
+            call("git", &["rev-parse", "HEAD^{tree}"], &tree),
+            call(
+                "git",
+                &["status", "--porcelain", "--untracked-files=normal"],
+                "",
+            ),
+        ]
+    };
+    let run = |job: &str,
+               dir: &str,
+               dependencies: &Value,
+               incremental: &str,
+               expected: i32,
+               drift: bool| {
+        let mut calls = git().to_vec();
+        if job != "collect" {
+            calls.push(call(
+                "rustup",
+                &["toolchain", "install", "1.100.1", "--profile", "minimal"],
+                "",
+            ));
+            for name in ["cargo", "rustc"] {
+                calls.push(call(
+                    "rustup",
+                    &["which", "--toolchain", "1.100.1", name],
+                    root.join(name).to_str().unwrap(),
+                ));
+            }
+            for name in ["cargo", "rustc"] {
+                calls.push(call(
+                    name,
+                    &["--version"],
+                    &format!("{name} 1.100.1 (fixture)"),
+                ));
+            }
+        }
+        if matches!(job, "build" | "second") {
+            let (manifest, target) = if job == "build" {
+                ("Cargo.toml", "out/tool")
+            } else {
+                ("other.toml", "out/other")
+            };
+            let mut build = call(
+                "cargo",
+                &[
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--manifest-path",
+                    manifest,
+                ],
+                "",
+            );
+            build["build"] = json!(target);
+            calls.push(build);
+        } else if dir != "mixed" && dir != "verifier" {
+            calls.push(call(
+                "git",
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "-z",
+                    "--",
+                    "bin/tool",
+                    "bin/other",
+                ],
+                "",
+            ));
+            let mut child = if job == "collect" {
+                let output = root.join(dir);
+                call(
+                    "out/tool",
+                    &[
+                        "pack",
+                        "--root",
+                        root.to_str().unwrap(),
+                        "--plan",
+                        output.join("release-plan.json").to_str().unwrap(),
+                        "--output",
+                        output.join("package").to_str().unwrap(),
+                    ],
+                    "pack output",
+                )
+            } else {
+                call("unused", &[], "check output")
+            };
+            if drift {
+                child["fault"] = json!("drift");
+            }
+            if expected == 23 {
+                child["exit"] = json!(23);
+                child["stderr"] = json!("child error");
+            }
+            if dir != "replaced" {
+                calls.push(child);
+            }
+        }
+        if expected == 0 {
+            let [id, tree, clean] = git();
+            calls.extend([clean, id, tree]);
+        }
+        let mut script = json!({"job":job,"units":calls});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let deps = dependencies.to_string();
+        let vars = [
+            ("CHRONO_RELEASE_LOCAL", "1"),
+            ("CHRONO_RELEASE_RUN", "42"),
+            ("CHRONO_RELEASE_ATTEMPT", "1"),
+            ("CHRONO_RELEASE_JOB", job),
+            ("CHRONO_RELEASE_DEPENDENCIES", &deps),
+            ("CARGO_INCREMENTAL", incremental),
+        ];
+        let mut args = vec![dir];
+        if job == "collect" {
+            fs::write(root.join("metadata"), &deps).unwrap();
+            args.push("--collect");
+        } else {
+            args.extend(["--unit", job]);
+        }
+        let out = run_cli(&root, ".", &args, b"", &vars);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{dir}: {err}");
+        let bytes = fs::read(root.join(dir).join("receipt.json"))
+            .unwrap_or_else(|_| panic!("{dir}: {err}"));
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{dir}: {err} {receipt}"
+        );
+        let stdout: String = calls
+            .iter()
+            .map(|c| c["stdout"].as_str().unwrap())
+            .collect();
+        assert_eq!(out.stdout, stdout.as_bytes(), "{dir}");
+        if expected == 0 {
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(receipt["status"], "passed");
+        } else {
+            assert_eq!(receipt["status"], "failed");
+            assert!(err.contains(receipt["failure"]["message"].as_str().unwrap()));
+        }
+        if expected == 23 {
+            assert!(err.contains("child error"));
+            assert_eq!(receipt["failure"]["exit_code"], 23);
+        }
+        let digest = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        (
+            receipt,
+            json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
+        )
+    };
+    let (_, first) = run("build", "build-out", &json!({}), "0", 0, false);
+    let (_, different) = run("second", "second-out", &json!({}), "1", 0, false);
+    let (mixed, _) = run(
+        "verify",
+        "mixed",
+        &json!({"build":first,"second":different}),
+        "0",
+        2,
+        false,
+    );
+    assert_eq!(
+        mixed["failure"]["message"],
+        "E_RELEASE_EXECUTION: selected producer toolchain versions differ"
+    );
+    assert_eq!(mixed["assets"]["tool"]["selection"]["job"], "build");
+    assert!(mixed["assets"].get("other").is_none() && !root.join("bin").exists());
+    fs::rename(root.join("second-out"), root.join("different")).unwrap();
+    let (_, second) = run("second", "second-out", &json!({}), "0", 0, false);
+    let mut selected = json!({"build":first,"second":second});
+    let (verifier, _) = run("verify", "verifier", &selected, "1", 2, false);
+    assert_eq!(
+        verifier["failure"]["message"],
+        "E_RELEASE_EXECUTION: verification toolchain differs from selected producers"
+    );
+    assert!(verifier.get("consumer_staging").is_none() && !root.join("bin").exists());
+    let snapshots = |r: &Value, phase: &str, intact: bool| {
+        let rows = r["consumer_staging"]["observations"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (i, name) in [
+            "staged".to_string(),
+            format!("before-{phase}"),
+            format!("after-{phase}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(rows[i]["phase"], json!(name));
+            assert_eq!(rows[i]["matches"], i < 2 || intact);
+            assert_eq!(
+                rows[i]["operation"],
+                if i != 0 && phase == "verification" {
+                    json!("check")
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(rows[i]["files"].as_array().unwrap().len(), 4);
+        }
+    };
+    let (changed, _) = run("verify", "changed", &selected, "0", 2, true);
+    assert_eq!(
+        changed["failure"]["message"],
+        "E_RELEASE_EXECUTION: changed release consumer after verification"
+    );
+    snapshots(&changed, "verification", false);
+    let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
+    snapshots(&ok, "verification", true);
+    selected["verify"] = verify;
+    let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
+    snapshots(&failed, "package", false);
+    assert_eq!(failed["failure"]["phase"], "package");
+    assert!(failed.get("package").is_none());
+    assert!(root.join("failed/originals/verify/receipt.json").is_file());
+    let (postpack, _) = run("collect", "postpack", &selected, "0", 2, true);
+    snapshots(&postpack, "package", false);
+    assert_eq!(
+        postpack["failure"]["message"],
+        "E_RELEASE_EXECUTION: changed consumer after package"
+    );
+    assert!(root.join("postpack/package/release.json").is_file());
+    assert!(!root.join("postpack/release.json").exists());
+    let (published, _) = run("collect", "complete", &selected, "0", 0, false);
+    snapshots(&published, "package", true);
+    assert!(root.join("complete/release.json").is_file());
+    assert_eq!(published["package"]["assets"].as_object().unwrap().len(), 2);
+    for asset in ["tool", "other"] {
+        let path = published["package"]["assets"][asset]["path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            fs::read(root.join("complete").join(path)).unwrap(),
+            format!("out/{asset}").as_bytes()
+        );
+    }
+
+    // A second successful build supplies identical bytes but a new original.
+    // The verifier still names the first receipt. Collection must stop before
+    // retaining those originals or running the packaging command.
+    fs::rename(root.join("second-out"), root.join("verified-build")).unwrap();
+    let (rebuilt, replacement) = run("second", "second-out", &json!({}), "0", 0, false);
+    assert_eq!(
+        rebuilt["assets"]["other"],
+        published["assets"]["other"]["identity"]
+    );
+    assert_ne!(selected["second"], replacement);
+    selected["second"] = replacement;
+    let (rejected, _) = run("collect", "replaced", &selected, "0", 2, false);
+    assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
+    assert_eq!(
+        rejected["failure"]["message"],
+        "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+    );
+    assert!(rejected.get("verifications").is_none());
+    assert!(!root.join("replaced/originals").exists());
+    assert!(!root.join("replaced/release-plan.json").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) -> Value {
     loaded.recipe.tools.insert("check".into(), "unused".into());
     for id in ["build", "verify", "collect"] {
