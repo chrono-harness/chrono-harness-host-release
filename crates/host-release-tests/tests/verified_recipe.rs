@@ -1506,6 +1506,64 @@ fn milestone_release_selection_keeps_first_tie_and_last_final() {
     expect_recipe(event_or_newest(Some(""), None).is_none());
 }
 
+#[cfg(verus_keep_ghost)]
+fn roadmap_keeps_duplicates_and_rows_across_empty_pages() {
+    use policy::roadmap::client::{flatten_pages, page_rows};
+    let pages = vec![vec![2u8, 2u8], vec![], vec![4u8]];
+    let rows = flatten_pages(pages);
+    proof {
+        reveal_with_fuel(page_rows, 4);
+        assert(rows@ =~= seq![2u8, 2u8, 4u8]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_assignment_requires_a_destination() {
+    use policy::roadmap::{client::Method, assign_issue};
+    let error = assign_issue(31, Err("no milestone".to_string()),
+        |_:Method, _:u64| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(error is Err && error->Err_0@ == "no milestone"@);
+    let rejected = assign_issue(31, Ok(9),
+        |method:Method, number:u64| -> (r:Result<(),String>)
+            requires method == Method::UpdateIssue(31) && number == 9,
+            ensures r is Err && r->Err_0@ == "denied"@ { Err("denied".to_string()) });
+    assert(rejected is Err && rejected->Err_0@ == "denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_failed_history_never_decodes(bytes: &[u8]) {
+    use policy::roadmap::client::{Method, page_response};
+    let result = page_response(Method::History, 23, bytes,
+        |_:&[u8]| -> (r:Result<u8,String>) requires false { Ok(1) },
+        |_:&[u8]| -> (r:Result<u8,String>) requires false { Ok(2) },
+        |_:&[u8]| -> (r:Result<u8,String>) requires false { Ok(3) },
+        |history:bool, code:i32| -> (e:String)
+            requires history && code == 23,
+            ensures e@ == "history"@ { "history".to_string() });
+    assert(result is Err && result->Err_0@ == "history"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_failed_issue_list_stops_before_writes() {
+    use policy::roadmap::{client::Method, reconcile_issues};
+    let failed = reconcile_issues(3u8,
+        |c:u8, method:Method| -> (r:Result<(u8,u8),String>)
+            requires c == 3 && method is OpenIssues,
+            ensures r is Err && r->Err_0@ == "offline"@ { Err("offline".to_string()) },
+        |_:u8, _:u8| -> (r:Result<(u8,Vec<u8>),String>) requires false { Err("decode".to_string()) },
+        |_:u8, _:Vec<u8>| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(failed is Err && failed->Err_0@ == "offline"@);
+    let invalid = reconcile_issues(3u8,
+        |c:u8, method:Method| -> (r:Result<(u8,u8),String>)
+            requires c == 3 && method is OpenIssues,
+            ensures r == Ok((4u8,9u8)) { Ok((4,9)) },
+        |c:u8, raw:u8| -> (r:Result<(u8,Vec<u8>),String>)
+            requires c == 4 && raw == 9,
+            ensures r is Err && r->Err_0@ == "bad page"@ { Err("bad page".to_string()) },
+        |_:u8, _:Vec<u8>| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(invalid is Err && invalid->Err_0@ == "bad page"@);
+}
+
 // 同一预期在 Verus 中证明，在普通 Rust 中实际执行。
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn roadmap_uses_only_public_releases_unassigned_open_issues_and_completed_milestones() {

@@ -4104,6 +4104,55 @@ fn release_document_observes_status_time_and_tag_on_the_cli() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn roadmap_cli_rejects_failed_pages_even_with_complete_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    let endpoints = [
+        "repos/a/b/releases?per_page=100",
+        "repos/a/b/milestones?state=all&per_page=100",
+        "repos/a/b/issues?state=open&milestone=none&per_page=100",
+    ];
+    let pages = |endpoint: &str, exit: i32| {
+        json!({
+            "program":"gh",
+            "args":["api","--paginate","--slurp",endpoint],
+            "exit":exit,
+            "stdout":"[[],[]]",
+            "stderr":if exit == 0 {""} else {"lost connection\n"}
+        })
+    };
+    let mut calls = Vec::new();
+    for endpoint in endpoints {
+        calls.push(pages(endpoint, 23));
+        let out = scripted_cli(
+            root,
+            "sync-roadmap",
+            &["a/b", "missing.json", ""],
+            b"",
+            &calls,
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("lost connection\nGitHub {endpoint} exited 23\n")
+        );
+        *calls.last_mut().unwrap() = pages(endpoint, 0);
+    }
+    let complete = scripted_cli(
+        root,
+        "sync-roadmap",
+        &["a/b", "missing.json", ""],
+        b"",
+        &calls,
+    );
+    assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+    assert!(complete.stdout.is_empty() && complete.stderr.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod github_roadmap {
     use chrono_host_release::{
         publication::{Commands, Reply},
@@ -4289,6 +4338,25 @@ mod github_roadmap {
         }
     }
     #[test]
+    fn a_failed_history_command_cannot_close_an_issue_from_valid_pages() {
+        let mut gh = Github::run("success");
+        gh.responds(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/issues?labels=release-failure&state=all&per_page=100",
+            ],
+            23,
+            serde_json::to_vec(&json!([[], [issue("open")]])).unwrap(),
+        );
+        assert_eq!(
+            gh.sync(false).unwrap_err(),
+            "GitHub issue history exited 23"
+        );
+        assert!(gh.bodies.is_empty());
+    }
+    #[test]
     fn cancelled_run_skips_history_and_label_failure_stops_before_writing_the_issue() {
         Github::run("cancelled").sync(false).unwrap();
         let mut gh = Github::run("failure");
@@ -4312,6 +4380,54 @@ mod github_roadmap {
         assert!(gh.sync(false).unwrap_err().contains("history exited 1"));
         assert!(gh.bodies.is_empty());
     }
+    #[test]
+    fn a_malformed_later_page_stops_before_any_assignment() {
+        use chrono_host_release::verified_recipe::roadmap::reconcile;
+        let valid_release =
+            json!({"tag_name":"v1.0.0","draft":false,"html_url":"https://example/v1"});
+        let valid_milestone = json!({"title":"Backlog","number":8});
+        let issue = json!({"number":3,"state":"open"});
+        let cases = [
+            (
+                "repos/a/b/releases?per_page=100",
+                valid_release,
+                json!({"tag_name":"x","draft":false}),
+                "html_url",
+            ),
+            (
+                "repos/a/b/milestones?state=all&per_page=100",
+                valid_milestone,
+                json!({"title":"unused"}),
+                "number",
+            ),
+            (
+                "repos/a/b/issues?state=open&milestone=none&per_page=100",
+                issue,
+                json!({"number":4}),
+                "state",
+            ),
+        ];
+        for (i, (endpoint, first, bad, field)) in cases.iter().enumerate() {
+            let mut gh = Github::default();
+            for (previous, row, _, _) in &cases[..i] {
+                gh.json(
+                    &["api", "--paginate", "--slurp", previous],
+                    json!([[row], []]),
+                );
+            }
+            gh.json(
+                &["api", "--paginate", "--slurp", endpoint],
+                json!([[first], [bad]]),
+            );
+            let error = reconcile(&mut gh, "a/b", None, None, true).unwrap_err();
+            assert!(
+                error.contains(&format!("missing field `{field}`")),
+                "{error}"
+            );
+            assert!(gh.expected.is_empty() && gh.bodies.is_empty());
+        }
+    }
+
     #[test]
     fn gh_cli_refuses_milestone_without_number_before_listing_issues() {
         let mut gh = Github::default();
@@ -4364,8 +4480,20 @@ mod github_roadmap {
             ],
             json!([[{"title":"v1.0.0","number":3}]]),
         );
-        gh.json(&["api","--paginate","--slurp","repos/a/b/issues?state=open&milestone=none&per_page=100"],
-            json!([[{"number":1,"state":"open","pull_request":{}}],[{"number":2,"state":"open"},{"number":4,"state":"open"}]]));
+        gh.json(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/a/b/issues?state=open&milestone=none&per_page=100",
+            ],
+            json!([
+                [{"number":1,"state":"open","pull_request":{}}],
+                [{"number":2,"state":"open"},{"number":4,"state":"open"}],
+                [],
+                [{"number":7,"state":"open"}]
+            ]),
+        );
         gh.json(
             &[
                 "api",
@@ -4377,7 +4505,7 @@ mod github_roadmap {
             ],
             json!({"title":"Backlog","number":8}),
         );
-        for number in [2, 4] {
+        for number in [2, 4, 7] {
             gh.json(
                 &[
                     "api",
@@ -4409,11 +4537,15 @@ mod github_roadmap {
         assert!(gh.expected.is_empty());
         assert_eq!(gh.bodies[0], json!({"title":"Backlog"}));
         assert_eq!(
-            gh.bodies[1..3],
-            [json!({"milestone":8}), json!({"milestone":8})]
+            gh.bodies[1..4],
+            [
+                json!({"milestone":8}),
+                json!({"milestone":8}),
+                json!({"milestone":8})
+            ]
         );
-        assert_eq!(gh.bodies[3]["state"], "closed");
-        let desc = gh.bodies[3]["description"].as_str().unwrap();
+        assert_eq!(gh.bodies[4]["state"], "closed");
+        let desc = gh.bodies[4]["description"].as_str().unwrap();
         assert!(
             desc.starts_with("user text")
                 && desc.contains("Prerelease [v1.0.0-a]")
@@ -6681,6 +6813,38 @@ mod injected_roadmap {
             .collect::<Result<Vec<Value>, _>>()
             .unwrap();
         (result, frames)
+    }
+
+    #[test]
+    fn roadmap_rejections_stop_at_the_failed_list_or_first_assignment() {
+        let mut replies = vec![json!({"operation":"sync-roadmap","plan":null})];
+        let steps = [
+            ("listReleases", json!([])),
+            ("listMilestones", json!([])),
+            (
+                "listForRepo",
+                json!([{"number":31,"state":"open"},{"number":32,"state":"open"}]),
+            ),
+            ("createMilestone", json!({"title":"Backlog","number":9})),
+            ("update", json!({})),
+        ];
+        for (i, (_, data)) in steps.iter().enumerate() {
+            replies.push(json!({"error":{"status":403}}));
+            let (result, frames) = exchange(replies.clone());
+            assert_eq!(result, Ok(2));
+            assert_eq!(frames.len(), i + 2);
+            assert_eq!(frames.last(), Some(&json!({"rejected":true})));
+            for (request, (method, _)) in frames.iter().zip(&steps[..=i]) {
+                assert_eq!(request["method"], *method);
+            }
+            if i == 4 {
+                assert_eq!(
+                    frames[i]["params"],
+                    json!({"issue_number":31,"milestone":9})
+                );
+            }
+            *replies.last_mut().unwrap() = json!({"data":data});
+        }
     }
 
     #[test]
