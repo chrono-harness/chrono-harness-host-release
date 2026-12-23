@@ -230,6 +230,62 @@ fn main() -> ExitCode {
             assert!(!timeout.is_zero());
             assert!(timeout <= Duration::from_millis(reply["max_ms"].as_u64().unwrap()));
             reply
+        } else if replies["units"].is_array() && spec["args"] != json!(["execution-methods"]) {
+            use std::{os::unix::fs::PermissionsExt, time::Duration};
+            let root = env::current_dir().unwrap();
+            let program = std::path::Path::new(spec["program"].as_str().unwrap());
+            let name = program.strip_prefix(&root).unwrap().to_str().unwrap();
+            let args = serde_json::from_value::<Vec<String>>(spec["args"].clone()).unwrap();
+            let reply = next_call(replies["units"].as_array().unwrap(), name, &args);
+            assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
+            assert!(request[split + 1..].is_empty());
+            let timeout: Duration = serde_json::from_value(header["timeout"].clone()).unwrap();
+            assert!(!timeout.is_zero() && timeout <= Duration::from_secs(10));
+            assert_eq!(
+                spec["timeout_seconds"],
+                timeout.as_secs() + u64::from(timeout.subsec_nanos() != 0)
+            );
+            assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
+            assert_eq!(spec["env"]["CHRONO_RELEASE_JOB"], replies["job"]);
+            if let Some(target) = reply["build"].as_str() {
+                fs::create_dir_all("out").unwrap();
+                fs::write(target, target.as_bytes()).unwrap();
+                fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            if name == "out/tool" {
+                let directory = std::path::Path::new(&args[6]);
+                assert!(root.join("bin/tool").is_file());
+                let plan: Value = serde_json::from_slice(&fs::read(&args[4]).unwrap()).unwrap();
+                assert_eq!(plan["version"], "1.0.0");
+                assert_eq!(
+                    plan["assets"],
+                    json!({"tool":"out/tool","other":"out/other"})
+                );
+                fs::create_dir(directory).unwrap();
+                let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+                let mut members = json!({});
+                for asset in ["tool", "other"] {
+                    let filename = format!("{asset}-{platform}");
+                    let source = format!("out/{asset}");
+                    let bytes = fs::read(&source).unwrap();
+                    assert_eq!(bytes, source.as_bytes());
+                    fs::copy(&source, directory.join(&filename)).unwrap();
+                    members[asset] =
+                        json!({"file":filename,"size":bytes.len(),"sha256":hash(&bytes)});
+                }
+                fs::write(
+                    directory.join("release.json"),
+                    json!({"schema":"chrono-release/v1",
+                    "version":"1.0.0","source_commit":"a".repeat(40),"source_tree":"b".repeat(40),
+                    "platforms":{platform:members}})
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            if reply["fault"] == "drift" {
+                fs::set_permissions("bin/tool", fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            reply
         } else if replies["sequence"].is_array() && spec["args"][0] == "--no-replace-objects" {
             use std::{os::unix::fs::PermissionsExt, time::Duration};
             let args: Vec<String> = serde_json::from_value(spec["args"].clone()).unwrap();
@@ -298,6 +354,12 @@ fn main() -> ExitCode {
         let stdout = reply["stdout"].as_str().unwrap().as_bytes();
         let stderr = reply["stderr"].as_str().unwrap().as_bytes();
         let mut receipt = json!({"argv":spec["args"],"cwd":env::current_dir().unwrap(),"launcher_pid":std::process::id(),"child_pid":78,"executable":spec["program"],"sha256":header["expected_sha256"],"environment_digest":"env","exit_signal":null,"exit_code":reply["exit"],"failure":reply["failure"],"stdout_complete":true,"stderr_complete":true,"stdout_size":stdout.len(),"stderr_size":stderr.len(),"stdout_sha256":hash(stdout),"stderr_sha256":hash(stderr)});
+        if replies["units"].is_array() {
+            receipt["argv"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, spec["program"].clone());
+        }
         match reply["fault"].as_str() {
             Some("stdout-incomplete") => receipt["stdout_complete"] = json!(false),
             Some("stderr-incomplete") => receipt["stderr_complete"] = json!(false),

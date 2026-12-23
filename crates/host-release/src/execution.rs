@@ -15,6 +15,10 @@ use crate::verified_recipe::{
     result_exit,
 };
 
+#[cfg(verus_keep_ghost)]
+use super::{receipt::Field, recipe::Unit, requires_rust};
+#[cfg(not(verus_keep_ghost))]
+use crate::{receipt::Field, verified_recipe::requires_rust};
 verus! {
 pub fn import_asset(build: bool, selected: bool) -> (needed: bool)
     ensures needed == (build && selected),
@@ -24,6 +28,406 @@ pub fn consistent_compiler(requires_rust: bool, mismatch: bool) -> (ok: bool)
     ensures ok == (requires_rust ==> !mismatch),
 { !requires_rust || !mismatch }
 
+/// Proof-only history. The native adapter owns receipt decoding, filesystem
+/// operations and commands. It may only record the input returned by read.
+#[cfg(verus_keep_ghost)]
+pub(crate) enum Event<F,T,S> {
+    Read(Unit,Result<(T,Option<F>),String>),
+    Check(T,Result<(),String>),
+    Record(Unit,T),
+    Stage(Result<S,String>),
+    Dependencies(Result<(),String>),
+    Retain(Result<(),String>),
+    Observe(S,Seq<char>,Option<Seq<char>>,bool,S),
+    Save(S),
+    Plan(Option<Seq<char>>,Result<Vec<String>,String>),
+    Run(Seq<char>,Vec<String>,Option<Seq<char>>,Result<(),String>),
+    Publish(Result<(),String>),
+    Final(Result<(),String>),
+}
+
+pub(crate) open spec fn operation(op: Option<&str>) -> Option<Seq<char>> {
+    match op { Some(s) => Some(s@), None => None }
+}
+
+pub(crate) trait Pipeline<F,T,S> {
+    spec fn log(&self) -> Seq<Event<F,T,S>>;
+    spec fn selected(&self) -> Set<Seq<char>>;
+    spec fn local(&self) -> Option<F>;
+
+    fn contains(&self,id:&str) -> (yes: bool)
+        ensures yes == self.selected().contains(id@);
+    fn fingerprint(&self) -> (v: Option<F>)
+        ensures v == self.local();
+
+    fn read(&mut self, unit:&Unit) -> (r: Result<(T,Option<F>),String>)
+        ensures final(self).log() == old(self).log().push(Event::Read(*unit,r)),
+            final(self).selected() == old(self).selected(), final(self).local() == old(self).local();
+
+    fn check(&mut self, item:&T) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Check(*item,r)),
+            final(self).selected() == old(self).selected(), final(self).local() == old(self).local();
+
+    fn record(&mut self, unit:&Unit, item:T)
+        ensures final(self).log() == old(self).log().push(Event::Record(*unit,item)),
+            final(self).selected() == old(self).selected(), final(self).local() == old(self).local();
+
+    fn stage(&mut self) -> (r: Result<S,String>)
+        ensures final(self).log() == old(self).log().push(Event::Stage(r)), final(self).selected()==old(self).selected();
+    fn dependencies(&mut self) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Dependencies(r)), final(self).selected()==old(self).selected();
+    fn retain(&mut self) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Retain(r));
+
+    fn observe(&mut self, stage:&mut S, phase:&str, op:Option<&str>) -> (ok: bool)
+        ensures final(self).log() == old(self).log().push(Event::Observe(*old(stage),phase@,operation(op),ok,*final(stage)));
+    fn save(&mut self, stage:&S)
+        ensures final(self).log() == old(self).log().push(Event::Save(*stage));
+    fn plan(&mut self, op:Option<&str>) -> (r: Result<Vec<String>,String>)
+        ensures final(self).log() == old(self).log().push(Event::Plan(operation(op),r));
+    fn run(&mut self, phase:&str, args:Vec<String>, op:Option<&str>) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Run(phase@,args,operation(op),r));
+    fn publish(&mut self) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Publish(r));
+    fn final_source(&mut self) -> (r: Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Final(r));
+}
+
+pub(crate) open spec fn equal<F: Field>(a: Option<F>, b: Option<F>) -> bool {
+    match (a,b) { (Some(x),Some(y)) => x.equals(&y), (None,None) => true, _ => false }
+}
+
+fn matches_fingerprint<F: Field>(a:&Option<F>, b:&Option<F>) -> (ok:bool)
+    ensures ok == equal(*a,*b),
+{
+    match (a,b) { (Some(x),Some(y)) => x.agrees(y), (None,None) => true, _ => false }
+}
+
+pub(crate) open spec fn required(row: Unit, selected: Set<Seq<char>>, builds:bool) -> bool {
+    match row {
+        Unit::Build{id,..} => builds && selected.contains(id@),
+        Unit::Verify{..} => !builds,
+    }
+}
+
+/// Producers must supply a fingerprint and agree with the previous producer.
+/// A verifier never replaces that fingerprint, even when it needs no Rust.
+pub(crate) open spec fn conflict<F: Field>(row: Unit, previous:Option<F>, current:Option<F>)
+    -> Option<Seq<char>>
+{
+    match row {
+        Unit::Build{..} => if current is None {
+            Some("E_RELEASE_EXECUTION: missing producer compiler fingerprint"@)
+        } else if previous is Some && !equal(previous,current) {
+            Some("E_RELEASE_EXECUTION: selected producer toolchain versions differ"@)
+        } else { None },
+        Unit::Verify{rust_toolchain,..} => if rust_toolchain && !equal(previous,current) {
+            Some("E_RELEASE_EXECUTION: selected verification toolchain differs from producers"@)
+        } else { None },
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+pub(crate) type Log<F,T,S> = Seq<Event<F,T,S>>;
+
+pub(crate) open spec fn step<F: Field,T,S>(row:Unit, selected:Set<Seq<char>>, builds:bool,
+    before:Log<F,T,S>, previous:Option<F>, after:Log<F,T,S>, result:Result<Option<F>,String>) -> bool
+{
+    if !required(row,selected,builds) { after == before && result == Ok(previous) }
+    else {
+        exists|answer:Result<(T,Option<F>),String>| {
+            let next = #[trigger] before.push(Event::Read(row,answer));
+            match answer {
+                Err(e) => after == next && result == Err(e),
+                Ok((item,current)) => match conflict(row,previous,current) {
+                    Some(message) => after == next && (result matches Err(e) && e@ == message),
+                    None => if builds {
+                        after == next.push(Event::Record(row,item)) && result == Ok(current)
+                    } else {
+                        (result matches Err(e) && after == next.push(Event::Check(item,Err(e)))) ||
+                        (after == next.push(Event::Check(item,Ok(()))).push(Event::Record(row,item))
+                            && result == Ok(previous))
+                    },
+                },
+            }
+        }
+    }
+}
+
+fn next_input<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,row:&Unit,builds:bool, previous:Option<F>)
+    -> (result:Result<Option<F>,String>)
+    ensures step(*row,old(io).selected(),builds,old(io).log(),previous,final(io).log(),result),
+        final(io).selected() == old(io).selected(), final(io).local() == old(io).local(),
+{
+    if builds {
+        if !import_asset(row.asset().is_some(),io.contains(row.id())) { return Ok(previous); }
+    } else if row.operation().is_none() { return Ok(previous); }
+    let (item,current) = io.read(row)?;
+    if builds {
+        if current.is_none() {
+            return Err("E_RELEASE_EXECUTION: missing producer compiler fingerprint".to_string());
+        }
+        if previous.is_some() && !matches_fingerprint(&previous,&current) {
+            return Err("E_RELEASE_EXECUTION: selected producer toolchain versions differ".to_string());
+        }
+    } else if !consistent_compiler(requires_rust(&row.invocation()), !matches_fingerprint(&previous,&current)) {
+        return Err("E_RELEASE_EXECUTION: selected verification toolchain differs from producers".to_string());
+    }
+    if !builds { io.check(&item)?; }
+    io.record(row,item);
+    Ok(if builds {current} else {previous})
+}
+
+#[cfg(verus_keep_ghost)]
+type History<F,T,S> = Seq<(Log<F,T,S>,Option<F>)>;
+
+/// One state per recipe position, including positions skipped by this pass.
+pub(crate) open spec fn through<F:Field,T,S>(rows:Seq<Unit>, selected:Set<Seq<char>>, builds:bool,
+    start:Log<F,T,S>, initial:Option<F>, n:int, end:Log<F,T,S>, last:Option<F>,
+    history:History<F,T,S>) -> bool
+{
+    0 <= n <= rows.len() && history.len() == n+1
+        && history[0] == (start,initial) && history[n] == (end,last)
+        && forall|j:int| 0 <= j < n ==> step(rows[j],selected,builds,
+            (#[trigger] history[j]).0,history[j].1,history[j+1].0,Ok(history[j+1].1))
+}
+
+pub(crate) open spec fn prefix<F:Field,T,S>(rows:Seq<Unit>, selected:Set<Seq<char>>, builds:bool,
+    start:Log<F,T,S>, initial:Option<F>, n:int, end:Log<F,T,S>, last:Option<F>) -> bool
+{
+    exists|history:History<F,T,S>| through(rows,selected,builds,start,initial,n,end,last,history)
+}
+
+pub(crate) open spec fn scanned<F:Field,T,S>(rows:Seq<Unit>,selected:Set<Seq<char>>,builds:bool,
+    start:Log<F,T,S>,initial:Option<F>,end:Log<F,T,S>,out:Result<Option<F>,String>) -> bool
+{
+    match out {
+        Ok(last) => prefix(rows,selected,builds,start,initial,rows.len() as int,end,last),
+        Err(e) => exists|i:int,prev:Log<F,T,S>,f:Option<F>| 0 <= i < rows.len()
+            && #[trigger] prefix(rows,selected,builds,start,initial,i,prev,f)
+            && step(rows[i],selected,builds,prev,f,end,Err(e)),
+    }
+}
+
+fn inputs<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],builds:bool,initial:Option<F>)
+    -> (out:Result<Option<F>,String>)
+    ensures scanned(rows@,old(io).selected(),builds,old(io).log(),initial,final(io).log(),out),
+        final(io).selected() == old(io).selected(), final(io).local() == old(io).local(),
+{
+    let mut i=0usize;
+    let mut last=initial;
+    let ghost mut history=seq![(io.log(),initial)];
+    assert(through(rows@,io.selected(),builds,old(io).log(),initial,0,io.log(),last,history));
+    while i<rows.len()
+        invariant i<=rows.len(), io.selected()==old(io).selected(), io.local()==old(io).local(),
+            through(rows@,io.selected(),builds,old(io).log(),initial,i as int,io.log(),last,history),
+        decreases rows.len()-i,
+    {
+        let ghost before=io.log();
+        let ghost prev=last;
+        assert(prefix(rows@,io.selected(),builds,old(io).log(),initial,i as int,before,prev));
+        last=next_input(io,&rows[i],builds,last)?;
+        assert(step(rows@[i as int],io.selected(),builds,before,prev,io.log(),Ok(last)));
+        proof {
+            let next=history.push((io.log(),last));
+            assert forall|j:int| 0 <= j < i+1 implies step(rows@[j],io.selected(),builds,
+                (#[trigger] next[j]).0,next[j].1,next[j+1].0,Ok(next[j+1].1)) by {
+                assert(next[j] == history[j]);
+                if j < i { assert(next[j+1] == history[j+1]); }
+                else { assert(next[j+1] == (io.log(),last)); }
+            }
+            history=next;
+        }
+        i+=1;
+    }
+    assert(prefix(rows@,io.selected(),builds,old(io).log(),initial,i as int,io.log(),last));
+    Ok(last)
+}
+
+pub(crate) open spec fn collected<F:Field,T,S>(rows:Seq<Unit>, start:Log<F,T,S>,
+    selected:Set<Seq<char>>, key:Option<F>, end:Log<F,T,S>,out:Result<(),String>) -> bool
+{
+    (out matches Err(e) && end == start.push(Event::Dependencies(Err(e))))
+        || {
+            let next = start.push(Event::Dependencies(Ok(())));
+            (out matches Err(e) && scanned(rows,selected,false,next,key,end,Err(e)))
+                || exists|done:Log<F,T,S>,last:Option<F>|
+                    #[trigger] scanned(rows,selected,false,next,key,done,Ok(last))
+                    && end == done.push(Event::Retain(out))
+        }
+}
+
+fn collect<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],key:Option<F>) -> (out:Result<(),String>)
+    ensures collected(rows@,old(io).log(),old(io).selected(),key,final(io).log(),out),
+{
+    io.dependencies()?;
+    inputs(io,rows,false,key)?;
+    io.retain()
+}
+
+pub(crate) open spec fn prepared<F:Field,T,S>(rows:Seq<Unit>, start:Log<F,T,S>,
+    selected:Set<Seq<char>>, local:Option<F>, package:bool, rust:bool,
+    end:Log<F,T,S>,out:Result<S,String>) -> bool
+{
+    (out matches Err(e) && scanned(rows,selected,true,start,None,end,Err(e))) ||
+    exists|built:Log<F,T,S>,key:Option<F>|
+        #[trigger] scanned(rows,selected,true,start,None,built,Ok(key)) &&
+        if package && key is None {
+            end==built && (out matches Err(e) && e@ == "E_RELEASE_EXECUTION: collector has no selected producers"@)
+        } else if !package && rust && key is Some && !equal(key,local) {
+            end==built && (out matches Err(e) && e@ == "E_RELEASE_EXECUTION: verification toolchain differs from selected producers"@)
+        } else if !package {
+            end==built.push(Event::Stage(out))
+        } else {
+            (out matches Err(e) && end==built.push(Event::Stage(Err(e)))) ||
+                exists|stage:S| {
+                    let staged = #[trigger] built.push(Event::Stage(Ok(stage)));
+                    match out {
+                        Err(e) => collected(rows,staged,selected,key,end,Err(e)),
+                        Ok(s) => s==stage && collected(rows,staged,selected,key,end,Ok(())),
+                    }
+                }
+        }
+}
+
+fn prepare<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],package:bool,rust:bool) -> (out:Result<S,String>)
+    ensures prepared(rows@,old(io).log(),old(io).selected(),old(io).local(),package,rust,final(io).log(),out),
+{
+    let key = inputs(io,rows,true,None)?;
+    if package {
+        if key.is_none() {
+            return Err("E_RELEASE_EXECUTION: collector has no selected producers".to_string());
+        }
+    } else if rust && key.is_some() && !matches_fingerprint(&key,&io.fingerprint()) {
+        return Err("E_RELEASE_EXECUTION: verification toolchain differs from selected producers".to_string());
+    }
+    let stage = io.stage()?;
+    if package {
+        collect(io,rows,key)?;
+    }
+    Ok(stage)
+}
+
+pub(crate) open spec fn finished<F,T,S>(log:Log<F,T,S>, package:bool, end:Log<F,T,S>,out:Result<(),String>) -> bool {
+    if package {
+        (out matches Err(e) && end == log.push(Event::Publish(Err(e))))
+        || end == log.push(Event::Publish(Ok(()))).push(Event::Final(out))
+    } else { end == log.push(Event::Final(out)) }
+}
+
+pub(crate) open spec fn job_name(package:bool) -> Seq<char> { if package { "package"@ } else { "verification"@ } }
+pub(crate) open spec fn after_phase(package:bool) -> Seq<char> { if package { "after-package"@ } else { "after-verification"@ } }
+pub(crate) open spec fn attempted<F,T,S>(log:Log<F,T,S>, stage:S, args:Vec<String>,
+    op:Option<Seq<char>>, end:Log<F,T,S>,out:Result<(),String>) -> bool
+{
+    let package = op is None;
+    let phase = job_name(package);
+    let after = after_phase(package);
+    exists|result:Result<(),String>, intact:bool, last:S| {
+        let saved = #[trigger] log.push(Event::Run(phase,args,op,result))
+            .push(Event::Observe(stage,after,op,intact,last)).push(Event::Save(last));
+        match result {
+            Err(e) => end == saved && out == Err(e),
+            Ok(()) => if !intact {
+                end == saved && (out matches Err(e) && e@ == if package {
+                    "E_RELEASE_EXECUTION: changed consumer after package"@
+                } else { "E_RELEASE_EXECUTION: changed release consumer after verification"@ })
+            } else { finished(saved,package,end,out) },
+        }
+    }
+}
+
+fn attempt<F,T,S,P:Pipeline<F,T,S>>(io:&mut P,stage:S,args:Vec<String>,op:Option<&str>)
+    -> (out:Result<(),String>)
+    ensures attempted(old(io).log(),stage,args,operation(op),final(io).log(),out),
+{
+    let mut stage=stage;
+    let package=op.is_none();
+    let ghost before=io.log();
+    let ghost initial=stage;
+    let result=io.run(if package {"package"} else {"verification"},args,op);
+    // The observation and its receipt survive a child failure. That original
+    // error takes precedence over any concurrent change to staged files.
+    let intact=io.observe(&mut stage,if package {"after-package"} else {"after-verification"},op);
+    io.save(&stage);
+    assert(io.log() == before.push(Event::Run(job_name(package),args,operation(op),result))
+        .push(Event::Observe(initial,after_phase(package),operation(op),intact,stage))
+        .push(Event::Save(stage)));
+    result?;
+    if !intact {
+        return Err(if package {
+            "E_RELEASE_EXECUTION: changed consumer after package".to_string()
+        } else {
+            "E_RELEASE_EXECUTION: changed release consumer after verification".to_string()
+        });
+    }
+    if package { io.publish()?; }
+    io.final_source()
+}
+
+/// Resolve verification argv before observing files. A package plan writes
+/// to disk and therefore cannot be prepared before the snapshot succeeds.
+pub(crate) open spec fn consumed<F,T,S>(start:Log<F,T,S>,stage:S,op:Option<Seq<char>>,
+    end:Log<F,T,S>,out:Result<(),String>) -> bool
+{
+    if op is None {
+        exists|next:S,ok:bool| {
+            let ready = #[trigger] start.push(Event::Observe(stage,"before-package"@,op,ok,next));
+            if !ok {
+                end==ready.push(Event::Save(next)) && (out matches Err(e) &&
+                    e@ == "E_RELEASE_EXECUTION: changed consumer before package"@)
+            } else {
+                (out matches Err(e) && end == ready.push(Event::Plan(op,Err(e)))) ||
+                exists|args:Vec<String>| attempted(#[trigger] ready.push(Event::Plan(op,Ok(args))),next,args,op,end,out)
+            }
+        }
+    } else {
+        (out matches Err(e) && end == start.push(Event::Plan(op,Err(e)))) ||
+        exists|args:Vec<String>,next:S,ok:bool| {
+            let ready = #[trigger] start.push(Event::Plan(op,Ok(args)))
+                .push(Event::Observe(stage,"before-verification"@,op,ok,next));
+            if !ok {
+                end==ready.push(Event::Save(next)) && (out matches Err(e) &&
+                    e@ == "E_RELEASE_EXECUTION: changed consumer before verification"@)
+            } else { attempted(ready,next,args,op,end,out) }
+        }
+    }
+}
+
+fn consume<F,T,S,P:Pipeline<F,T,S>>(io:&mut P, stage:S,op:Option<&str>)
+    -> (out:Result<(),String>)
+    ensures consumed(old(io).log(),stage,operation(op),final(io).log(),out),
+{
+    let mut stage=stage;
+    let args=if op.is_none() {
+        if !io.observe(&mut stage,"before-package",op) {
+            io.save(&stage);
+            return Err("E_RELEASE_EXECUTION: changed consumer before package".to_string());
+        }
+        io.plan(op)?
+    } else {
+        let argv=io.plan(op)?;
+        if !io.observe(&mut stage,"before-verification",op) {
+            io.save(&stage);
+            return Err("E_RELEASE_EXECUTION: changed consumer before verification".to_string());
+        }
+        argv
+    };
+    attempt(io,stage,args,op)
+}
+
+pub(crate) fn run_selected<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P, rows:&[Unit], op:Option<&str>,rust:bool)
+    -> (out:Result<(),String>)
+    ensures
+        (out matches Err(e) && prepared(rows@,old(io).log(),old(io).selected(),old(io).local(),
+            op is None,rust,final(io).log(),Err(e)))
+        || exists|ready:Log<F,T,S>,stage:S| #[trigger] prepared(rows@,old(io).log(),
+            old(io).selected(),old(io).local(),op is None,rust,ready,Ok(stage))
+            && consumed(ready,stage,operation(op),final(io).log(),out),
+{
+    let stage = prepare(io,rows,op.is_none(),rust)?;
+    consume(io,stage,op)
+}
 pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
     count: usize, platform: bool) -> (ok: bool)
     ensures ok == (schema && version && commit && tree && count == 1 && platform),
@@ -934,7 +1338,7 @@ fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Va
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary aa048158647c95f9c7fd602acc2717c427a450c8e33d4d9c11b2653822f84c43 Invoke registered build, verification and package operations with the selected receipts, import_asset, consistent_compiler and staging observations.
+// verus-boundary dc21f096de618ab6b857bdc9ef990ef01da27136d94d242da4439bc351f2af15 Resolve the unit scope, run the original build path and pass the selected recipe to run_selected.
 fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String> {
     let loaded = execution.loaded;
     if let Scope::Unit(id) = execution.scope {
@@ -971,236 +1375,282 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
     }
     let selected: BTreeMap<String, receipt::Selection> =
         serde_json::from_value(execution.report["selected"].clone()).map_err(error)?;
-    let mut originals = BTreeMap::new();
-    let mut fingerprint = None;
-    for unit in &loaded.recipe.units {
-        if !import_asset(unit.asset().is_some(), selected.contains_key(unit.id())) {
-            continue;
-        }
-        execution.phase = format!("selected-build:{}", unit.id());
-        let selection = &selected[unit.id()];
-        let imported = match execution
-            .recovery
-            .as_ref()
-            .and_then(|r| r.origins.get(&selection.job).map(|origin| (r, origin)))
-        {
-            Some((recovery, origin)) => recovery.import(&execution.root, loaded, unit, origin)?,
-            None => receipt::import_build(
-                loaded,
-                &execution.root,
-                &execution.report["context"],
-                lineage,
-                unit,
-                &selected[unit.id()],
-            )?,
-        };
-        let current = imported
-            .original
-            .compiler_fingerprint()
-            .ok_or_else(|| error("missing producer compiler fingerprint"))?;
-        if fingerprint
-            .as_ref()
-            .is_some_and(|expected| *expected != current)
-        {
-            return Err(error("selected producer toolchain versions differ"));
-        }
-        fingerprint = Some(current);
-        execution.report["assets"][&imported.asset] = imported.lineage;
-        originals.insert(unit.id().to_owned(), imported.original);
-    }
-    if let Scope::Unit(id) = execution.scope {
-        let unit = loaded.unit(id)?;
-        if policy::requires_rust(&unit.invocation())
-            && fingerprint.as_ref().is_some_and(|expected| {
-                Verified {
-                    directory: execution.output.clone(),
-                    receipt: execution.report.clone(),
-                    sha256: String::new(),
-                }
-                .compiler_fingerprint()
-                .as_ref()
-                    != Some(expected)
-            })
-        {
-            return Err(error(
-                "verification toolchain differs from selected producers",
-            ));
-        }
-    } else if fingerprint.is_none() {
-        return Err(error("collector has no selected producers"));
-    }
-    let mut staging = execution.stage()?;
-    match execution.scope {
+    let (op, rust) = match execution.scope {
+        Scope::Collect => (None, false),
         Scope::Unit(id) => {
-            let operation = loaded
-                .unit(id)?
+            let unit = loaded.unit(id)?;
+            let operation = unit
                 .operation()
                 .ok_or_else(|| error("expected verification unit"))?;
-            let action = &loaded.actions[operation];
-            let argv = std::iter::once(path_text(&execution.tools[&action.tool])?)
-                .chain(action.argv.clone())
-                .collect();
-            if !staging.observe(&execution.root, "before-verification", Some(operation)) {
-                execution.report["consumer_staging"] = staging.receipt();
-                return Err(error("changed consumer before verification"));
-            }
-            let result = execution.run("verification", argv, Some(operation));
-            let intact = staging.observe(&execution.root, "after-verification", Some(operation));
-            execution.report["consumer_staging"] = staging.receipt();
-            result?;
-            if !intact {
-                return Err(error("changed release consumer after verification"));
-            }
+            (Some(operation), policy::requires_rust(&unit.invocation()))
         }
-        Scope::Collect => {
-            let metadata = &loaded.recipe.collector.dependency_metadata;
-            let raw = fs::read(no_symlink_parents(&execution.root, metadata)?).map_err(error)?;
-            if crate::codec::json(&raw)?
-                != crate::codec::json(
-                    env(&execution.environment, "CHRONO_RELEASE_DEPENDENCIES")?.as_bytes(),
-                )?
-            {
-                return Err(error(
-                    "native current dependency metadata differs from selected downloads",
-                ));
+    };
+    let mut pipeline = Selected {
+        execution,
+        lineage,
+        selected,
+        originals: BTreeMap::new(),
+    };
+    run_selected(&mut pipeline, &loaded.recipe.units, op, rust)
+}
+#[cfg(not(verus_keep_ghost))]
+struct Selected<'a, 'b> {
+    execution: &'a mut Execution<'b>,
+    lineage: &'a Lineage,
+    selected: BTreeMap<String, receipt::Selection>,
+    originals: BTreeMap<String, Verified>,
+}
+#[cfg(not(verus_keep_ghost))]
+enum Input {
+    Build(receipt::Imported),
+    Verification(Verified),
+}
+#[cfg(not(verus_keep_ghost))]
+impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
+    // verus-boundary 0551b6f7bd3b7f1f0d38172141a61ae279ef5800135c3462c4d7b060c2e348d5 Look up a unit in the decoded original dependency selection.
+    fn contains(&self, id: &str) -> bool {
+        self.selected.contains_key(id)
+    }
+
+    // verus-boundary 0a839cb382e8877693f2249577cd252e9644ef6dac312e0259f98673ceaef8c2 Project this job's observed tools through the same compiler fingerprint as imported receipts.
+    fn fingerprint(&self) -> Option<Value> {
+        Verified {
+            directory: self.execution.output.clone(),
+            receipt: self.execution.report.clone(),
+            sha256: String::new(),
+        }
+        .compiler_fingerprint()
+    }
+
+    // verus-boundary d85421654a6ac7268c7107e656c4765a607b96baaf430e4ccfdf031728517495 Read the selected original via the validated recovery or ordinary receipt path and return its compiler projection.
+    fn read(&mut self, unit: &Unit) -> Result<(Input, Option<Value>), String> {
+        let execution = &mut *self.execution;
+        let loaded = execution.loaded;
+        let selection = &self.selected[unit.id()];
+        let recovery = execution
+            .recovery
+            .as_ref()
+            .and_then(|r| r.origins.get(&selection.job).map(|o| (r, o)));
+        match unit {
+            Unit::Build { .. } => {
+                execution.phase = format!("selected-build:{}", unit.id());
+                let imported = match recovery {
+                    Some((r, origin)) => r.import(&execution.root, loaded, unit, origin)?,
+                    None => receipt::import_build(
+                        loaded,
+                        &execution.root,
+                        &execution.report["context"],
+                        self.lineage,
+                        unit,
+                        selection,
+                    )?,
+                };
+                let key = imported.original.compiler_fingerprint();
+                Ok((Input::Build(imported), key))
             }
-            let file = execution.output.join("dependency-file.json");
-            let mut retained = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file)
-                .map_err(error)?;
-            retained
-                .write_all(&raw)
-                .and_then(|()| retained.flush())
-                .map_err(error)?;
-            execution.report["dependency_file"] = json!({"path":"dependency-file.json","size":raw.len(),"sha256":crate::files::sha256(&raw),"source_path":metadata});
-            for unit in &loaded.recipe.units {
-                if unit.operation().is_none() {
-                    continue;
-                }
+            Unit::Verify { .. } => {
                 execution.phase = format!("selected-verification:{}", unit.id());
-                let selection = &selected[unit.id()];
-                let verified = match execution
-                    .recovery
-                    .as_ref()
-                    .and_then(|r| r.origins.get(&selection.job).map(|origin| (r, origin)))
-                {
-                    Some((recovery, origin)) => recovery.verified(unit, origin)?,
+                let verified = match recovery {
+                    Some((r, origin)) => r.verified(unit, origin)?,
                     None => receipt::read(
                         loaded,
                         &execution.root,
                         &execution.report["context"],
-                        lineage,
+                        self.lineage,
                         unit,
-                        &selected[unit.id()],
+                        selection,
                     )?,
                 };
-                if !consistent_compiler(
-                    policy::requires_rust(&unit.invocation()),
-                    verified.compiler_fingerprint() != fingerprint,
-                ) {
-                    return Err(error(
-                        "selected verification toolchain differs from producers",
-                    ));
-                }
-                receipt::verify_consumption(loaded, &verified, &execution.report["assets"])?;
+                let key = verified.compiler_fingerprint();
+                Ok((Input::Verification(verified), key))
+            }
+        }
+    }
+
+    // verus-boundary 5ffb141175ce22bd7f7a0f2b510c1d69ebdaa07309d2968194a490b9d014cde8 Supply the selected assets and verification receipt to verify_consumption.
+    fn check(&mut self, item: &Input) -> Result<(), String> {
+        let Input::Verification(verified) = item else {
+            return Err(error("expected verification unit"));
+        };
+        receipt::verify_consumption(
+            self.execution.loaded,
+            verified,
+            &self.execution.report["assets"],
+        )
+    }
+
+    // verus-boundary 30ec8f6eee45a043d93566fbb2d62cc4ed23e7813ecde75cf5623e79f3659c1a Bind the accepted original to its asset or verification entry.
+    fn record(&mut self, unit: &Unit, item: Input) {
+        let execution = &mut *self.execution;
+        let original = match item {
+            Input::Build(imported) => {
+                execution.report["assets"][&imported.asset] = imported.lineage;
+                imported.original
+            }
+            Input::Verification(verified) => {
                 if execution.report.get("verifications").is_none() {
                     execution.report["verifications"] = json!({});
                 }
                 execution.report["verifications"][unit.id()] =
-                    json!({"receipt_sha256":verified.sha256,"selection":selected[unit.id()]});
-                originals.insert(unit.id().to_owned(), verified);
+                    json!({"receipt_sha256":verified.sha256,"selection":self.selected[unit.id()]});
+                verified
             }
-            let mut retained = BTreeMap::new();
-            let mut started = execution
+        };
+        self.originals.insert(unit.id().to_owned(), original);
+    }
+
+    // verus-boundary 5cebaf7db312aa4395a43ad2d010b3582912e2b42048627ee21a25f07509ee38 Copy selected artifacts and save the initial filesystem snapshot.
+    fn stage(&mut self) -> Result<Staging, String> {
+        self.execution.stage()
+    }
+
+    // verus-boundary 930441d7f8a46cda5bfc4b392293eb6d34e6a2ff836320fe97684657838f5f06 Read and retain the collector dependency bytes matching the current environment.
+    fn dependencies(&mut self) -> Result<(), String> {
+        let execution = &mut *self.execution;
+        let loaded = execution.loaded;
+        let metadata = &loaded.recipe.collector.dependency_metadata;
+        let raw = fs::read(no_symlink_parents(&execution.root, metadata)?).map_err(error)?;
+        if crate::codec::json(&raw)?
+            != crate::codec::json(
+                env(&execution.environment, "CHRONO_RELEASE_DEPENDENCIES")?.as_bytes(),
+            )?
+        {
+            return Err(error(
+                "native current dependency metadata differs from selected downloads",
+            ));
+        }
+        let file = execution.output.join("dependency-file.json");
+        let mut retained = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .map_err(error)?;
+        retained
+            .write_all(&raw)
+            .and_then(|()| retained.flush())
+            .map_err(error)?;
+        execution.report["dependency_file"] = json!({"path":"dependency-file.json","size":raw.len(),"sha256":crate::files::sha256(&raw),"source_path":metadata});
+        Ok(())
+    }
+
+    // verus-boundary 06cf4ffdaaac05dc2d8a5fdebb935fc4debfab62a88dadc64d08ce6075f59d4a Copy original evidence and record the earliest applicable platform start.
+    fn retain(&mut self) -> Result<(), String> {
+        let execution = &mut *self.execution;
+        let selected = &self.selected;
+        let mut retained = BTreeMap::new();
+        let mut started = execution
+            .recovery
+            .as_ref()
+            .map_or(u64::MAX, |r| r.started_ns);
+        for (id, original) in &self.originals {
+            if execution
                 .recovery
                 .as_ref()
-                .map_or(u64::MAX, |r| r.started_ns);
-            for (id, original) in &originals {
-                if execution
-                    .recovery
-                    .as_ref()
-                    .is_none_or(|r| !r.origins.contains_key(&selected[id].job))
-                {
-                    started = started.min(
-                        original.receipt["started_ns"]
-                            .as_u64()
-                            .ok_or_else(|| error("missing original start"))?,
-                    );
-                }
-                retained.insert(
-                    id,
-                    retain_original(
-                        &execution.output,
-                        id,
-                        original,
-                        execution.loaded.recipe.limits.unit_seconds,
-                    )?,
+                .is_none_or(|r| !r.origins.contains_key(&selected[id].job))
+            {
+                started = started.min(
+                    original.receipt["started_ns"]
+                        .as_u64()
+                        .ok_or_else(|| error("missing original start"))?,
                 );
             }
-            execution.report["originals"] = json!(retained);
-            execution.report["platform_started_ns"] = json!(started);
-            if !staging.observe(&execution.root, "before-package", None) {
-                execution.report["consumer_staging"] = staging.receipt();
-                return Err(error("changed consumer before package"));
-            }
-            let program = no_symlink_parents(
-                &execution.root,
-                &loaded.plan.assets[&loaded.recipe.collector.package_asset],
-            )?;
-            let package = execution.output.join("package");
-            let mut plan = loaded.plan.clone();
-            plan.version = execution.report["context"]["release_identity"]["version"]
-                .as_str()
-                .ok_or_else(|| error("missing resolved release version"))?
-                .to_owned();
-            let plan_path = execution.output.join("release-plan.json");
-            write_json(&plan_path, &serde_json::to_value(plan).map_err(error)?)?;
-            let result = execution.run(
-                "package",
-                vec![
-                    path_text(&program)?,
-                    "pack".into(),
-                    "--root".into(),
-                    path_text(&execution.root)?,
-                    "--plan".into(),
-                    path_text(&plan_path)?,
-                    "--output".into(),
-                    path_text(&package)?,
-                ],
-                None,
+            retained.insert(
+                id,
+                retain_original(
+                    &execution.output,
+                    id,
+                    original,
+                    execution.loaded.recipe.limits.unit_seconds,
+                )?,
             );
-            let intact = staging.observe(&execution.root, "after-package", None);
-            execution.report["consumer_staging"] = staging.receipt();
-            result?;
-            if !intact {
-                return Err(error("changed consumer after package"));
-            }
-            execution.phase = "package-identity".into();
-            let identity = package_identity(&package, loaded, &execution.report)?;
-            let assets = identity["assets"]
-                .as_object()
-                .ok_or_else(|| error("missing package asset vector"))?;
-            let names: Vec<_> = std::iter::once("release.json".to_owned())
-                .chain(
-                    assets
-                        .values()
-                        .map(|v| v["path"].as_str().expect("observed asset path").to_owned()),
-                )
-                .collect();
-            for name in names {
-                let target = no_symlink_parents(&execution.output, &name)?;
-                if fs::symlink_metadata(&target).is_ok() {
-                    return Err(error("package output collision"));
-                }
-                fs::rename(no_symlink_parents(&package, &name)?, target).map_err(error)?;
-            }
-            fs::remove_dir(package).map_err(error)?;
-            execution.report["package"] = identity;
         }
+        execution.report["originals"] = json!(retained);
+        execution.report["platform_started_ns"] = json!(started);
+        Ok(())
     }
-    execution.final_source()
+
+    // verus-boundary 10d8c8b35db7c0850a1ec3a8cb39a7d24db4c2a40cd1ab82848c82a20ba56a12 Observe staged files and modes for the requested phase and operation.
+    fn observe(&mut self, stage: &mut Staging, phase: &str, op: Option<&str>) -> bool {
+        stage.observe(&self.execution.root, phase, op)
+    }
+
+    // verus-boundary 5af1de18e1cd9eaa902c8d01dc4a497b3c87508ceafa603b34fd7adee414fc2e Serialize staged file observations into the native execution receipt.
+    fn save(&mut self, stage: &Staging) {
+        self.execution.report["consumer_staging"] = stage.receipt();
+    }
+
+    // verus-boundary a7d2381f70f27f5b2423d5c404beaa33e6f1d7e1a0c0b75eafd21230a3e8aca8 Resolve verification argv or materialize the versioned release plan for the package tool.
+    fn plan(&mut self, op: Option<&str>) -> Result<Vec<String>, String> {
+        let execution = &mut *self.execution;
+        let loaded = execution.loaded;
+        if let Some(operation) = op {
+            let action = &loaded.actions[operation];
+            return Ok(std::iter::once(path_text(&execution.tools[&action.tool])?)
+                .chain(action.argv.clone())
+                .collect());
+        }
+        let program = no_symlink_parents(
+            &execution.root,
+            &loaded.plan.assets[&loaded.recipe.collector.package_asset],
+        )?;
+        let package = execution.output.join("package");
+        let mut plan = loaded.plan.clone();
+        plan.version = execution.report["context"]["release_identity"]["version"]
+            .as_str()
+            .ok_or_else(|| error("missing resolved release version"))?
+            .to_owned();
+        let plan_path = execution.output.join("release-plan.json");
+        write_json(&plan_path, &serde_json::to_value(plan).map_err(error)?)?;
+        Ok(vec![
+            path_text(&program)?,
+            "pack".into(),
+            "--root".into(),
+            path_text(&execution.root)?,
+            "--plan".into(),
+            path_text(&plan_path)?,
+            "--output".into(),
+            path_text(&package)?,
+        ])
+    }
+
+    // verus-boundary 9cb477e497a48d9d265c85f80de052fd6d7a8f45731c06864d2146be99e87bc8 Run a registered child while preserving the original streams and exit.
+    fn run(&mut self, phase: &str, args: Vec<String>, op: Option<&str>) -> Result<(), String> {
+        self.execution.run(phase, args, op).map(|_| ())
+    }
+
+    // verus-boundary 524cc1e04315cef6010e858da2ad65a97e5b4a20b6f587196dd17de67f33df95 Check the assembled package identity and move its observed members to the unit output.
+    fn publish(&mut self) -> Result<(), String> {
+        let execution = &mut *self.execution;
+        let loaded = execution.loaded;
+        let package = execution.output.join("package");
+        execution.phase = "package-identity".into();
+        let identity = package_identity(&package, loaded, &execution.report)?;
+        let assets = identity["assets"]
+            .as_object()
+            .ok_or_else(|| error("missing package asset vector"))?;
+        let names: Vec<_> = std::iter::once("release.json".to_owned())
+            .chain(
+                assets
+                    .values()
+                    .map(|v| v["path"].as_str().expect("observed asset path").to_owned()),
+            )
+            .collect();
+        for name in names {
+            let target = no_symlink_parents(&execution.output, &name)?;
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(error("package output collision"));
+            }
+            fs::rename(no_symlink_parents(&package, &name)?, target).map_err(error)?;
+        }
+        fs::remove_dir(package).map_err(error)?;
+        execution.report["package"] = identity;
+        Ok(())
+    }
+
+    // verus-boundary 88bd335b8e05732082ae7c44b3b0c981403ef78cecaf9993425b35466ed7e05a Read final Git status, commit and tree via the original execution adapter.
+    fn final_source(&mut self) -> Result<(), String> {
+        self.execution.final_source()
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
