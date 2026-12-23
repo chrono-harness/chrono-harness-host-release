@@ -648,6 +648,37 @@ fn local_output_keeps_the_exclusive_directory_result<E>(leaf: Result<(), E>) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn frames_interleave_without_replaying_a_prefix() {
+    use policy::observed::{Event, forwarded, original};
+    let ghost rows = seq![(true, seq![91u8,49]), (false, seq![97u8]),
+        (true, seq![50u8,93]), (false, seq![98u8]), (true, Seq::<u8>::empty())];
+    reveal_with_fuel(original, 6);
+    assert(original(rows, true) =~= seq![91u8,49,50,93]);
+    assert(original(rows, false) =~= seq![97u8,98]);
+    reveal_with_fuel(forwarded, 6);
+    let ghost log = forwarded::<u8>(Seq::empty(), rows);
+    assert(log.len() == 15);
+    assert(log[2] == Event::Forward(true, seq![91u8,49], None));
+    assert(log[5] == Event::Forward(false, seq![97u8], None));
+    assert(log[8] == Event::Forward(true, seq![50u8,93], None));
+    assert(log[11] == Event::Forward(false, seq![98u8], None));
+    assert(log[14] == Event::Forward(true, Seq::empty(), None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn frames_release_only_a_matching_terminal<W: policy::observed::Wire<u8>>(wire: &mut W, limit: usize) {
+    use policy::observed::{Event, receive_frames};
+    let result = receive_frames::<u8,W>(wire, limit);
+    if let Ok((id, out, err)) = result {
+        assert(out.len() <= limit && err.len() <= limit);
+        assert(W::matches_record(id, out@, err@));
+        assert(wire.trace().len() > 0);
+        assert(wire.trace().last() matches Event::End(n, reply)
+            && n <= 2097152 && reply == Ok((id, out.len(), err.len(), 0usize)));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn output_evidence_requires_both_streams() {
     use policy::observed::{terminal, Terminal};
     let trailing = terminal(1, 2, 3, 2, 3, || -> (x: bool) requires false { true });
