@@ -20,6 +20,49 @@ pub fn template_run_command(args: &[String]) -> (selected: bool)
     args.len() == 1 && same_text(args[0].as_str(), "template-run-v1")
 }
 
+/// Only a separate validator delimiter selects content. Pass the entire
+/// request, including the delimiter, to exactly the selected adapter.
+pub fn dispatch_assets<'a, T, C, V>(args: &'a [String], component: C, content: V)
+    -> (out: Option<T>)
+    where C: FnOnce(&'a [String]) -> T, V: FnOnce(&'a [String]) -> T,
+    requires
+        forall|tail: &'a [String]| args.len() > 0 && args@[0]@ == "publish-assets"@
+            && tail@ == args@.skip(1) && !has_separator(tail@)
+            ==> #[trigger] component.requires((tail,)),
+        forall|tail: &'a [String]| args.len() > 0 && args@[0]@ == "publish-assets"@
+            && tail@ == args@.skip(1) && has_separator(tail@)
+            ==> #[trigger] content.requires((tail,)),
+    ensures
+        out.is_some() == (args.len() > 0 && args@[0]@ == "publish-assets"@),
+        out.is_some() ==> exists|tail: &'a [String]| #[trigger] tail@ == args@.skip(1)
+            && if has_separator(tail@) { content.ensures((tail,), out.unwrap()) }
+               else { component.ensures((tail,), out.unwrap()) },
+{
+    if args.is_empty() || !same_text(args[0].as_str(), "publish-assets") { return None; }
+    let request = &args[1..];
+    if contains_separator(request) { Some(content(request)) }
+    else { Some(component(request)) }
+}
+
+fn contains_separator(request: &[String]) -> (found: bool)
+    ensures found == has_separator(request@),
+{
+    for i in 0..request.len()
+        invariant
+            forall|j: int| 0 <= j < i ==> (#[trigger] request@[j])@ != "--"@,
+    {
+        if same_text(request[i].as_str(), "--") {
+            assert(has_separator(request@));
+            return true;
+        }
+    }
+    false
+}
+
+pub open spec fn has_separator(request: Seq<String>) -> bool {
+    exists|i: int| 0 <= i < request.len() && (#[trigger] request[i])@ == "--"@
+}
+
 pub fn pushed_tag_command(args: &[String]) -> (requested: Option<bool>)
     ensures
         (requested == Some(false)) == (args.len() == 2 && args@[0]@ == "check-pushed-tag"@),
@@ -79,7 +122,7 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d2e4f54662c2473763fffc640c54f0a6c6db98160c9b8808795465c67224d181 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
+// verus-boundary 46459173645a46e90d2953056819c440a8972f4fe1511ba8f6d1f174e6148bc9 Dispatch the process argv to the release subcommand and write CLI output and diagnostics.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
@@ -163,25 +206,28 @@ fn run() -> Result<i32, String> {
             }
         };
     }
-    if let Some(("publish-assets", request)) =
-        args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest))
-    {
-        // Content publication requires a validator separator. Component
-        // filenames cannot contain a standalone separator.
-        if request.iter().any(|arg| arg == "--") {
-            println!(
-                "{}",
-                chrono_host_release::publication::content::run(request)?
-            );
-            return Ok(0);
-        }
-        return Ok(
-            chrono_host_release::verified_recipe::template_build::host::run_publish_assets(request)
+    if let Some(result) = dispatch_assets(
+        &args,
+        |request| {
+            Ok(
+                chrono_host_release::verified_recipe::template_build::host::run_publish_assets(
+                    request,
+                )
                 .unwrap_or_else(|message| {
                     eprintln!("{message}");
                     1
                 }),
-        );
+            )
+        },
+        |request| {
+            println!(
+                "{}",
+                chrono_host_release::publication::content::run(request)?
+            );
+            Ok(0)
+        },
+    ) {
+        return result;
     }
     if let [command] = args.as_slice() {
         if matches!(

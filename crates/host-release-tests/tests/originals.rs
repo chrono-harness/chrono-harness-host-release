@@ -6219,6 +6219,7 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     let root = dir.path();
     mock(root, "gh");
     mock(root, "sha256sum");
+    mock(root, "validate-pack");
     let run = |args: &[&str], component_env: bool| {
         let mut cmd = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
         cmd.current_dir(root)
@@ -6283,7 +6284,10 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
                 ],
                 json!({"stdout":"data"}),
             ),
-            (&["chrono-tool"], json!({"stdout":"manifest\n"})),
+            (
+                &["chrono-Tool--x_1"],
+                json!({"program":"sha256sum","stdout":"manifest\n"}),
+            ),
             (
                 &[
                     "release",
@@ -6296,10 +6300,10 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
                     "v1",
                     "--generate-notes",
                     "--prerelease=false",
-                    "chrono-tool",
+                    "chrono-Tool--x_1",
                     "SHA256SUMS",
                 ],
-                json!({"stdout":""}),
+                json!({"program":"gh","stdout":"created\n"}),
             ),
         ],
     );
@@ -6309,46 +6313,122 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
         "dev",
         "pack.zip",
         "--",
-        "/bin/test",
-        "-d",
+        "validate-pack",
+        "accept-download",
         "{dir}",
     ];
     fs::write(root.join("output"), "").unwrap();
+    let manifest = root.join("SHA256SUMS");
+    fs::write(&manifest, b"previous\n").unwrap();
     let mut verification = vec!["--events", "events", "--branch-target-output", "output"];
     verification.extend(content);
     for (args, component_env) in [(&verification[..], false), (&content[..], true)] {
+        fs::write(root.join("validated"), "").unwrap();
         let out = run(args, component_env);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(out.stdout, b"reused content-123\n");
+        assert_eq!(
+            fs::read(root.join("validated")).unwrap(),
+            b"accept-download"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), b"previous\n");
     }
     assert!(root.join("events").is_file());
     let mut rejected = content;
-    rejected[6] = "-f";
+    rejected[6] = "reject-download";
     let out = run(&rejected, true);
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        fs::read(root.join("validated")).unwrap(),
+        b"reject-download"
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("validator rejected"),
         "{out:?}"
     );
-    for bad in [
-        &content[..4],
-        &content[..7],
-        &verification[2..],
-        &["chrono-tool", "--", "/bin/test", "{dir}"],
-        &["../chrono-tool"],
-        &[],
+    for (bad, code) in [
+        (&content[..4], 1),
+        (&content[..7], 2),
+        (&verification[2..], 2),
+        (&["chrono-tool", "--", "validate-pack", "{dir}"], 2),
+        (&["--", "chrono-tool"], 2),
+        (&["chrono-tool", "--"], 2),
+        (&["chrono-tool", "--", "--"], 2),
+        (&["../chrono-tool"], 1),
+        (&[], 1),
     ] {
         let out = run(bad, true);
+        assert_eq!(out.status.code(), Some(code), "{bad:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        let error = if code == 1 {
+            "expected component asset filenames"
+        } else {
+            "usage: chrono-host-release publish-assets"
+        };
         assert!(
-            !out.status.success() && out.stdout.is_empty(),
+            String::from_utf8_lossy(&out.stderr).contains(error),
             "{bad:?}: {out:?}"
         );
+        assert_eq!(fs::read(&manifest).unwrap(), b"previous\n");
     }
-    let manifest = root.join("SHA256SUMS");
-    assert!(!manifest.exists());
-    let out = run(&["chrono-tool"], true);
+    let out = run(&["chrono-Tool--x_1"], true);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(fs::read(manifest).unwrap(), b"manifest\n");
+    assert_eq!(out.stdout, b"created\n");
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read(&manifest).unwrap(), b"manifest\n");
+    replies(
+        root,
+        &[(
+            &["chrono-tool"],
+            json!({"program":"sha256sum","stdout":"partial\n","stderr":"read failed\n","exit":73}),
+        )],
+    );
+    let out = run(&["chrono-tool"], true);
+    assert_eq!(out.status.code(), Some(73), "{out:?}");
+    assert_eq!(out.stderr, b"read failed\n");
+    assert!(out.stdout.is_empty());
+    assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_rejection_never_opens_the_manifest() {
+    use chrono_host_release::verified_recipe::template_build::host::publish_assets;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("SHA256SUMS");
+    let invalid_mode = "invalid source job prerelease output";
+    let invalid_name = "expected component asset filenames";
+    for existing in [false, true] {
+        if existing {
+            fs::write(&manifest, b"previous\0\n").unwrap();
+        }
+        for (mode, names, expected) in [
+            ("TRUE", &["chrono-ok"][..], invalid_mode),
+            ("false ", &[], invalid_mode),
+            ("true", &[], invalid_name),
+            ("false", &["chrono-ok", "chrono-last.zip"], invalid_name),
+            ("true", &["chrono-中", "chrono-ok"], invalid_name),
+            ("true", &["Chrono-ok"], invalid_name),
+        ] {
+            let err = publish_assets(
+                "org/project",
+                "v1",
+                mode,
+                names,
+                dir.path(),
+                &mut |_, _| panic!("checksum after rejection"),
+                &mut |_, _, _| panic!("release after rejection"),
+            )
+            .unwrap_err();
+            assert_eq!(err, expected);
+            if existing {
+                assert_eq!(fs::read(&manifest).unwrap(), b"previous\0\n");
+            } else {
+                assert!(!manifest.try_exists().unwrap());
+            }
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -6365,6 +6445,36 @@ fn component_release_keeps_partial_checksums_and_forwards_exact_commands() {
         "chrono-b-macos-aarch64",
         "chrono-b-linux-x86_64",
     ];
+    for (kind, status) in [
+        (std::io::ErrorKind::NotFound, 127),
+        (std::io::ErrorKind::PermissionDenied, 126),
+    ] {
+        let repeated = ["chrono-", "chrono-Tool--x_1", "chrono-"];
+        let result = publish_assets(
+            "org/project",
+            "v1",
+            "false",
+            &repeated,
+            root,
+            &mut |args, _| {
+                assert_eq!(args, repeated);
+                Err(kind.into())
+            },
+            &mut |_, _, _| panic!("release after checksum launch failure"),
+        );
+        assert_eq!(result, Ok(status));
+        assert_eq!(fs::read(&manifest).unwrap(), b"");
+    }
+    let open_error = publish_assets(
+        "org/project",
+        "v1",
+        "true",
+        &names,
+        &manifest,
+        &mut |_, _| panic!("checksum after open failure"),
+        &mut |_, _, _| panic!("release after open failure"),
+    );
+    assert!(open_error.unwrap_err().starts_with("SHA256SUMS: "));
     for n in [2, 3, 4] {
         for (mode, checksum, gh) in [("false", 0, 0), ("true", 0, 19), ("true", 1, 0)] {
             fs::write(&manifest, "stale").unwrap();

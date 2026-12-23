@@ -4,6 +4,8 @@ use super::delivery;
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub enum Builder { Script, Cargo, InvalidManifest, InvalidBinary }
@@ -44,6 +46,108 @@ pub fn bound_status(same_head: bool) -> (result: i32)
 {
     // The shell's final test compares command substitution stdout, even on a failing rev-parse.
     if same_head { 0 } else { 1 }
+}
+
+pub open spec fn asset_byte(b: u8) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 || b == 45 || b == 95
+}
+
+pub open spec fn component_filename(bytes: Seq<u8>) -> bool {
+    bytes.len() >= 7 && bytes.take(7) == seq![99u8,104,114,111,110,111,45]
+        && forall|i: int| 7 <= i < bytes.len() ==> asset_byte(bytes[i])
+}
+
+fn valid_filename(bytes: &[u8]) -> (valid: bool)
+    ensures valid == component_filename(bytes@),
+{
+    let prefix = [99u8,104,114,111,110,111,45];
+    if bytes.len() < 7 || &bytes[..7] != prefix.as_slice() { return false; }
+    for i in 7..bytes.len()
+        invariant
+            bytes.len() >= 7, bytes@.take(7) == seq![99u8,104,114,111,110,111,45],
+            forall|j: int| 7 <= j < i ==> asset_byte(bytes@[j]),
+    {
+        let b = bytes[i];
+        if !((48 <= b && b <= 57) || (65 <= b && b <= 90) || (97 <= b && b <= 122)
+            || b == 45 || b == 95) {
+            assert(!asset_byte(bytes@[i as int]));
+            return false;
+        }
+    }
+    true
+}
+
+pub open spec fn component_files(names: Seq<&str>) -> bool {
+    names.len() > 0 && forall|i: int| 0 <= i < names.len()
+        ==> component_filename((#[trigger] names[i]).spec_bytes())
+}
+
+pub fn launch_error_status(missing: bool) -> (status: i32)
+    ensures status == if missing { 127i32 } else { 126i32 },
+{
+    if missing { 127 } else { 126 }
+}
+
+/// Only admitted requests may truncate SHA256SUMS. An open error or
+/// nonzero checksum status stops the release before publication.
+pub fn publish_components<'a, 'b, C, P>(repo: &'a str, tag: &'a str, preview: &str,
+    names: &'b [&'a str], checksum: C, publish: P) -> (out: Result<i32, String>)
+    where C: FnOnce(&'b [&'a str]) -> Result<i32, String>, P: FnOnce(Vec<&'a str>) -> i32,
+    requires
+        (preview@ == "true"@ || preview@ == "false"@) && component_files(names@)
+            ==> checksum.requires((names,)),
+        forall|args: Vec<&'a str>| (preview@ == "true"@ || preview@ == "false"@)
+            && component_files(names@) && checksum.ensures((names,), Ok(0i32))
+            && args@ == release_argv(repo, tag, preview@ == "true"@, names)
+            ==> #[trigger] publish.requires((args,)),
+    ensures
+        if preview@ != "true"@ && preview@ != "false"@ {
+            out is Err && out.unwrap_err()@ == "invalid source job prerelease output"@
+        } else if !component_files(names@) {
+            out is Err && out.unwrap_err()@ == "expected component asset filenames"@
+        } else {
+            (out != Ok(0i32) && checksum.ensures((names,), out)) ||
+            (out is Ok && checksum.ensures((names,), Ok(0i32)) &&
+                exists|args: Vec<&'a str>| args@ == release_argv(repo, tag, preview@ == "true"@, names)
+                    && #[trigger] publish.ensures((args,), out.unwrap()))
+        },
+{
+    let prerelease = super::same_text(preview, "true");
+    if !prerelease && !super::same_text(preview, "false") {
+        return Err("invalid source job prerelease output".to_string());
+    }
+    if !valid_components(names) { return Err("expected component asset filenames".to_string()); }
+    let code = match checksum(names) {
+        Err(error) => return Err(error),
+        Ok(code) => code,
+    };
+    match publication_args(repo, tag, prerelease, names, code) {
+        Err(status) => Ok(status),
+        Ok(args) => {
+            let status = publish(args);
+            assert(exists|v: Vec<&'a str>| v@ == release_argv(repo, tag, prerelease, names)
+                && #[trigger] publish.ensures((v,), status));
+            Ok(status)
+        },
+    }
+}
+
+fn valid_components(names: &[&str]) -> (valid: bool)
+    ensures valid == component_files(names@),
+{
+    if names.is_empty() { return false; }
+    for i in 0..names.len()
+        invariant
+            names.len() > 0,
+            forall|j: int| 0 <= j < i ==> component_filename((#[trigger] names@[j]).spec_bytes()),
+    {
+        if !valid_filename(names[i].as_bytes()) {
+            assert(!component_filename(names@[i as int].spec_bytes()));
+            assert(!component_files(names@));
+            return false;
+        }
+    }
+    true
 }
 
 pub open spec fn release_argv<'a>(repo: &'a str, tag: &'a str, preview: bool,
@@ -288,7 +392,7 @@ pub mod host {
         ))
     }
 
-    // verus-boundary bedbe9fb2e2d3408048d562e8ca60da206b65c1f41eb9214e7ef645d54c015cb Read the manifest and invoke the configured asset transfer command.
+    // verus-boundary a9471cfa32f61db735358ff62fd28fb75467a52a121cd89dc901cda919ffafc1 Open SHA256SUMS for admitted components and observe checksum and release commands.
     pub fn publish_assets(
         repo: &str,
         tag: &str,
@@ -298,40 +402,20 @@ pub mod host {
         checksum: &mut impl FnMut(&[&str], fs::File) -> io::Result<i32>,
         invoke: &mut Invoke<'_>,
     ) -> Result<i32, String> {
-        if !matches!(preview, "true" | "false") {
-            return Err("invalid source job prerelease output".into());
-        }
-        if names.is_empty()
-            || names.iter().any(|name| {
-                !name.starts_with("chrono-")
-                    || !name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            })
-        {
-            return Err("expected component asset filenames".into());
-        }
-        let file =
-            fs::File::create(dist.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
-        let write_manifest = |args: &[&str]| match checksum(args, file) {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("sha256sum: {error}");
-                if error.kind() == io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
+        let write_manifest = |args: &[&str]| {
+            let file = fs::File::create(dist.join("SHA256SUMS"))
+                .map_err(|e| format!("SHA256SUMS: {e}"))?;
+            Ok(match checksum(args, file) {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("sha256sum: {error}");
+                    super::launch_error_status(error.kind() == io::ErrorKind::NotFound)
                 }
-            }
+            })
         };
-        Ok(super::publish_checked(
-            repo,
-            tag,
-            preview == "true",
-            names,
-            write_manifest,
-            |args| execute(invoke, "gh", &args, false).0,
-        ))
+        super::publish_components(repo, tag, preview, names, write_manifest, |args| {
+            execute(invoke, "gh", &args, false).0
+        })
     }
 
     // verus-boundary 1e05897a1dbc4d6149ce690b786b96c437b81e1414deabdfb1456501e70722dc Read native self-build arguments and connect the command executor.
