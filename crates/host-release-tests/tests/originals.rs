@@ -3951,6 +3951,81 @@ fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries(
     assert_eq!(first_only.status.code(), Some(0), "{first_only:?}");
     assert!(first_only.stderr.is_empty());
     assert_eq!(first_only.stdout, format!("{tip}\n").as_bytes());
+
+    // With failed stdin, an earlier broken output must still be the reported
+    // failure. The test CLI can resolve only the scripted Rust executables.
+    for broken in [false, true] {
+        use std::process::{Command, Stdio};
+        fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let mut cli = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
+        cli.env_clear()
+            .env("PATH", root)
+            .env("TMPDIR", root)
+            .current_dir(root)
+            .args(["source-tag-history", "example/host", "dev", "cache-"])
+            .stdin(fs::File::open(root).unwrap());
+        if broken {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            cli.stdout(Stdio::from(writer));
+        }
+        let out = cli.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let errno = if broken { 32 } else { 21 };
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert_eq!(out.stderr, format!("{error}\n").as_bytes());
+        if broken {
+            assert!(out.stdout.is_empty());
+        } else {
+            assert_eq!(out.stdout, first_only.stdout);
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        assert!(!Path::new(&fs::read_to_string(root.join("history")).unwrap()).exists());
+    }
+    // No outstanding tags means the final line must not request another byte.
+    let one = |id: &str| {
+        let mut script = advertised("cache-", &format!("{id}\trefs/tags/cache-{id}\n"));
+        script.extend_from_slice(&calls[3..5]);
+        script
+    };
+    let mut last = one(&tip);
+    last.extend([fetch(128), history(&chain[..1])]);
+    let done = run("cache-", b"x", &last);
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert_eq!(done.stdout, first_only.stdout);
+    assert!(done.stderr.is_empty());
+
+    // An unmerged source is not an error. A shallow side parent cannot
+    // require deepening the pinned first-parent chain.
+    for boundary in [None, Some(side.as_str())] {
+        let mut absent = one(&side);
+        let mut page = fetch(128);
+        if let Some(oid) = boundary {
+            page["shallow"] = json!(format!("{oid}\n"));
+        }
+        absent.extend([page, history(&chain[..2])]);
+        let none = run("cache-", b"x", &absent);
+        assert_eq!(none.status.code(), Some(0), "{none:?}");
+        assert!(none.stdout.is_empty() && none.stderr.is_empty());
+    }
+    let mut missing = one(&side);
+    let mut page = fetch(128);
+    page["shallow"] = json!(format!("{side}\n"));
+    missing.extend([
+        page,
+        git(
+            json!(["-C", "<history>", "rev-list", "--first-parent", tip]),
+            "",
+        ),
+    ]);
+    let empty_chain = run("cache-", b"", &missing);
+    assert_eq!(empty_chain.status.code(), Some(2));
+    assert!(empty_chain.stdout.is_empty());
+    assert_eq!(empty_chain.stderr, b"empty first-parent history\n");
     let invalid = run("cache-", b"x", &calls);
     assert_eq!(invalid.status.code(), Some(2));
     assert_eq!(invalid.stdout, first_only.stdout);
