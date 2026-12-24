@@ -8746,3 +8746,403 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+mod preview_native {
+    use super::{Path, Value, cli, fs, json, mock, recipe_files, release_inputs, replies};
+    use chrono_host_release::recipe::{CONFIG, NativeFrontend};
+    use sha2::{Digest, Sha256};
+
+    const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MIDDLE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const CURRENT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const OLD_TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const NEW_TREE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const WORKFLOW: &str = ".github/workflows/release.yml";
+    const PROFILE: &str = ".chrono-harness/ci/bootstrap.json";
+    const OUTPUT: &str = "./preview.json";
+
+    fn sha(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn landing(root: &Path, name: &str, run: u64, head: &str, base: &str, node: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("collection")).unwrap();
+        let original = |file: &str, value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(dir.join(file), &bytes).unwrap();
+            json!({"path":format!(".chrono-harness/state/{file}"),"sha256":sha(&bytes)})
+        };
+        let scope = json!({"kind":"collect"});
+        let id = format!("push-{run}");
+        let stdout = original(
+            "stdout",
+            json!({
+                "protocol":"chrono-ci-judge/v2","status":"passed","request_id":id,
+                "evidence":{"base":base,"candidate":head,"global_selected":[],
+                    "selection_explanation":{"closure":{
+                        "schema":"chrono-ci-reachability/v1","reached":[node]}}}
+            }),
+        );
+        let report = original(
+            "report.json",
+            json!({
+                "request":{"request_id":id,"base":base,"candidate":head,
+                    "scope":scope,"initial":false},
+                "judge":{"exit_code":0,"stdout_complete":true,
+                    "stdout_sha256":stdout["sha256"],"stdout_original":stdout}
+            }),
+        );
+        let reference = json!({"schema":"chrono-check-reference/v1","original":report});
+        fs::write(dir.join("check.json"), reference.to_string()).unwrap();
+        let context = json!({
+            "schema":"chrono-ci-inputs/v1","event":"push","mode":"delta","initial":false,
+            "scope":scope,"base":base,"candidate":head,"event_head":head,
+            "native_run":{"job":"aggregate","repository":"x/y","run_id":run,"run_attempt":1},
+            "detection":{"schema":"chrono-ci-detection/v2","event":"push",
+                "repository":"x/y","run_id":run,"run_attempt":1,"initial":false,
+                "event_head":head,"candidate":head,"base":base,"selection_sha256":sha(b"[]")}
+        });
+        fs::write(dir.join("collection/context.json"), context.to_string()).unwrap();
+    }
+
+    fn inputs(root: &Path, node: &str, bridge_base: &str, bridge_node: &str) -> Value {
+        mock(root, "git");
+        mock(root, "chrono-judge-registration");
+        fs::write(root.join("calls"), "0").unwrap();
+        let config = json!({
+            "schema":"chrono-release-delivery/v1",
+            "publication":{"repository":"x/y","workflow_id":1,"workflow_path":".github/workflows/check.yml",
+                "branch":"dev","stable_branch":"main"},
+            "packages":{"test":{"directory":"package","platform":"linux-x64"}},
+            "frontend":"release","tools":{},"curl":"curl",
+            "installation":{"publisher":"publisher","directory":"bin","shell":"sh"},
+            "promotion":{"workflow_id":2,"workflow_config":"workflow.json"}
+        });
+        fs::write(root.join("config"), config.to_string()).unwrap();
+        landing(root, "head", 33, CURRENT, MIDDLE, node);
+        landing(root, "bridge", 22, MIDDLE, bridge_base, bridge_node);
+        let identity = |commit: &str, tree: &str, run: u64| {
+            json!({"channel":"preview","version":format!("v1.0.0-dev.{run}.1.g{commit}"),
+                "source_commit":commit,"source_tree":tree,"verified_ci":{"run_id":run,"attempt":1}})
+        };
+        json!({
+            "collection":"head","platform":"test",
+            "current":identity(CURRENT, NEW_TREE, 33),"previous":identity(OLD, OLD_TREE, 11),
+            "intervening":[{"collection":"bridge","run_id":22,"attempt":1}]
+        })
+    }
+
+    // Git is keyed by its literal argv. Registration has identical argv on both
+    // sides, so use the existing ordered stdin-aware script for those calls.
+    fn snapshots(root: &Path, old_platform: &str, old_verify_runner: &str, reverse: bool) {
+        let mut git = Vec::new();
+        let mut sequence = Vec::new();
+        let mut answer = |args: &[&str], stdout: String| {
+            let flags = [
+                "--no-optional-locks",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+            ];
+            let argv: Vec<String> = flags.iter().chain(args).map(|s| s.to_string()).collect();
+            git.push((
+                argv,
+                json!({"program":"git","stdout":stdout,"exit":0,"stderr":""}),
+            ));
+        };
+        for (commit, tree, owner, platform, runner) in [
+            (OLD, OLD_TREE, "legacy", old_platform, old_verify_runner),
+            (CURRENT, NEW_TREE, "current", "test", "ubuntu-latest"),
+        ] {
+            let mut loaded = release_inputs();
+            loaded.plan.version = "v1.0.0".into();
+            loaded.recipe.native_jobs.insert(
+                platform.into(),
+                [
+                    ("build".into(), "compile".into()),
+                    ("verify".into(), "verify_job".into()),
+                    ("collect".into(), "aggregate".into()),
+                ]
+                .into(),
+            );
+            loaded.recipe.native_frontends.insert(
+                platform.into(),
+                NativeFrontend {
+                    job: "producer".into(),
+                    directory: "frontend".into(),
+                    executable: "release".into(),
+                    bootstrap_report: "original.json".into(),
+                    bootstrap_profile: PROFILE.into(),
+                    cost: "registered".into(),
+                },
+            );
+            if reverse {
+                loaded.recipe.units.reverse();
+                loaded
+                    .recipe
+                    .units
+                    .push(chrono_host_release::recipe::Unit::Verify {
+                        id: "lint".into(),
+                        needs: vec![],
+                        operation: "lint".into(),
+                        rust_toolchain: false,
+                        handoff: "lint-out".into(),
+                    });
+                loaded.recipe.verification_operations.push("lint".into());
+                loaded.recipe.collector.needs.push("lint".into());
+                loaded
+                    .recipe
+                    .unit_costs
+                    .insert("lint".into(), "registered".into());
+                loaded
+                    .recipe
+                    .native_jobs
+                    .get_mut(platform)
+                    .unwrap()
+                    .insert("lint".into(), "unrelated".into());
+            }
+            let mut methods = recipe_files(root, loaded);
+            if reverse {
+                methods["lint"] =
+                    json!([{"owner":"script:check","operation":"lint","tool":"check","argv":[]}]);
+            }
+            methods["check"][0]["owner"] = json!("script:check");
+            methods["bootstrap"] = json!([{"owner":"script:frontend","operation":"bootstrap",
+                "tool":"check","argv":[]}]);
+            let projects = json!({"projects":[{"id":owner,"manifest":"Cargo.toml"}],
+                "scripts":[{"id":"check"},{"id":"frontend"}]});
+            let targets = json!({"script:check":["test:smoke"]});
+            for (view, reply) in [
+                ("execution-methods", &methods),
+                ("test-owners", &targets),
+                ("execution-methods", &methods),
+            ] {
+                sequence.push(json!({"program":"chrono-judge-registration","args":[view],
+                    "stdin":projects,"stdout":reply.to_string(),"stderr":"","exit":0}));
+            }
+            let profile = json!({"tool_bindings_registry":"bindings","projects":"registry",
+                "operations":["bootstrap"]});
+            let mut workflow = json!({"jobs":{
+                "producer":{"runs-on":"ubuntu-latest"},
+                "compile":{"needs":["producer"],"runs-on":"ubuntu-latest"},
+                "verify_job":{"needs":["compile"],"runs-on":runner},
+                "aggregate":{"needs":["compile","verify_job"],"runs-on":"ubuntu-latest"}
+            }});
+            if reverse {
+                workflow["jobs"]["unrelated"] =
+                    json!({"needs":["producer"],"runs-on":"ubuntu-latest"});
+                workflow["jobs"]["aggregate"]["needs"] =
+                    json!(["compile", "verify_job", "unrelated"]);
+            }
+            answer(
+                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+                format!("{tree}\n"),
+            );
+            for (path, bytes) in [
+                (CONFIG, fs::read_to_string(root.join(CONFIG)).unwrap()),
+                ("plan", fs::read_to_string(root.join("plan")).unwrap()),
+                ("host", fs::read_to_string(root.join("host")).unwrap()),
+                ("registry", projects.to_string()),
+                (
+                    "workflow.json",
+                    json!({"workflow_path":WORKFLOW}).to_string(),
+                ),
+                (WORKFLOW, workflow.to_string()),
+                (PROFILE, profile.to_string()),
+                ("bindings", json!({"check":"unused"}).to_string()),
+            ] {
+                answer(
+                    &["ls-tree", "--format=%(objectmode)", tree, "--", path],
+                    "100644\n".into(),
+                );
+                answer(&["cat-file", "blob", &format!("{tree}:{path}")], bytes);
+            }
+        }
+        let argv: Vec<Vec<&str>> = git
+            .iter()
+            .map(|(args, _)| args.iter().map(String::as_str).collect())
+            .collect();
+        let commands: Vec<_> = argv
+            .iter()
+            .zip(&git)
+            .map(|(args, (_, reply))| (args.as_slice(), reply.clone()))
+            .collect();
+        replies(root, &commands);
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        script["sequence"] = Value::Array(sequence);
+        fs::write(path, script.to_string()).unwrap();
+    }
+
+    fn invoke(root: &Path, request: &Value) -> std::process::Output {
+        fs::write(root.join("request"), request.to_string()).unwrap();
+        cli(
+            root,
+            ".",
+            &[OUTPUT, "--plan-preview", "config", "request"],
+            b"",
+        )
+    }
+
+    fn expect_jobs(
+        node: &str,
+        platform: &str,
+        runner: &str,
+        reverse: bool,
+        required: &[&str],
+        originals: &[&str],
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = inputs(&root, node, OLD, "file:notes");
+        snapshots(&root, platform, runner, reverse);
+        let out = invoke(&root, &request);
+        assert_eq!(out.status.code(), Some(0), "{node}: {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        let report: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "schema":"chrono-release-preview-plan/v1","platform":"test",
+                "current":request["current"],"previous":request["previous"],
+                "intervening":request["intervening"],
+                "jobs":{"required":required,"needs_original":originals},
+                "validated_originals":{}
+            }),
+            "{node}, previous platform {platform}, previous verify runner {runner}"
+        );
+    }
+
+    #[test]
+    fn verifier_before_its_build_does_not_pull_in_unrelated_checks() {
+        expect_jobs(
+            "project:legacy",
+            "test",
+            "ubuntu-latest",
+            true,
+            &["compile", "verify_job"],
+            &["unrelated"],
+        );
+    }
+
+    #[test]
+    fn old_manifest_owner_alone_requires_build_and_its_verifier() {
+        // No check target, frontend or verifier owner was reached.
+        expect_jobs(
+            "project:legacy",
+            "test",
+            "ubuntu-latest",
+            false,
+            &["compile", "verify_job"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn current_manifest_owner_alone_requires_build_and_its_verifier() {
+        expect_jobs(
+            "project:current",
+            "test",
+            "ubuntu-latest",
+            false,
+            &["compile", "verify_job"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn unchanged_jobs_need_originals_after_an_unaffected_bridge() {
+        expect_jobs(
+            "file:notes",
+            "test",
+            "ubuntu-latest",
+            false,
+            &[],
+            &["compile", "verify_job"],
+        );
+    }
+
+    #[test]
+    fn absence_of_the_requested_previous_platform_forces_both_jobs() {
+        expect_jobs(
+            "file:notes",
+            "other",
+            "ubuntu-latest",
+            false,
+            &["compile", "verify_job"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn only_a_changed_verification_job_must_run() {
+        expect_jobs(
+            "file:notes",
+            "test",
+            "macos-latest",
+            false,
+            &["verify_job"],
+            &["compile"],
+        );
+    }
+
+    fn rejected(root: &Path, request: &Value, first: &str, calls: &str) {
+        let out = invoke(root, request);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{first}\n"));
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), calls);
+        assert_eq!(
+            fs::symlink_metadata(root.join(OUTPUT)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn repeated_predecessor_stops_before_the_next_collection() {
+        for (node, first) in [
+            ("file:notes", "repeated intermediate landing"),
+            (
+                "project:legacy",
+                "intermediate landing has affected consumers",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", CURRENT, node);
+            replies(&root, &[]);
+            // C -> B -> C. Reading the second link would report a different run.
+            request["intervening"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"collection":"head","run_id":99,"attempt":1}));
+            rejected(&root, &request, first, "0");
+        }
+    }
+
+    #[test]
+    fn first_old_registration_error_survives_without_a_plan_or_later_queries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = inputs(&root, "file:notes", OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (i, message) in [
+            (1usize, "old test-owners failed\n"),
+            (2, "late frontend error\n"),
+        ] {
+            let call = &mut script["sequence"][i];
+            call["exit"] = json!(7);
+            call["stderr"] = json!(message);
+            call["stdout"] = json!("");
+        }
+        fs::write(path, script.to_string()).unwrap();
+        rejected(&root, &request, "old test-owners failed", "2");
+    }
+}

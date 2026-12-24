@@ -40,6 +40,312 @@ pub fn matching_predecessor(preview: bool, source: &str, base: &str) -> (matches
 {
     preview && same_text(source, base)
 }
+
+/// The adapter supplies ordered sets of unit IDs and registered job names.
+pub(crate) trait Names {
+    spec fn keys(&self) -> Set<Seq<char>>;
+
+    fn include(&mut self, key: &str) -> (fresh: bool)
+        ensures
+            fresh == !old(self).keys().contains(key@),
+            final(self).keys() == old(self).keys().insert(key@);
+
+    fn has(&self, key: &str) -> (found: bool)
+        ensures found == self.keys().contains(key@);
+}
+
+/// Compare the two source views in order. Once either side is affected,
+/// comparing contracts would add a fallible read without changing the job.
+pub(crate) fn compare<C, P, S>(bound: bool, current: C, previous: P, same: S)
+    -> (out: Result<bool, String>)
+    where C: FnOnce() -> Result<bool,String>, P: FnOnce() -> Result<bool,String>,
+        S: FnOnce() -> Result<bool,String>,
+    requires
+        bound ==> current.requires(()),
+        bound && current.ensures((), Ok(false)) ==> previous.requires(()),
+        bound && current.ensures((), Ok(false)) && previous.ensures((), Ok(false))
+            ==> same.requires(()),
+    ensures
+        !bound ==> out == Ok(true),
+        bound ==> (
+            (current.ensures((), out) && out != Ok(false))
+            || (current.ensures((), Ok(false)) && (
+                (previous.ensures((), out) && out != Ok(false))
+                || (previous.ensures((), Ok(false)) && same.ensures((), match out {
+                    Ok(b) => Ok(!b), Err(e) => Err(e),
+                }))))),
+{
+    let now = bound && current()?;
+    let before = bound && !now && previous()?;
+    let equal = bound && !now && !before && same()?;
+    Ok(requires_build(bound, now, before, equal))
+}
+
+pub(crate) open spec fn key(unit: &super::Unit) -> Seq<char> {
+    match unit {
+        super::Unit::Build { id, .. } => id@,
+        super::Unit::Verify { id, .. } => id@,
+    }
+}
+
+pub(crate) open spec fn dependencies(unit: &super::Unit) -> Seq<String> {
+    match unit {
+        super::Unit::Build { needs, .. } => needs@,
+        super::Unit::Verify { needs, .. } => needs@,
+    }
+}
+
+pub(crate) open spec fn affected(inputs: Seq<String>, direct: Set<Seq<char>>) -> bool {
+    exists|i:int| 0 <= i < inputs.len() && direct.contains(#[trigger] inputs[i]@)
+}
+
+fn affected_input<N: Names>(inputs: &[String], direct: &N) -> (yes: bool)
+    ensures yes == affected(inputs@, direct.keys()),
+{
+    let mut i = 0;
+    while i < inputs.len()
+        invariant i <= inputs.len(),
+            forall|j:int| 0 <= j < i ==> !direct.keys().contains(#[trigger] inputs@[j]@),
+        decreases inputs.len() - i,
+    {
+        if direct.has(inputs[i].as_str()) {
+            assert(direct.keys().contains(inputs@[i as int]@));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Each completed unit has a successful observation. Keep a ghost sequence
+/// so that the first failed read identifies the exact processed prefix.
+#[verifier::prophetic]
+pub(crate) open spec fn observations<'a,F: Fn(&'a super::Unit) -> Result<bool,String>>(
+    units: &'a [super::Unit], read: F, flags: Seq<bool>) -> bool {
+    flags.len() <= units.len() && forall|i:int| 0 <= i < flags.len()
+        ==> read.ensures((&units[i],),Ok(#[trigger] flags[i]))
+}
+
+pub(crate) open spec fn marked(units: Seq<super::Unit>, start: Set<Seq<char>>,
+    flags: Seq<bool>) -> Set<Seq<char>>
+    decreases flags.len(),
+{
+    if flags.len() == 0 || flags.len() > units.len() { start }
+    else {
+        let before = marked(units, start, flags.drop_last());
+        if flags.last() { before.insert(key(&units[flags.len()-1])) } else { before }
+    }
+}
+
+pub(crate) fn mark<'a,N: Names,F: Fn(&'a super::Unit) -> Result<bool,String>>(
+    units: &'a [super::Unit], read: F, direct: &mut N) -> (out: Result<(),String>)
+    requires forall|i:int| 0 <= i < units.len() ==> #[trigger] read.requires((&units[i],)),
+    ensures exists|flags:Seq<bool>| #[trigger] observations(units,read,flags)
+        && final(direct).keys() == marked(units@,old(direct).keys(),flags)
+        && match out {
+            Ok(()) => flags.len() == units.len(),
+            Err(e) => flags.len() < units.len() && read.ensures((&units[flags.len() as int],),Err(e)),
+        },
+{
+    let mut i = 0;
+    let ghost mut flags = Seq::<bool>::empty();
+    while i < units.len()
+        invariant i <= units.len(), flags.len() == i, observations(units,read,flags),
+            direct.keys() == marked(units@,old(direct).keys(),flags),
+            forall|j:int| 0 <= j < units.len() ==> #[trigger] read.requires((&units[j],)),
+        decreases units.len() - i,
+    {
+        let unit = &units[i];
+        let changed = read(unit)?;
+        if changed { direct.include(unit.id()); }
+        proof {
+            let next = flags.push(changed);
+            assert(next.drop_last() =~= flags);
+            assert(observations(units,read,next));
+            flags = next;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn rebuild(unit: &super::Unit, direct: Set<Seq<char>>) -> bool {
+    direct.contains(key(unit)) || affected(dependencies(unit), direct)
+}
+
+pub(crate) open spec fn routed(units: Seq<super::Unit>, direct: Set<Seq<char>>,
+    start: Set<Seq<char>>, jobs: Seq<&str>, build: bool) -> Set<Seq<char>>
+    decreases jobs.len(),
+{
+    if jobs.len() == 0 || jobs.len() > units.len() { start }
+    else {
+        let before = routed(units, direct, start, jobs.drop_last(), build);
+        if rebuild(&units[jobs.len()-1],direct) == build {
+            before.insert(jobs.last()@)
+        } else { before }
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn bound_jobs<'a,F: Fn(&'a super::Unit) -> Option<&'a str>>(
+    units: &'a [super::Unit], lookup: F, jobs: Seq<&'a str>) -> bool {
+    jobs.len() <= units.len() && forall|i:int| 0 <= i < jobs.len()
+        ==> lookup.ensures((&units[i],),Some(#[trigger] jobs[i]))
+}
+
+/// Registered builds have no inputs and verifiers depend only on builds.
+/// A verifier can therefore consult the same direct set in either unit order.
+pub(crate) fn partition<'a,N: Names,F: Fn(&'a super::Unit) -> Option<&'a str>>(
+    units: &'a [super::Unit], lookup: F, direct: &N, build: &mut N, originals: &mut N)
+    -> (out: Result<(),String>)
+    requires forall|i:int| 0 <= i < units.len() ==> #[trigger] lookup.requires((&units[i],)),
+    ensures exists|jobs:Seq<&'a str>| #[trigger] bound_jobs(units,lookup,jobs)
+        && final(build).keys() == routed(units@,direct.keys(),old(build).keys(),jobs,true)
+        && final(originals).keys() == routed(units@,direct.keys(),old(originals).keys(),jobs,false)
+        && match out {
+            Ok(()) => jobs.len() == units.len(),
+            Err(e) => jobs.len() < units.len() && lookup.ensures((&units[jobs.len() as int],),None)
+                && e@ == "missing registered preview job"@,
+        },
+{
+    let mut i = 0;
+    let ghost mut jobs = Seq::<&'a str>::empty();
+    while i < units.len()
+        invariant i <= units.len(), jobs.len() == i, bound_jobs(units,lookup,jobs),
+            build.keys() == routed(units@,direct.keys(),old(build).keys(),jobs,true),
+            originals.keys() == routed(units@,direct.keys(),old(originals).keys(),jobs,false),
+            forall|j:int| 0 <= j < units.len() ==> #[trigger] lookup.requires((&units[j],)),
+        decreases units.len() - i,
+    {
+        let unit = &units[i];
+        let job = match lookup(unit) {
+            Some(job) => job,
+            None => return Err("missing registered preview job".to_string()),
+        };
+        if direct.has(unit.id()) || affected_input(unit.needs(), direct) {
+            build.include(job);
+        } else {
+            originals.include(job);
+        }
+        proof {
+            let next = jobs.push(job);
+            assert(next.drop_last() =~= jobs);
+            assert(bound_jobs(units,lookup,next));
+            jobs = next;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The lookup uses the complete unit ID. Even if the registry is invalid
+/// and repeats a name, only the first matching declaration is read.
+pub(crate) fn prior_unit<'a>(units: &'a [super::Unit], id: &str) -> (out: Option<&'a super::Unit>)
+    ensures match out {
+        None => forall|i:int| 0 <= i < units.len() ==> key(&units@[i]) != id@,
+        Some(unit) => exists|i:int| 0 <= i < units.len() && unit == &units@[i]
+            && key(&units@[i]) == id@
+            && forall|j:int| 0 <= j < i ==> key(&units@[j]) != id@,
+    },
+{
+    let mut i = 0;
+    while i < units.len()
+        invariant i <= units.len(), forall|j:int| 0 <= j < i ==> key(&units@[j]) != id@,
+        decreases units.len() - i,
+    {
+        if same_text(units[i].id(), id) {
+            assert(key(&units@[i as int]) == id@);
+            return Some(&units[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) type Bridge = Result<Option<(String, bool)>, String>;
+#[cfg(verus_keep_ghost)]
+pub(crate) type Reads<T> = Seq<(T, Seq<char>, Bridge)>;
+
+pub(crate) trait Landings<T> {
+    spec fn history(&self) -> Reads<T>;
+    fn read(&mut self, link: &T, head: &str) -> (out: Bridge)
+        ensures final(self).history() == old(self).history().push((*link, head@, out));
+}
+
+/// Each successful prefix consumes exactly one delta per link. Only a new
+/// head with an unaffected delta can advance the predecessor.
+pub(crate) open spec fn walked<T>(links: Seq<T>, first: Option<String>, seen: Set<Seq<char>>,
+    start: Reads<T>, i: int, head: Option<String>, visited: Set<Seq<char>>, log: Reads<T>) -> bool
+    decreases i,
+{
+    if i == 0 { head == first && visited == seen && log == start }
+    else { 0 < i <= links.len() && head is Some && exists|prev:String, prior:Set<Seq<char>>, reads:Reads<T>|
+        walked(links, first, seen, start, i-1, Some(prev), prior, reads)
+        && !prior.contains(prev@) && visited == #[trigger] prior.insert(prev@)
+        && log == #[trigger] reads.push((links[i-1], prev@, Ok(Some((head->Some_0, true))))) }
+}
+
+pub(crate) open spec fn stopped<T>(link: T, head: Option<String>, seen: Set<Seq<char>>,
+    log: Reads<T>, end: Reads<T>, error: String) -> bool {
+    match head {
+        None => end == log && error@ == "missing intermediate landing head"@,
+        Some(id) => if seen.contains(id@) {
+            end == log && error@ == "repeated intermediate landing"@
+        } else {
+            end == log.push((link, id@, Err(error)))
+            || (end == log.push((link, id@, Ok(None))) && error@ == "intermediate landing has no delta"@)
+            || (error@ == "intermediate landing has affected consumers"@
+                && exists|next:String| end == #[trigger] log.push((link, id@, Ok(Some((next,false))))))
+        },
+    }
+}
+
+pub(crate) fn predecessor<T,N: Names,L: Landings<T>>(links: &[T], first: Option<String>,
+    visited: &mut N, landings: &mut L) -> (out: Result<Option<String>,String>)
+    ensures match out {
+        Ok(head) => walked(links@,first,old(visited).keys(),old(landings).history(),
+            links.len() as int,head,final(visited).keys(),final(landings).history()),
+        Err(e) => exists|i:int, head:Option<String>, seen:Set<Seq<char>>, log:Reads<T>|
+            0 <= i < links.len() && #[trigger] walked(links@,first,old(visited).keys(),
+                old(landings).history(),i,head,seen,log)
+            && stopped(links@[i],head,seen,log,final(landings).history(),e),
+    },
+{
+    let mut head = first;
+    let mut i = 0;
+    while i < links.len()
+        invariant i <= links.len(),
+            walked(links@,first,old(visited).keys(),old(landings).history(),
+                i as int,head,visited.keys(),landings.history()),
+        decreases links.len() - i,
+    {
+        let ghost prior = visited.keys();
+        let ghost reads = landings.history();
+        let candidate = match &head {
+            None => return Err("missing intermediate landing head".to_string()),
+            Some(value) => value.as_str(),
+        };
+        if !visited.include(candidate) {
+            return Err("repeated intermediate landing".to_string());
+        }
+        let (next, unaffected) = match landings.read(&links[i], candidate)? {
+            None => return Err("intermediate landing has no delta".to_string()),
+            Some(pair) => pair,
+        };
+        if !unaffected {
+            return Err("intermediate landing has affected consumers".to_string());
+        }
+        assert(visited.keys() == prior.insert((head->Some_0)@));
+        assert(walked(links@,first,old(visited).keys(),old(landings).history(),
+            i as int,Some(head->Some_0),prior,reads));
+        assert(landings.history() == reads.push((links@[i as int], (head->Some_0)@, Ok(Some((next,true))))));
+        assert(walked(links@,first,old(visited).keys(),old(landings).history(),
+            i as int + 1,Some(next),visited.keys(),landings.history()));
+        head = Some(next);
+        i += 1;
+    }
+    Ok(head)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -62,6 +368,39 @@ mod native {
         fs,
         path::Path,
     };
+    struct Collections<'a> {
+        root: &'a Path,
+        repository: &'a str,
+    }
+
+    impl super::Landings<InterveningLanding> for Collections<'_> {
+        // verus-boundary 2e4e1be2618ef6d4c098a5953abe126c24e4225bb5b2b7315695f0ff4faf69fd Read the specified collection at the exact run, attempt and head. Supply its predecessor and unaffected decision.
+        fn read(&mut self, link: &InterveningLanding, head: &str) -> super::Bridge {
+            let evidence = landing(
+                &crate::files::no_symlink_parents(self.root, &link.collection)?,
+                self.repository,
+                link.run_id,
+                link.attempt,
+                head,
+            )?;
+            Ok(evidence.map(|bridge| {
+                let unaffected = bridge.unaffected();
+                (bridge.base, unaffected)
+            }))
+        }
+    }
+
+    impl super::Names for BTreeSet<String> {
+        // verus-boundary 4ba6d5220842c897fdfd65b9ef781721aa1380ef4c005a7f12f08f43e926e112 Insert the supplied name into the native ordered set and return whether it was new.
+        fn include(&mut self, key: &str) -> bool {
+            self.insert(key.to_owned())
+        }
+
+        // verus-boundary 7ae32f4f54025b064f66a6188d37153904db8710d172a154308438ac0b97281a Look up the exact borrowed name in the native ordered set.
+        fn has(&self, key: &str) -> bool {
+            self.contains(key)
+        }
+    }
 
     #[derive(Debug, Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -1283,7 +1622,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary d5c88572036deca08ae88371532b51fea5884429d024b4bfcfbe0e67ccbce2fb Read both committed registration views and project requires_build decisions onto native job names.
+    // verus-boundary 6c1450e9d951dc60f43dffff471103910204cb584a374081d03491df8e7a33c8 Read both committed registration views and project requires_build decisions onto native job names.
     fn plan(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1306,28 +1645,15 @@ mod native {
             ci.attempt,
             &current.source_commit,
         )?;
-        let mut predecessor = evidence.as_ref().map(|impact| impact.base.clone());
-        let mut visited = BTreeSet::from([current.source_commit.clone()]);
-        for link in &request.intervening {
-            let candidate = predecessor
-                .as_deref()
-                .ok_or("missing intermediate landing head")?;
-            if !visited.insert(candidate.to_owned()) {
-                return Err("repeated intermediate landing".into());
-            }
-            let bridge = landing(
-                &crate::files::no_symlink_parents(root, &link.collection)?,
-                &config.publication.repository,
-                link.run_id,
-                link.attempt,
-                candidate,
-            )?
-            .ok_or("intermediate landing has no delta")?;
-            if !bridge.unaffected() {
-                return Err("intermediate landing has affected consumers".into());
-            }
-            predecessor = Some(bridge.base);
-        }
+        let predecessor = super::predecessor(
+            &request.intervening,
+            evidence.as_ref().map(|impact| impact.base.clone()),
+            &mut BTreeSet::from([current.source_commit.clone()]),
+            &mut Collections {
+                root,
+                repository: &config.publication.repository,
+            },
+        )?;
         let workflow_config = &config
             .promotion
             .as_ref()
@@ -1356,64 +1682,37 @@ mod native {
             .native_jobs
             .get(platform)
             .ok_or("unregistered preview platform")?;
-        let mut required = BTreeSet::new();
-        for unit in &current.loaded.recipe.units {
-            let id = unit.id();
-            let required_here = match &previous {
-                None => true,
-                Some((previous, impact)) => match previous
-                    .loaded
-                    .recipe
-                    .units
-                    .iter()
-                    .find(|old| old.id() == id)
-                {
-                    None => true,
-                    Some(old) => {
-                        let platform_bound =
-                            previous.loaded.recipe.native_jobs.contains_key(platform);
-                        let now =
-                            platform_bound && current.source_affected(platform, unit, impact)?;
-                        let before = platform_bound
-                            && !now
-                            && previous.source_affected(platform, old, impact)?;
-                        let same = platform_bound
-                            && !now
-                            && !before
-                            && previous.contract(platform, old)?
-                                == current.contract(platform, unit)?;
-                        super::requires_build(platform_bound, now, before, same)
-                    }
-                },
-            };
-            if required_here {
-                required.insert(id.to_owned());
-            }
-        }
-        for unit in &current.loaded.recipe.units {
-            if unit
-                .needs()
-                .iter()
-                .any(|producer| required.contains(producer))
-            {
-                required.insert(unit.id().to_owned());
-            }
-        }
+        let units = &current.loaded.recipe.units;
+        let mut direct = BTreeSet::new();
+        super::mark(
+            units,
+            |unit| {
+                let Some((previous, impact)) = &previous else {
+                    return Ok(true);
+                };
+                let Some(old) = super::prior_unit(&previous.loaded.recipe.units, unit.id()) else {
+                    return Ok(true);
+                };
+                super::compare(
+                    previous.loaded.recipe.native_jobs.contains_key(platform),
+                    || current.source_affected(platform, unit, impact),
+                    || previous.source_affected(platform, old, impact),
+                    || Ok(previous.contract(platform, old)? == current.contract(platform, unit)?),
+                )
+            },
+            &mut direct,
+        )?;
         let mut plan = Plan {
             required: BTreeSet::new(),
             needs_original: BTreeSet::new(),
         };
-        for unit in &current.loaded.recipe.units {
-            let job = registered
-                .get(unit.id())
-                .ok_or("missing registered preview job")?
-                .clone();
-            if required.contains(unit.id()) {
-                plan.required.insert(job);
-            } else {
-                plan.needs_original.insert(job);
-            }
-        }
+        super::partition(
+            units,
+            |unit| registered.get(unit.id()).map(String::as_str),
+            &direct,
+            &mut plan.required,
+            &mut plan.needs_original,
+        )?;
         Ok(plan)
     }
 }

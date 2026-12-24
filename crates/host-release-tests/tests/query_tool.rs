@@ -311,7 +311,8 @@ fn main() -> ExitCode {
             reply
         } else {
             let scripted = replies["sequence"].as_array();
-            let registration = spec["args"] == json!(["execution-methods"]);
+            let registration = spec["args"] == json!(["execution-methods"])
+                || spec["args"] == json!(["test-owners"]);
             let (program, seconds) = if registration {
                 assert_eq!(
                     std::path::Path::new(spec["program"].as_str().unwrap())
