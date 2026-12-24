@@ -6755,6 +6755,131 @@ mod dependency_landing {
     }
 
     #[test]
+    fn export_open_failure_stops_before_show_and_detach() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let (sha, base, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut r = Replay::new();
+        r.raw("git", &["rev-parse", "HEAD"], 0, &tip);
+        r.raw("git", &["merge-base", "--is-ancestor", &sha, &tip], 0, "");
+        r.raw("git", &["rev-parse", &format!("{sha}^1")], 0, &base);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/bindings");
+        let expected = std::fs::File::create(&path).unwrap_err().to_string();
+        let op = WorkflowGit::Prepare(Some(("commit:bindings.json", &path)));
+        assert_eq!(workflow_git(&mut r, &sha, &base, op), Err(expected));
+        r.drained();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn prepare_without_export_detaches_only_after_the_protected_parent() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let (sha, base, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        for (candidate, parent) in [("dev", base.as_str()), (sha.as_str(), "dev")] {
+            let mut r = Replay::new();
+            assert_eq!(
+                workflow_git(&mut r, candidate, parent, WorkflowGit::Prepare(None)).unwrap(),
+                1
+            );
+            r.drained();
+        }
+        for (stdout, exit, expected) in [
+            (format!("{base}\n\n"), 0, 0),
+            (base.clone(), 36, 0),
+            (tip.clone(), 0, 1),
+            (String::new(), 36, 1),
+        ] {
+            let mut r = Replay::new();
+            r.raw("git", &["rev-parse", "HEAD"], 0, &format!("{tip}\n\n"));
+            r.raw("git", &["merge-base", "--is-ancestor", &sha, &tip], 0, "");
+            r.raw("git", &["rev-parse", &format!("{sha}^1")], exit, &stdout);
+            if expected == 0 {
+                r.raw("git", &["checkout", "--detach", &sha], 0, "");
+            }
+            assert_eq!(
+                workflow_git(&mut r, &sha, &base, WorkflowGit::Prepare(None)).unwrap(),
+                expected
+            );
+            r.drained();
+        }
+    }
+
+    #[test]
+    fn head_only_compares_captured_bytes_without_a_base_or_followup() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let sha = "a".repeat(40);
+        for (stdout, exit, expected) in [
+            (format!("{sha}\n\n"), 0, 0),
+            (sha.clone(), 41, 0),
+            (format!("{sha} \n"), 0, 1),
+            ("b".repeat(40), 0, 1),
+            (String::new(), 41, 1),
+        ] {
+            let mut r = Replay::new();
+            r.raw("git", &["rev-parse", "HEAD"], exit, &stdout);
+            assert_eq!(
+                workflow_git(&mut r, &sha, "", WorkflowGit::Head).unwrap(),
+                expected
+            );
+            r.drained();
+        }
+    }
+
+    #[test]
+    fn pin_stops_before_the_next_read_or_append_on_the_first_failure() {
+        use chrono_host_release::verified_recipe::template_plan::host::{
+            WorkflowGit, workflow_git,
+        };
+        let (sha, base) = ("a".repeat(40), "b".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out");
+        std::fs::write(&file, b"prior\n").unwrap();
+        for (stop, expected) in [(0, 1), (1, 1), (2, 42), (3, 43)] {
+            let mut r = Replay::new();
+            r.raw(
+                "git",
+                &["rev-parse", "HEAD"],
+                0,
+                if stop == 0 { &base } else { &sha },
+            );
+            if stop >= 1 {
+                r.raw(
+                    "git",
+                    &["rev-parse", "HEAD^1"],
+                    40,
+                    if stop == 1 { &sha } else { &base },
+                );
+            }
+            if stop >= 2 {
+                r.raw(
+                    "git",
+                    &["show", "HEAD^1:ci.yml"],
+                    if stop == 2 { 42 } else { 0 },
+                    "",
+                );
+            }
+            if stop == 3 {
+                r.raw(
+                    "git",
+                    &["show", "HEAD:ci.yml"],
+                    43,
+                    &format!("uses: owner/action@{sha}\n"),
+                );
+            }
+            let op = WorkflowGit::Pin("ci.yml", "owner/action", &file);
+            assert_eq!(workflow_git(&mut r, &sha, &base, op).unwrap(), expected);
+            r.drained();
+            assert_eq!(std::fs::read(&file).unwrap(), b"prior\n");
+        }
+    }
+
+    #[test]
     fn workflow_git_checks_ancestry_before_export_and_rechecks_after_setup() {
         use chrono_host_release::verified_recipe::template_plan::host::{
             WorkflowGit, workflow_git,
