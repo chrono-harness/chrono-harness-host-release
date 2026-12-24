@@ -1,8 +1,10 @@
 //! Adapter for the public Copier publish_pin.py command.
+use super::roadmap;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 pub open spec fn digits(s: Seq<u8>) -> bool {
@@ -161,6 +163,318 @@ pub fn short_help_value(tail: &[u8]) -> (at: Option<usize>)
     if i < tail.len() && tail[i] == 45u8 { Some(i) } else { None }
 }
 
+/// Index of the first delimiter, or the byte length when none is present.
+pub(crate) open spec fn first(raw: Seq<u8>, delimiter: u8, i: int) -> bool {
+    0 <= i <= raw.len() && (i < raw.len() ==> raw[i] == delimiter)
+        && forall|j:int| 0 <= j < i ==> #[trigger] raw[j] != delimiter
+}
+
+pub(crate) open spec fn position(raw: Seq<u8>, delimiter: u8) -> int {
+    choose|i:int| first(raw, delimiter, i)
+}
+
+fn locate(raw: &[u8], delimiter: u8) -> (at: usize)
+    ensures at == position(raw@, delimiter), first(raw@, delimiter, at as int),
+{
+    let marker = [delimiter];
+    let index = roadmap::first_marker(raw, &marker);
+    let at = match index { Some(i) => i, None => raw.len() };
+    proof {
+        if index.is_some() {
+            assert(roadmap::first_at(raw@, marker@, at as int));
+            assert(raw@.subrange(at as int, at+1)[0] == raw@[at as int]);
+        }
+        assert forall|j:int| 0 <= j < at implies #[trigger] raw@[j] != delimiter by {
+            if raw@[j] == delimiter {
+                assert(raw@.subrange(j,j+1) =~= marker@);
+                assert(roadmap::marker_at(raw@,marker@,j));
+            }
+        }
+        assert(first(raw@,delimiter,at as int));
+        let i = position(raw@,delimiter);
+        assert(first(raw@,delimiter,i));
+        if i < at { assert(raw@[i] == delimiter); }
+        if at < i { assert(raw@[at as int] == delimiter); }
+    }
+    at
+}
+
+pub(crate) open spec fn negative(raw: Seq<u8>) -> bool {
+    let dot = position(raw, 46);
+    digits(raw.take(dot)) && (if dot == raw.len() { dot > 0 }
+        else { dot + 1 < raw.len() && digits(raw.skip(dot + 1)) })
+}
+
+fn number(raw: &[u8]) -> (ok: bool)
+    ensures ok == negative(raw@),
+{
+    let dot = locate(raw, 46);
+    if dot == raw.len() {
+        assert(raw@.take(dot as int) =~= raw@);
+        negative_value(raw, None)
+    } else {
+        let before = slice_subrange(raw, 0, dot);
+        let after = slice_subrange(raw, dot + 1, raw.len());
+        negative_value(before, Some(after))
+    }
+}
+
+pub(crate) enum Token {
+    Operand,
+    End,
+    Unknown,
+    Ambiguous(Vec<usize>),
+    Option(usize, Option<usize>),
+}
+
+pub(crate) open spec fn short_value(tail: Seq<u8>, offset: Option<usize>) -> bool {
+    if tail.len() != 0 && tail[0] == 61 {
+        offset == Some(3usize)
+    } else {
+        (forall|i:int| 0 <= i < tail.len() && #[trigger] tail[i] == 45
+            && (forall|j:int| 0 <= j < i ==> #[trigger] tail[j] == 104)
+            ==> offset.is_some() && offset.unwrap() == i + 2)
+        && (offset matches Some(start) ==> 0 <= start - 2 < tail.len()
+            && tail[start - 2] == 45 && forall|j:int| 0 <= j < start - 2 ==> #[trigger] tail[j] == 104)
+    }
+}
+
+pub(crate) open spec fn classified(raw: Seq<u8>, flags: Seq<&[u8]>, token: Token) -> bool {
+    let spaced = raw.contains(32u8);
+    if raw.len() == 2 && raw[0] == 45 && raw[1] == 45 {
+        token is End
+    } else if raw.len() >= 2 && raw[0] == 45 && raw[1] == 104 {
+        token matches Token::Option(i,offset) && i == 6 && short_value(raw.skip(2),offset)
+    } else if raw.len() < 2 || raw[0] != 45 || raw[1] != 45 {
+        if raw.len() < 2 || raw[0] != 45 || spaced || negative(raw.skip(1)) {
+            token is Operand
+        } else { token is Unknown }
+    } else {
+        let end = position(raw, 61);
+        let indices = abbreviations(flags,raw.take(end),flags.len());
+        match token {
+            Token::Operand => indices.len() == 0 && spaced,
+            Token::Unknown => indices.len() == 0 && !spaced,
+            Token::Ambiguous(found) => indices.len() > 1 && found@ == indices,
+            Token::Option(i,value) => indices.len() == 1 && i == indices[0] &&
+                (if end == raw.len() { value.is_none() }
+                 else { value.is_some() && value.unwrap() == end + 1 }),
+            Token::End => false,
+        }
+    }
+}
+
+/// A value starts at byte zero, after ASCII '=', or at a short-help '-' suffix.
+pub(crate) open spec fn suffix(raw: Seq<u8>, at: usize) -> bool {
+    at <= raw.len() && (at == 0 || raw[at - 1] == 61 || (at < raw.len() && raw[at as int] == 45))
+}
+
+/// Keep offsets into argv, including the empty suffix after a trailing '='.
+pub(crate) fn token(raw: &[u8], flags: &[&[u8]]) -> (out: Token)
+    requires flags.len() == 7,
+    ensures
+        classified(raw@, flags@, out),
+        (out is Operand) == classified(raw@,flags@,Token::Operand),
+        out matches Token::Option(i, offset) ==> i < 7 && (offset.is_some() ==> suffix(raw@,offset.unwrap())),
+        out matches Token::Ambiguous(v) ==> forall|j:int| 0 <= j < v.len() ==> #[trigger] v@[j] < 7,
+{
+    if raw.len() < 2 || raw[0] != 45 { return Token::Operand; }
+    if raw[1] == 45 && raw.len() == 2 { return Token::End; }
+    if raw[1] == 104 {
+        let tail = slice_subrange(raw, 2, raw.len());
+        let offset = match short_help_value(tail) {
+            None => None,
+            Some(i) => {
+                assert(i <= tail.len());
+                Some(i + 2)
+            },
+        };
+        return Token::Option(6, offset);
+    }
+    let space = locate(raw, 32);
+    let spaced = space < raw.len();
+    assert(spaced == raw@.contains(32u8));
+    if raw[1] != 45 {
+        return if spaced || number(slice_subrange(raw, 1, raw.len())) {
+            Token::Operand
+        } else { Token::Unknown };
+    }
+    let end = locate(raw, 61);
+    let inline = if end < raw.len() { Some(end + 1) } else { None };
+    let matches = matching_flags(flags, slice_subrange(raw, 0, end));
+    match flag_kind(&matches, spaced) {
+        FlagKind::Operand => Token::Operand,
+        FlagKind::Unknown => Token::Unknown,
+        FlagKind::Unique(index) => Token::Option(index, inline),
+        FlagKind::Ambiguous => Token::Ambiguous(matches),
+    }
+}
+
+/// Locations refer to the original argv, so repeated options can replace a value
+/// without copying it. A zero offset denotes a separate operand.
+pub(crate) struct Parsed {
+    pub at: usize,
+    pub values: [Option<(usize,usize)>; 5],
+    pub refresh: bool,
+    pub extra: Vec<usize>,
+}
+
+pub(crate) enum Stop {
+    Request,
+    Help,
+    Required,
+    Extra,
+    Missing(usize),
+    Unexpected(usize,usize),
+    Ambiguous(Vec<usize>),
+}
+
+pub(crate) open spec fn word(args: Seq<String>, flags: Seq<&[u8]>, at: int, t: Token) -> bool {
+    0 <= at < args.len() && classified(vstd::utf8::encode_utf8(args[at]@), flags, t)
+}
+
+pub(crate) open spec fn moved(args: Seq<String>, flags: Seq<&[u8]>, a: Parsed, b: Parsed) -> bool {
+    let i = a.at as int;
+    (b.at == i + 1 && b.values@ == a.values@ &&
+        ((b.refresh == a.refresh && b.extra@ == a.extra@.push(a.at)
+            && (word(args,flags,i,Token::Operand) || word(args,flags,i,Token::Unknown)))
+        || (b.extra@ == a.extra@ && b.refresh && word(args,flags,i,Token::Option(5,None)))))
+    || (b.refresh == a.refresh && b.extra@ == a.extra@ &&
+        exists|k:usize,j:usize,offset:usize| k < 5
+            && b.values@ == #[trigger] a.values@.update(k as int,Some((j,offset)))
+            && b.at == j + 1 && ((j == i && word(args,flags,i,Token::Option(k,Some(offset))))
+                || (j == i + 1 && offset == 0 && word(args,flags,i,Token::Option(k,None))
+                    && word(args,flags,j as int,Token::Operand))))
+}
+
+pub(crate) open spec fn path(args: Seq<String>, flags: Seq<&[u8]>, states: Seq<Parsed>) -> bool {
+    states.len() > 0 && states[0].at == 0 && states[0].extra@.len() == 0 && !states[0].refresh
+        && states[0].values@ == seq![None,None,None,None,None]
+        && forall|i:int| 0 <= i < states.len()-1 ==>
+            moved(args,flags,#[trigger] states[i],states[i+1])
+}
+
+pub(crate) open spec fn terminal(a: Parsed, count: int, stop: Stop) -> bool {
+    if a.values@[0].is_none() || a.values@[1].is_none() || a.values@[2].is_none() {
+        stop is Required
+    } else if a.extra@.len() > 0 || a.at < count { stop is Extra }
+    else { stop is Request }
+}
+
+fn finish_args(a: &Parsed, count: usize) -> (stop: Stop)
+    ensures terminal(*a, count as int, stop),
+{
+    if a.values[0].is_none() || a.values[1].is_none() || a.values[2].is_none() {
+        Stop::Required
+    } else if !a.extra.is_empty() || a.at < count { Stop::Extra }
+    else { Stop::Request }
+}
+
+pub(crate) open spec fn complete(args: Seq<String>, flags: Seq<&[u8]>, a: Parsed, stop: Stop) -> bool {
+    let i = a.at as int;
+    match stop {
+        Stop::Missing(k) => k < 5 && word(args, flags, i, Token::Option(k,None))
+            && !word(args,flags,i+1,Token::Operand),
+        Stop::Unexpected(k,start) => 5 <= k < 7 && word(args, flags, i, Token::Option(k,Some(start))),
+        Stop::Help => word(args,flags,i,Token::Option(6,None)),
+        Stop::Ambiguous(ids) => word(args,flags,i,Token::Ambiguous(ids)),
+        _ => (i == args.len() || word(args,flags,i,Token::End))
+            && terminal(a, args.len() as int, stop),
+    }
+}
+
+pub(crate) open spec fn consumed(args: Seq<String>, flags: Seq<&[u8]>, a: Parsed) -> bool {
+    exists|states:Seq<Parsed>| #[trigger] path(args,flags,states) && states.last() == a
+}
+
+pub(crate) open spec fn in_range(args: Seq<String>, a: Parsed) -> bool {
+    a.at <= args.len() && (forall|i:int| 0 <= i < a.extra.len() ==> #[trigger] a.extra@[i] < a.at)
+        && (forall|k:int| 0 <= k < 5 && (#[trigger] a.values@[k]).is_some() ==> {
+            let (j, start) = a.values@[k].unwrap();
+            j < a.at && suffix(vstd::utf8::encode_utf8(args[j as int]@),start)
+        })
+}
+
+proof fn extend_path(args: Seq<String>, flags: Seq<&[u8]>, before: Parsed, after: Parsed)
+    requires consumed(args,flags,before), moved(args,flags,before,after),
+    ensures consumed(args,flags,after),
+{
+    hide(moved);
+    let states = choose|s:Seq<Parsed>| #[trigger] path(args,flags,s) && s.last() == before;
+    let next = states.push(after);
+    assert forall|j:int| 0 <= j < next.len()-1 implies
+        moved(args,flags,#[trigger] next[j],next[j+1]) by {
+        if j < states.len()-1 { assert(moved(args,flags,states[j],states[j+1])); }
+    }
+    assert(path(args,flags,next));
+}
+
+/// A repeated option replaces its previous location, including an empty inline value.
+fn set_value(a: &mut Parsed, k: usize, j: usize, start: usize)
+    requires k < 5, j < usize::MAX,
+    ensures final(a).values@ == old(a).values@.update(k as int,Some((j,start))),
+        final(a).at == j + 1, final(a).refresh == old(a).refresh, final(a).extra@ == old(a).extra@,
+{
+    a.values[k] = Some((j, start));
+    a.at = j + 1;
+}
+
+pub(crate) fn parse_words(args: &[String], flags: &[&[u8]]) -> (out: (Parsed, Stop))
+    requires flags.len() == 7,
+    ensures consumed(args@, flags@, out.0), complete(args@, flags@, out.0, out.1),
+        in_range(args@,out.0),
+        out.1 matches Stop::Unexpected(_,start) ==> out.0.at < args.len()
+            && suffix(vstd::utf8::encode_utf8(args@[out.0.at as int]@),start),
+        out.1 matches Stop::Ambiguous(ids) ==> out.0.at < args.len()
+            && forall|i:int| 0 <= i < ids.len() ==> #[trigger] ids@[i] < 7,
+{
+    hide(classified);
+    let mut a = Parsed { at: 0, values: [None;5], refresh: false, extra: Vec::new() };
+    assert(a.values@ =~= seq![None,None,None,None,None]);
+    assert(path(args@,flags@,seq![a]));
+    loop
+        invariant
+            in_range(args@,a), flags.len() == 7,
+            consumed(args@,flags@,a),
+        decreases args.len() - a.at,
+    {
+        let i = a.at;
+        let ghost before = a;
+        let current = if i < args.len() { token(args[i].as_str().as_bytes(),flags) } else { Token::End };
+        match current {
+            Token::End => {
+                let stop = finish_args(&a, args.len());
+                return (a, stop);
+            },
+            Token::Ambiguous(ids) => return (a, Stop::Ambiguous(ids)),
+            Token::Unknown | Token::Operand => {
+                a.extra.push(i);
+                a.at += 1;
+            },
+            Token::Option(k, offset) => {
+                let separate = k < 5 && offset.is_none() && i + 1 < args.len()
+                    && matches!(token(args[i+1].as_str().as_bytes(),flags),Token::Operand);
+                match option_value(k < 5, offset.is_some(), separate) {
+                    OptionValue::TakeInline | OptionValue::TakeNext => {
+                        let (j, start) = match offset {
+                            Some(start) => (i, start),
+                            None => (i+1, 0),
+                        };
+                        set_value(&mut a, k, j, start);
+                    },
+                    OptionValue::Missing => return (a, Stop::Missing(k)),
+                    OptionValue::Unexpected => return (a, Stop::Unexpected(k,offset.unwrap())),
+                    OptionValue::Flag if k == 6 => return (a, Stop::Help),
+                    OptionValue::Flag => { a.refresh = true; a.at += 1; },
+                }
+            },
+        }
+        proof {
+            extend_path(args@,flags@,before,a);
+        }
+    }
+}
+
 pub fn public_result(success: bool) -> (code: i32)
     ensures code == if success { 0i32 } else { 1i32 },
 { if success { 0 } else { 1 } }
@@ -177,9 +491,7 @@ pub fn help_indent(width: usize) -> (indent: usize)
 pub mod host {
     use super::super::component_pin::host::{ComponentApi, Request, publish_component};
     use super::{ApiOutcome, api_outcome};
-    use super::{
-        FlagKind, OptionValue, flag_kind, help_indent, matching_flags, negative_value, option_value,
-    };
+    use super::{Stop, help_indent};
     use serde_json::Value;
     use std::path::Path;
     use std::{
@@ -787,123 +1099,57 @@ pub mod host {
         lines.join("\n")
     }
 
-    enum Token<'a> {
-        Operand,
-        End,
-        Unknown,
-        Ambiguous(Vec<&'static str>),
-        Option(usize, Option<&'a str>),
-    }
-
-    // verus-boundary 8fbdd4229aba5dfe871355b7dafc47209fdf93485041c943af6a86eecdade6cd Split argv strings for short_help_value, negative_value, matching_flags and flag_kind. Map indices to the original flags.
-    fn token(arg: &str) -> Token<'_> {
-        if arg == "--" {
-            return Token::End;
-        }
-        if let Some(tail) = arg.strip_prefix("-h") {
-            return Token::Option(
-                6,
-                super::short_help_value(tail.as_bytes()).map(|i| &tail[i..]),
-            );
-        }
-        if !arg.starts_with("--") {
-            let negative_number =
-                arg.strip_prefix('-')
-                    .is_some_and(|number| match number.split_once('.') {
-                        Some((whole, decimal)) => {
-                            negative_value(whole.as_bytes(), Some(decimal.as_bytes()))
-                        }
-                        None => negative_value(number.as_bytes(), None),
-                    });
-            return if !arg.starts_with('-') || arg == "-" || arg.contains(' ') || negative_number {
-                Token::Operand
-            } else {
-                Token::Unknown
-            };
-        }
-        let (name, value) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)));
-        let matches = matching_flags(&FLAGS.map(str::as_bytes), name.as_bytes());
-        match flag_kind(&matches, arg.contains(' ')) {
-            FlagKind::Operand => Token::Operand,
-            FlagKind::Unknown => Token::Unknown,
-            FlagKind::Unique(index) => Token::Option(index, value),
-            FlagKind::Ambiguous => Token::Ambiguous(matches.iter().map(|i| FLAGS[*i]).collect()),
-        }
-    }
-
-    // verus-boundary fdb1fd4c06e19c4b3418b6f5b59566537420a45c6314e26d7c8513a36c2ee6aa Decode OS argv and option abbreviations with short_help_value and option_value.
+    // verus-boundary ffccf6a42d9ca0a8340a3434f3408ba46efdb6783610e569c45af12c36d7220b Render verified argv locations and diagnostics using the declared option names and launcher path.
     pub fn parse(path: &Path, args: &[String]) -> Result<Option<Request>, String> {
-        let mut values: [Option<String>; 5] = Default::default();
-        let mut refresh = false;
-        let mut unexpected = Vec::new();
-        let mut input = args.iter().peekable();
-        while let Some(arg) = input.next() {
-            let (index, inline) = match token(arg) {
-                Token::End => {
-                    unexpected.push(arg.as_str());
-                    unexpected.extend(input.map(String::as_str));
-                    break;
-                }
-                Token::Ambiguous(flags) => {
-                    return Err(format!(
-                        "ambiguous option: {arg} could match {}",
-                        flags.join(", ")
-                    ));
-                }
-                Token::Operand | Token::Unknown => {
-                    unexpected.push(arg.as_str());
-                    continue;
-                }
-                Token::Option(index, inline) => (index, inline),
-            };
-            let name = if index == 6 {
-                "-h/--help"
-            } else {
-                FLAGS[index]
-            };
-            let operand = input
-                .peek()
-                .is_some_and(|next| matches!(token(next), Token::Operand));
-            match option_value(index < values.len(), inline.is_some(), operand) {
-                OptionValue::TakeInline => values[index] = inline.map(str::to_string),
-                OptionValue::TakeNext => values[index] = input.next().cloned(),
-                OptionValue::Missing => {
-                    return Err(format!("argument {name}: expected one argument"));
-                }
-                OptionValue::Unexpected => {
-                    return Err(format!(
-                        "argument {name}: ignored explicit argument {}",
-                        quoted(inline.unwrap_or_default())
-                    ));
-                }
-                OptionValue::Flag if index == 6 => return Ok(None),
-                OptionValue::Flag => refresh = true,
+        let (parsed, stop) = super::parse_words(args, &FLAGS.map(str::as_bytes));
+        let name = |i: usize| if i == 6 { "-h/--help" } else { FLAGS[i] };
+        match stop {
+            Stop::Help => return Ok(None),
+            Stop::Ambiguous(indices) => {
+                let flags = indices.iter().map(|i| FLAGS[*i]).collect::<Vec<_>>();
+                return Err(format!(
+                    "ambiguous option: {} could match {}",
+                    args[parsed.at],
+                    flags.join(", ")
+                ));
             }
+            Stop::Missing(i) => return Err(format!("argument {}: expected one argument", name(i))),
+            Stop::Unexpected(i, start) => {
+                return Err(format!(
+                    "argument {}: ignored explicit argument {}",
+                    name(i),
+                    quoted(&args[parsed.at][start..])
+                ));
+            }
+            Stop::Required => {
+                let missing: Vec<_> = FLAGS[..3]
+                    .iter()
+                    .zip(&parsed.values)
+                    .filter_map(|(flag, v)| v.is_none().then_some(*flag))
+                    .collect();
+                return Err(format!(
+                    "the following arguments are required: {}",
+                    missing.join(", ")
+                ));
+            }
+            Stop::Extra => {
+                let mut unexpected: Vec<_> =
+                    parsed.extra.iter().map(|i| args[*i].as_str()).collect();
+                unexpected.extend(args[parsed.at..].iter().map(String::as_str));
+                return Err(format!("unrecognized arguments: {}", unexpected.join(" ")));
+            }
+            Stop::Request => {}
         }
-        let missing: Vec<_> = FLAGS[..3]
-            .iter()
-            .zip(&values)
-            .filter_map(|(flag, v)| v.is_none().then_some(*flag))
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "the following arguments are required: {}",
-                missing.join(", ")
-            ));
-        }
-        if !unexpected.is_empty() {
-            return Err(format!("unrecognized arguments: {}", unexpected.join(" ")));
-        }
-        let [repository, source, tag, binary, companion] = values;
+        let [repository, source, tag, binary, companion] = parsed
+            .values
+            .map(|value| value.map(|(i, start)| args[i][start..].to_owned()));
         Ok(Some(Request {
             repository: repository.unwrap(),
             source: source.unwrap(),
             tag: tag.unwrap(),
             binary,
             companion,
-            refresh,
+            refresh: parsed.refresh,
             action_template: path.with_file_name("setup-component.yml"),
         }))
     }

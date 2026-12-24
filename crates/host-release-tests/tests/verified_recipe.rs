@@ -509,6 +509,47 @@ fn copier_publisher_argument_boundaries() {
     expect_recipe(matches!(option_value(false,true,false), OptionValue::Unexpected));
 }
 
+#[cfg(verus_keep_ghost)]
+fn copier_values_keep_the_first_delimiter() {
+    use policy::component_cli::{token, first, position, abbreviations, Token};
+    let tag: &[u8] = &[45,45,116];
+    let other: &[u8] = &[45,45,120];
+    let flags = [other,other,tag,other,other,other,other];
+    let inline = [45u8,45,116,61,97,61,98];
+    let word = token(&inline, &flags);
+    proof {
+        let i = position(inline@,61);
+        assert(first(inline@,61,i)) by {
+            assert(first(inline@,61,3)) by {
+                assert forall|j:int| 0 <= j < 3 implies #[trigger] inline@[j] != 61 by {
+                    assert(j == 0 || j == 1 || j == 2);
+                }
+            }
+        }
+        if i < 3 { assert(i == 0 || i == 1 || i == 2); }
+        if 3 < i { assert(inline@[3] != 61); }
+        assert(i == 3);
+        assert(inline@.take(i) =~= tag@);
+        assert(policy::component_cli::flag_prefix(tag@,tag@));
+        assert(!policy::component_cli::flag_prefix(other@,tag@)) by { assert(other@[2] != tag@[2]); }
+        reveal_with_fuel(abbreviations,8);
+        assert(abbreviations(flags@,tag@,7) =~= seq![2usize]);
+    }
+    assert(word matches Token::Option(2,Some(4)));
+    let end = token(&[45,45],&flags);
+    assert(end is End);
+    let repeated = [45u8,104,104,45,120];
+    let help = token(&repeated,&flags);
+    proof {
+        let tail = repeated@.skip(2);
+        assert(tail[1] == 45);
+        assert forall|j:int| 0 <= j < 1 implies #[trigger] tail[j] == 104 by {}
+    }
+    assert(help matches Token::Option(6,Some(3)));
+    let empty = token(&[45,104,61],&flags);
+    assert(empty matches Token::Option(6,Some(3)));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn cargo_build_stops_on_the_first_failed_command() {
     use policy::template_build::self_asset;

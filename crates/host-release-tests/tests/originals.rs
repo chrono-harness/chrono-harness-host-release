@@ -7785,6 +7785,42 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
         )
     };
     assert!(parse_words("--help").unwrap().is_none());
+    for tag in ["值=a", "", "=v1"] {
+        let args = [
+            "--repository=x".to_string(),
+            "--source-sha=y".to_string(),
+            format!("--tag={tag}"),
+        ];
+        assert_eq!(parse(file, &args).unwrap().unwrap().tag, tag);
+    }
+    assert!(parse_words("--bogus --help --r").unwrap().is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let out = cli(
+        dir.path(),
+        "publish-component-action",
+        &[
+            "--copier-cli",
+            "publish_pin.py",
+            "240",
+            "--repo=x",
+            "--source=y",
+            "--tag=z",
+            "--",
+            "--help",
+        ],
+        b"",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        concat!(
+            "usage: publish_pin.py [-h] --repository REPOSITORY --source-sha SOURCE_SHA --tag TAG ",
+            "[--binary BINARY] [--companion COMPANION] [--refresh-action]\n",
+            "publish_pin.py: error: unrecognized arguments: -- --help\n"
+        )
+        .as_bytes()
+    );
     for value in ["-1", "-.5", "-0.25", "-", "-with space", "--odd name"] {
         let args = ["--repo=x", "--source=y", "--tag", value].map(str::to_owned);
         assert_eq!(parse(file, &args).unwrap().unwrap().tag, value);
@@ -7817,6 +7853,12 @@ fn copier_publisher_accepts_the_existing_recovery_command() {
         file.with_file_name("setup-component.yml")
     );
     for (input, expected) in [
+        ("--tag --help", "argument --tag: expected one argument"),
+        ("--tag --r", "argument --tag: expected one argument"),
+        (
+            "--help=",
+            "argument -h/--help: ignored explicit argument ''",
+        ),
         (
             "",
             "the following arguments are required: --repository, --source-sha, --tag",
