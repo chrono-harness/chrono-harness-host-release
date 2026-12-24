@@ -235,6 +235,56 @@ pub(crate) trait Field {
         ensures yes == self.equals(rhs);
 }
 
+pub(crate) struct Consumption<'a, T> {
+    pub asset: &'a str,
+    pub producer: &'a str,
+    pub lineage: &'a T,
+    pub selection: &'a T,
+    pub used: Option<(&'a str, &'a T)>,
+    pub selected: Option<(&'a str, &'a T)>,
+}
+
+pub(crate) open spec fn associated<T: Field>(row: &Consumption<T>) -> bool {
+    (row.used matches Some((name,value))
+        && name@ == row.asset@ && value.equals(row.lineage))
+    && (row.selected matches Some((job,choice))
+        && job@ == row.producer@ && choice.equals(row.selection))
+}
+
+fn association<T: Field>(row: &Consumption<T>) -> (ok: bool)
+    ensures ok == associated(row),
+{
+    match (row.used, row.selected) {
+        (Some((name,value)), Some((job,choice))) =>
+            same_text(name, row.asset) && value.agrees(row.lineage)
+                && same_text(job, row.producer) && choice.agrees(row.selection),
+        _ => false,
+    }
+}
+
+/// The recipe assigns distinct assets to unique build dependencies.
+/// Count this verifier's needs, including when the collector has more builds.
+pub(crate) fn verifier_inputs<T: Field>(rows: &[Consumption<T>],
+    assets: Option<usize>, selected: Option<usize>) -> (ok: bool)
+    ensures ok == (assets == Some(rows.len()) && selected == Some(rows.len())
+        && forall|i: int| 0 <= i < rows.len() ==> associated(&rows@[i])),
+{
+    if assets != Some(rows.len()) || selected != Some(rows.len()) { return false; }
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            forall|j: int| 0 <= j < i ==> associated(&rows@[j]),
+        decreases rows.len() - i,
+    {
+        if !association(&rows[i]) {
+            assert(!associated(&rows@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub(crate) type Content<'a, T> = (&'a T, &'a T, &'a T);
 
 pub(crate) open spec fn proxy<T: Field>(tool: Content<T>, rustup: Content<T>) -> bool {
@@ -816,7 +866,7 @@ pub(crate) fn staged_file<'a>(path: &'a str, file: &'a Value) -> StagedFile<'a> 
 
 /// collector 核每项验证实际使用的资产向量，避免改换生产者后沿用旧成功。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 776db6475bfd7c15efc672273929e5f2eeb0226bb67951ad5e5ae416fd14b8c8 Resolve producer records and sort borrowed JSON file projections for consumption_trace.
+// verus-boundary bfa13854a1e4e8a051ca0c713a9e5defb807d637fc86b0ee68e8a479ed1eb861 Resolve recipe dependencies and borrow JSON entries for verifier_inputs and consumption_trace.
 pub fn verify_consumption(
     loaded: &Loaded,
     verified: &Verified,
@@ -828,8 +878,10 @@ pub fn verify_consumption(
     let Unit::Verify { operation, .. } = unit else {
         return Err(error("consumption receipt is not a verifier"));
     };
-    let mut expected_assets = serde_json::Map::new();
-    let mut expected_selected = serde_json::Map::new();
+    let used = receipt["assets"].as_object();
+    let selected = receipt["selected"].as_object();
+    let mut inputs = Vec::with_capacity(unit.needs().len());
+    let mut expected_assets = BTreeMap::new();
     for need in unit.needs() {
         let build = loaded.unit(need)?;
         let asset = build
@@ -838,12 +890,21 @@ pub fn verify_consumption(
         let lineage = assets
             .get(asset)
             .ok_or_else(|| error("missing selected build asset"))?;
-        expected_assets.insert(asset.to_owned(), lineage.clone());
-        expected_selected.insert(need.clone(), lineage["selection"].clone());
+        inputs.push(Consumption {
+            asset,
+            producer: need,
+            lineage,
+            selection: &lineage["selection"],
+            used: used
+                .and_then(|m| m.get_key_value(asset))
+                .map(|(key, value)| (key.as_str(), value)),
+            selected: selected
+                .and_then(|m| m.get_key_value(need))
+                .map(|(key, value)| (key.as_str(), value)),
+        });
+        expected_assets.insert(asset, lineage);
     }
-    if receipt["assets"] != Value::Object(expected_assets.clone())
-        || receipt["selected"] != Value::Object(expected_selected)
-    {
+    if !verifier_inputs(&inputs, used.map(|m| m.len()), selected.map(|m| m.len())) {
         return Err(error(
             "selected binary or producer lineage changed after verification",
         ));
@@ -853,7 +914,7 @@ pub fn verify_consumption(
         .ok_or_else(|| error("missing consumer staging observations"))?;
     let mut expected_files = BTreeMap::new();
     for row in &loaded.staging {
-        let Some(asset) = expected_assets.get(&row.asset) else {
+        let Some(asset) = expected_assets.get(row.asset.as_str()) else {
             continue;
         };
         let identity = &asset["identity"];

@@ -1573,6 +1573,50 @@ impl policy::receipt::Field for ToolField {
 }
 
 #[cfg(verus_keep_ghost)]
+fn verifier_checks_every_producer_and_asset() {
+    use policy::receipt::{Consumption, associated, verifier_inputs};
+    proof {
+        reveal_strlit("a"); reveal_strlit("second");
+        reveal_strlit("job"); reveal_strlit("other");
+    }
+    let first = ToolField(1);
+    let second = ToolField(2);
+    let choice = ToolField(3);
+    let mut rows = [
+        Consumption { asset:"a", producer:"job", lineage:&first, selection:&first,
+            used:Some(("a",&first)), selected:Some(("job",&first)) },
+        Consumption { asset:"second", producer:"other", lineage:&second, selection:&choice,
+            used:Some(("second",&second)), selected:Some(("other",&choice)) },
+    ];
+    let pass = verifier_inputs(&rows,Some(2),Some(2));
+    assert(pass);
+    let extra = verifier_inputs(&rows,Some(3),Some(2));
+    let missing = verifier_inputs(&rows,Some(2),None);
+    assert(!extra && !missing);
+    rows[1].used = Some(("second",&first));
+    let swapped = verifier_inputs(&rows,Some(2),Some(2));
+    assert(!associated(&rows@[1]));
+    assert(!swapped);
+    rows[1].used = Some(("a",&second));
+    let key = verifier_inputs(&rows,Some(2),Some(2));
+    assert(!associated(&rows@[1]));
+    assert(!key);
+    rows[1].used = Some(("second",&second));
+    rows[1].selected = Some(("job",&choice));
+    let job = verifier_inputs(&rows,Some(2),Some(2));
+    assert(!associated(&rows@[1]));
+    assert(!job);
+    rows[1].selected = Some(("other",&first));
+    let selection = verifier_inputs(&rows,Some(2),Some(2));
+    assert(!associated(&rows@[1]));
+    assert(!selection);
+    rows[1].selected = None;
+    let absent = verifier_inputs(&rows,Some(2),Some(2));
+    assert(!associated(&rows@[1]));
+    assert(!absent);
+}
+
+#[cfg(verus_keep_ghost)]
 fn compiler_fingerprint_keeps_direct_tools_and_resolves_each_proxy() {
     use policy::receipt::compiler_pair;
     let x = ToolField(1);
