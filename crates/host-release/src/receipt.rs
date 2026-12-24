@@ -171,6 +171,23 @@ pub fn unique_binding<T>(matches: &[T]) -> (job: Result<&T, &'static str>)
     else { Err("unregistered or ambiguous native producing job") }
 }
 
+/// Local jobs name the unit itself. Only a unique native match selects a platform.
+pub(crate) fn dependency_source<'a,T>(local: bool, job: &str, id: &str, matches: &'a [T])
+    -> (source: Result<Option<&'a T>, &'static str>)
+    ensures
+        local && job@ == id@ ==> source == Ok(None),
+        local && job@ != id@ ==> source == Err("local producing job differs from selected unit"),
+        !local && matches.len() == 1 ==> source == Ok(Some(&matches@[0])),
+        !local && matches.len() != 1 ==> source == Err("unregistered or ambiguous native producing job"),
+{
+    if local {
+        if same_text(job, id) { Ok(None) }
+        else { Err("local producing job differs from selected unit") }
+    } else {
+        Ok(Some(unique_binding(matches)?))
+    }
+}
+
 /// Both the declared job set and the decoded JSON map have unique keys.
 pub fn exact_dependencies<F: FnOnce() -> bool>(jobs: usize, rows: usize, covered: F)
     -> (ok: bool)
@@ -180,6 +197,73 @@ pub fn exact_dependencies<F: FnOnce() -> bool>(jobs: usize, rows: usize, covered
         jobs == rows ==> covered.ensures((), ok),
 {
     jobs == rows && covered()
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn chosen<'a,K,T,R,C>(id: &'a K, retained: R, current: C, value: Result<T,String>) -> bool
+    where R: Fn(&'a K) -> Option<Result<T,String>>, C: Fn(&'a K) -> Result<T,String>,
+{
+    retained.ensures((id,),Some(value))
+        || (retained.ensures((id,),None) && current.ensures((id,),value))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn selected_prefix<'a,K,T,R,C>(needs: &'a [K], retained: R, current: C,
+    values: Seq<T>) -> bool
+    where R: Fn(&'a K) -> Option<Result<T,String>>, C: Fn(&'a K) -> Result<T,String>,
+{
+    values.len() <= needs.len() && forall|i:int| 0 <= i < values.len()
+        ==> chosen(&needs[i], retained, current, Ok(#[trigger] values[i]))
+}
+
+/// Check membership before indexing. An invalid retained producer is terminal,
+/// never a reason to fall back to the current row. Extra origins come last.
+pub(crate) fn select_dependencies<'a,K,T,R,C>(exact: bool, needs: &'a [K], retained: R, current: C,
+    covered: bool) -> (out: Result<Vec<T>,String>)
+    where R: Fn(&'a K) -> Option<Result<T,String>>, C: Fn(&'a K) -> Result<T,String>,
+    requires
+        exact ==> forall|i:int| 0 <= i < needs.len() ==> #[trigger] retained.requires((&needs[i],)),
+        exact ==> forall|i:int| 0 <= i < needs.len() && retained.ensures((&needs[i],),None)
+            ==> #[trigger] current.requires((&needs[i],)),
+    ensures
+        !exact ==> (out matches Err(e) && e@ == "E_RELEASE_RECEIPT: current dependency membership differs from registered needs"@),
+        out matches Ok(v) ==> exact && covered && v.len() == needs.len()
+            && selected_prefix(needs, retained, current, v@),
+        exact && out.is_err() ==> exists|p:Seq<T>| #[trigger] selected_prefix(needs, retained, current, p)
+            && if p.len() < needs.len() {
+                chosen(&needs[p.len() as int], retained, current, Err(out->Err_0))
+            } else {
+                !covered && (out->Err_0)@ == "E_RELEASE_RECEIPT: retained producer is not a registered dependency"@
+            },
+{
+    if !exact {
+        return Err("E_RELEASE_RECEIPT: current dependency membership differs from registered needs".to_string());
+    }
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < needs.len()
+        invariant exact, i <= needs.len(), values.len() == i,
+            selected_prefix(needs, retained, current, values@),
+            forall|j:int| 0 <= j < needs.len() ==> #[trigger] retained.requires((&needs[j],)),
+            forall|j:int| 0 <= j < needs.len() && retained.ensures((&needs[j],),None)
+                ==> #[trigger] current.requires((&needs[j],)),
+        decreases needs.len() - i,
+    {
+        let id = &needs[i];
+        let next = match retained(id) {
+            Some(result) => result,
+            None => current(id),
+        };
+        assert(chosen(id, retained, current, next));
+        let value = next?;
+        values.push(value);
+        assert(selected_prefix(needs, retained, current, values@));
+        i += 1;
+    }
+    if !covered {
+        return Err("E_RELEASE_RECEIPT: retained producer is not a registered dependency".to_string());
+    }
+    Ok(values)
 }
 
 pub fn incremental_matches(setting: Option<bool>, observed: Option<&str>) -> (ok: bool)
@@ -225,6 +309,20 @@ pub fn direct_compiler_binding(
     ensures valid <==> (rustc_path && cargo_identity && rustc_identity),
 {
     rustc_path && cargo_identity && rustc_identity
+}
+
+/// A receipt commits to both selections. Serialize the frontend only after
+/// the business dependency table matches the original input.
+pub(crate) fn selection_matches<T: Field, F: FnOnce() -> T>(
+    actual: &T, units: &T, frontend: &T, expected_frontend: F,
+) -> (ok: bool)
+    requires actual.equals(units) ==> expected_frontend.requires(()),
+    ensures
+        !actual.equals(units) ==> !ok,
+        actual.equals(units) ==> exists|expected:T| #[trigger] expected_frontend.ensures((),expected)
+            && ok == frontend.equals(&expected),
+{
+    actual.agrees(units) && frontend.agrees(&expected_frontend())
 }
 
 /// JSON field equality belongs to the decoder. Compare each component before
@@ -454,7 +552,7 @@ pub fn select(
 
 /// 当前 needs 明确跳过并且沿用计划点名原生产者时，取原选择。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e37423781208af59cf69cf5bbb52bd0379f822976cd65a690d6deacac9fd296b Look up bindings and JSON keys for unique_binding and exact_dependencies. Supply skipped rows to retained_producer.
+// verus-boundary 71f1f70eaeef46eee70d062077e4b97bee7400750f115caedc40b2035eddcf72 Project recipe bindings, JSON rows and retained keys for dependency_source, exact_dependencies, retained_producer and select_dependencies.
 pub(crate) fn select_retained(
     loaded: &Loaded,
     scope: Scope<'_>,
@@ -473,27 +571,29 @@ pub(crate) fn select_retained(
             loaded.recipe.collector.needs.as_slice(),
         ),
     };
-    let (bindings, frontend): (BTreeMap<String, String>, Option<&str>) =
-        if lineage.kind == Kind::Local {
-            if !same_text(&lineage.job, id) {
-                return Err(error("local producing job differs from selected unit"));
-            }
-            (
+    let local = lineage.kind == Kind::Local;
+    let matching: Vec<_> = if local {
+        Vec::new()
+    } else {
+        loaded
+            .recipe
+            .native_jobs
+            .iter()
+            .filter(|(_, b)| {
+                delivery::text_fields(&[(b.get(id).map(String::as_str), &lineage.job)])
+            })
+            .collect()
+    };
+    let (bindings, frontend) =
+        match dependency_source(local, &lineage.job, id, &matching).map_err(error)? {
+            None => (
                 needs.iter().map(|id| (id.clone(), id.clone())).collect(),
                 None,
-            )
-        } else {
-            let matching: Vec<_> = loaded
-                .recipe
-                .native_jobs
-                .iter()
-                .filter(|(_, b)| b.get(id) == Some(&lineage.job))
-                .collect();
-            let &(platform, bindings) = unique_binding(&matching).map_err(error)?;
-            (
+            ),
+            Some(&(platform, bindings)) => (
                 bindings.clone(),
                 Some(loaded.recipe.native_frontends[platform].job.as_str()),
-            )
+            ),
         };
     let input = crate::codec::json(raw)?;
     let rows = input
@@ -508,22 +608,21 @@ pub(crate) fn select_retained(
                 .ok_or_else(|| error("missing native dependency binding"))
         })
         .collect::<Result<_, _>>()?;
+    // Every successful selection has the bound job. The frontend is current only.
+    let covered = retained.keys().all(|job| jobs.contains(job.as_str()));
     if let Some(job) = frontend {
         jobs.insert(job);
     }
-    if !exact_dependencies(jobs.len(), rows.len(), || {
+    let exact = exact_dependencies(jobs.len(), rows.len(), || {
         jobs.iter().all(|job| rows.contains_key(*job))
-    }) {
-        return Err(error(
-            "current dependency membership differs from registered needs",
-        ));
-    }
-    let mut selected = BTreeMap::new();
-    for id in needs {
-        let job = &bindings[id];
-        let row = &rows[job];
-        let producer = match retained.get(job) {
-            Some(origin) => {
+    });
+    let selected = select_dependencies(
+        exact,
+        needs,
+        |id| {
+            let job = &bindings[id];
+            retained.get(job).map(|origin| {
+                let row = &rows[job];
                 let outputs = row["outputs"]
                     .as_object()
                     .ok_or_else(|| error("missing skipped job outputs"))?;
@@ -541,20 +640,17 @@ pub(crate) fn select_retained(
                         "skipped dependency differs from retained producer: {job}"
                     )));
                 }
-                origin.clone()
-            }
-            None => select_row(job, row, lineage)?,
-        };
-        selected.insert(id.clone(), producer);
-    }
-    if retained
-        .keys()
-        .any(|job| !selected.values().any(|entry| &entry.job == job))
-    {
-        return Err(error("retained producer is not a registered dependency"));
-    }
+                Ok(origin.clone())
+            })
+        },
+        |id| {
+            let job = &bindings[id];
+            select_row(job, &rows[job], lineage)
+        },
+        covered,
+    )?;
     Ok(Dependencies {
-        units: selected,
+        units: needs.iter().cloned().zip(selected).collect(),
         frontend: frontend
             .map(|job| select_row(job, &rows[job], lineage))
             .transpose()?,
@@ -1030,7 +1126,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 51895d57c775e9d188985243cefaf538570cd1574b93994e30f0d330d77b29b9 Load the original receipt and files for selected_producer, producer_lineage, passed_unit and same_executable.
+// verus-boundary a5f06bfb94b0a42458c13a76c1f4b507e332e3f643774cb7124fa6f29c65b29b Load original files and project JSON for selected_producer, producer_lineage, passed_unit, selection_matches and same_executable.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -1120,9 +1216,12 @@ pub(crate) fn read_at(
         Some(origins) => serde_json::from_value(origins.clone()).map_err(error)?,
     };
     let selected = select_retained(loaded, Scope::Unit(unit.id()), &lineage, &input, &origins)?;
-    if receipt["selected"] != json!(selected.units)
-        || receipt["frontend_selection"] != json!(selected.frontend)
-    {
+    if !selection_matches(
+        &receipt["selected"],
+        &json!(selected.units),
+        &receipt["frontend_selection"],
+        || json!(selected.frontend),
+    ) {
         return Err(error(
             "selected dependencies differ from original current input",
         ));
