@@ -337,9 +337,93 @@ fn release_retries_preserve_limits_and_leave_time_for_the_next_attempt() {
     expect_recipe(reset.is_err());
     let invalid = retry_bounds(RetryAfter::Invalid, true, Some(None), 100);
     expect_recipe(invalid.is_err());
+    let limits = retry_bounds(RetryAfter::Seconds(1), true, Some(Some(130)), 100);
+    expect_recipe(matches!(limits, Ok((Some(1), Some(31)))));
+    expect_recipe(policy::release_document::retry_delay(Some(1), Some(31), 0) == 31);
+    expect_recipe(!retry_fits(31, 31, 0));
+    expect_recipe(retry_fits(31, 31, 1));
     expect_recipe(!retry_fits(9, 9, 0));
     expect_recipe(retry_fits(9, 9, 1));
     expect_recipe(!retry_fits(9, 8, 999_999_999));
+}
+
+#[cfg(verus_keep_ghost)]
+struct RetryFields {
+    after: &'static str,
+    remaining: &'static str,
+    reset: &'static str,
+}
+
+#[cfg(verus_keep_ghost)]
+impl policy::release_document::RetryHeaders for RetryFields {
+    closed spec fn value(&self, key: Seq<char>) -> Option<&str> {
+        if key == "date"@ { Some("start") }
+        else if key == "retry-after"@ { Some(self.after) }
+        else if key == "x-ratelimit-remaining"@ { Some(self.remaining) }
+        else if key == "x-ratelimit-reset"@ { Some(self.reset) }
+        else { None }
+    }
+    closed spec fn decimal(&self, raw: Seq<char>) -> Option<u64> {
+        if raw == "0007"@ { Some(7) } else { Some(130) }
+    }
+    closed spec fn date(&self, raw: Seq<char>) -> Option<i128> {
+        if raw == "start"@ { Some(100) } else if raw == "later"@ { Some(142) } else { None }
+    }
+    closed spec fn clock(&self) -> i128 { 50 }
+
+    fn field(&self, key: &str) -> Option<&str> {
+        if str::eq(key,"date") { Some("start") }
+        else if str::eq(key,"retry-after") { Some(self.after) }
+        else if str::eq(key,"x-ratelimit-remaining") { Some(self.remaining) }
+        else if str::eq(key,"x-ratelimit-reset") { Some(self.reset) }
+        else { None }
+    }
+    fn number(&self, raw: &str) -> Option<u64> {
+        if str::eq(raw,"0007") { Some(7) } else { Some(130) }
+    }
+    fn timestamp(&self, raw: &str) -> Option<i128> {
+        if str::eq(raw,"start") { Some(100) }
+        else if str::eq(raw,"later") { Some(142) } else { None }
+    }
+    fn now(&self) -> i128 { 50 }
+}
+
+#[cfg(verus_keep_ghost)]
+fn retries_observe_the_selected_headers() {
+    use policy::release_document::header_delay;
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit(""); reveal_strlit("0"); reveal_strlit("00"); reveal_strlit("0007");
+        reveal_strlit("130"); reveal_strlit("later"); reveal_strlit("0000000000000000007");
+        reveal_strlit("start"); reveal_strlit("bad"); reveal_strlit("date");
+        reveal_strlit("retry-after"); reveal_strlit("x-ratelimit-remaining");
+        reveal_strlit("x-ratelimit-reset");
+        assert(vstd::string::is_ascii("130") && vstd::string::is_ascii("0007"));
+        assert(vstd::string::is_ascii("later") && vstd::string::is_ascii("bad"));
+        assert(vstd::string::is_ascii("") && vstd::string::is_ascii("0000000000000000007"));
+        let b = "130".spec_bytes();
+        assert forall|i:int| 0 <= i < b.len() implies 48 <= #[trigger] b[i] <= 57 by {
+            assert(i == 0 || i == 1 || i == 2);
+        }
+        let a = "0007".spec_bytes();
+        assert forall|i:int| 0 <= i < a.len() implies 48 <= #[trigger] a[i] <= 57 by {
+            assert(i == 0 || i == 1 || i == 2 || i == 3);
+        }
+        assert("later".spec_bytes()[0] > 57);
+        assert("bad".spec_bytes()[0] > 57);
+    }
+    let both = header_delay(&RetryFields { after:"0007", remaining:"0", reset:"130" }, 2);
+    assert(both == Ok(31));
+    let not_depleted = header_delay(&RetryFields { after:"0007", remaining:"00", reset:"130" }, 2);
+    assert(not_depleted == Ok(7));
+    let empty = header_delay(&RetryFields { after:"", remaining:"0", reset:"" }, 1);
+    assert(empty == Ok(120));
+    let date = header_delay(&RetryFields { after:"later", remaining:"0", reset:"130" }, 0);
+    assert(date == Ok(42));
+    let bad = header_delay(&RetryFields { after:"0000000000000000007", remaining:"0", reset:"bad" }, 0);
+    assert(bad == Err("invalid GitHub Retry-After header"));
+    let reset = header_delay(&RetryFields { after:"", remaining:"0", reset:"bad" }, 0);
+    assert(reset == Err("invalid GitHub X-RateLimit-Reset header"));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

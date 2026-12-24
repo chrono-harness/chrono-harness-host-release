@@ -4976,6 +4976,12 @@ fn release_document_observes_status_time_and_tag_on_the_cli() {
         ),
         (
             1,
+            "HTTP/2.0 429 Busy\nDate: Fri, 01 Jan 2021 00:00:00 GMT\nRetry-After: 1\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1609459230\n\n{}",
+            "",
+            over_budget,
+        ),
+        (
+            1,
             "HTTP/2.0 429 Busy\nRetry-After: bad\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: bad\n\n{}",
             "",
             "invalid GitHub Retry-After header\n",
