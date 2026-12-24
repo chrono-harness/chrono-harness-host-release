@@ -2235,6 +2235,48 @@ fn release_fixture_cleanup_preserves_the_original_failure() {
     expect_recipe(!execution_fixture::failure_case::propagate_cleanup_error(true, false));
 }
 
+#[cfg(verus_keep_ghost)]
+fn compiler_command_preserves_component_order() {
+    use policy::execution::{install_args, version_args, selector_args, compiler_version};
+    let tools = ["rustfmt".to_string(), "clippy".to_string()];
+    let install = install_args("/r","1.100.1",&tools);
+    assert(install.len() == 10);
+    assert(install@[3]@ == "1.100.1"@);
+    assert(policy::execution::installed(install@,tools@,0));
+    assert(policy::execution::installed(install@,tools@,1));
+    assert(install@[6]@ == "--component"@ && install@[7]@ == "rustfmt"@);
+    assert(install@[8]@ == "--component"@ && install@[9]@ == "clippy"@);
+    let select = selector_args("/r","1.100.1","rustc");
+    assert(select@[0]@ == "/r"@ && select@[3]@ == "1.100.1"@ && select@[4]@ == "rustc"@);
+    let version = version_args("/c");
+    assert(version@[0]@ == "/c"@ && version@[1]@ == "--version"@);
+    // The observed rustc 1.100.10 must not match a request for 1.100.1.
+    let raw = [114u8,117,115,116,99,32,49,46,49,48,48,46,49,48,32];
+    let version = [49u8,46,49,48,48,46,49];
+    let other = compiler_version(&raw,&version);
+    assert(!other);
+}
+
+#[cfg(verus_keep_ghost)]
+fn compiler_inventory_stops_before_streams() {
+    use policy::receipt::{Toolchain, inventory_error};
+    let mut t = Toolchain {
+        setting: None, observed: None, expected: &[], rustc: None,
+        installs: 1, versions: 2, selectors: 2, active: Some((2,true,true)), direct: None,
+    };
+    let ok = inventory_error(&t);
+    assert(ok.is_none());
+    t.direct = Some((true,false,true));
+    let bad = inventory_error(&t);
+    assert(bad == Some("E_RELEASE_RECEIPT: direct compiler execution differs from selected toolchain"));
+    t.selectors = 1;
+    let missing = inventory_error(&t);
+    assert(missing == Some("E_RELEASE_RECEIPT: missing or repeated original compiler-executable invocation"));
+    t.versions = 3;
+    let many = inventory_error(&t);
+    assert(many == Some("E_RELEASE_RECEIPT: missing or repeated original compiler-version invocation"));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn compiler_inventory_and_incremental_mode_are_bound_to_the_recipe() {
     use policy::receipt::{compiler_members, incremental_matches};

@@ -1,8 +1,14 @@
 //! 发布单元的真实执行：固定源码、原始操作、消费向量和原结果由本生产者发布。
+#[cfg(verus_keep_ghost)]
+use super::workflow_identity::{matches_at, segment};
+#[cfg(not(verus_keep_ghost))]
+use crate::identity::matches_at;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -435,9 +441,72 @@ pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
     count == 1 && platform && schema && version && commit && tree
 }
 
+/// The producer and reader agree on the exact recipe version, including the space
+/// separating it from the compiler build metadata.
+pub(crate) open spec fn compiler_matches(raw: Seq<u8>, version: Seq<u8>) -> bool {
+    segment(raw, 0, "rustc ".spec_bytes()) && segment(raw, 6, version)
+        && 6 + version.len() < raw.len() && raw[(6 + version.len()) as int] == 32
+}
+
+pub(crate) fn compiler_version(raw: &[u8], version: &[u8]) -> (accepted: bool)
+    ensures accepted == compiler_matches(raw@, version@),
+{
+    matches_at(raw, 0, "rustc ".as_bytes()) && matches_at(raw, 6, version)
+        && raw.len() - 6 > version.len() && raw[6 + version.len()] == 32
+}
+
+pub(crate) open spec fn installed(argv: Seq<String>, components: Seq<String>, i: int) -> bool {
+    argv[6+2*i]@ == "--component"@ && argv[7+2*i]@ == components[i]@
+}
+
+pub(crate) open spec fn install_prefix(argv: Seq<String>, rustup: &str,
+    version: &str, components: Seq<String>, n: int) -> bool {
+    0 <= n <= components.len() && argv.len() == 6 + 2*n
+        && argv[0]@ == rustup@ && argv[1]@ == "toolchain"@ && argv[2]@ == "install"@
+        && argv[3]@ == version@ && argv[4]@ == "--profile"@ && argv[5]@ == "minimal"@
+        && forall|i:int| 0 <= i < n ==> #[trigger] installed(argv, components, i)
+}
+
+pub(crate) fn install_args(rustup: &str, version: &str, components: &[String]) -> (args: Vec<String>)
+    ensures install_prefix(args@,rustup,version,components@,components.len() as int),
+{
+    let mut args = vec![rustup.to_string(), "toolchain".to_string(), "install".to_string(),
+        version.to_string(), "--profile".to_string(), "minimal".to_string()];
+    let mut i = 0;
+    while i < components.len()
+        invariant install_prefix(args@,rustup,version,components@,i as int),
+        decreases components.len() - i,
+    {
+        let ghost before = args@;
+        args.push("--component".to_string());
+        args.push(components[i].as_str().to_string());
+        assert forall|j:int| 0 <= j <= i implies #[trigger] installed(args@,components@,j) by {
+            if j < i { assert(installed(before,components@,j)); }
+        }
+        assert(install_prefix(args@,rustup,version,components@,i+1));
+        i += 1;
+    }
+    args
+}
+
+pub(crate) fn selector_args(rustup: &str, version: &str, tool: &str) -> (args: Vec<String>)
+    ensures args.len() == 5, args@[0]@ == rustup@, args@[1]@ == "which"@,
+        args@[2]@ == "--toolchain"@, args@[3]@ == version@, args@[4]@ == tool@,
+{
+    vec![rustup.to_string(), "which".to_string(), "--toolchain".to_string(),
+        version.to_string(), tool.to_string()]
+}
+
+pub(crate) fn version_args(path: &str) -> (args: Vec<String>)
+    ensures args.len() == 2, args@[0]@ == path@, args@[1]@ == "--version"@,
+{
+    vec![path.to_string(), "--version".to_string()]
+}
+
 /// Selection and version receipts both use this order.
 pub fn compiler_names() -> (names: [&'static str; 2])
     ensures names[0]@ == "cargo"@, names[1]@ == "rustc"@,
+        names[0] == "cargo", names[1] == "rustc",
 {
     ["cargo", "rustc"]
 }
@@ -1024,32 +1093,17 @@ impl<'a> Execution<'a> {
         Ok(lineage)
     }
 
-    // verus-boundary 0aa35e1786c04bddbf5e569b049bf89a358bbeed3188589bff7a1e2195e6242b Invoke the registered compiler tools and capture their versions.
+    // verus-boundary ea27a51fd436d3d45d9bf147c3909a820ac8833ec3ea8cb60bf5b4b787ba09f8 Resolve native executable paths and capture the shared install, selector and version invocations for compiler_version.
     fn toolchain(&mut self) -> Result<(), String> {
         let cfg = &self.loaded.recipe;
-        let mut argv = vec![
-            path_text(&self.tools["rustup"])?,
-            "toolchain".into(),
-            "install".into(),
-            cfg.rust_toolchain.clone(),
-            "--profile".into(),
-            "minimal".into(),
-        ];
-        for component in &cfg.rust_components {
-            argv.extend(["--component".into(), component.clone()]);
-        }
+        let rustup = path_text(&self.tools["rustup"])?;
+        let argv = install_args(&rustup, &cfg.rust_toolchain, &cfg.rust_components);
         self.run("toolchain-install", argv, None)?;
         let mut active = BTreeMap::new();
         for name in compiler_names() {
             let path = self.text_run(
                 "compiler-executable",
-                vec![
-                    path_text(&self.tools["rustup"])?,
-                    "which".into(),
-                    "--toolchain".into(),
-                    self.loaded.recipe.rust_toolchain.clone(),
-                    name.into(),
-                ],
+                selector_args(&rustup, &self.loaded.recipe.rust_toolchain, name),
             )?;
             let path = PathBuf::from(path);
             active.insert(name, executable(&path)?);
@@ -1071,12 +1125,14 @@ impl<'a> Execution<'a> {
                 name,
                 self.text_run(
                     "compiler-version",
-                    vec![path_text(&self.tools[name])?, "--version".into()],
+                    version_args(&path_text(&self.tools[name])?),
                 )?,
             );
         }
-        if !versions["rustc"].starts_with(&format!("rustc {} ", self.loaded.recipe.rust_toolchain))
-        {
+        if !compiler_version(
+            versions["rustc"].as_bytes(),
+            self.loaded.recipe.rust_toolchain.as_bytes(),
+        ) {
             return Err(error("unexpected compiler"));
         }
         self.report["toolchain"] = json!({"versions":versions,"tools":self.report["execution_tools"],"active_compilers":active});
