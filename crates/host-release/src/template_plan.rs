@@ -1,4 +1,8 @@
 //! Select a producer release from its public preview and original source checks.
+#[cfg(verus_keep_ghost)]
+use super::workflow_identity::matches_at;
+#[cfg(not(verus_keep_ghost))]
+use crate::identity::matches_at;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -137,8 +141,20 @@ pub enum LandingStep { Tip, Ancestor, Parent, Export, Detach, Head, FirstParent,
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LandingMode { Prepare, Bind, Pin, Head }
 
+pub open spec fn landing_order(mode: LandingMode, export: bool) -> Seq<LandingStep> {
+    use self::LandingStep::*;
+    match mode {
+        LandingMode::Prepare => if export { seq![Tip, Ancestor, Parent, Export, Detach] }
+            else { seq![Tip, Ancestor, Parent, Detach] },
+        LandingMode::Bind => seq![Head, FirstParent, Update, Redirect],
+        LandingMode::Pin => seq![Head, FirstParent, Old, New],
+        LandingMode::Head => seq![Head],
+    }
+}
+
 pub fn landing_steps(mode:LandingMode, export:bool)->(steps:Vec<LandingStep>)
     ensures
+        steps@ == landing_order(mode, export), steps.len() > 0,
         mode is Prepare ==> (
             steps.len()==(if export {5int} else {4int}) &&
             steps[0] is Tip && steps[1] is Ancestor && steps[2] is Parent &&
@@ -165,8 +181,115 @@ pub fn landing_steps(mode:LandingMode, export:bool)->(steps:Vec<LandingStep>)
         LandingMode::Pin=>{steps.push(Head);steps.push(FirstParent);steps.push(Old);steps.push(New);}
         LandingMode::Head=>{steps.push(Head);}
     }
+    assert(steps@ =~= landing_order(mode, export));
     steps
 }
+
+/// The reader returns the captured stdout for comparisons. An execution
+/// error is distinct from a command that returned a nonzero exit code.
+pub trait LandingReader<E> {
+    spec fn history(&self) -> Seq<(LandingStep, Result<(i32, Vec<u8>), E>)>;
+    fn read(&mut self, step: LandingStep) -> (response: Result<(i32, Vec<u8>), E>)
+        ensures final(self).history() == old(self).history().push((step, response));
+}
+
+pub open spec fn landing_status(step: LandingStep, exit: i32, value: Seq<u8>,
+    candidate: Seq<u8>, base: Seq<u8>) -> i32 {
+    match step {
+        LandingStep::Head => if value == candidate { 0i32 } else { 1i32 },
+        LandingStep::Parent | LandingStep::FirstParent => if value == base { 0i32 } else { 1i32 },
+        _ => exit,
+    }
+}
+
+/// As in test "$(git rev-parse ...)", the comparison supplies the status.
+pub fn landing_exit(step: LandingStep, exit: i32, value: &[u8], candidate: &[u8], base: &[u8])
+    -> (code: i32)
+    ensures code == landing_status(step, exit, value@, candidate@, base@),
+{
+    let expected = match step {
+        LandingStep::Head => candidate,
+        LandingStep::Parent | LandingStep::FirstParent => base,
+        _ => return exit,
+    };
+    if value.len() == expected.len() && matches_at(value, 0, expected) {
+        assert(value@ =~= expected@);
+        0
+    } else {
+        1
+    }
+}
+
+pub open spec fn landing_result<E>(entry: (LandingStep, Result<(i32, Vec<u8>), E>),
+    candidate: Seq<u8>, base: Seq<u8>) -> Result<i32, E> {
+    match entry.1 {
+        Err(e) => Err(e),
+        Ok((exit, value)) => Ok(landing_status(entry.0, exit, value@, candidate, base)),
+    }
+}
+
+pub open spec fn can_start(mode: LandingMode, candidate: Seq<u8>, base: Seq<u8>) -> bool {
+    !(mode is Prepare) || (candidate.len() == 40 && super::delivery::lower_hex(candidate)
+        && base.len() == 40 && super::delivery::lower_hex(base))
+}
+
+/// Each successful observation authorizes only the next command. On failure
+/// the history ends at the command that supplied the returned status or error.
+pub fn run_landing<E, R: LandingReader<E>>(mode: LandingMode, export: bool,
+    candidate: &[u8], base: &[u8], reader: &mut R) -> (result: Result<i32, E>)
+    ensures ({
+        let start = old(reader).history().len() as int;
+        let h = final(reader).history();
+        let order = landing_order(mode, export);
+        if !can_start(mode, candidate@, base@) {
+            h == old(reader).history() && result == Ok::<i32,E>(1)
+        } else {
+            &&& start < h.len() <= start + order.len()
+            &&& h.take(start) == old(reader).history()
+            &&& forall|j:int| start <= j < h.len() ==> (#[trigger] h[j]).0 == order[j-start]
+            &&& forall|j:int| start <= j < h.len()-1 ==>
+                landing_result(#[trigger] h[j], candidate@, base@) == Ok::<i32,E>(0)
+            &&& result == landing_result(h.last(), candidate@, base@)
+            &&& result == Ok::<i32,E>(0) ==> h.len() == start + order.len()
+        }
+    }),
+{
+    if matches!(mode, LandingMode::Prepare) &&
+        (!super::component_pin::source_commit(candidate) || !super::component_pin::source_commit(base)) {
+        return Ok(1);
+    }
+    let steps = landing_steps(mode, export);
+    let ghost start = reader.history().len() as int;
+    let mut i = 0usize;
+    loop
+        invariant
+            start == old(reader).history().len(),
+            can_start(mode, candidate@, base@),
+            steps@ == landing_order(mode, export),
+            i < steps.len(),
+            reader.history().len() == start + i,
+            reader.history().take(start) == old(reader).history(),
+            forall|j:int| start <= j < reader.history().len() ==>
+                (#[trigger] reader.history()[j]).0 == steps@[j-start],
+            forall|j:int| start <= j < reader.history().len() ==>
+                landing_result(#[trigger] reader.history()[j], candidate@, base@) == Ok::<i32,E>(0),
+        decreases steps.len()-i,
+    {
+        let ghost before = reader.history();
+        let step = steps[i];
+        let reply = reader.read(step);
+        assert(reader.history().take(start) =~= before.take(start));
+        let status = match reply {
+            Err(error) => return Err(error),
+            Ok((exit, value)) => landing_exit(step, exit, &value, candidate, base),
+        };
+        i += 1;
+        if status != 0 || i == steps.len() {
+            return Ok(status);
+        }
+    }
+}
+
 
 pub fn empty_landing_message(codeql_only: bool) -> (message: &'static str)
     ensures message@ == if codeql_only {
@@ -248,6 +371,14 @@ pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
 pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: bool, same_repo: bool, head: bool) -> (valid: bool)
     ensures valid == (same_commit && two_parents && valid_ids && same_repo && head),
 { same_commit && two_parents && valid_ids && same_repo && head }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<E, F: FnMut(LandingStep) -> Result<(i32, Vec<u8>), E>> LandingReader<E> for F {
+    // verus-boundary 0e3d5aace40f096a2599442009dd83b37ca1fbf8fea0ab329ecea1d9d1fcf3ad Forward one Git step to the command adapter and return its observation.
+    fn read(&mut self, step: LandingStep) -> Result<(i32, Vec<u8>), E> {
+        self(step)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1808,7 +1939,7 @@ pub mod host {
         pins
     }
 
-    // verus-boundary 9ad84b8cef95d0a61412c671f6a43c7c175aaba682dea1cd7c1ffa35bcab833c Execute the Git commands in landing_steps and report checkout_allowed and changed_action failures.
+    // verus-boundary e9d5c58f425dd5aaee78f7478da213813023cb0eaf59bac5bb5f17da4e513f16 Translate run_landing steps to Git and file IO, capture readbacks, and append the selected pin after success.
     pub fn workflow_git(
         commands: &mut impl Commands,
         candidate: &str,
@@ -1828,17 +1959,16 @@ pub mod host {
             WorkflowGit::Pin(..) => LandingMode::Pin,
             WorkflowGit::Head => LandingMode::Head,
         };
-        let valid = sha(candidate) && sha(base);
-        if mode == LandingMode::Prepare && !valid {
-            return Ok(1);
-        }
-        let mut tip = String::new();
-        let mut protected = false;
+        let mut tip = Vec::new();
         let mut previous = Vec::new();
-        for step in super::landing_steps(mode, matches!(operation, WorkflowGit::Prepare(Some(_)))) {
+        let mut selected = Vec::new();
+        let mut observe = |step| -> Result<(i32, Vec<u8>), String> {
             let reply = match step {
                 Tip => git(&["rev-parse", "HEAD"])?,
-                Ancestor => git(&["merge-base", "--is-ancestor", candidate, &tip])?,
+                Ancestor => {
+                    let revision = std::str::from_utf8(&tip).map_err(|e| e.to_string())?;
+                    git(&["merge-base", "--is-ancestor", candidate, revision])?
+                }
                 Parent => git(&["rev-parse", &format!("{candidate}^1")])?,
                 Export => {
                     let WorkflowGit::Prepare(Some((source, path))) = operation else {
@@ -1872,43 +2002,56 @@ pub mod host {
                     .write_all(&reply.stdout)
                     .map_err(|e| e.to_string())?;
             }
-            // test "$(git rev-parse ...)" propagates the comparison status.
-            if !matches!(step, Parent | Head | FirstParent) && reply.exit != 0 {
-                return Ok(reply.exit);
-            }
-            let value = captured(&reply.stdout);
-            match step {
-                Tip => tip = String::from_utf8(value.to_vec()).map_err(|e| e.to_string())?,
-                Ancestor => protected = true,
-                Parent if !super::checkout_allowed(valid, protected, value == base.as_bytes()) => {
-                    return Ok(1);
+            let value = match step {
+                Parent | Head | FirstParent => {
+                    let mut bytes = reply.stdout;
+                    bytes.truncate(captured(&bytes).len());
+                    bytes
                 }
-                Head if value != candidate.as_bytes() => return Ok(1),
-                FirstParent if value != base.as_bytes() => return Ok(1),
+                Tip => {
+                    tip = reply.stdout;
+                    tip.truncate(captured(&tip).len());
+                    Vec::new()
+                }
                 Old | New => {
-                    let WorkflowGit::Pin(_, action, output) = operation else {
+                    let WorkflowGit::Pin(_, action, _) = operation else {
                         unreachable!()
                     };
-                    let selected = workflow_pins(&reply.stdout, action);
+                    let pins = workflow_pins(&reply.stdout, action);
                     if step == Old {
-                        previous = selected;
-                        continue;
+                        previous = pins;
+                    } else {
+                        selected = pins;
                     }
-                    match super::changed_action(previous == selected, selected.len()) {
-                        PinDecision::Skip => (),
-                        PinDecision::Reject => return Ok(1),
-                        PinDecision::Emit => {
-                            let mut file = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(output)
-                                .map_err(|e| e.to_string())?;
-                            writeln!(file, "sha={candidate}\naction={}", selected[0])
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
+                    Vec::new()
                 }
-                _ => (),
+                _ => Vec::new(),
+            };
+            Ok((reply.exit, value))
+        };
+        let status = super::run_landing(
+            mode,
+            matches!(operation, WorkflowGit::Prepare(Some(_))),
+            candidate.as_bytes(),
+            base.as_bytes(),
+            &mut observe,
+        )?;
+        if status != 0 {
+            return Ok(status);
+        }
+        if let WorkflowGit::Pin(_, _, output) = operation {
+            match super::changed_action(previous == selected, selected.len()) {
+                PinDecision::Skip => (),
+                PinDecision::Reject => return Ok(1),
+                PinDecision::Emit => {
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(output)
+                        .map_err(|e| e.to_string())?;
+                    writeln!(file, "sha={candidate}\naction={}", selected[0])
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(0)

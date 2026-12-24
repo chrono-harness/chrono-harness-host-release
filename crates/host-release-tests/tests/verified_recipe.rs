@@ -476,6 +476,24 @@ fn binary_template_source_and_receipt() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn landing_readbacks_use_the_selected_revision_and_comparison_status() {
+    use policy::template_plan::{LandingStep::*, landing_exit};
+    let head = [97u8, 98];
+    let base = [97u8, 97];
+    let extra = [97u8, 98, 32];
+    proof { assert(extra@.len() != head@.len()); }
+    expect_recipe(landing_exit(Head, 41, &head, &head, &base) == 0);
+    expect_recipe(landing_exit(Head, 0, &base, &head, &base) == 1);
+    expect_recipe(landing_exit(Head, 0, &extra, &head, &base) == 1);
+    expect_recipe(landing_exit(Parent, 36, &base, &head, &base) == 0);
+    expect_recipe(landing_exit(Parent, 0, &head, &head, &base) == 1);
+    expect_recipe(landing_exit(FirstParent, 40, &base, &head, &base) == 0);
+    expect_recipe(landing_exit(FirstParent, 40, &head, &head, &base) == 1);
+    expect_recipe(landing_exit(Ancestor, 37, &base, &head, &base) == 37);
+    expect_recipe(landing_exit(New, 43, &head, &head, &base) == 43);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn verified_recovery_selects_one_action_and_requires_protected_parent() {
     use policy::template_plan::{checkout_allowed, recovery_mode, Recovery, recovery_run, recovery_complete, recovery_source};
     expect_recipe(matches!(recovery_mode(false, 0), Recovery::Identify));
