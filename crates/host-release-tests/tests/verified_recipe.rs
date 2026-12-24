@@ -2598,3 +2598,90 @@ fn workflow_reference_boundaries(repo: &[u8], path: &[u8], reference: &[u8], com
     assert(!bad_commit);
 }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn preview_unbound_or_changed_inputs_skip_later_reads() {
+    use policy::recipe::preview::compare;
+    let missing = compare(false,
+        || -> (v:Result<bool,String>) requires false { Ok(false) },
+        || -> (v:Result<bool,String>) requires false { Ok(false) },
+        || -> (v:Result<bool,String>) requires false { Ok(true) });
+    assert(missing == Ok(true));
+    let changed = compare(true,
+        || -> (v:Result<bool,String>) ensures v == Ok(true) { Ok(true) },
+        || -> (v:Result<bool,String>) requires false { Ok(false) },
+        || -> (v:Result<bool,String>) requires false { Ok(true) });
+    assert(changed == Ok(true));
+    let before = compare(true,
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v == Ok(true) { Ok(true) },
+        || -> (v:Result<bool,String>) requires false { Ok(true) });
+    assert(before == Ok(true));
+    let failure = compare(true,
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v matches Err(e) && e@ == "old"@ { Err("old".to_string()) },
+        || -> (v:Result<bool,String>) requires false { Ok(false) });
+    assert(failure matches Err(e) && e@ == "old"@);
+    let different = compare(true,
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) });
+    assert(different == Ok(true));
+    let unchanged = compare(true,
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v == Ok(false) { Ok(false) },
+        || -> (v:Result<bool,String>) ensures v == Ok(true) { Ok(true) });
+    assert(unchanged == Ok(false));
+}
+
+proof fn preview_reverse_order_keeps_the_unrelated_job(
+    verify: policy::recipe::Unit, build: policy::recipe::Unit, other: policy::recipe::Unit,
+    name:String, v:&str, b:&str, o:&str)
+    requires
+        policy::recipe::preview::key(&build) == name@,
+        policy::recipe::preview::dependencies(&verify) == seq![name],
+        policy::recipe::preview::key(&other) != name@,
+        policy::recipe::preview::dependencies(&other).len() == 0,
+{
+    use policy::recipe::preview::{routed,affected,marked};
+    let units = seq![verify,build,other];
+    let jobs = seq![v,b,o];
+    let empty = Set::<Seq<char>>::empty();
+    reveal_with_fuel(marked, 4);
+    reveal_with_fuel(routed, 4);
+    let direct = marked(units,empty,seq![false,true,false]);
+    assert(direct =~= set![name@]);
+    assert(direct.contains(seq![name][0]@));
+    assert(affected(seq![name],direct));
+    assert(routed(units,direct,empty,jobs,true) =~= set![v@,b@]);
+    assert(routed(units,direct,empty,jobs,false) =~= set![o@]);
+}
+
+proof fn preview_cycle_stops_before_the_next_read(head:String, next:String)
+    requires head@ != next@,
+{
+    use policy::recipe::preview::{walked,stopped,Reads};
+    let log: Reads<u8> = Seq::empty();
+    let seen = set![head@];
+    let links = seq![22u8,99u8];
+    let first = log.push((22u8,next@,Ok(Some((head,true)))));
+    assert(walked(links,Some(next),seen,log,0,Some(next),seen,log));
+    let both = seen.insert(next@);
+    assert(walked(links,Some(next),seen,log,1,Some(head),both,first));
+    assert forall|e:String| e@ == "repeated intermediate landing"@
+        implies #[trigger] stopped(99u8,Some(head),both,first,first,e) by {};
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn repeated_preview_head_preserves_the_exact_history(
+    link:u8, head:String, visited:Set<Seq<char>>,
+    prior:policy::recipe::preview::Reads<u8>, after:policy::recipe::preview::Reads<u8>,
+    error:String)
+    requires visited.contains(head@),
+        policy::recipe::preview::stopped(link,Some(head),visited,prior,after,error),
+    ensures after == prior, error@ == "repeated intermediate landing"@,
+{}
+}
