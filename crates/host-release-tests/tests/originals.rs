@@ -230,6 +230,9 @@ fn collector_checks_every_input_in_all_three_observations() {
     assert!(staging.observe(root, "after-verification", Some("check")));
     let receipt = json!({"unit":{"id":"verify"},"assets":assets,"selected":{"build":selection},
         "consumer_staging":staging.receipt()});
+    // The collector can have a second build that this verifier never requested.
+    let mut collected = assets.clone();
+    collected["other"] = json!({"identity":source,"selection":{"job":"other"}});
     let check = |receipt| {
         verify_consumption(
             &loaded,
@@ -238,10 +241,27 @@ fn collector_checks_every_input_in_all_three_observations() {
                 sha256: String::new(),
                 receipt,
             },
-            &assets,
+            &collected,
         )
     };
     check(receipt.clone()).unwrap();
+    for (field, key) in [("assets", "tool"), ("selected", "build")] {
+        for fault in ["missing", "wrong-key", "extra", "not-object"] {
+            let mut changed = receipt.clone();
+            let value = changed[field][key].clone();
+            match fault {
+                "missing" => changed[field] = json!({}),
+                "wrong-key" => changed[field] = json!({"other":value}),
+                "extra" => changed[field]["other"] = value,
+                _ => changed[field] = json!([value]),
+            }
+            assert_eq!(
+                check(changed).unwrap_err(),
+                "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification",
+                "{field}: {fault}"
+            );
+        }
+    }
     let mut mutated = Staging::selected(&loaded, &assets).unwrap();
     assert!(mutated.observe(root, "staged", None));
     assert!(mutated.observe(root, "before-verification", Some("check")));
@@ -1785,6 +1805,12 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             ),
         ]
     };
+    let digest = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     let run = |job: &str,
                dir: &str,
                dependencies: &Value,
@@ -1870,7 +1896,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 child["exit"] = json!(23);
                 child["stderr"] = json!("child error");
             }
-            if dir != "replaced" {
+            if !matches!(dir, "replaced" | "changed-lineage" | "changed-selection") {
                 calls.push(child);
             }
         }
@@ -1926,10 +1952,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             assert!(err.contains("child error"));
             assert_eq!(receipt["failure"]["exit_code"], 23);
         }
-        let digest = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let digest = digest(&bytes);
         (
             receipt,
             json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
@@ -2018,6 +2041,49 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             fs::read(root.join("complete").join(path)).unwrap(),
             format!("out/{asset}").as_bytes()
         );
+    }
+
+    // Change only one consumption table. Rebind the verifier's input and
+    // receipt bytes so the original reader succeeds before the collector acts.
+    let file = root.join("verify-out/receipt.json");
+    let context = root.join("verify-out/dependency-context.json");
+    let before = fs::read(&file).unwrap();
+    let original_context = fs::read(&context).unwrap();
+    for dir in ["changed-lineage", "changed-selection"] {
+        let mut changed = ok.clone();
+        let other = changed["assets"]["tool"]["receipt_sha256"].clone();
+        assert!(other.is_string());
+        if dir == "changed-lineage" {
+            assert_ne!(changed["assets"]["other"]["receipt_sha256"], other);
+            changed["assets"]["other"]["receipt_sha256"] = other;
+        } else {
+            let mut deps: Value = serde_json::from_slice(&original_context).unwrap();
+            assert_ne!(changed["selected"]["second"]["artifact_id"], other);
+            changed["selected"]["second"]["artifact_id"] = other.clone();
+            deps["second"]["outputs"]["artifact_id"] = other;
+            let input = serde_json::to_vec(&deps).unwrap();
+            fs::write(&context, &input).unwrap();
+            changed["dependency_input"]["sha256"] = json!(digest(&input));
+            changed["dependency_input"]["size"] = json!(input.len());
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let mut inputs = selected.clone();
+        inputs["verify"]["outputs"]["artifact_id"] = json!(digest(&bytes));
+        let (rejected, _) = run("collect", dir, &inputs, "0", 2, false);
+        fs::write(&file, &before).unwrap();
+        fs::write(&context, &original_context).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read(&context).unwrap(), original_context);
+        assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
+        assert_eq!(
+            rejected["failure"]["message"],
+            "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+        );
+        assert!(rejected.get("verifications").is_none());
+        for path in ["originals", "release-plan.json", "package"] {
+            assert!(!root.join(dir).join(path).exists());
+        }
     }
 
     // A second successful build supplies identical bytes but a new original.
