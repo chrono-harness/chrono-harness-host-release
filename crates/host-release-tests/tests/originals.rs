@@ -1927,6 +1927,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         unreachable!()
     };
     *rust_toolchain = true;
+    loaded.recipe.rust_components = vec!["rustfmt".into(), "clippy".into()];
     needs.push("second".into());
     loaded.recipe.verification_consumers.insert(
         "verify".into(),
@@ -1971,7 +1972,17 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         if job != "collect" {
             calls.push(call(
                 "rustup",
-                &["toolchain", "install", "1.100.1", "--profile", "minimal"],
+                &[
+                    "toolchain",
+                    "install",
+                    "1.100.1",
+                    "--profile",
+                    "minimal",
+                    "--component",
+                    "rustfmt",
+                    "--component",
+                    "clippy",
+                ],
                 "",
             ));
             for name in ["cargo", "rustc"] {
@@ -2046,10 +2057,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 child["exit"] = json!(23);
                 child["stderr"] = json!("child error");
             }
-            if !matches!(
-                dir,
-                "replaced" | "changed-lineage" | "changed-selection" | "changed-receipt"
-            ) {
+            if dir != "replaced" && !dir.starts_with("changed-") {
                 calls.push(child);
             }
         }
@@ -2202,6 +2210,96 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let context = root.join("verify-out/dependency-context.json");
     let before = fs::read(&file).unwrap();
     let original_context = fs::read(&context).unwrap();
+    for (dir, expected) in [
+        ("changed-version", "selected compiler version differs"),
+        (
+            "changed-components",
+            "original registered invocation differs",
+        ),
+        ("changed-priority", "original registered invocation differs"),
+        ("changed-selector", "original registered invocation differs"),
+        (
+            "changed-stdout",
+            "original compiler observation differs from selected receipt",
+        ),
+        (
+            "changed-count",
+            "missing or repeated original compiler-version invocation",
+        ),
+        (
+            "changed-direct",
+            "direct compiler execution differs from selected toolchain",
+        ),
+        ("changed-member", "active compiler membership differs"),
+    ] {
+        let mut changed = ok.clone();
+        let processes = changed["processes"].as_array_mut().unwrap();
+        match dir {
+            "changed-version" => {
+                changed["toolchain"]["versions"]["rustc"] = json!("rustc 1.100.10 (fixture)");
+            }
+            "changed-components" | "changed-priority" => {
+                let install = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "toolchain-install")
+                    .unwrap();
+                let args = install["argv"].as_array_mut().unwrap();
+                assert_eq!(args[7], "rustfmt");
+                assert_eq!(args[9], "clippy");
+                args.swap(7, 9);
+                if dir == "changed-priority" {
+                    processes.retain(|row| row["phase"] != "compiler-version");
+                }
+            }
+            "changed-selector" | "changed-stdout" => {
+                let mut rows = processes
+                    .iter_mut()
+                    .filter(|p| p["phase"] == "compiler-executable");
+                let cargo = rows.next().unwrap();
+                let rustc = rows.next().unwrap();
+                let key = if dir == "changed-selector" {
+                    "argv"
+                } else {
+                    "stdout"
+                };
+                assert_ne!(cargo[key], rustc[key]);
+                rustc[key] = cargo[key].clone();
+            }
+            "changed-count" => {
+                let version = processes
+                    .iter()
+                    .find(|p| p["phase"] == "compiler-version")
+                    .unwrap()
+                    .clone();
+                processes.push(version);
+            }
+            "changed-direct" => {
+                changed["environment"]["RUSTC"] =
+                    changed["execution_tools"]["cargo"]["path"].clone();
+            }
+            "changed-member" => {
+                changed["toolchain"]["active_compilers"]["extra"] = json!({});
+            }
+            _ => unreachable!(),
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let mut inputs = selected.clone();
+        inputs["verify"]["outputs"]["artifact_id"] = json!(digest(&bytes));
+        let (rejected, _) = run("collect", dir, &inputs, "0", 2, false);
+        fs::write(&file, &before).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
+        assert_eq!(
+            rejected["failure"]["message"],
+            format!("E_RELEASE_RECEIPT: {expected}"),
+            "{dir}"
+        );
+        assert!(rejected.get("verifications").is_none());
+        for path in ["originals", "release-plan.json", "package"] {
+            assert!(!root.join(dir).join(path).exists());
+        }
+    }
     for dir in ["changed-lineage", "changed-selection", "changed-receipt"] {
         let mut changed = ok.clone();
         let other = changed["assets"]["tool"]["receipt_sha256"].clone();

@@ -7,9 +7,9 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
-use super::{delivery, same_text};
+use super::{delivery, execution, same_text};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{delivery, same_text};
+use crate::verified_recipe::{delivery, execution, same_text};
 
 verus! {
 pub struct StagedFile<'a> {
@@ -264,6 +264,137 @@ pub(crate) fn select_dependencies<'a,K,T,R,C>(exact: bool, needs: &'a [K], retai
         return Err("E_RELEASE_RECEIPT: retained producer is not a registered dependency".to_string());
     }
     Ok(values)
+}
+
+/// Decoded fields only. File and JSON reads stay at the native boundary.
+pub(crate) struct Toolchain<'a> {
+    pub setting: Option<bool>,
+    pub observed: Option<&'a str>,
+    pub expected: &'a [u8],
+    pub rustc: Option<&'a [u8]>,
+    pub installs: usize,
+    pub versions: usize,
+    pub selectors: usize,
+    pub active: Option<(usize, bool, bool)>,
+    pub direct: Option<(bool, bool, bool)>,
+}
+
+pub(crate) open spec fn setup_failure(t: &Toolchain) -> Option<&'static str> {
+    let env = match t.setting {
+        None => true,
+        Some(b) => t.observed matches Some(s) && s@ == if b { "1"@ } else { "0"@ },
+    };
+    if !env { Some("E_RELEASE_RECEIPT: selected incremental environment differs from recipe") }
+    else if t.rustc.is_none() { Some("E_RELEASE_RECEIPT: missing rustc") }
+    else {
+        let raw = t.rustc.unwrap()@;
+        if !execution::compiler_matches(raw,t.expected@) {
+            Some("E_RELEASE_RECEIPT: selected compiler version differs")
+        } else if t.installs != 1 {
+            Some("E_RELEASE_RECEIPT: missing or repeated original toolchain-install invocation")
+        } else { None }
+    }
+}
+
+fn setup_error(t: &Toolchain) -> (out: Option<&'static str>)
+    ensures out == setup_failure(t),
+{
+    if !incremental_matches(t.setting,t.observed) {
+        return Some("E_RELEASE_RECEIPT: selected incremental environment differs from recipe");
+    }
+    let Some(raw) = t.rustc else { return Some("E_RELEASE_RECEIPT: missing rustc"); };
+    if !execution::compiler_version(raw,t.expected) {
+        return Some("E_RELEASE_RECEIPT: selected compiler version differs");
+    }
+    if t.installs != 1 {
+        return Some("E_RELEASE_RECEIPT: missing or repeated original toolchain-install invocation");
+    }
+    None
+}
+
+pub(crate) open spec fn inventory_failure(t: &Toolchain) -> Option<&'static str> {
+    if t.versions != 2 { Some("E_RELEASE_RECEIPT: missing or repeated original compiler-version invocation") }
+    else if t.selectors != 2 { Some("E_RELEASE_RECEIPT: missing or repeated original compiler-executable invocation") }
+    else if t.active.is_none() { Some("E_RELEASE_RECEIPT: missing original active compilers") }
+    else if t.active != Some((2usize,true,true)) { Some("E_RELEASE_RECEIPT: active compiler membership differs") }
+    else if t.direct.is_some() && t.direct != Some((true,true,true)) {
+        Some("E_RELEASE_RECEIPT: direct compiler execution differs from selected toolchain")
+    } else { None }
+}
+
+pub(crate) fn inventory_error(t: &Toolchain) -> (out: Option<&'static str>)
+    ensures out == inventory_failure(t),
+{
+    if t.versions != 2 { return Some("E_RELEASE_RECEIPT: missing or repeated original compiler-version invocation"); }
+    if t.selectors != 2 { return Some("E_RELEASE_RECEIPT: missing or repeated original compiler-executable invocation"); }
+    let Some((n,c,r)) = t.active else { return Some("E_RELEASE_RECEIPT: missing original active compilers"); };
+    if !compiler_members(n,c,r) { return Some("E_RELEASE_RECEIPT: active compiler membership differs"); }
+    if let Some((path,cargo,rustc)) = t.direct {
+        if !direct_compiler_binding(path,cargo,rustc) {
+            return Some("E_RELEASE_RECEIPT: direct compiler execution differs from selected toolchain");
+        }
+    }
+    None
+}
+
+pub(crate) enum Check {
+    Install,
+    Version,
+    Selector,
+    Executable,
+    Streams,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn inspected<F>(read: F, index: usize, name: &'static str, out: Result<(),String>) -> bool
+    where F: Fn(Check,usize,&'static str) -> Result<(),String>
+{
+    (out.is_err() && read.ensures((Check::Version,index,name),out)) ||
+    (read.ensures((Check::Version,index,name),Ok(())) && (
+        (out.is_err() && read.ensures((Check::Selector,index,name),out)) ||
+        (read.ensures((Check::Selector,index,name),Ok(())) && (
+            (out.is_err() && read.ensures((Check::Executable,index,name),out)) ||
+            (read.ensures((Check::Executable,index,name),Ok(())) &&
+                read.ensures((Check::Streams,index,name),out))))))
+}
+
+fn inspect_compiler<F>(read: &F,index: usize,name: &'static str) -> (out: Result<(),String>)
+    where F: Fn(Check,usize,&'static str) -> Result<(),String>
+    requires forall|step:Check| !(step is Install) ==> #[trigger] read.requires((step,index,name)),
+    ensures inspected(*read,index,name,out),
+{
+    read(Check::Version,index,name)?;
+    read(Check::Selector,index,name)?;
+    read(Check::Executable,index,name)?;
+    read(Check::Streams,index,name)
+}
+
+/// Installation precedes inventory errors. Each compiler consumes its own pair
+/// of records, in producer order, and a failed observation ends the check.
+pub(crate) fn check_toolchain<F>(t: &Toolchain, read: F) -> (out: Result<(),String>)
+    where F: Fn(Check,usize,&'static str) -> Result<(),String>
+    requires
+        setup_failure(t).is_none() ==> read.requires((Check::Install,0usize,"rustup")),
+        setup_failure(t).is_none() && inventory_failure(t).is_none() ==> (forall|step:Check|
+            !(step is Install) ==> #[trigger] read.requires((step,0usize,"cargo"))),
+        setup_failure(t).is_none() && inventory_failure(t).is_none() ==> (forall|step:Check|
+            !(step is Install) ==> #[trigger] read.requires((step,1usize,"rustc"))),
+    ensures match setup_failure(t) {
+        Some(reason) => out matches Err(e) && e@ == reason@,
+        None => (out.is_err() && read.ensures((Check::Install,0usize,"rustup"),out)) ||
+            (read.ensures((Check::Install,0usize,"rustup"),Ok(())) && match inventory_failure(t) {
+                Some(reason) => out matches Err(e) && e@ == reason@,
+                None => (out.is_err() && inspected(read,0,"cargo",out))
+                    || (inspected(read,0,"cargo",Ok(())) && inspected(read,1,"rustc",out)),
+            }),
+    },
+{
+    if let Some(reason) = setup_error(t) { return Err(reason.to_string()); }
+    read(Check::Install,0,"rustup")?;
+    if let Some(reason) = inventory_error(t) { return Err(reason.to_string()); }
+    let names = execution::compiler_names();
+    inspect_compiler(&read,0,names[0])?;
+    inspect_compiler(&read,1,names[1])
 }
 
 pub fn incremental_matches(setting: Option<bool>, observed: Option<&str>) -> (ok: bool)
@@ -787,7 +918,7 @@ fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Val
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c6c1ad11fb05bc682a2d57651fb5f01e5c413ef055782218e6916a176d79093d Decode receipt fields for incremental_matches, compiler_members and direct_compiler_binding. Read and compare the original streams through compiler_observations.
+// verus-boundary cf9abba3964259b416b232d251d163e8d13f16ad188c95bbb16d2b83fdc7c0b0 Project the registered Rust invocation, environment, ordered process rows and JSON identities for check_toolchain. Compare argv and decode original streams with compiler_observations.
 fn verify_toolchain(
     loaded: &Loaded,
     unit: &Unit,
@@ -799,89 +930,79 @@ fn verify_toolchain(
         return Ok(());
     }
     let cfg = &loaded.recipe;
-    let value = &receipt["toolchain"];
-    if !incremental_matches(
-        cfg.rust_incremental,
-        receipt["environment"]["CARGO_INCREMENTAL"].as_str(),
-    ) {
-        return Err(error(
-            "selected incremental environment differs from recipe",
-        ));
-    }
-    if !text(&value["versions"], "rustc")?.starts_with(&format!("rustc {} ", cfg.rust_toolchain)) {
-        return Err(error("selected compiler version differs"));
-    }
-    let mut install = vec![
-        text(&identities["rustup"], "path")?.into(),
-        "toolchain".into(),
-        "install".into(),
-        cfg.rust_toolchain.clone(),
-        "--profile".into(),
-        "minimal".into(),
-    ];
-    for component in &cfg.rust_components {
-        install.extend(["--component".into(), component.clone()]);
-    }
-    argv(phase(receipt, "toolchain-install", 1)?[0], &install)?;
-    let versions = phase(receipt, "compiler-version", 2)?;
-    let selectors = phase(receipt, "compiler-executable", 2)?;
-    let active = value["active_compilers"]
-        .as_object()
-        .ok_or_else(|| error("missing original active compilers"))?;
-    if !compiler_members(
-        active.len(),
-        active.contains_key("cargo"),
-        active.contains_key("rustc"),
-    ) {
-        return Err(error("active compiler membership differs"));
-    }
-    if let Some(rustc) = receipt["environment"].get("RUSTC") {
-        if !direct_compiler_binding(
-            *rustc == active["rustc"]["path"],
-            identities["cargo"] == active["cargo"],
-            identities["rustc"] == active["rustc"],
-        ) {
-            return Err(error(
-                "direct compiler execution differs from selected toolchain",
-            ));
+    use Check::*;
+    let toolchain = &receipt["toolchain"];
+    let active = &toolchain["active_compilers"];
+    let names = active.as_object();
+    let rustup = text(&identities["rustup"], "path")?;
+    let mut installs = Vec::new();
+    let mut versions = Vec::new();
+    let mut selectors = Vec::new();
+    for row in process_list(receipt)? {
+        match row["phase"].as_str() {
+            Some("toolchain-install") => installs.push(row),
+            Some("compiler-version") => versions.push(row),
+            Some("compiler-executable") => selectors.push(row),
+            _ => (),
         }
     }
-    for (index, name) in crate::execution::compiler_names().iter().enumerate() {
-        argv(
+    let t = Toolchain {
+        setting: cfg.rust_incremental,
+        observed: receipt["environment"]["CARGO_INCREMENTAL"].as_str(),
+        expected: cfg.rust_toolchain.as_bytes(),
+        rustc: toolchain["versions"]["rustc"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::as_bytes),
+        installs: installs.len(),
+        versions: versions.len(),
+        selectors: selectors.len(),
+        active: names.map(|m| (m.len(), m.contains_key("cargo"), m.contains_key("rustc"))),
+        direct: receipt["environment"].get("RUSTC").map(|rustc| {
+            (
+                *rustc == active["rustc"]["path"],
+                identities["cargo"] == active["cargo"],
+                identities["rustc"] == active["rustc"],
+            )
+        }),
+    };
+    check_toolchain(&t, |step, index, name| match step {
+        Install => argv(
+            installs[0],
+            &execution::install_args(rustup, &cfg.rust_toolchain, &cfg.rust_components),
+        ),
+        Version => argv(
             versions[index],
-            &[text(&identities[*name], "path")?.into(), "--version".into()],
-        )?;
-        argv(
+            &execution::version_args(text(&identities[name], "path")?),
+        ),
+        Selector => argv(
             selectors[index],
-            &[
-                text(&identities["rustup"], "path")?.into(),
-                "which".into(),
-                "--toolchain".into(),
-                cfg.rust_toolchain.clone(),
-                (*name).into(),
-            ],
-        )?;
-        executable(&active[*name])?;
-        if !compiler_observations(
-            || {
-                Ok::<_, String>(same_text(
-                    observed_text(directory, versions[index])?.trim(),
-                    text(&value["versions"], name)?,
+            &execution::selector_args(rustup, &cfg.rust_toolchain, name),
+        ),
+        Executable => executable(&active[name]),
+        Streams => {
+            if compiler_observations(
+                || {
+                    Ok::<_, String>(same_text(
+                        observed_text(directory, versions[index])?.trim(),
+                        text(&toolchain["versions"], name)?,
+                    ))
+                },
+                || {
+                    Ok(same_text(
+                        observed_text(directory, selectors[index])?.trim(),
+                        text(&active[name], "path")?,
+                    ))
+                },
+            )? {
+                Ok(())
+            } else {
+                Err(error(
+                    "original compiler observation differs from selected receipt",
                 ))
-            },
-            || {
-                Ok(same_text(
-                    observed_text(directory, selectors[index])?.trim(),
-                    text(&active[*name], "path")?,
-                ))
-            },
-        )? {
-            return Err(error(
-                "original compiler observation differs from selected receipt",
-            ));
+            }
         }
-    }
-    Ok(())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
