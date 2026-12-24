@@ -113,7 +113,13 @@ fn dependency_selection_binds_local_and_native_producers_before_reading_rows() {
         select(&loaded, scope, &source, b"?"),
         "ambiguous native producing job",
     );
-    loaded.recipe.native_jobs.remove("two");
+    // A different producing job for the same unit is not a second match.
+    loaded
+        .recipe
+        .native_jobs
+        .get_mut("two")
+        .unwrap()
+        .insert("verify".into(), "other-test".into());
     loaded.recipe.native_frontends.insert(
         "one".into(),
         NativeFrontend {
@@ -139,6 +145,150 @@ fn dependency_selection_binds_local_and_native_producers_before_reading_rows() {
     let remote = select(&loaded, scope, &source, &jobs).unwrap();
     assert_eq!(remote.units["build"].job, "compile");
     assert_eq!(remote.frontend.unwrap().job, "tool");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn receipt_recomputes_mixed_dependencies_before_reading_frontend_metadata() {
+    use chrono_host_release::{
+        receipt::{self, Kind, Lineage, Selection},
+        recipe::{NativeFrontend, Unit},
+    };
+    use sha2::{Digest, Sha256};
+
+    let mut loaded = release_inputs();
+    let Unit::Verify { needs, .. } = &mut loaded.recipe.units[1] else {
+        unreachable!()
+    };
+    needs.push("second".into());
+    loaded.recipe.units.insert(
+        1,
+        Unit::Build {
+            id: "second".into(),
+            manifest: "other.toml".into(),
+            asset: "other".into(),
+            needs: vec![],
+            handoff: "second-out".into(),
+        },
+    );
+    loaded.recipe.native_jobs.insert(
+        "one".into(),
+        [
+            ("build".into(), "compile".into()),
+            ("second".into(), "compile2".into()),
+            ("verify".into(), "test".into()),
+            ("collect".into(), "aggregate".into()),
+        ]
+        .into(),
+    );
+    loaded.recipe.native_frontends.insert(
+        "one".into(),
+        NativeFrontend {
+            job: "tool".into(),
+            directory: "bin".into(),
+            executable: "release".into(),
+            bootstrap_profile: ".chrono-harness/ci/bootstrap.json".into(),
+            bootstrap_report: "report".into(),
+            cost: "read".into(),
+        },
+    );
+    let unit = &loaded.recipe.units[2];
+    let parent = Lineage {
+        kind: Kind::Github,
+        job: "aggregate".into(),
+        run_id: "50".into(),
+        attempt: "2".into(),
+    };
+    let selection = Selection {
+        job: "test".into(),
+        run_id: "50".into(),
+        attempt: "2".into(),
+        artifact_id: "13".into(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("verify-out");
+    fs::create_dir(&dir).unwrap();
+    let original = |path: &str, bytes: &[u8]| {
+        fs::write(dir.join(path), bytes).unwrap();
+        let sha = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        json!({"path":path,"size":bytes.len(),"sha256":sha})
+    };
+    let old = json!({"job":"compile","run_id":"40","attempt":"1","artifact_id":"10"});
+    let current = json!({"job":"compile2","run_id":"50","attempt":"1","artifact_id":"11"});
+    let frontend = json!({"job":"tool","run_id":"50","attempt":"1","artifact_id":"12"});
+    let rows = json!({"compile":{"result":"skipped","outputs":{"artifact_id":""}},
+        "compile2":{"result":"success","outputs":{"run_id":"50","attempt":"1","artifact_id":"11"}},
+        "tool":{"result":"success","outputs":{"run_id":"50","attempt":"1","artifact_id":"12"}}});
+    let receipt = json!({"schema":"chrono-release-unit/v1","status":"passed","failure":null,
+        "context":{},"unit":unit.value(),"lineage":{"kind":"github","job":"test","run_id":"50","attempt":"2"},
+        "started_ns":1,"finished_ns":2,"processes":[{"exit_code":0,
+            "stdout":original("stdout",b""),"stderr":original("stderr",b"")}],
+        "retained_selections":{"compile":old},"selected":{"build":old,"second":current},
+        "frontend_selection":frontend});
+    let check = |rows: &Value, mut record: Value, expected: &str| {
+        record["dependency_input"] = original(
+            "dependency-context.json",
+            &serde_json::to_vec(rows).unwrap(),
+        );
+        fs::write(
+            dir.join("receipt.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let result = receipt::read(&loaded, &root, &json!({}), &parent, unit, &selection);
+        assert_eq!(
+            result.err().unwrap(),
+            format!("E_RELEASE_RECEIPT: {expected}")
+        );
+    };
+    // Deliberately omit the next input. No frontend command should be reached.
+    check(
+        &rows,
+        receipt.clone(),
+        "missing original frontend metadata reference",
+    );
+    let mut wrong = receipt.clone();
+    wrong["frontend_selection"]["artifact_id"] = json!("14");
+    check(
+        &rows,
+        wrong,
+        "selected dependencies differ from original current input",
+    );
+    let mut extra = receipt.clone();
+    extra["retained_selections"]["tool"] = frontend;
+    check(
+        &rows,
+        extra.clone(),
+        "retained producer is not a registered dependency",
+    );
+    let mut bad_frontend = rows.clone();
+    bad_frontend["tool"]["result"] = json!("failure");
+    check(
+        &bad_frontend,
+        receipt.clone(),
+        "failed or incompatible current dependency: tool",
+    );
+    check(
+        &bad_frontend,
+        extra.clone(),
+        "retained producer is not a registered dependency",
+    );
+    let mut broken = rows.clone();
+    broken["compile"]["outputs"]["artifact_id"] = json!("10");
+    let first = "skipped dependency differs from retained producer: compile";
+    check(&broken, receipt.clone(), first);
+    broken["compile2"]["result"] = json!("failure");
+    check(&broken, extra.clone(), first);
+    broken["compile"] = rows["compile"].clone();
+    check(
+        &broken,
+        extra,
+        "failed or incompatible current dependency: compile2",
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1896,7 +2046,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 child["exit"] = json!(23);
                 child["stderr"] = json!("child error");
             }
-            if !matches!(dir, "replaced" | "changed-lineage" | "changed-selection") {
+            if !matches!(
+                dir,
+                "replaced" | "changed-lineage" | "changed-selection" | "changed-receipt"
+            ) {
                 calls.push(child);
             }
         }
@@ -2043,13 +2196,13 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         );
     }
 
-    // Change only one consumption table. Rebind the verifier's input and
-    // receipt bytes so the original reader succeeds before the collector acts.
+    // Rebind the outer receipt in all cases. Only changed-selection also
+    // rebinds the dependency input, so it passes the reader before collection.
     let file = root.join("verify-out/receipt.json");
     let context = root.join("verify-out/dependency-context.json");
     let before = fs::read(&file).unwrap();
     let original_context = fs::read(&context).unwrap();
-    for dir in ["changed-lineage", "changed-selection"] {
+    for dir in ["changed-lineage", "changed-selection", "changed-receipt"] {
         let mut changed = ok.clone();
         let other = changed["assets"]["tool"]["receipt_sha256"].clone();
         assert!(other.is_string());
@@ -2057,14 +2210,16 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             assert_ne!(changed["assets"]["other"]["receipt_sha256"], other);
             changed["assets"]["other"]["receipt_sha256"] = other;
         } else {
-            let mut deps: Value = serde_json::from_slice(&original_context).unwrap();
             assert_ne!(changed["selected"]["second"]["artifact_id"], other);
             changed["selected"]["second"]["artifact_id"] = other.clone();
-            deps["second"]["outputs"]["artifact_id"] = other;
-            let input = serde_json::to_vec(&deps).unwrap();
-            fs::write(&context, &input).unwrap();
-            changed["dependency_input"]["sha256"] = json!(digest(&input));
-            changed["dependency_input"]["size"] = json!(input.len());
+            if dir == "changed-selection" {
+                let mut deps: Value = serde_json::from_slice(&original_context).unwrap();
+                deps["second"]["outputs"]["artifact_id"] = other;
+                let input = serde_json::to_vec(&deps).unwrap();
+                fs::write(&context, &input).unwrap();
+                changed["dependency_input"]["sha256"] = json!(digest(&input));
+                changed["dependency_input"]["size"] = json!(input.len());
+            }
         }
         let bytes = serde_json::to_vec(&changed).unwrap();
         fs::write(&file, &bytes).unwrap();
@@ -2078,7 +2233,11 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
         assert_eq!(
             rejected["failure"]["message"],
-            "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+            if dir == "changed-receipt" {
+                "E_RELEASE_RECEIPT: selected dependencies differ from original current input"
+            } else {
+                "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+            }
         );
         assert!(rejected.get("verifications").is_none());
         for path in ["originals", "release-plan.json", "package"] {

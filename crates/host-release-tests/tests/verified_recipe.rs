@@ -1573,6 +1573,54 @@ impl policy::receipt::Field for ToolField {
 }
 
 #[cfg(verus_keep_ghost)]
+fn receipt_sources_and_mixed_selection() {
+    use policy::receipt::{dependency_source, select_dependencies};
+    proof { reveal_strlit("job"); reveal_strlit("unit"); }
+    let matches = [7u8,8u8];
+    let local = dependency_source(true,"job","job",&matches);
+    let wrong = dependency_source(true,"job","unit",&matches);
+    let ambiguous = dependency_source(false,"job","job",&matches);
+    assert(local == Ok(None) && wrong.is_err() && ambiguous.is_err());
+    let needs = [1u8,2u8];
+    let mixed = select_dependencies(true,&needs,
+        |id:&u8| -> (r:Option<Result<u8,String>>)
+            ensures r == if *id == 1 { Some(Ok(41)) } else { None }
+            { if *id == 1 { Some(Ok(41)) } else { None } },
+        |id:&u8| -> (r:Result<u8,String>) requires *id == 2, ensures r == Ok(42) { Ok(42) },
+        true);
+    assert(mixed matches Ok(v) && v@ =~= seq![41u8,42u8]);
+    let broken = |_:&u8| -> (r:Option<Result<u8,String>>)
+        ensures r matches Some(Err(e)) && e@ == "skipped"@
+        { Some(Err("skipped".to_string())) };
+    let unused = |_:&u8| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let invalid = select_dependencies(true,&needs,broken,unused,false);
+    assert forall|p:Seq<u8>| #[trigger] policy::receipt::selected_prefix(&needs,broken,unused,p)
+        implies p.len() == 0 by {
+        if p.len() > 0 { assert(policy::receipt::chosen(&needs[0],broken,unused,Ok(p[0]))); }
+    }
+    assert(invalid matches Err(e) && e@ == "skipped"@);
+    let incomplete = select_dependencies(false,&needs,
+        |_:&u8| -> (r:Option<Result<u8,String>>) requires false { None },
+        |_:&u8| -> (r:Result<u8,String>) requires false { Ok(0) }, false);
+    assert(incomplete matches Err(e) && e@ == "E_RELEASE_RECEIPT: current dependency membership differs from registered needs"@);
+    let extra = select_dependencies(true,&[1u8],
+        |_:&u8| -> (r:Option<Result<u8,String>>) ensures r == None { None },
+        |_:&u8| -> (r:Result<u8,String>) ensures r == Ok(1) { Ok(1) }, false);
+    assert(extra matches Err(e) && e@ == "E_RELEASE_RECEIPT: retained producer is not a registered dependency"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_checks_both_recomputed_selections() {
+    use policy::receipt::selection_matches;
+    let a = ToolField(1);
+    let b = ToolField(2);
+    let same = selection_matches(&a,&a,&b,|| -> (v:ToolField) ensures v.0 == 2 { ToolField(2) });
+    let units = selection_matches(&a,&b,&b,|| -> (v:ToolField) requires false { ToolField(2) });
+    let frontend = selection_matches(&a,&a,&b,|| -> (v:ToolField) ensures v.0 == 1 { ToolField(1) });
+    assert(same && !units && !frontend);
+}
+
+#[cfg(verus_keep_ghost)]
 fn verifier_checks_every_producer_and_asset() {
     use policy::receipt::{Consumption, associated, verifier_inputs};
     proof {
