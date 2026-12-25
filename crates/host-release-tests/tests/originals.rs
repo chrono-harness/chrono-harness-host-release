@@ -2962,23 +2962,29 @@ fn run_cli(
     vars: &[(&str, &str)],
 ) -> std::process::Output {
     use std::{
-        io::Write,
+        io::{Seek, Write},
         process::{Command, Stdio},
     };
-    let mut child = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+    // Argument-only routes can exit without reading stdin. Make all input
+    // available before launch, even if the child finishes before spawn returns.
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        let mut file = tempfile::tempfile_in(root).unwrap();
+        file.write_all(input).unwrap();
+        file.rewind().unwrap();
+        Stdio::from(file)
+    };
+    Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
         .env_clear()
         .env("PATH", root)
         .envs(vars.iter().copied())
         .current_dir(root)
         .arg(command)
         .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
+        .stdin(stdin)
+        .output()
+        .unwrap()
 }
 
 #[cfg(not(verus_keep_ghost))]
