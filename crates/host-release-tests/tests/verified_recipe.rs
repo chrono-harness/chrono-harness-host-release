@@ -103,6 +103,109 @@ fn local_receipt_is_exact_and_cleanup_is_secondary() {
 
 
 #[cfg(verus_keep_ghost)]
+fn binding_args_strict() {
+    use policy::native_delivery::{adoption_args,adoption_pair};
+    let members = ["alpha","beta"];
+    let args = adoption_args("h 1","m","d",&members);
+    assert(args.len() == 11);
+    assert(args@[0]@ == "adopt"@ && args@[1]@ == "--host-root"@ && args@[2]@ == "h 1"@);
+    assert(args@[3]@ == "--manifest"@ && args@[4]@ == "m"@);
+    assert(args@[5]@ == "--source-dir"@ && args@[6]@ == "d"@);
+    assert(adoption_pair(args@,members@,0) && adoption_pair(args@,members@,1));
+    assert(args@[7]@ == "--tool"@ && args@[8]@ == "alpha"@);
+    assert(args@[9]@ == "--tool"@ && args@[10]@ == "beta"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn binding_issuer_strict() {
+    use policy::native_delivery::{selected_delivery,publication_lineage};
+    proof {
+        reveal_strlit("1"); reveal_strlit("01"); reveal_strlit("2");
+        reveal_strlit("r"); reveal_strlit("s"); reveal_strlit("p");
+    }
+    let issuer = ["p","r","1"];
+    expect_recipe(publication_lineage(true,&issuer,&issuer));
+    expect_recipe(!publication_lineage(false,&issuer,&issuer));
+    expect_recipe(!publication_lineage(true,&["p","r","01"],&issuer));
+    expect_recipe(!publication_lineage(true,&["p","r","2"],&issuer));
+    expect_recipe(!publication_lineage(true,&["p","s","1"],&issuer));
+    expect_recipe(!publication_lineage(true,&["s","r","1"],&issuer));
+    let previous = selected_delivery(Some("success"),"r","r",2,
+        || -> (r:Result<u64,u8>) ensures r == Ok(1u64) { Ok(1u64) },
+        || -> (r:Result<(),u8>) ensures r == Ok(()) { Ok(()) });
+    assert(previous == Ok(true));
+    let foreign = selected_delivery(Some("success"),"r","s",2,
+        || -> (r:Result<u64,u8>) requires false { Err(1u8) },
+        || -> (r:Result<(),u8>) requires false { Err(2u8) });
+    assert(foreign == Ok(false));
+    let future = selected_delivery(Some("success"),"r","r",2,
+        || -> (r:Result<u64,u8>) ensures r == Ok(3u64) { Ok(3u64) },
+        || -> (r:Result<(),u8>) requires false { Err(2u8) });
+    assert(future == Ok(false));
+    let bad_id = selected_delivery(Some("success"),"r","r",2,
+        || -> (r:Result<u64,u8>) ensures r == Ok(2u64) { Ok(2u64) },
+        || -> (r:Result<(),u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(bad_id == Err(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn binding_command_strict() {
+    use policy::native_delivery::command_output;
+    let error = command_output(Err::<(i32,u8),i32>(32i32),
+        |_:i32| -> (e:i32) requires false { 0 });
+    assert(error == Err(32i32));
+    let failure = command_output(Ok((37i32,1u8)),
+        |code:i32| -> (e:i32) requires code == 37 ensures e == code { code });
+    assert(failure == Err(37i32));
+    let ok = command_output(Ok((0i32,4u8)),
+        |_:i32| -> (e:i32) requires false { 0 });
+    assert(ok == Ok(4u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn binding_source_strict() {
+    use policy::native_delivery::delivery_source;
+    let revision = |i:u8, rev:&'static str| -> (r:Result<(u8,String),String>)
+        requires (i == 0 && rev@ == "HEAD"@) || (i == 1 && rev@ == "HEAD^{tree}"@)
+        ensures r is Ok && (r->Ok_0).0 == i+1 &&
+            (r->Ok_0).1@ == (if i == 0 { "c"@ } else { "t"@ })
+    {
+        Ok((i+1, if i == 0 { "c".to_string() } else { "t".to_string() }))
+    };
+    let clean = delivery_source(0u8,revision,
+        |n:u8| -> (r:Result<String,String>) requires n == 2
+            ensures r is Ok && (r->Ok_0)@.len() == 0 { Ok(String::new()) });
+    assert(clean is Ok && (clean->Ok_0).0@ == "c"@ && (clean->Ok_0).1@ == "t"@);
+    proof { reveal_strlit("\n"); }
+    let dirty = delivery_source(0u8,revision,
+        |n:u8| -> (r:Result<String,String>) requires n == 2
+            ensures r is Ok && (r->Ok_0)@ == "\n"@ { Ok("\n".to_string()) });
+    assert(dirty is Err && (dirty->Err_0)@ == "E_RELEASE_DELIVERY: delivery requires fixed clean source"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn binding_final_check_strict() {
+    use policy::native_delivery::finish_installation;
+    proof { reveal_strlit("c"); reveal_strlit("t"); reveal_strlit("x"); }
+    let no_read = finish_installation("c","t",Err::<u8,String>("install".to_string()),
+        || -> (o:Result<(String,String),String>) requires false { Err("git".to_string()) });
+    assert(no_read is Err && (no_read->Err_0)@ == "install"@);
+    let failed = finish_installation("c","t",Ok(5u8),
+        || -> (o:Result<(String,String),String>) ensures o is Err && (o->Err_0)@ == "git"@
+            { Err("git".to_string()) });
+    assert(failed is Err && (failed->Err_0)@ == "git"@);
+    let observe = || -> (o:Result<(String,String),String>)
+        ensures o is Ok && (o->Ok_0).0@ == "c"@ && (o->Ok_0).1@ == "t"@
+        { Ok(("c".to_string(),"t".to_string())) };
+    let same = finish_installation("c","t",Ok(5u8),observe);
+    let commit = finish_installation("x","t",Ok(5u8),observe);
+    let tree = finish_installation("c","x",Ok(5u8),observe);
+    assert(same == Ok(5u8));
+    assert(commit is Err && (commit->Err_0)@ == "E_RELEASE_DELIVERY: source changed during installation"@);
+    assert(tree is Err && (tree->Err_0)@ == "E_RELEASE_DELIVERY: source changed during installation"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn installation_adoption_strict() {
     use policy::native_delivery::adopted_host;
     let lock = Some(".chrono-harness/distribution.json");

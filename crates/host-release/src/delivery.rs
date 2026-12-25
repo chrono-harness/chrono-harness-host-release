@@ -369,6 +369,160 @@ pub fn process_receipt(no_failure: bool, no_signal: bool, same_exit: bool) -> (a
     ensures accepted == (no_failure && no_signal && same_exit),
 { no_failure && no_signal && same_exit }
 
+pub(crate) open spec fn adoption_pair(args:Seq<String>, members:Seq<&str>, i:int) -> bool {
+    args[7+2*i]@ == "--tool"@ && args[8+2*i]@ == members[i]@
+}
+
+/// Build adoption consumes the whole member set in the order supplied by
+/// the sorted recipe projection. Each value occupies its own argument.
+pub(crate) fn adoption_args(host:&str, manifest:&str, directory:&str, members:&[&str])
+    -> (args:Vec<String>)
+    ensures
+        args.len() == 7 + 2 * members.len(),
+        args@[0]@ == "adopt"@ && args@[1]@ == "--host-root"@ && args@[2]@ == host@,
+        args@[3]@ == "--manifest"@ && args@[4]@ == manifest@,
+        args@[5]@ == "--source-dir"@ && args@[6]@ == directory@,
+        forall|i:int| 0 <= i < members.len() ==>
+            #[trigger] adoption_pair(args@,members@,i),
+{
+    let mut args = vec!["adopt".to_string(),"--host-root".to_string(),host.to_string(),
+        "--manifest".to_string(),manifest.to_string(),"--source-dir".to_string(),directory.to_string()];
+    let ghost prefix = args@;
+    let mut i = 0;
+    while i < members.len()
+        invariant i <= members.len(), args.len() == 7 + 2*i, args@.take(7) == prefix,
+            forall|j:int| 0 <= j < i ==>
+                #[trigger] adoption_pair(args@,members@,j),
+        decreases members.len() - i,
+    {
+        let ghost previous = args@;
+        args.push("--tool".to_string());
+        args.push(members[i].to_string());
+        assert(args@.take(7) =~= prefix);
+        assert forall|j:int| 0 <= j <= i implies #[trigger] adoption_pair(args@,members@,j) by {
+            if j < i { assert(adoption_pair(previous,members@,j)); }
+        }
+        i += 1;
+    }
+    args
+}
+
+/// A nonzero exit takes precedence over any output, even invalid text.
+pub(crate) fn command_output<T,E,F:FnOnce(i32)->E>(reply:Result<(i32,T),E>, failure:F)
+    -> (out:Result<T,E>)
+    requires match reply { Ok((code,_)) => code != 0 ==> failure.requires((code,)), Err(_) => true },
+    ensures match reply {
+        Err(e) => out == Err(e),
+        Ok((code,bytes)) => if code == 0 { out == Ok(bytes) }
+            else { out matches Err(e) && failure.ensures((code,),e) },
+    },
+{
+    let (code,bytes) = reply?;
+    if code != 0 { return Err(failure(code)); }
+    Ok(bytes)
+}
+
+/// Keep the current job and run checks ahead of attempt parsing. A prior
+/// successful attempt is eligible. The artifact is parsed only afterwards.
+pub(crate) fn selected_delivery<E,A,I>(result:Option<&str>, run:&str, selected:&str,
+    limit:u64, attempt:A, artifact:I) -> (out:Result<bool,E>)
+    where A:FnOnce()->Result<u64,E>, I:FnOnce()->Result<(),E>,
+    requires
+        policy::text_pair((result,"success")) && run@ == selected@ ==> attempt.requires(()),
+        policy::text_pair((result,"success")) && run@ == selected@ &&
+            (exists|n:u64| n <= limit && #[trigger] attempt.ensures((),Ok(n))) ==> artifact.requires(()),
+    ensures
+        if !policy::text_pair((result,"success")) || run@ != selected@ { out == Ok(false) }
+        else {
+            (out matches Err(e) && attempt.ensures((),Err(e))) ||
+            exists|n:u64| #[trigger] attempt.ensures((),Ok(n)) &&
+                if n > limit { out == Ok(false) }
+                else { (out matches Err(e) && artifact.ensures((),Err(e))) ||
+                    (artifact.ensures((),Ok(())) && out == Ok(true)) }
+        },
+{
+    if !policy::text_fields(&[(result,"success")]) || !str::eq(run,selected) { return Ok(false); }
+    let value = attempt();
+    assert(attempt.ensures((),value));
+    let n = value?;
+    if n > limit { return Ok(false); }
+    assert(attempt.ensures((),Ok(n)));
+    artifact()?;
+    Ok(true)
+}
+
+/// The decoder trims only the two revision strings. Any bytes from status
+/// signal a changed checkout. Never read a later result after an error.
+pub(crate) fn delivery_source<C,Q,S>(session:C, revision:Q, status:S)
+    -> (out:Result<(String,String),String>)
+    where Q:Fn(C,&'static str)->Result<(C,String),String>, S:FnOnce(C)->Result<String,String>,
+    requires
+        revision.requires((session,"HEAD")),
+        forall|c:C,commit:String| #[trigger] revision.ensures((session,"HEAD"),Ok((c,commit)))
+            ==> revision.requires((c,"HEAD^{tree}")),
+        forall|c:C,commit:String,d:C,tree:String| #[trigger] revision.ensures((session,"HEAD"),Ok((c,commit)))
+            && #[trigger] revision.ensures((c,"HEAD^{tree}"),Ok((d,tree))) ==> status.requires((d,)),
+    ensures
+        (out matches Err(e) && revision.ensures((session,"HEAD"),Err(e))) ||
+        exists|c:C,commit:String| #[trigger] revision.ensures((session,"HEAD"),Ok((c,commit))) && (
+            (out matches Err(e) && revision.ensures((c,"HEAD^{tree}"),Err(e))) ||
+            exists|d:C,tree:String| #[trigger] revision.ensures((c,"HEAD^{tree}"),Ok((d,tree))) && (
+                (out matches Err(e) && status.ensures((d,),Err(e))) ||
+                exists|s:String| #[trigger] status.ensures((d,),Ok(s)) &&
+                    if s@.len() == 0 { out == Ok((commit,tree)) }
+                    else { out is Err && (out->Err_0)@ == "E_RELEASE_DELIVERY: delivery requires fixed clean source"@ }
+            )),
+{
+    let head = revision(session,"HEAD");
+    assert(revision.ensures((session,"HEAD"),head));
+    let (c,commit) = head?;
+    assert(revision.ensures((session,"HEAD"),Ok((c,commit))));
+    let observed = revision(c,"HEAD^{tree}");
+    assert(revision.ensures((c,"HEAD^{tree}"),observed));
+    let (d,tree) = observed?;
+    assert(revision.ensures((c,"HEAD^{tree}"),Ok((d,tree))));
+    let state = status(d);
+    assert(status.ensures((d,),state));
+    let changes = state?;
+    assert(status.ensures((d,),Ok(changes)));
+    if !changes.is_empty() { return Err("E_RELEASE_DELIVERY: delivery requires fixed clean source".to_string()); }
+    Ok((commit,tree))
+}
+
+/// Compare strings exactly. In particular, a zero-padded attempt in a
+/// receipt is not the selection emitted by a successful producer.
+pub(crate) fn publication_lineage(github:bool, actual:&[&str;3], selected:&[&str;3])
+    -> (ok:bool)
+    ensures ok == (github && forall|i:int| 0 <= i < 3 ==> actual@[i]@ == selected@[i]@),
+{
+    github && recipe::ordered_members(actual,selected)
+}
+
+/// An installer error outranks any later source observation. On success,
+/// both the commit and the tree must still name the original input.
+pub(crate) fn finish_installation<T,F>(commit:&str, tree:&str, installed:Result<T,String>, read:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Result<(String,String),String>,
+    requires installed is Ok ==> read.requires(()),
+    ensures match installed {
+        Err(e) => out == Err(e),
+        Ok(value) => (out matches Err(e) && read.ensures((),Err(e))) ||
+            exists|c:String,t:String| #[trigger] read.ensures((),Ok((c,t))) &&
+                if c@ == commit@ && t@ == tree@ { out == Ok(value) }
+                else { out is Err && (out->Err_0)@ == "E_RELEASE_DELIVERY: source changed during installation"@ },
+    },
+{
+    let value = installed?;
+    let observed = read();
+    assert(read.ensures((),observed));
+    let (current,current_tree) = observed?;
+    assert(read.ensures((),Ok((current,current_tree))));
+    if !str::eq(current.as_str(),commit) || !str::eq(current_tree.as_str(),tree) {
+        return Err("E_RELEASE_DELIVERY: source changed during installation".to_string());
+    }
+    Ok(value)
+}
+
 /// Only the requested release may adopt these two fixed host paths.
 pub(crate) fn adopted_host(version:&str, actual:Option<&str>, lock:Option<&str>,
     bootstrap:Option<&str>) -> (ok:bool)
@@ -640,7 +794,7 @@ fn positive(s: &str) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cbd1d96140c0ed2e71203c79bd2b7033665bd08ac2614cf28d1288a0f16f0d95 Read the GitHub needs row and decode the producer selection.
+// verus-boundary 5876bf7336bf036f00630493d001ff8664d34b7d8f0c13e9f8fef08d41f08b47 Project the current GitHub needs row and parse canonical IDs for selected_delivery.
 pub fn select(
     job: &str,
     needs: &Value,
@@ -657,16 +811,21 @@ pub fn select(
         run_id: text(outputs, "run_id")?.into(),
         attempt: text(outputs, "attempt")?.into(),
     };
-    if row["result"] != "success" || selected.run_id != run || positive(&selected.attempt)? > limit
-    {
+    if !selected_delivery(
+        row["result"].as_str(),
+        run,
+        &selected.run_id,
+        limit,
+        || positive(&selected.attempt),
+        || positive(&selected.artifact_id).map(|_| ()),
+    )? {
         return Err(error(format!("current dependency cannot select {job}")));
     }
-    positive(&selected.artifact_id)?;
     Ok(selected)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 74efebbacafaaf2f6532d0eb96e203f8d23ca5b7f7717e7b98f0da2b468e83a8 Open the platform package and original streams for passed_unit, original_spans, package_name, package_matches and file comparisons.
+// verus-boundary 69cf66c99545eef1c63e4def5ef20df6a0d3e25e18218b65ea5a47070ac475cf Read the platform package, original streams, fields and file measurements for publication_lineage, passed_unit, original_spans, package_name and package_matches.
 pub fn verify_package(
     root: &Path,
     loaded: &Loaded,
@@ -678,12 +837,11 @@ pub fn verify_package(
     let report = recipe::read_json(&directory, "receipt.json")?;
     let lineage: receipt::Lineage =
         serde_json::from_value(report["lineage"].clone()).map_err(error)?;
-    let expected = receipt::Lineage {
-        kind: receipt::Kind::Github,
-        run_id: selected.run_id.clone(),
-        attempt: selected.attempt.clone(),
-        job: selected.job.clone(),
-    };
+    let matched = publication_lineage(
+        lineage.kind == receipt::Kind::Github,
+        &[&lineage.job, &lineage.run_id, &lineage.attempt],
+        &[&selected.job, &selected.run_id, &selected.attempt],
+    );
     let start = report["started_ns"]
         .as_u64()
         .ok_or_else(|| error("missing collector start"))?;
@@ -694,7 +852,7 @@ pub fn verify_package(
         report["schema"].as_str(),
         report["status"].as_str(),
         report.get("failure") == Some(&Value::Null),
-        lineage == expected,
+        matched,
         report["unit"] == serde_json::to_value(&loaded.recipe.collector).map_err(error)?,
     ) || !crate::verified_recipe::delivery::original_spans(
         start,
@@ -912,36 +1070,41 @@ pub(crate) fn workflow_preflight(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4889fff2e57747632534d4d14a8eec7dff2226383517f221dd9dc69e37c3646d Run the delivery subprocess and return its original exit and response bytes.
+// verus-boundary ed9ebeb0327bff8a0b35e5fc549b4062975715e78d596ff6cbe5873c2a744eeb Pass the command result and the original program name to command_output and its exit diagnostic.
 fn checked(
     executor: &mut impl Commands,
     program: &str,
     args: &[String],
 ) -> Result<Vec<u8>, String> {
-    let reply = executor.execute(program, args)?;
-    if reply.exit != 0 {
-        return Err(error(format!("original {program} exited {}", reply.exit)));
-    }
-    Ok(reply.stdout)
+    let reply = executor.execute(program, args).map(|r| (r.exit, r.stdout));
+    command_output(reply, |code| {
+        error(format!("original {program} exited {code}"))
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 32a75b03751e657c7c2365a4d009fce2841d131a46a497b97517492aa96a1046 Read the source commit and tree from Git.
+// verus-boundary b989a42ee5d94ccf08af034d34abfe4a16d8d249c0b8bdd58506dda00009f595 Query Git and decode UTF-8 for delivery_source. Trim only the revision strings.
 fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
-    let mut query = |args: &[&str]| -> Result<String, String> {
-        String::from_utf8(checked(
-            executor,
-            "git",
-            &args.iter().map(|v| (*v).into()).collect::<Vec<_>>(),
-        )?)
-        .map_err(error)
-    };
-    let commit = query(&["rev-parse", "HEAD"])?.trim().to_owned();
-    let tree = query(&["rev-parse", "HEAD^{tree}"])?.trim().to_owned();
-    if !query(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
-        return Err(error("delivery requires fixed clean source"));
-    }
-    Ok((commit, tree))
+    delivery_source(
+        executor,
+        |commands, revision| {
+            let bytes = checked(commands, "git", &["rev-parse".into(), revision.into()])?;
+            let text = String::from_utf8(bytes).map_err(error)?;
+            Ok((commands, text.trim().to_owned()))
+        },
+        |commands| {
+            let bytes = checked(
+                commands,
+                "git",
+                &[
+                    "status".into(),
+                    "--porcelain".into(),
+                    "--untracked-files=normal".into(),
+                ],
+            )?;
+            String::from_utf8(bytes).map_err(error)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1325,7 +1488,7 @@ fn adoption_result(bytes: &[u8], version: &str) -> Result<(), String> {
 
 /// 安装使用原发布产物；命令边界在测试中模拟，安装结果由实际安装器产生。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9df67cdd92b7b8b013dba466259c34c71edd538107a9e29bf519e906c122f653 Project the receipt and manifest for publication_receipt, manifest_matches and installation_files. Supply original files and command results to check_rows and install_launcher.
+// verus-boundary da29973c68aa0673d09052c8aedb4aea96b0249dec51ef077ae159b5960af518 Project receipt and manifest fields for publication_receipt, manifest_matches and installation_files. Supply paths, sorted members, originals and command responses to adoption_args, check_rows and install_launcher.
 pub fn install_release(
     publication: &Path,
     host: &Path,
@@ -1391,22 +1554,15 @@ pub fn install_release(
             let program =
                 no_symlink_parents(&directory, &package_name("chrono-distribution", platform))?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(error)?;
-            let mut args = vec![
-                "adopt".into(),
-                "--host-root".into(),
-                host.to_str().ok_or("invalid install host")?.into(),
-                "--manifest".into(),
+            let args = adoption_args(
+                host.to_str().ok_or("invalid install host")?,
                 directory
                     .join("release.json")
                     .to_str()
-                    .ok_or("invalid manifest path")?
-                    .into(),
-                "--source-dir".into(),
-                directory.to_str().ok_or("invalid release path")?.into(),
-            ];
-            for name in members {
-                args.extend(["--tool".into(), name.clone()]);
-            }
+                    .ok_or("invalid manifest path")?,
+                directory.to_str().ok_or("invalid release path")?,
+                &members.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
             let adopted = checked(
                 commands,
                 program.to_str().ok_or("invalid installer path")?,
@@ -1530,7 +1686,7 @@ pub fn verify_installation_stdout(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary aeba02cde7a1e7d8e6323d22fb8d157bb9b643f86a0575a9e1b88c4b80176d6e Bind the selected workflow receipt, Git observations and installer environment and write the original outcome.
+// verus-boundary 52efe59e5c4b2f781463cd5cabe16bda384cb027bcbfe4bfe0c40a3e50ed24a5 Supply JSON, selected workflow jobs, frontend and Git observations to publication_lineage and finish_installation. Write the resulting receipt.
 pub fn install(
     root: &Path,
     output: &Path,
@@ -1589,14 +1745,11 @@ pub fn install(
         let published = recipe::read_json(&publication, "receipt.json")?;
         let lineage: receipt::Lineage =
             serde_json::from_value(published["lineage"].clone()).map_err(error)?;
-        if lineage
-            != (receipt::Lineage {
-                kind: receipt::Kind::Github,
-                run_id: selected.run_id,
-                attempt: selected.attempt,
-                job: selected.job,
-            })
-        {
+        if !publication_lineage(
+            lineage.kind == receipt::Kind::Github,
+            &[&lineage.job, &lineage.run_id, &lineage.attempt],
+            &[&selected.job, &selected.run_id, &selected.attempt],
+        ) {
             return Err(error("selected publication lineage differs"));
         }
         let declared = loaded
@@ -1642,11 +1795,8 @@ pub fn install(
             &config.publication.repository,
             &public_launcher,
             &mut executor,
-        )?;
-        if source(&mut executor)? != (commit, tree) {
-            return Err(error("source changed during installation"));
-        }
-        Ok(installed)
+        );
+        finish_installation(&commit, &tree, installed, || source(&mut executor))
     })();
     match &outcome {
         Ok(result) => {
