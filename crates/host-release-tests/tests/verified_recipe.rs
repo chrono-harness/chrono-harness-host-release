@@ -51,6 +51,72 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn retained_platform_binds_system_and_architecture() {
+    use policy::recipe::preview::retained_platform;
+    proof {
+        reveal_strlit("Linux"); reveal_strlit("linux-"); reveal_strlit("x64");
+        reveal_strlit("linux-x64"); reveal_strlit("linux-aarch64");
+        reveal_strlit("macos-"); reveal_strlit("macos-aarch64"); reveal_strlit("macos-x64");
+        reveal_strlit("Darwin"); reveal_strlit("aarch64"); reveal_strlit("arm64");
+    }
+    assert("linux-x64"@ =~= "linux-"@ + "x64"@);
+    assert("macos-x64"@ =~= "macos-"@ + "x64"@);
+    assert("macos-aarch64"@ =~= "macos-"@ + "aarch64"@);
+    let linux = retained_platform(Some("Linux"),Some("x64"),"linux-x64");
+    let mac = retained_platform(Some("Darwin"),Some("aarch64"),"macos-aarch64");
+    let intel = retained_platform(Some("Darwin"),Some("x64"),"macos-x64");
+    let other = retained_platform(Some("Linux"),Some("x64"),"linux-aarch64");
+    let absent = retained_platform(Some("Darwin"),None,"macos-x64");
+    assert(linux == Some(("Linux","x64")) && mac == Some(("Darwin","arm64")));
+    assert(intel == Some(("Darwin","x64")) && other == None && absent == None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn public_size_and_receipt_identity_are_independent() {
+    use policy::recipe::preview::{retained_public,retained_receipt,ReceiptError,retained_fields};
+    proof {
+        reveal_strlit("sha256:"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("sha256:a"); reveal_strlit("receipt.json");
+    }
+    assert("sha256:a"@ =~= "sha256:"@ + "a"@);
+    let good = retained_public(Some("uploaded"),&ToolField(4),&ToolField(4),Some("sha256:a"),"a");
+    let short = retained_public(Some("uploaded"),&ToolField(3),&ToolField(4),Some("sha256:a"),"a");
+    let raw = retained_public(Some("uploaded"),&ToolField(4),&ToolField(4),Some("a"),"a");
+    let missing = retained_public(None,&ToolField(4),&ToolField(4),Some("sha256:a"),"a");
+    assert(good && !short && !raw && !missing);
+    let stale = retained_fields(&[(&ToolField(1),&ToolField(1)),(&ToolField(2),&ToolField(3))]);
+    assert(!stale) by {
+        if stale {
+            let fields = [(&ToolField(1),&ToolField(1)),(&ToolField(2),&ToolField(3))];
+            assert(policy::receipt::Field::equals(fields@[1].0,fields@[1].1));
+        }
+    }
+    let inherited = retained_receipt(Some("b"),None,None,"a");
+    let current = retained_receipt(None,Some("receipt.json"),Some("b"),"a");
+    let matched = retained_receipt(Some("a"),Some("receipt.json"),Some("a"),"a");
+    assert(inherited == Err(ReceiptError::Inherited));
+    assert(current == Err(ReceiptError::Declared) && matched == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn retained_job_order<'a,F>(rows:Seq<(&'a str,&'a u8)>,required:Set<Seq<char>>,
+    read:F, path:Seq<u8>, values:Seq<(&'a str,u8)>)
+    where F: Fn(u8,&'a str,&'a u8) -> Result<(u8,u8),String>,
+    requires rows.len() == 2, path.len() == 3,
+        !required.contains(rows[0].0@), required.contains(rows[1].0@),
+        policy::recipe::preview::origin_prefix(rows,required,read,path,2,values),
+    ensures values.len() == 1, values[0].0 == rows[1].0,
+        path[1] == path[0],
+        read.ensures((path[0],rows[1].0,rows[1].1),Ok((path[2],values[0].1))),
+{
+    use policy::recipe::preview::origin_prefix;
+    reveal_with_fuel(origin_prefix,3);
+    assert(values.len() > 0);
+    assert(origin_prefix(rows,required,read,path.drop_last(),1,values.drop_last()));
+    assert(origin_prefix(rows,required,read,path.drop_last().drop_last(),0,values.drop_last()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn origin_requires_the_same_attempt_and_publication() {
     use policy::native_delivery::{unavailable,preview_receipt,published_id};
     let request = policy::native_delivery::attempt_endpoint("x/y","29","2");
