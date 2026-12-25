@@ -420,25 +420,31 @@ fn consume_one<A: PendingAssets>(pending: &mut A, row: ObservedAsset)
     else { Err(PublicationAssetError::DifferentBytes) }
 }
 
+pub open spec fn asset_result(
+    before: Map<Seq<char>,Seq<char>>, rows: &[ObservedAsset],
+    after: Map<Seq<char>,Seq<char>>, result: Result<(),(usize,PublicationAssetError)>,
+) -> bool {
+    match result {
+        Ok(()) => after == remaining_after(before,rows@,rows.len() as int)
+            && forall|j:int| 0 <= j < rows.len() ==>
+                pinned_row(remaining_after(before,rows@,j),#[trigger] rows@[j]),
+        Err((i,cause)) => i < rows.len()
+            && (forall|j:int| 0 <= j < i ==>
+                pinned_row(remaining_after(before,rows@,j),#[trigger] rows@[j]))
+            && match cause {
+                PublicationAssetError::MissingName => rows@[i as int].0 is None,
+                PublicationAssetError::UnexpectedName => rows@[i as int].0 is Some
+                    && !remaining_after(before,rows@,i as int).contains_key(rows@[i as int].0.unwrap()@),
+                PublicationAssetError::DifferentBytes => rows@[i as int].0 is Some
+                    && remaining_after(before,rows@,i as int).contains_key(rows@[i as int].0.unwrap()@)
+                    && !pinned_row(remaining_after(before,rows@,i as int),rows@[i as int]),
+            },
+    }
+}
+
 pub fn consume_assets<A: PendingAssets>(pending: &mut A, rows: &[ObservedAsset])
     -> (result: Result<(),(usize,PublicationAssetError)>)
-    ensures
-        match result {
-            Ok(()) => final(pending).pins() == remaining_after(old(pending).pins(),rows@,rows.len() as int)
-                && forall|j:int| 0 <= j < rows.len() ==>
-                    pinned_row(remaining_after(old(pending).pins(),rows@,j),#[trigger] rows@[j]),
-            Err((i,cause)) => i < rows.len()
-                && (forall|j:int| 0 <= j < i ==>
-                    pinned_row(remaining_after(old(pending).pins(),rows@,j),#[trigger] rows@[j]))
-                && match cause {
-                    PublicationAssetError::MissingName => rows@[i as int].0 is None,
-                    PublicationAssetError::UnexpectedName => rows@[i as int].0 is Some
-                        && !remaining_after(old(pending).pins(),rows@,i as int).contains_key(rows@[i as int].0.unwrap()@),
-                    PublicationAssetError::DifferentBytes => rows@[i as int].0 is Some
-                        && remaining_after(old(pending).pins(),rows@,i as int).contains_key(rows@[i as int].0.unwrap()@)
-                        && !pinned_row(remaining_after(old(pending).pins(),rows@,i as int),rows@[i as int]),
-                },
-        },
+    ensures asset_result(old(pending).pins(), rows, final(pending).pins(), result),
 {
     let mut i=0;
     while i < rows.len()
@@ -770,6 +776,115 @@ pub fn publication_state(has_release: bool, reference: u8, draft: Option<bool>, 
         0 if reference == 1 => 2,
         _ => 3,
     }
+}
+
+pub(crate) fn publication_request(
+    preview: bool, core: &str, parts: &[&str], serial: Option<&str>, hashes: &[&str],
+) -> (result: Result<(), &'static str>)
+    ensures
+        if !(parts.len() == 3
+            && (forall|i:int| 0 <= i < parts.len() ==> decimal(parts@[i].spec_bytes(),true))
+            && match serial { Some(s) => preview && decimal(s.spec_bytes(),false), None => !preview })
+        { result == Err::<(),&str>("tag does not identify the selected publication channel") }
+        else if forall|i:int| 0 <= i < hashes.len() ==> hashes@[i].spec_bytes().len() == 64
+            && lower_hex(hashes@[i].spec_bytes())
+        { result == Ok::<(),&str>(()) }
+        else { result == Err::<(),&str>("invalid expected publication digest") },
+{
+    let valid = if preview { consumer_series(false,core,parts,core,serial) }
+        else { version_numbers(parts) && serial.is_none() };
+    if !valid { return Err("tag does not identify the selected publication channel"); }
+    if !valid_pins(hashes) { return Err("invalid expected publication digest"); }
+    Ok(())
+}
+
+fn valid_pins(hashes: &[&str]) -> (valid: bool)
+    ensures valid == (forall|i:int| 0 <= i < hashes.len() ==>
+        #[trigger] hashes@[i].spec_bytes().len() == 64 && lower_hex(hashes@[i].spec_bytes())),
+{
+    for i in 0..hashes.len()
+        invariant forall|j:int| 0 <= j < i ==> hashes@[j].spec_bytes().len() == 64
+            && lower_hex(hashes@[j].spec_bytes()),
+    {
+        if !valid_digest(hashes[i]) { return false; }
+    }
+    true
+}
+
+/// Read the outstanding set on the very same map that consumed the upload rows.
+pub(crate) trait PublicationInventory: PendingAssets {
+    fn remaining(&self) -> (n: usize)
+        ensures (n == 0) == (self.pins() == Map::empty());
+}
+
+pub(crate) struct ExistingRelease<'a> {
+    pub id: Option<u64>,
+    pub tag: Option<&'a str>,
+    pub preview: Option<bool>,
+    pub draft: Option<bool>,
+    pub target: Option<&'a str>,
+    pub assets: Option<&'a [ObservedAsset<'a>]>,
+}
+
+pub(crate) enum PublicationFailure {
+    Identity,
+    NoAssets,
+    Asset((usize, PublicationAssetError)),
+    Conflict,
+}
+
+pub(crate) fn decide_publication<A: PublicationInventory>(
+    pending: &mut A, tag: &str, preview: bool, source: &str, reference: u8,
+    release: Option<ExistingRelease>,
+) -> (result: Result<(&'static str,bool),PublicationFailure>)
+    ensures match release {
+        None => final(pending).pins() == old(pending).pins() && result ==
+            (if reference < 2 { Ok(("create",reference == 0)) } else { Err(PublicationFailure::Conflict) }),
+        Some(r) => {
+            if !(positive_spec(r.id) && text_pair((r.tag,tag)) && r.preview == Some(preview)) {
+                result == Err(PublicationFailure::Identity) && final(pending).pins() == old(pending).pins()
+            } else if r.assets is None {
+                result == Err(PublicationFailure::NoAssets) && final(pending).pins() == old(pending).pins()
+            } else {
+                let rows = r.assets.unwrap();
+                let pins = final(pending).pins();
+                match result {
+                    Err(PublicationFailure::Asset(failure)) =>
+                        asset_result(old(pending).pins(),rows,pins,Err(failure)),
+                    _ => asset_result(old(pending).pins(),rows,pins,Ok(())) && result ==
+                        (if reference < 2 && r.draft == Some(true)
+                            && (reference == 1 || text_pair((r.target,source))) {
+                                Ok(("resume",reference == 0))
+                        } else if reference == 1 && r.draft == Some(false) && pins == Map::empty() {
+                            Ok(("replay",false))
+                        } else { Err(PublicationFailure::Conflict) }),
+                }
+            }
+        },
+    },
+{
+    let present = release.is_some();
+    let (draft,target) = match release {
+        None => (None,None),
+        Some(r) => {
+            if !positive(r.id) || !text_fields(&[(r.tag,tag)]) || r.preview != Some(preview) {
+                return Err(PublicationFailure::Identity);
+            }
+            let Some(rows) = r.assets else { return Err(PublicationFailure::NoAssets); };
+            if let Err(failure) = consume_assets(pending,rows) {
+                return Err(PublicationFailure::Asset(failure));
+            }
+            (r.draft,r.target)
+        },
+    };
+    let missing = pending.remaining();
+    let action = match publication_state(present,reference,draft,target,source,missing) {
+        0 => "create",
+        1 => "resume",
+        2 => "replay",
+        _ => return Err(PublicationFailure::Conflict),
+    };
+    Ok((action,reference == 0))
 }
 
 pub fn checksum_lines(expected: &[&str], observed: &[&str]) -> (valid: bool)

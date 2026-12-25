@@ -836,6 +836,64 @@ fn publication_preserves_provider_order_and_sorted_missing_names() {
     ] {
         assert_eq!(decide(rows).unwrap_err(), first_error);
     }
+    // One of two required files is missing. A public release cannot be repaired.
+    let conflict = "release or tag conflicts with the selected publication";
+    let identity = "existing release identity or channel differs";
+    let channel = "tag does not identify the selected publication channel";
+    let pin = "invalid expected publication digest";
+    let state = |q: &Value| publication(q.to_string().as_bytes());
+    let mut q = json!({
+        "kind":"state", "source":sha, "tag":"v1.2.0", "prerelease":false,
+        "assets":{"tool":digest,"NOTICE":digest},
+        "reference":{"ref":"refs/tags/v1.2.0","object":{"type":"commit","sha":sha}},
+        "release":{"id":9,"tag_name":"v1.2.0","prerelease":false,"draft":false,"assets":[asset]}
+    });
+    assert_eq!(state(&q).unwrap_err(), conflict);
+    let mut notice = asset.clone();
+    notice["name"] = json!("NOTICE");
+    q["release"]["assets"] = json!([asset, notice]);
+    assert_eq!(
+        state(&q).unwrap(),
+        json!({"action":"replay","create_tag":false,"missing":[]})
+    );
+    for (path, bad, expected) in [
+        ("/release/id", json!(0), identity),
+        ("/release/tag_name", json!("v1.2.1"), identity),
+        ("/release/prerelease", json!(true), identity),
+        ("/release/prerelease", Value::Null, identity),
+        ("/release/assets", json!({}), "missing release assets array"),
+        ("/reference/object/sha", json!("c".repeat(40)), conflict),
+        ("/reference", Value::Null, conflict),
+        ("/release/draft", Value::Null, conflict),
+        ("/tag", json!("v1.2.0-alpha.1"), channel),
+        ("/tag", json!("v01.2.0"), channel),
+        ("/prerelease", json!(true), channel),
+        ("/assets/tool", json!("z".repeat(64)), pin),
+    ] {
+        let mut other = q.clone();
+        *other.pointer_mut(path).unwrap() = bad;
+        assert_eq!(state(&other).unwrap_err(), expected, "{other}");
+    }
+    q["reference"] = Value::Null;
+    q["prerelease"] = json!(true);
+    q["tag"] = json!("v1.2.0-alpha.2");
+    q["release"] = json!({"id":8,"tag_name":q["tag"],"prerelease":true,
+        "draft":true,"assets":[notice],"target_commitish":sha});
+    assert_eq!(
+        state(&q).unwrap(),
+        json!({"action":"resume","create_tag":true,"missing":["tool"]})
+    );
+    q["release"]["target_commitish"] = json!("other");
+    assert_eq!(state(&q).unwrap_err(), conflict);
+    q["release"] = Value::Null;
+    assert_eq!(
+        state(&q).unwrap(),
+        json!({"action":"create","create_tag":true,"missing":["NOTICE","tool"]})
+    );
+    q["assets"]["tool"] = json!("");
+    assert_eq!(state(&q).unwrap_err(), pin);
+    q["tag"] = json!("v1.2.0-alpha.0");
+    assert_eq!(state(&q).unwrap_err(), channel);
 }
 
 #[test]
