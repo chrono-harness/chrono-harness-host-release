@@ -8963,8 +8963,10 @@ mod dependency_landing {
             {"jobs":[job("Select landed dependency","Select the landed commit")]},
             {"jobs":[job(&format!("Check landed {merge}"),"Check the landed commit")]}
         ]);
-        for case in ["PR", "CodeQL", "closed", "unlinked", "manual", "stale"] {
-            let pr = matches!(case, "PR" | "closed" | "stale");
+        for case in [
+            "PR", "CodeQL", "closed", "open", "unlinked", "manual", "stale",
+        ] {
+            let pr = matches!(case, "PR" | "closed" | "open" | "stale");
             let event = if case == "manual" {
                 "workflow_dispatch"
             } else {
@@ -8991,9 +8993,10 @@ mod dependency_landing {
                 let branch = "dependabot/github_actions/dev/update";
                 let mut pull = data["pull"].clone();
                 pull["head"]["ref"] = json!(branch);
-                if case == "closed" {
+                if matches!(case, "closed" | "open") {
                     pull["merged"] = json!(false);
-                    pull["state"] = json!("closed");
+                    pull["state"] = json!(case);
+                    pull["auto_merge"]["merge_method"] = json!("merge");
                 }
                 let check = json!({"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
                     "event":"pull_request","id":771,"run_attempt":2,"run_number":37,
@@ -9066,6 +9069,7 @@ mod dependency_landing {
                     result.unwrap_err(),
                     "recovery requires an eligible dependency merge"
                 ),
+                "open" => assert_eq!(result.unwrap_err(), "the checked PR has not merged"),
                 "closed" | "unlinked" => {
                     assert_eq!(result.unwrap().fields(), [("mode", "complete".into())])
                 }
@@ -9392,21 +9396,169 @@ mod dependency_landing {
         }
     }
 
-    #[test]
-    fn one_protected_write_then_readback_for_success_and_conflict() {
+    const CHECK: &str = ".github/workflows/check.yml";
+
+    fn checked_pull() -> (Value, Value, Value) {
         let data = fixture();
         let mut merged = data["pull"].clone();
         merged["head"]["ref"] = json!("dependabot/tool");
-        let head = merged["head"]["sha"].as_str().unwrap().to_string();
-        let sha = merged["merge_commit_sha"].as_str().unwrap();
         let mut open = merged.clone();
         open["state"] = json!("open");
         open["merged"] = json!(false);
         open["auto_merge"]["merge_method"] = json!("merge");
-        let workflow = ".github/workflows/check.yml";
-        let run = json!({"head_sha":head,"head_branch":"dependabot/tool","event":"pull_request",
-            "path":workflow,"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+        let run = json!({"head_sha":merged["head"]["sha"],"head_branch":"dependabot/tool","event":"pull_request",
+            "path":CHECK,"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
             "status":"completed","conclusion":"success","actor":{"login":"dependabot[bot]"},"id":30,"run_attempt":2});
+        (run, open, merged)
+    }
+
+    fn checked_event(replay: &mut Replay, run: &Value) -> Result<Option<Value>, String> {
+        let result = select_event(
+            &mut EventSource {
+                commands: replay,
+                authenticated: true,
+            },
+            REPO,
+            "workflow_run",
+            &json!({"workflow_run":run}),
+            Some(CHECK),
+        );
+        replay.drained();
+        result
+    }
+
+    #[test]
+    fn checked_pull_rejects_a_different_source_before_listing() {
+        for (field, value) in [
+            ("/head_repository/full_name", "another/repo"),
+            ("/repository/full_name", "another/repo"),
+            ("/event", "push"),
+            ("/path", ".github/workflows/other.yml"),
+            ("/status", "in_progress"),
+            ("/conclusion", "failure"),
+            ("/actor/login", "github-actions[bot]"),
+            ("/head_branch", "dependabot-tool"),
+            ("/head_sha", "short"),
+        ] {
+            let (mut run, _, _) = checked_pull();
+            *run.pointer_mut(field).unwrap() = json!(value);
+            assert_eq!(
+                checked_event(&mut Replay::new(), &run).unwrap_err(),
+                "expected the successful dependency PR check for this repository",
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_pull_validates_matching_numbers_before_uniqueness() {
+        let (run, open, _) = checked_pull();
+        let head = run["head_sha"].as_str().unwrap();
+        let mut other = open.clone();
+        other["head"]["repo"]["full_name"] = json!("other/repo");
+        other["number"] = Value::Null;
+        let mut bad = open.clone();
+        bad["number"] = Value::Null;
+        let missing = "expected one Dependabot PR at the checked head";
+        for (rows, error) in [
+            (json!([other]), missing),
+            (json!([open, open]), missing),
+            (json!([open, open, bad]), "invalid number"),
+        ] {
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &rows,
+            );
+            assert_eq!(checked_event(&mut replay, &run).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn checked_pull_stops_before_an_unauthorized_write() {
+        let (run, open, _) = checked_pull();
+        let head = run["head_sha"].as_str().unwrap();
+        let identity = "dependency PR identity changed after its check";
+        let denied = "checked PR has no authorized native auto-merge; inspect and rerun this check";
+        for (field, value, error) in [
+            ("/draft", json!(true), denied),
+            ("/head/repo/fork", json!(true), denied),
+            ("/auto_merge/enabled_by/login", json!("other"), denied),
+            ("/auto_merge/merge_method", json!("squash"), denied),
+            ("/state", json!("unknown"), denied),
+            ("/number", json!(109), identity),
+            ("/user/login", json!("other"), identity),
+            ("/base/ref", json!("main"), identity),
+            ("/base/repo/full_name", json!("other/repo"), identity),
+            ("/head/repo/full_name", json!("other/repo"), identity),
+            ("/head/ref", json!("dependabot/different"), identity),
+            ("/head/sha", json!("a".repeat(40)), identity),
+        ] {
+            let mut detail = open.clone();
+            detail["draft"] = json!(false);
+            detail["head"]["repo"]["fork"] = json!(false);
+            *detail.pointer_mut(field).unwrap() = value;
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &json!([open]),
+            );
+            replay.read(true, "pulls/108".into(), &detail);
+            assert_eq!(
+                checked_event(&mut replay, &run).unwrap_err(),
+                error,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_write_must_land_the_checked_head_and_return_the_same_commit() {
+        let (run, mut open, merged) = checked_pull();
+        open["auto_merge"]["merge_method"] = json!("MeRgE");
+        let head = run["head_sha"].as_str().unwrap();
+        let stale = "protected merge did not land the checked head; inspect and rerun this check";
+        for (field, value, error) in [
+            ("/head/sha", json!("a".repeat(40)), stale),
+            ("/number", json!(109), stale),
+            ("/merged", json!(false), stale),
+            (
+                "/merge_commit_sha",
+                json!("b".repeat(40)),
+                "protected merge and PR record disagree",
+            ),
+        ] {
+            let mut after = merged.clone();
+            *after.pointer_mut(field).unwrap() = value;
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &json!([open]),
+            );
+            replay.read(true, "pulls/108".into(), &open);
+            replay.put(
+                head,
+                200,
+                json!({"merged":true,"sha":merged["merge_commit_sha"]}),
+            );
+            replay.read(true, "pulls/108".into(), &after);
+            assert_eq!(
+                checked_event(&mut replay, &run).unwrap_err(),
+                error,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_protected_write_then_readback_for_success_and_conflict() {
+        let (run, open, merged) = checked_pull();
+        let head = run["head_sha"].as_str().unwrap();
+        let sha = merged["merge_commit_sha"].as_str().unwrap();
+        let data = fixture();
         for status in [200, 405, 409, 403] {
             let mut replay = Replay::new();
             replay.read(
@@ -9415,21 +9567,12 @@ mod dependency_landing {
                 &json!([open]),
             );
             replay.read(true, "pulls/108".into(), &open);
-            replay.put(&head, status, json!({"merged":true,"sha":sha}));
+            replay.put(head, status, json!({"merged":true,"sha":sha}));
             if status != 403 {
                 replay.read(true, "pulls/108".into(), &merged);
                 replay.read(true, format!("git/commits/{sha}"), &data["commit"]);
             }
-            let result = select_event(
-                &mut EventSource {
-                    commands: &mut replay,
-                    authenticated: true,
-                },
-                REPO,
-                "workflow_run",
-                &json!({"workflow_run":run}),
-                Some(workflow),
-            );
+            let result = checked_event(&mut replay, &run);
             if status == 403 {
                 assert!(result.unwrap_err().contains("HTTP 403"));
             } else {
@@ -9438,7 +9581,6 @@ mod dependency_landing {
                 assert_eq!(value["pr_check_run"], 30);
                 assert_eq!(value["pr_check_attempt"], 2);
             }
-            replay.drained();
         }
     }
 }

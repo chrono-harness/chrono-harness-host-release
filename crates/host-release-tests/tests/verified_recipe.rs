@@ -1785,6 +1785,64 @@ fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn checked_pr_binds_the_workflow_branch_and_head(sha: &[u8], branch: &[u8])
+    requires sha.len() == 40, delivery::lower_hex(sha@),
+        policy::workflow_identity::segment(branch@, 0, "dependabot/".spec_bytes()),
+{
+    use policy::template_plan::{checked_pr_source, checked_pr_identity, checked_pr_number};
+    let run = [Some("pull_request"), Some("check"), Some("completed"), Some("success"), Some("dependabot[bot]")];
+    let valid = checked_pr_source(true, &run, "check", branch, sha);
+    let other = checked_pr_source(true, &run, "other", branch, sha);
+    let fork = checked_pr_source(false, &run, "check", branch, sha);
+    assert(valid && !other && !fork);
+    let row = [Some("dependabot[bot]"), Some("dev"), Some("owner/repo"), Some("owner/repo"),
+        Some("dependabot/tool"), Some("head")];
+    let matched = checked_pr_identity(&row, "owner/repo", "dependabot/tool", "head");
+    let stale = checked_pr_identity(&row, "owner/repo", "dependabot/tool", "new");
+    assert(matched && !stale);
+    let none = checked_pr_number(&[]);
+    let one = checked_pr_number(&[7]);
+    let two = checked_pr_number(&[7,7]);
+    assert(none.is_err() && one == Ok(7) && two.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn checked_pr_respects_read_only_and_closed_before_write() {
+    use policy::template_plan::{checked_pr_action, CheckedPr};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("MeRgE");
+        assert(vstd::string::is_ascii("MeRgE"));
+        assert(policy::template_plan::merge_word("MeRgE".spec_bytes()));
+    }
+    let who = Some("github-actions[bot]");
+    let open = Some("open");
+    let method = Some("MeRgE");
+    let closed = checked_pr_action(Some(1), 1, true, Some(false), Some("closed"), false, None, None, None, None);
+    let landed = checked_pr_action(Some(1), 1, true, Some(true), Some("closed"), false, None, None, None, None);
+    let changed = checked_pr_action(Some(1), 1, false, Some(true), Some("closed"), false, None, None, None, None);
+    assert(closed == Ok(CheckedPr::Ignore) && landed == Ok(CheckedPr::Read) && changed.is_err());
+    let read = checked_pr_action(Some(1), 1, true, Some(false), open, false, None, None, who, method);
+    let draft = checked_pr_action(Some(1), 1, true, Some(false), open, true, Some(true), None, who, method);
+    let fork = checked_pr_action(Some(1), 1, true, Some(false), open, true, None, Some(true), who, method);
+    let write = checked_pr_action(Some(1), 1, true, Some(false), open, true, None, None, who, method);
+    assert(read == Err("the checked PR has not merged") && draft.is_err() && fork.is_err());
+    assert(write == Ok(CheckedPr::Merge));
+}
+
+#[cfg(verus_keep_ghost)]
+fn checked_pr_rechecks_after_a_single_write() {
+    use policy::template_plan::checked_pr_readback;
+    let raced = checked_pr_readback(Some(7),7,Some(true),true,None,Some("actual"));
+    let confirmed = checked_pr_readback(Some(7),7,Some(true),true,Some("actual"),Some("actual"));
+    let mismatch = checked_pr_readback(Some(7),7,Some(true),true,Some("other"),Some("actual"));
+    let wrong_head = checked_pr_readback(Some(7),7,Some(true),false,Some("other"),Some("actual"));
+    assert(raced.is_ok() && confirmed.is_ok());
+    assert(mismatch == Err("protected merge and PR record disagree"));
+    assert(wrong_head == Err("protected merge did not land the checked head; inspect and rerun this check"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn codeql_association_is_unique_even_for_a_late_match() {
     use policy::template_plan::unique_landing;
     let none = unique_landing(100, |_:usize| -> (ok:bool) ensures !ok { false });

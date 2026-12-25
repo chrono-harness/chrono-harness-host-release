@@ -372,6 +372,122 @@ pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
     ensures accepted == (merger && automatic),
 { merger && automatic }
 
+/// The ordinary PR check is a separate source from the dynamic CodeQL run.
+pub(crate) fn checked_pr_source(repositories: bool, fields: &[Option<&str>; 5],
+    workflow: &str, branch: &[u8], revision: &[u8]) -> (ok: bool)
+    ensures ok == (repositories && text_pair((fields@[0], "pull_request"))
+        && text_pair((fields@[1], workflow)) && text_pair((fields@[2], "completed"))
+        && text_pair((fields@[3], "success")) && text_pair((fields@[4], "dependabot[bot]"))
+        && super::workflow_identity::segment(branch@, 0, "dependabot/".spec_bytes())
+        && revision.len() == 40 && super::delivery::lower_hex(revision@)),
+{
+    let pairs = [(fields[0], "pull_request"), (fields[1], workflow), (fields[2], "completed"),
+        (fields[3], "success"), (fields[4], "dependabot[bot]")];
+    let valid = text_fields(&pairs);
+    proof {
+        if !valid {
+            let i = choose|i:int| 0 <= i < pairs.len() && !text_pair(pairs@[i]);
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+        }
+    }
+    repositories && valid && matches_at(branch, 0, "dependabot/".as_bytes())
+        && super::component_pin::source_commit(revision)
+}
+
+/// Apply the same identity to association rows, details and post-merge readback.
+pub(crate) fn checked_pr_identity(fields: &[Option<&str>; 6],
+    repo: &str, branch: &str, revision: &str) -> (ok: bool)
+    ensures ok == (text_pair((fields@[0], "dependabot[bot]")) && text_pair((fields@[1], "dev"))
+        && text_pair((fields@[2], repo)) && text_pair((fields@[3], repo))
+        && text_pair((fields@[4], branch)) && text_pair((fields@[5], revision))),
+{
+    let pairs = [(fields[0], "dependabot[bot]"), (fields[1], "dev"), (fields[2], repo),
+        (fields[3], repo), (fields[4], branch), (fields[5], revision)];
+    let valid = text_fields(&pairs);
+    proof {
+        if !valid {
+            let i = choose|i:int| 0 <= i < pairs.len() && !text_pair(pairs@[i]);
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
+        }
+    }
+    valid
+}
+
+/// Check uniqueness only after decoding all matching numbers in response order.
+pub(crate) fn checked_pr_number(numbers: &[u64]) -> (out: Result<u64, &'static str>)
+    ensures out == (if numbers.len() == 1 { Ok(numbers@[0]) }
+        else { Err("expected one Dependabot PR at the checked head") }),
+{
+    if numbers.len() != 1 { return Err("expected one Dependabot PR at the checked head"); }
+    Ok(numbers[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckedPr { Ignore, Read, Merge }
+
+pub(crate) open spec fn merge_word(bytes: Seq<u8>) -> bool {
+    bytes.len() == 5 && (bytes[0] == b'm' || bytes[0] == b'M')
+        && (bytes[1] == b'e' || bytes[1] == b'E') && (bytes[2] == b'r' || bytes[2] == b'R')
+        && (bytes[3] == b'g' || bytes[3] == b'G') && (bytes[4] == b'e' || bytes[4] == b'E')
+}
+
+/// Preserve the selector's ASCII case-insensitive comparison with "merge".
+pub(crate) fn merge_method(method: Option<&str>) -> (ok: bool)
+    ensures ok == (method is Some && merge_word(method.unwrap().spec_bytes())),
+{
+    let Some(method) = method else { return false; };
+    let bytes = method.as_bytes();
+    bytes.len() == 5 && matches!(bytes[0], b'm' | b'M') && matches!(bytes[1], b'e' | b'E')
+        && matches!(bytes[2], b'r' | b'R') && matches!(bytes[3], b'g' | b'G')
+        && matches!(bytes[4], b'e' | b'E')
+}
+
+/// Closed PRs are ignored even for the read-only planner. A merged PR never needs a write.
+pub(crate) fn checked_pr_action(number: Option<u64>, expected: u64, identity: bool,
+    merged: Option<bool>, state: Option<&str>, may_merge: bool, draft: Option<bool>,
+    fork: Option<bool>, enabled: Option<&str>, method: Option<&str>) -> (out: Result<CheckedPr, &'static str>)
+    ensures out == (if number != Some(expected) || !identity {
+        Err("dependency PR identity changed after its check")
+    } else if merged == Some(true) { Ok(CheckedPr::Read) }
+    else if text_pair((state, "closed")) { Ok(CheckedPr::Ignore) }
+    else if !may_merge { Err("the checked PR has not merged") }
+    else if text_pair((state, "open")) && draft != Some(true) && fork != Some(true)
+        && text_pair((enabled, "github-actions[bot]")) && method is Some
+        && merge_word(method.unwrap().spec_bytes()) { Ok(CheckedPr::Merge) }
+    else { Err("checked PR has no authorized native auto-merge; inspect and rerun this check") }),
+{
+    if number != Some(expected) || !identity {
+        return Err("dependency PR identity changed after its check");
+    }
+    if merged == Some(true) { return Ok(CheckedPr::Read); }
+    if text_fields(&[(state, "closed")]) { return Ok(CheckedPr::Ignore); }
+    if !may_merge { return Err("the checked PR has not merged"); }
+    if merge_allowed(text_fields(&[(state, "open")]), draft == Some(true), fork == Some(true),
+        text_fields(&[(enabled, "github-actions[bot]")]), merge_method(method)) {
+        Ok(CheckedPr::Merge)
+    } else {
+        Err("checked PR has no authorized native auto-merge; inspect and rerun this check")
+    }
+}
+
+/// A conflict may provide no SHA, but it never excuses a stale head or unmerged PR.
+pub(crate) fn checked_pr_readback(number: Option<u64>, expected: u64, merged: Option<bool>,
+    identity: bool, response: Option<&str>, observed: Option<&str>) -> (out: Result<(), &'static str>)
+    ensures out == (if number != Some(expected) || merged != Some(true) || !identity {
+        Err("protected merge did not land the checked head; inspect and rerun this check")
+    } else if response is Some && !text_pair((observed, response.unwrap())) {
+        Err("protected merge and PR record disagree")
+    } else { Ok(()) }),
+{
+    if number != Some(expected) || merged != Some(true) || !identity {
+        return Err("protected merge did not land the checked head; inspect and rerun this check");
+    }
+    if let Some(sha) = response {
+        if !text_fields(&[(observed, sha)]) { return Err("protected merge and PR record disagree"); }
+    }
+    Ok(())
+}
+
 /// CodeQL is a dynamic run. The normal release workflow accepts different events.
 pub(crate) fn codeql_source(repositories: bool, fields: &[Option<&str>; 5], revision: &[u8]) -> (ok: bool)
     ensures ok == (repositories
@@ -1276,7 +1392,7 @@ pub mod host {
             let pr = self.get(repo, &format!("pulls/{n}"))?;
             self.verified_merge(repo, n, revision, &pr)
         }
-        // verus-boundary 155fb51547a5f4198883a54e8b8ebf7c57af1e2bfb642956deca23297ade4545 Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary dda12ed82d59074ad3b3b7492c921ba758ae22ac1ebd601d5fa936facb9309f3 Project GitHub JSON, decode matching numbers in page order and execute the selected read or merge request.
         fn pull_check(
             &mut self,
             repo: &str,
@@ -1287,71 +1403,74 @@ pub mod host {
             let revision = field(run, "head_sha")?;
             let branch = field(run, "head_branch")?;
             check(
-                same_repo(run, repo)
-                    && run["event"] == "pull_request"
-                    && run["path"] == workflow
-                    && run["status"] == "completed"
-                    && run["conclusion"] == "success"
-                    && run["actor"]["login"] == "dependabot[bot]"
-                    && branch.starts_with("dependabot/")
-                    && sha(revision),
+                super::checked_pr_source(
+                    same_repo(run, repo),
+                    &[
+                        run["event"].as_str(),
+                        run["path"].as_str(),
+                        run["status"].as_str(),
+                        run["conclusion"].as_str(),
+                        run["actor"]["login"].as_str(),
+                    ],
+                    workflow,
+                    branch.as_bytes(),
+                    revision.as_bytes(),
+                ),
                 "expected the successful dependency PR check for this repository",
             )?;
             let rows = self.all_pages(repo, &format!("commits/{revision}/pulls"))?;
             let matches = |pr: &Value| {
-                pr["user"]["login"] == "dependabot[bot]"
-                    && pr["base"]["ref"] == "dev"
-                    && pr["base"]["repo"]["full_name"] == repo
-                    && pr["head"]["repo"]["full_name"] == repo
-                    && pr["head"]["ref"] == branch
-                    && pr["head"]["sha"] == revision
+                super::checked_pr_identity(
+                    &[
+                        pr["user"]["login"].as_str(),
+                        pr["base"]["ref"].as_str(),
+                        pr["base"]["repo"]["full_name"].as_str(),
+                        pr["head"]["repo"]["full_name"].as_str(),
+                        pr["head"]["ref"].as_str(),
+                        pr["head"]["sha"].as_str(),
+                    ],
+                    repo,
+                    branch,
+                    revision,
+                )
             };
             let numbers = rows
                 .iter()
                 .filter(|p| matches(p))
                 .map(|p| integer(p, "number"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let [n] = numbers.as_slice() else {
-                return Err("expected one Dependabot PR at the checked head".into());
-            };
+            let n = super::checked_pr_number(&numbers)?;
             let mut pr = self.get(repo, &format!("pulls/{n}"))?;
-            check(
-                pr["number"] == *n && matches(&pr),
-                "dependency PR identity changed after its check",
-            )?;
-            if pr["merged"] != true {
-                if pr["state"] == "closed" {
-                    return Ok(None);
-                }
-                check(may_merge, "the checked PR has not merged")?;
-                let auto = &pr["auto_merge"];
-                check(
-                    super::merge_allowed(
-                        pr["state"] == "open",
-                        pr["draft"] == true,
-                        pr["head"]["repo"]["fork"] == true,
-                        auto["enabled_by"]["login"] == "github-actions[bot]",
-                        auto["merge_method"]
-                            .as_str()
-                            .is_some_and(|m| m.eq_ignore_ascii_case("merge")),
-                    ),
-                    "checked PR has no authorized native auto-merge; inspect and rerun this check",
-                )?;
-                let response = self.merge(repo, *n, revision)?;
-                pr = self.get(repo, &format!("pulls/{n}"))?;
-                check(
-                    pr["number"] == *n && pr["merged"] == true && matches(&pr),
-                    "protected merge did not land the checked head; inspect and rerun this check",
-                )?;
-                if let Some(fixed) = response {
-                    check(
-                        pr["merge_commit_sha"] == fixed,
-                        "protected merge and PR record disagree",
+            let auto = &pr["auto_merge"];
+            match super::checked_pr_action(
+                pr["number"].as_u64(),
+                n,
+                matches(&pr),
+                pr["merged"].as_bool(),
+                pr["state"].as_str(),
+                may_merge,
+                pr["draft"].as_bool(),
+                pr["head"]["repo"]["fork"].as_bool(),
+                auto["enabled_by"]["login"].as_str(),
+                auto["merge_method"].as_str(),
+            )? {
+                super::CheckedPr::Ignore => return Ok(None),
+                super::CheckedPr::Read => {}
+                super::CheckedPr::Merge => {
+                    let response = self.merge(repo, n, revision)?;
+                    pr = self.get(repo, &format!("pulls/{n}"))?;
+                    super::checked_pr_readback(
+                        pr["number"].as_u64(),
+                        n,
+                        pr["merged"].as_bool(),
+                        matches(&pr),
+                        response.as_deref(),
+                        pr["merge_commit_sha"].as_str(),
                     )?;
                 }
             }
             let revision = field(&pr, "merge_commit_sha")?;
-            let selected = self.verified_merge(repo, *n, revision, &pr)?;
+            let selected = self.verified_merge(repo, n, revision, &pr)?;
             Ok(selected.map(|v| (v, pr)))
         }
     }
