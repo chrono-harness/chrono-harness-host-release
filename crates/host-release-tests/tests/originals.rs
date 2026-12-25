@@ -8739,7 +8739,7 @@ mod dependency_landing {
         let last = json!({"display_title":"CodeQL 45895050659/2","event":"workflow_dispatch",
             "html_url":"last","run_attempt":1,"status":"queued","conclusion":null});
         let mut errors = Vec::new();
-        let mut r = recovery_history(2, &[first], &[last]);
+        let mut r = recovery_history(2, std::slice::from_ref(&first), std::slice::from_ref(&last));
         let raw = recover(&mut r, REPO, 108, Some("landing.yaml"), &mut errors).unwrap();
         let result: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(result["outcome"], "existing");
@@ -8751,6 +8751,13 @@ mod dependency_landing {
             ])
         );
         r.drained();
+        let mut repeated = recovery_history(3, &[first, last.clone()], &[last]);
+        let raw = recover(&mut repeated, REPO, 108, Some("landing.yaml"), &mut errors).unwrap();
+        let again: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(again["outcome"], "existing");
+        let runs = &result["runs"];
+        assert_eq!(again["runs"], json!([runs[0], runs[1], runs[1]]));
+        repeated.drained();
         let mut missing = recovery_history(2, &[json!({"event":"push"})], &[]);
         assert_eq!(
             recover(&mut missing, REPO, 108, Some("landing.yaml"), &mut errors),
@@ -8763,22 +8770,28 @@ mod dependency_landing {
     #[test]
     fn recovery_ignores_unrelated_runs_and_stops_at_the_first_dispatch_error() {
         use chrono_host_release::verified_recipe::template_plan::host::recover;
+        use std::cell::Cell;
         use std::io::{self, Write};
-        struct Notice {
+        struct Notice<'a> {
             fail: &'static str,
             bytes: Vec<u8>,
-            flushed: bool,
+            flushed: &'a Cell<bool>,
         }
-        impl Write for Notice {
+        impl Write for Notice<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(!self.flushed.get());
                 if self.fail == "write" {
                     return Err(io::Error::other("write"));
                 }
                 self.bytes.write(bytes)
             }
             fn flush(&mut self) -> io::Result<()> {
-                assert!(!self.flushed);
-                self.flushed = true;
+                assert!(!self.flushed.replace(true));
+                assert_eq!(
+                    self.bytes,
+                    format!("Dispatching {REPO}/landing.yaml on dev for CodeQL 45895050659/2\n")
+                        .as_bytes()
+                );
                 if self.fail == "flush" {
                     Err(io::Error::other("flush"))
                 } else {
@@ -8786,18 +8799,49 @@ mod dependency_landing {
                 }
             }
         }
+        struct Dispatch<'a> {
+            api: Replay,
+            flushed: &'a Cell<bool>,
+            launch_error: bool,
+        }
+        impl Commands for Dispatch<'_> {
+            fn body(&mut self, value: &Value) -> Result<String, String> {
+                self.api.body(value)
+            }
+            fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+                let reply = self.api.execute(program, args)?;
+                if args[0] == "workflow" {
+                    assert!(self.flushed.get());
+                    if self.launch_error {
+                        return Err("launch".into());
+                    }
+                }
+                Ok(reply)
+            }
+        }
         let push = json!({"display_title":"CodeQL 45895050659/2","event":"push"});
         let other = json!({"display_title":"CodeQL 45895050659/1","event":"workflow_dispatch"});
-        for fail in ["write", "flush", "command"] {
-            let mut r =
-                recovery_history(2, std::slice::from_ref(&push), std::slice::from_ref(&other));
+        let last = [
+            other,
+            json!({"display_title":"CodeQL 45895050659/20","event":"workflow_run"}),
+            json!({"display_title":"CodeQL 45895050659/2 ","event":"workflow_dispatch"}),
+            json!({"display_title":null,"event":"workflow_run"}),
+            json!({"display_title":"CodeQL 45895050659/2","event":false}),
+        ];
+        for fail in ["write", "flush", "launch", "command"] {
+            let flushed = Cell::new(false);
+            let mut r = Dispatch {
+                api: recovery_history(1 + last.len(), std::slice::from_ref(&push), &last),
+                flushed: &flushed,
+                launch_error: fail == "launch",
+            };
             let mut notice = Notice {
                 fail,
                 bytes: vec![],
-                flushed: false,
+                flushed: &flushed,
             };
-            if fail == "command" {
-                r.raw(
+            if matches!(fail, "command" | "launch") {
+                r.api.raw(
                     "gh",
                     &[
                         "workflow",
@@ -8823,7 +8867,7 @@ mod dependency_landing {
             } else {
                 assert_eq!(error, fail);
             }
-            assert_eq!(notice.flushed, fail != "write");
+            assert_eq!(flushed.get(), fail != "write");
             if fail != "write" {
                 assert_eq!(
                     notice.bytes,
@@ -8831,7 +8875,7 @@ mod dependency_landing {
                         .as_bytes()
                 );
             }
-            r.drained();
+            r.api.drained();
         }
     }
 

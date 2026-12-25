@@ -249,6 +249,90 @@ pub fn recovery_run(title: bool, dispatch: bool, automatic: bool) -> (reuse: boo
     ensures reuse == (title && (dispatch || automatic)),
 { title && (dispatch || automatic) }
 
+pub(crate) open spec fn history_match(row: (Option<&str>, Option<&str>), title: &str) -> bool {
+    text_pair((row.0, title)) && (text_pair((row.1, "workflow_dispatch"))
+        || text_pair((row.1, "workflow_run")))
+}
+
+pub(crate) open spec fn history_prefix(rows: Seq<(Option<&str>, Option<&str>)>, title: &str)
+    -> Seq<usize>
+    decreases rows.len(),
+{
+    if rows.len() == 0 { Seq::empty() }
+    else {
+        let earlier = history_prefix(rows.drop_last(), title);
+        if history_match(rows.last(), title) { earlier.push((rows.len() - 1) as usize) }
+        else { earlier }
+    }
+}
+
+/// Read just the two JSON fields needed for selection. Keep the complete
+/// observation sequence only in the proof, including repeated rows.
+pub(crate) fn recovery_history<'a, F>(len: usize, title: &str, read: F) -> (out: Vec<usize>)
+    where F: Fn(usize) -> (Option<&'a str>, Option<&'a str>),
+    requires forall|i:usize| i < len ==> read.requires((i,)),
+    ensures
+        forall|j:int| 0 <= j < out.len() ==> #[trigger] out@[j] < len,
+        exists|rows:Seq<(Option<&'a str>, Option<&'a str>)>| rows.len() == len
+            && out@ == #[trigger] history_prefix(rows, title)
+            && forall|i:usize| i < len ==> read.ensures((i,), #[trigger] rows[i as int]),
+{
+    let mut out = Vec::new();
+    let ghost mut rows = Seq::empty();
+    let mut i = 0usize;
+    while i < len
+        invariant
+            i <= len, rows.len() == i, out@ == history_prefix(rows, title),
+            forall|j:int| 0 <= j < out.len() ==> #[trigger] out@[j] < i,
+            forall|j:usize| j < len ==> read.requires((j,)),
+            forall|j:usize| j < i ==> read.ensures((j,), #[trigger] rows[j as int]),
+        decreases len - i,
+    {
+        let row = read(i);
+        assert(read.ensures((i,), row));
+        if recovery_run(
+            text_fields(&[(row.0, title)]),
+            text_fields(&[(row.1, "workflow_dispatch")]),
+            text_fields(&[(row.1, "workflow_run")]),
+        ) { out.push(i); }
+        proof {
+            let next = rows.push(row);
+            assert(next.drop_last() =~= rows);
+            assert(out@ == history_prefix(next, title));
+            rows = next;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A dispatch consumes a successful, flushed notice. Each callback is
+/// single-use, and only the first failing step supplies the error.
+pub(crate) fn dispatch_recovery<C, T, E, W, F, D>(writer: C, write: W, flush: F, send: D)
+    -> (out: Result<T, E>)
+    where W: FnOnce(C) -> Result<C, E>, F: FnOnce(C) -> Result<(), E>,
+        D: FnOnce() -> Result<T, E>,
+    requires
+        write.requires((writer,)),
+        forall|next:C| write.ensures((writer,), Ok(next)) ==> #[trigger] flush.requires((next,)),
+        forall|next:C| write.ensures((writer,), Ok(next)) && #[trigger] flush.ensures((next,), Ok(()))
+            ==> send.requires(()),
+    ensures
+        (out matches Err(e) && write.ensures((writer,), Err(e)))
+        || exists|next:C| #[trigger] write.ensures((writer,), Ok(next)) && (
+            (out matches Err(e) && flush.ensures((next,), Err(e)))
+            || (flush.ensures((next,), Ok(())) && send.ensures((), out))),
+{
+    let written = write(writer);
+    assert(write.ensures((writer,), written));
+    let next = written?;
+    assert(write.ensures((writer,), Ok(next)));
+    let flushed = flush(next);
+    assert(flush.ensures((next,), flushed));
+    flushed?;
+    send()
+}
+
 pub fn recovery_complete(observed: usize, total: u64) -> (complete: bool)
     ensures complete == (observed as int >= total as int),
 { (observed as u128) >= (total as u128) }
@@ -2335,7 +2419,7 @@ pub mod host {
         Ok(format!("{{{}}}", pairs.join(", ")))
     }
 
-    // verus-boundary a233229e2d344d991e210670704e22dd53884b172e3bb8e51df4ba5077f3bfdd Project GitHub rows for unique_recovery and recovery_target, serialize history and execute recovery_mode.
+    // verus-boundary 0fe5c1e5e807324bdb5e81ca322aced18d2d870fac52fa648b3ac9b33e9c38a2 Project GitHub fields for source and history selection, serialize the selected rows and perform notice and dispatch I/O.
     pub fn recover(
         commands: &mut impl Commands,
         repo: &str,
@@ -2398,23 +2482,22 @@ pub mod host {
         let mut previous = Vec::new();
         if let Some(name) = workflow {
             let query = query_value(&format!(">={}", field(source, "created_at")?));
-            for run in recovery_runs(
+            let history = recovery_runs(
                 &mut api,
                 repo,
                 &format!("actions/workflows/{name}/runs?branch=dev&created={query}"),
-            )? {
-                if super::recovery_run(
-                    run["display_title"] == title,
-                    run["event"] == "workflow_dispatch",
-                    run["event"] == "workflow_run",
-                ) {
-                    previous.push(ordered(&[
-                        ("url", &run["html_url"]),
-                        ("attempt", &run["run_attempt"]),
-                        ("status", &run["status"]),
-                        ("conclusion", &run["conclusion"]),
-                    ])?);
-                }
+            )?;
+            for i in super::recovery_history(history.len(), &title, |i| {
+                let run = &history[i];
+                (run["display_title"].as_str(), run["event"].as_str())
+            }) {
+                let run = &history[i];
+                previous.push(ordered(&[
+                    ("url", &run["html_url"]),
+                    ("attempt", &run["run_attempt"]),
+                    ("status", &run["status"]),
+                    ("conclusion", &run["conclusion"]),
+                ])?);
             }
         }
         let name = workflow.unwrap_or_default();
@@ -2426,23 +2509,31 @@ pub mod host {
                 previous.join(", ")
             )),
             Recovery::Dispatch => {
-                writeln!(stderr, "Dispatching {repo}/{name} on dev for {title}")
-                    .and_then(|_| stderr.flush())
-                    .map_err(|e| e.to_string())?;
-                let receipt = command(
-                    api.commands,
-                    "gh",
-                    &[
-                        "workflow",
-                        "run",
-                        name,
-                        "--repo",
-                        repo,
-                        "--ref",
-                        "dev",
-                        "-f",
-                        &format!("codeql_attempt={attempt}"),
-                    ],
+                let receipt = super::dispatch_recovery(
+                    stderr,
+                    |writer| {
+                        writeln!(writer, "Dispatching {repo}/{name} on dev for {title}")
+                            .map_err(|e| e.to_string())?;
+                        Ok(writer)
+                    },
+                    |writer| writer.flush().map_err(|e| e.to_string()),
+                    || {
+                        command(
+                            api.commands,
+                            "gh",
+                            &[
+                                "workflow",
+                                "run",
+                                name,
+                                "--repo",
+                                repo,
+                                "--ref",
+                                "dev",
+                                "-f",
+                                &format!("codeql_attempt={attempt}"),
+                            ],
+                        )
+                    },
                 )?;
                 Ok(format!(
                     "{prefix}, \"outcome\": \"dispatched\", \"workflow\": {quoted}, \"receipt\": {}}}",

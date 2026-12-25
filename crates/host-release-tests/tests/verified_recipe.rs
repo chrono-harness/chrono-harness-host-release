@@ -1787,6 +1787,57 @@ fn recovery_checks_the_original_merge_before_reading_history(sha: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn recovery_keeps_exact_events_in_page_order_including_repeats() {
+    use policy::template_plan::{history_prefix, recovery_history};
+    let title = "CodeQL 4/2";
+    let rows = [
+        (Some(title), Some("workflow_run")),
+        (Some("CodeQL 4/20"), Some("workflow_dispatch")),
+        (Some(title), Some("push")),
+        (Some(title), Some("workflow_dispatch")),
+        (Some(title), Some("workflow_run")),
+    ];
+    let read = |i:usize| -> (row:(Option<&str>, Option<&str>))
+        requires i < 5, ensures row == rows@[i as int],
+    { rows[i] };
+    let selected = recovery_history(5, title, read);
+    proof {
+        let seen = choose|seen:Seq<(Option<&str>, Option<&str>)>| seen.len() == 5
+            && selected@ == #[trigger] history_prefix(seen, title)
+            && forall|i:usize| i < 5 ==> read.ensures((i,), #[trigger] seen[i as int]);
+        assert(seen =~= rows@) by {
+            assert forall|j:int| 0 <= j < 5 implies seen[j] == rows@[j] by {
+                assert(read.ensures((j as usize,), seen[j]));
+            }
+        }
+        reveal_strlit("CodeQL 4/2"); reveal_strlit("CodeQL 4/20");
+        reveal_strlit("push"); reveal_strlit("workflow_dispatch"); reveal_strlit("workflow_run");
+        reveal_with_fuel(history_prefix, 6);
+        assert(selected@ =~= seq![0usize,3usize,4usize]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn recovery_stops_at_write_flush_or_send_and_propagates_the_receipt() {
+    use policy::template_plan::dispatch_recovery;
+    let write = |v:u8| -> (r:Result<u8,u8>) requires v==1, ensures r==Ok(2u8) { Ok(2) };
+    let flush = |v:u8| -> (r:Result<(),u8>) requires v==2, ensures r==Ok(()) { Ok(()) };
+    let failed_write = dispatch_recovery(1u8,
+        |_:u8| -> (r:Result<u8,u8>) ensures r==Err(3u8) { Err(3) },
+        |_:u8| -> (r:Result<(),u8>) requires false { Ok(()) },
+        || -> (r:Result<u8,u8>) requires false { Ok(0) });
+    let failed_flush = dispatch_recovery(1u8, write,
+        |v:u8| -> (r:Result<(),u8>) requires v==2, ensures r==Err(4u8) { Err(4) },
+        || -> (r:Result<u8,u8>) requires false { Ok(0) });
+    let failed_send = dispatch_recovery(1u8, write, flush,
+        || -> (r:Result<u8,u8>) ensures r==Err(5u8) { Err(5) });
+    let receipt = dispatch_recovery(1u8, write, flush,
+        || -> (r:Result<u8,u8>) ensures r==Ok(6u8) { Ok(6) });
+    assert(failed_write == Err(3u8) && failed_flush == Err(4u8));
+    assert(failed_send == Err(5u8) && receipt == Ok(6u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn recovery_counts_every_match_and_returns_only_the_unique_index() {
     use policy::template_plan::{unique_recovery, recovery_count};
     let empty = unique_recovery(0, |_:usize| -> (ok:bool) ensures !ok { false });
