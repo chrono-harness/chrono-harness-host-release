@@ -9129,6 +9129,58 @@ mod dependency_landing {
     }
 
     #[test]
+    fn unsupported_event_or_missing_manual_input_stops_before_any_request() {
+        for (name, workflow, error) in [
+            (
+                "workflow_dispatch",
+                Some(CHECK),
+                "expected a workflow_run for --pr-check WORKFLOW_PATH",
+            ),
+            (
+                "push",
+                Some(CHECK),
+                "expected a workflow_run for --pr-check WORKFLOW_PATH",
+            ),
+            ("push", None, "unsupported landing event"),
+            ("workflow_dispatch", None, "missing codeql_attempt"),
+        ] {
+            let mut replay = Replay::new();
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                name,
+                &json!({}),
+                workflow,
+            );
+            assert_eq!(result.unwrap_err(), error);
+            replay.drained();
+        }
+    }
+
+    #[test]
+    fn manual_attempt_read_preserves_the_first_failure_without_using_the_event_run() {
+        let mut replay = Replay::new();
+        replay.read(false, "actions/runs/7/attempts/3".into(), &json!({}));
+        replay.calls.front_mut().unwrap().2.stdout =
+            b"{\"message\":\"not available\"}\n404".to_vec();
+        let result = select_event(
+            &mut EventSource {
+                commands: &mut replay,
+                authenticated: false,
+            },
+            REPO,
+            "workflow_dispatch",
+            &json!({"inputs":{"codeql_attempt":"7/3"}, "workflow_run":fixture()["run"]}),
+            None,
+        );
+        assert_eq!(result.unwrap_err(), "HTTP Error 404: not available");
+        replay.drained();
+    }
+
+    #[test]
     fn manual_dependency_recovery_preserves_the_original_attempt_diagnostics() {
         let mut replay = Replay::new();
         for (locator, message) in [
@@ -9353,17 +9405,24 @@ mod dependency_landing {
     #[test]
     fn fixed_codeql_event_and_manual_attempt_select_the_same_parents() {
         let data = fixture();
-        let run = &data["run"];
-        let sha = run["head_sha"].as_str().unwrap();
-        for (name, auth) in [("workflow_run", true), ("workflow_dispatch", false)] {
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        for (name, auth, attempt) in [
+            ("workflow_run", true, 1),
+            ("workflow_dispatch", false, 1),
+            ("workflow_run", true, 3),
+            ("workflow_dispatch", false, 3),
+        ] {
+            let mut run = data["run"].clone();
+            run["run_attempt"] = json!(attempt);
             let mut replay = Replay::new();
             let event = if name == "workflow_dispatch" {
                 replay.read(
                     auth,
                     format!("actions/runs/{}/attempts/{}", run["id"], run["run_attempt"]),
-                    run,
+                    &run,
                 );
-                json!({"inputs": {"codeql_attempt": format!("{}/{}", run["id"], run["run_attempt"])}})
+                json!({"inputs": {"codeql_attempt": format!("{}/{}", run["id"], attempt)},
+                    "workflow_run": data["run"]})
             } else {
                 json!({"workflow_run":run})
             };
@@ -9390,7 +9449,7 @@ mod dependency_landing {
                 result,
                 json!({"pr":108,"base": data["commit"]["parents"][0]["sha"],
                 "head": data["pull"]["head"]["sha"], "sha":sha,
-                "codeql_run": run["id"], "codeql_attempt": run["run_attempt"]})
+                "codeql_run": run["id"], "codeql_attempt": attempt})
             );
             replay.drained();
         }
@@ -9554,6 +9613,47 @@ mod dependency_landing {
     }
 
     #[test]
+    fn automatic_pull_miss_needs_no_run_numbers_and_never_falls_back_to_codeql() {
+        let (mut run, mut closed, _) = checked_pull();
+        run["id"] = Value::Null;
+        run["run_attempt"] = Value::Null;
+        closed["state"] = json!("closed");
+        let head = run["head_sha"].as_str().unwrap();
+        let mut replay = Replay::new();
+        replay.read(
+            true,
+            format!("commits/{head}/pulls?per_page=100&page=1"),
+            &json!([closed]),
+        );
+        replay.read(true, "pulls/108".into(), &closed);
+        assert_eq!(checked_event(&mut replay, &run).unwrap(), None);
+    }
+
+    #[test]
+    fn selected_pull_validates_id_before_attempt_after_reading_the_merge() {
+        let data = fixture();
+        for (id, error) in [
+            (Value::Null, "invalid id"),
+            (json!(30), "invalid run_attempt"),
+        ] {
+            let (mut run, _, merged) = checked_pull();
+            run["id"] = id;
+            run["run_attempt"] = Value::Null;
+            let head = run["head_sha"].as_str().unwrap();
+            let sha = merged["merge_commit_sha"].as_str().unwrap();
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &json!([merged]),
+            );
+            replay.read(true, "pulls/108".into(), &merged);
+            replay.read(true, format!("git/commits/{sha}"), &data["commit"]);
+            assert_eq!(checked_event(&mut replay, &run).unwrap_err(), error);
+        }
+    }
+
+    #[test]
     fn one_protected_write_then_readback_for_success_and_conflict() {
         let (run, open, merged) = checked_pull();
         let head = run["head_sha"].as_str().unwrap();
@@ -9580,6 +9680,11 @@ mod dependency_landing {
                 assert_eq!(value["sha"], sha);
                 assert_eq!(value["pr_check_run"], 30);
                 assert_eq!(value["pr_check_attempt"], 2);
+                assert_eq!(
+                    value,
+                    json!({"pr":108,"base":data["commit"]["parents"][0]["sha"],
+                    "head":head,"sha":sha,"pr_check_run":30,"pr_check_attempt":2})
+                );
             }
         }
     }
