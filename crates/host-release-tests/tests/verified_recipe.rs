@@ -1753,6 +1753,108 @@ fn receipt_sources_and_mixed_selection() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn receipt_recipe_commands_bind_the_manifest_and_each_argument() {
+    use policy::execution::{build_args, verification_args};
+    let build = build_args("cargo".to_string(),"second.toml");
+    assert(build.len() == 6 && build@[0]@ == "cargo"@ && build@[1]@ == "build"@
+        && build@[2]@ == "--release"@ && build@[3]@ == "--locked"@
+        && build@[4]@ == "--manifest-path"@ && build@[5]@ == "second.toml"@);
+    let options = ["--assets".to_string(), "tool and other".to_string()];
+    let verify = verification_args("check".to_string(),&options);
+    let empty = verification_args("check".to_string(),&[]);
+    assert(verify.len() == 3 && verify@[0]@ == "check"@ && verify@[1]@ == "--assets"@
+        && verify@[2]@ == "tool and other"@);
+    assert(empty.len() == 1 && empty@[0]@ == "check"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_local_digest_and_remote_artifact_are_distinct() {
+    use policy::receipt::{compatible, original_digest};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("a1"); reveal_strlit("42"); reveal_strlit("a2");
+        assert(vstd::string::is_ascii("42") && vstd::string::is_ascii("a1"));
+        let id = "42".spec_bytes();
+        assert forall|i:int| 0 <= i < id.len() implies 48 <= #[trigger] id[i] <= 57 by {
+            assert(i == 0 || i == 1);
+        }
+        assert("a1".spec_bytes()[0] > 57);
+    }
+    let ok = DependencyResult::Success;
+    let local = compatible(&ok,"42","42",1,2,"a1",false);
+    let remote = compatible(&ok,"42","42",1,2,"42",true);
+    let wrong = compatible(&ok,"42","42",1,2,"a1",true);
+    let later = compatible(&ok,"42","42",2,1,"42",true);
+    let unequal = original_digest(false,"a1","a2");
+    let external = original_digest(true,"42","a2");
+    assert(local && remote && !wrong && !later && !unequal && external);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_original_clock_and_lineage_have_priority() {
+    use policy::receipt::{Producer, original_error};
+    proof { reveal_strlit("v"); reveal_strlit("r"); }
+    let producer = Producer { job: "v", run: "r", attempt: 1, github: true };
+    let other = Producer { job: "v", run: "r", attempt: 1, github: false };
+    let bad = original_error(&producer,&other,None,None,1);
+    let start = original_error(&producer,&producer,Some(0),None,1);
+    let missing = original_error(&producer,&producer,Some(1),None,1);
+    let reversed = original_error(&producer,&producer,Some(2),Some(1),1);
+    let limit = original_error(&producer,&producer,Some(1),Some(1000000001),1);
+    let over = original_error(&producer,&producer,Some(1),Some(1000000002),1);
+    assert(bad == Some("E_RELEASE_RECEIPT: selected artifact lineage mismatch"));
+    assert(start == Some("E_RELEASE_RECEIPT: missing original unit start"));
+    assert(missing == Some("E_RELEASE_RECEIPT: missing original unit finish"));
+    assert(reversed == Some("E_RELEASE_RECEIPT: original unit timing exceeds registered bound"));
+    assert(limit.is_none() && over == reversed);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_earlier_stream_precedes_later_failed_exit() {
+    use policy::receipt::{Producer, check_record, original_prefix, checked_row};
+    proof { reveal_strlit("v"); reveal_strlit("r"); reveal_strlit("stdout"); reveal_strlit("stderr"); }
+    let producer = Producer { job: "v", run: "r", attempt: 1, github: true };
+    let rows = [0u8,1u8];
+    let exit = |row:&u8| -> (c:Option<i64>) ensures c == Some(*row as i64) { Some(*row as i64) };
+    let read = |row:&u8, stream:&'static str| -> (r:Result<(),String>)
+        ensures if *row == 0 && stream@ == "stderr"@ {
+            r matches Err(e) && e@ == "first"@
+        } else { r == Ok(()) }
+        {
+            if *row == 0 && policy::same_text(stream,"stderr") { Err("first".to_string()) }
+            else { Ok(()) }
+        };
+    assert(!checked_row(&rows[0],exit,read,Ok(())));
+    assert forall|i:int| #[trigger] original_prefix(&rows,exit,read,i) implies i == 0 by {
+        if i > 0 { assert(checked_row(&rows[0],exit,read,Ok(()))); }
+    }
+    let out = check_record(&producer,&producer,Some(1),Some(2),1,&rows,exit,read,
+        || -> (r:Result<(),String>) requires false { Ok(()) },
+        || -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(out matches Err(e) && e@ == "first"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_source_requires_the_final_clean_file() {
+    use policy::receipt::check_source;
+    proof {
+        reveal_strlit("source-identity"); reveal_strlit("source-tree"); reveal_strlit("source-final");
+        reveal_strlit("tree-final"); reveal_strlit("source-clean"); reveal_strlit("source-clean-final");
+    }
+    let out = check_source("head","tree",
+        |name:&'static str, expected:Option<(&'static str,&str)>| -> (r:Result<(),String>)
+            ensures if name@ == "source-clean-final"@ && expected.is_none() {
+                r matches Err(e) && e@ == "dirty"@
+            } else { r == Ok(()) }
+            {
+                if policy::same_text(name,"source-clean-final") && expected.is_none() {
+                    Err("dirty".to_string())
+                } else { Ok(()) }
+            });
+    assert(out matches Err(e) && e@ == "dirty"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn receipt_checks_both_recomputed_selections() {
     use policy::receipt::selection_matches;
     let a = ToolField(1);

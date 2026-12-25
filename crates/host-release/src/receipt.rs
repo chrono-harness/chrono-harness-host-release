@@ -7,11 +7,207 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
-use super::{delivery, execution, same_text};
+use super::{
+    DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{delivery, execution, same_text};
+use crate::verified_recipe::{
+    DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
+};
 
 verus! {
+/// Needs and receipt reading must apply the same rule. An artifact id in a
+/// local selection is a content digest; only a GitHub id has decimal syntax.
+pub(crate) fn compatible(result: &DependencyResult, selected: &str, parent: &str,
+    attempt: u64, current: u64, artifact: &str, github: bool) -> (ok: bool)
+    ensures ok == (result is Success && selected@ == parent@ && selected@.len() > 0
+        && 0 < attempt <= current && artifact@.len() > 0
+        && (!github || (artifact.spec_bytes().len() > 0 && forall|i:int|
+            0 <= i < artifact.spec_bytes().len() ==> 48 <= #[trigger] artifact.spec_bytes()[i] <= 57))),
+{
+    selected_producer(result,selected,parent,attempt,current,artifact)
+        && (!github || decimal(artifact))
+}
+
+pub(crate) fn original_digest(github: bool, artifact: &str, digest: &str) -> (ok: bool)
+    ensures ok == (github || artifact@ == digest@),
+{ github || same_text(artifact,digest) }
+
+pub(crate) struct Producer<'a> {
+    pub job: &'a str,
+    pub run: &'a str,
+    pub attempt: u64,
+    pub github: bool,
+}
+
+pub(crate) open spec fn original_failure(actual: &Producer, selected: &Producer,
+    start: Option<u64>, finish: Option<u64>, seconds: u64) -> Option<&'static str>
+{
+    if actual.github != selected.github || actual.job@ != selected.job@ || actual.job@.len() == 0
+        || actual.run@ != selected.run@ || actual.run@.len() == 0
+        || actual.attempt == 0 || actual.attempt != selected.attempt {
+        Some("E_RELEASE_RECEIPT: selected artifact lineage mismatch")
+    } else if start.is_none() || start == Some(0u64) {
+        Some("E_RELEASE_RECEIPT: missing original unit start")
+    } else if finish.is_none() {
+        Some("E_RELEASE_RECEIPT: missing original unit finish")
+    } else if finish.unwrap() < start.unwrap()
+        || finish.unwrap() as int - start.unwrap() as int > seconds as int * 1000000000 {
+        Some("E_RELEASE_RECEIPT: original unit timing exceeds registered bound")
+    } else { None }
+}
+
+pub(crate) fn original_error(actual: &Producer, selected: &Producer, start: Option<u64>,
+    finish: Option<u64>, seconds: u64) -> (out: Option<&'static str>)
+    ensures out == original_failure(actual,selected,start,finish,seconds),
+{
+    if actual.github != selected.github || !producer_lineage(actual.job,selected.job,
+        actual.run,selected.run,actual.attempt,selected.attempt) {
+        return Some("E_RELEASE_RECEIPT: selected artifact lineage mismatch");
+    }
+    let start = match start {
+        Some(n) if n > 0 => n,
+        _ => return Some("E_RELEASE_RECEIPT: missing original unit start"),
+    };
+    let Some(finish) = finish else { return Some("E_RELEASE_RECEIPT: missing original unit finish"); };
+    if !delivery::span_within_limit(delivery::elapsed_ns(start,finish), seconds) {
+        return Some("E_RELEASE_RECEIPT: original unit timing exceeds registered bound");
+    }
+    None
+}
+
+/// The exit and the two retained files belong to the same process row.
+/// File lookup, decoding and digest calculation stay at the native boundary.
+#[verifier::prophetic]
+pub(crate) open spec fn checked_row<'a,T,E,R>(row: &'a T, exit: E, read: R, out: Result<(),String>) -> bool
+    where E: Fn(&'a T) -> Option<i64>, R: Fn(&'a T,&'static str) -> Result<(),String>
+{
+    (out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected receipt contains original process failure"@
+        && exists|code:Option<i64>| #[trigger] exit.ensures((row,),code) && code != Some(0i64))
+    || (exit.ensures((row,),Some(0i64))
+        && ((out.is_err() && read.ensures((row,"stdout"),out))
+            || (read.ensures((row,"stdout"),Ok(())) && read.ensures((row,"stderr"),out))))
+}
+
+fn check_row<'a,T,E,R>(row: &'a T, exit: &E, read: &R) -> (out: Result<(),String>)
+    where E: Fn(&'a T) -> Option<i64>, R: Fn(&'a T,&'static str) -> Result<(),String>
+    requires exit.requires((row,)), read.requires((row,"stdout")), read.requires((row,"stderr")),
+    ensures checked_row(row,*exit,*read,out),
+{
+    let code = exit(row);
+    if code != Some(0) {
+        assert(exit.ensures((row,),code));
+        return Err("E_RELEASE_RECEIPT: selected receipt contains original process failure".to_string());
+    }
+    read(row,"stdout")?;
+    read(row,"stderr")
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn original_prefix<'a,T,E,R>(rows: &'a [T], exit: E, read: R, n: int) -> bool
+    where E: Fn(&'a T) -> Option<i64>, R: Fn(&'a T,&'static str) -> Result<(),String>
+{
+    0 <= n <= rows.len() && forall|i:int| 0 <= i < n ==> checked_row(&rows[i],exit,read,Ok(()))
+}
+
+/// The first bad row follows a fully checked prefix. Never group all exit
+/// statuses ahead of the streams: that could hide an earlier damaged file.
+pub(crate) fn check_originals<'a,T,E,R>(rows: &'a [T], exit: E, read: R) -> (out: Result<(),String>)
+    where E: Fn(&'a T) -> Option<i64>, R: Fn(&'a T,&'static str) -> Result<(),String>
+    requires
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] exit.requires((&rows[i],)),
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],"stdout")),
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],"stderr")),
+    ensures
+        rows.len() == 0 ==> (out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original processes"@),
+        out.is_ok() ==> rows.len() > 0 && original_prefix(rows,exit,read,rows.len() as int),
+        rows.len() > 0 && out.is_err() ==> exists|i:int| 0 <= i < rows.len()
+            && #[trigger] original_prefix(rows,exit,read,i) && checked_row(&rows[i],exit,read,out),
+{
+    if rows.len() == 0 { return Err("E_RELEASE_RECEIPT: missing original processes".to_string()); }
+    let mut i = 0;
+    while i < rows.len()
+        invariant rows.len() > 0, i <= rows.len(), original_prefix(rows,exit,read,i as int),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] exit.requires((&rows[j],)),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] read.requires((&rows[j],"stdout")),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] read.requires((&rows[j],"stderr")),
+        decreases rows.len() - i,
+    {
+        check_row(&rows[i], &exit, &read)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Check the original clock, process rows, retained dependencies and actual
+/// invocation in that order. Only a fully checked unit can reach the collector.
+pub(crate) fn check_record<'a,T,E,R,D,A>(actual: &Producer, selected: &Producer,
+    start: Option<u64>, finish: Option<u64>, seconds: u64, rows: &'a [T],
+    exit: E, read: R, dependencies: D, invocation: A) -> (out: Result<(),String>)
+    where E: Fn(&'a T) -> Option<i64>, R: Fn(&'a T,&'static str) -> Result<(),String>,
+        D: FnOnce() -> Result<(),String>, A: FnOnce() -> Result<(),String>
+    requires
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] exit.requires((&rows[i],)),
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],"stdout")),
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],"stderr")),
+        original_failure(actual,selected,start,finish,seconds).is_none() && rows.len() > 0
+            && original_prefix(rows,exit,read,rows.len() as int) ==> dependencies.requires(()),
+        original_failure(actual,selected,start,finish,seconds).is_none() && rows.len() > 0
+            && original_prefix(rows,exit,read,rows.len() as int)
+            && dependencies.ensures((),Ok(())) ==> invocation.requires(()),
+    ensures match original_failure(actual,selected,start,finish,seconds) {
+        Some(reason) => out matches Err(e) && e@ == reason@,
+        None => if rows.len() == 0 {
+            out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original processes"@
+        } else {
+            (out.is_err() && exists|i:int| 0 <= i < rows.len()
+                && #[trigger] original_prefix(rows,exit,read,i) && checked_row(&rows[i],exit,read,out))
+            || (original_prefix(rows,exit,read,rows.len() as int)
+                && ((out.is_err() && dependencies.ensures((),out))
+                   || (dependencies.ensures((),Ok(())) && invocation.ensures((),out))))
+        },
+    },
+{
+    if let Some(reason) = original_error(actual,selected,start,finish,seconds) {
+        return Err(reason.to_string());
+    }
+    check_originals(rows,exit,read)?;
+    dependencies()?;
+    invocation()
+}
+
+/// Source observations come from exactly one invocation per named phase.
+/// None requests raw empty status output, not trimmed text.
+pub(crate) fn check_source<'a,F>(commit: &'a str, tree: &'a str, inspect: F) -> (out: Result<(),String>)
+    where F: Fn(&'static str,Option<(&'static str,&'a str)>) -> Result<(),String>
+    requires
+        inspect.requires(("source-identity",Some(("HEAD",commit)))),
+        inspect.requires(("source-tree",Some(("HEAD^{tree}",tree)))),
+        inspect.requires(("source-final",Some(("HEAD",commit)))),
+        inspect.requires(("tree-final",Some(("HEAD^{tree}",tree)))),
+        inspect.requires(("source-clean",None)),
+        inspect.requires(("source-clean-final",None)),
+    ensures
+        (out.is_err() && inspect.ensures(("source-identity",Some(("HEAD",commit))),out)) ||
+        (inspect.ensures(("source-identity",Some(("HEAD",commit))),Ok(())) && (
+        (out.is_err() && inspect.ensures(("source-tree",Some(("HEAD^{tree}",tree))),out)) ||
+        (inspect.ensures(("source-tree",Some(("HEAD^{tree}",tree))),Ok(())) && (
+        (out.is_err() && inspect.ensures(("source-final",Some(("HEAD",commit))),out)) ||
+        (inspect.ensures(("source-final",Some(("HEAD",commit))),Ok(())) && (
+        (out.is_err() && inspect.ensures(("tree-final",Some(("HEAD^{tree}",tree))),out)) ||
+        (inspect.ensures(("tree-final",Some(("HEAD^{tree}",tree))),Ok(())) && (
+        (out.is_err() && inspect.ensures(("source-clean",None),out)) ||
+        (inspect.ensures(("source-clean",None),Ok(()))
+            && inspect.ensures(("source-clean-final",None),out)))))))))),
+{
+    inspect("source-identity",Some(("HEAD",commit)))?;
+    inspect("source-tree",Some(("HEAD^{tree}",tree)))?;
+    inspect("source-final",Some(("HEAD",commit)))?;
+    inspect("tree-final",Some(("HEAD^{tree}",tree)))?;
+    inspect("source-clean",None)?;
+    inspect("source-clean-final",None)
+}
+
 pub struct StagedFile<'a> {
     pub path: &'a str,
     pub digest: Option<&'a str>,
@@ -548,7 +744,7 @@ use crate::verified_recipe::delivery::valid_digest as digest;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     recipe::{Loaded, Scope, Unit},
-    verified_recipe::{self as policy, DependencyResult},
+    verified_recipe as policy,
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -637,7 +833,7 @@ pub struct Dependencies {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eb7d28b898027629428023dc7477d3e928db77808cdb7bc613b42e07631fffd0 Translate GitHub output fields into the selected producer representation.
+// verus-boundary 20398b0c8e6d499db3ee770e3fe5a5e587135ee11987309c6bf9d94267ddb61b Decode the current result and GitHub outputs for compatible.
 fn select_row(job: &str, row: &Value, lineage: &Lineage) -> Result<Selection, String> {
     let result = match row["result"].as_str() {
         Some("success") => DependencyResult::Success,
@@ -653,15 +849,15 @@ fn select_row(job: &str, row: &Value, lineage: &Lineage) -> Result<Selection, St
         run_id: text(outputs, "run_id")?.into(),
         attempt: text(outputs, "attempt")?.into(),
     };
-    if !policy::selected_producer(
+    if !compatible(
         &result,
         &selection.run_id,
         &lineage.run_id,
         attempt(&selection.attempt)?,
         attempt(&lineage.attempt)?,
         &selection.artifact_id,
-    ) || (lineage.kind == Kind::Github && !decimal(&selection.artifact_id))
-    {
+        lineage.kind == Kind::Github,
+    ) {
         return Err(error(format!(
             "failed or incompatible current dependency: {job}"
         )));
@@ -1247,7 +1443,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5f06bfb94b0a42458c13a76c1f4b507e332e3f643774cb7124fa6f29c65b29b Load original files and project JSON for selected_producer, producer_lineage, passed_unit, selection_matches and same_executable.
+// verus-boundary 993c5a8c59c67be1f3c1d882013b8f30bb8f12a6330b8f8cde08993a6eccc589 Decode receipt fields and read files for compatible, original_digest, passed_unit, check_record, selection_matches, same_executable, check_source and verify_toolchain.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -1263,15 +1459,15 @@ pub(crate) fn read_at(
     ) -> Result<Value, String>,
 ) -> Result<Verified, String> {
     parent.validate()?;
-    if !policy::selected_producer(
+    if !compatible(
         &DependencyResult::Success,
         &selection.run_id,
         &parent.run_id,
         attempt(&selection.attempt)?,
         attempt(&parent.attempt)?,
         &selection.artifact_id,
-    ) || (parent.kind == Kind::Github && !decimal(&selection.artifact_id))
-    {
+        parent.kind == Kind::Github,
+    ) {
         return Err(error("incompatible selected producer"));
     }
     let receipt_path = no_symlink_parents(&directory, "receipt.json")?;
@@ -1283,7 +1479,7 @@ pub(crate) fn read_at(
     }
     let bytes = fs::read(&receipt_path).map_err(error)?;
     let sha256 = crate::files::sha256(&bytes);
-    if parent.kind == Kind::Local && selection.artifact_id != sha256 {
+    if !original_digest(parent.kind == Kind::Github, &selection.artifact_id, &sha256) {
         return Err(error("selected local original receipt digest mismatch"));
     }
     let receipt = crate::codec::json(&bytes)?;
@@ -1298,162 +1494,140 @@ pub(crate) fn read_at(
     }
     let lineage: Lineage = serde_json::from_value(receipt["lineage"].clone()).map_err(error)?;
     lineage.validate()?;
-    if lineage.kind != parent.kind
-        || !policy::producer_lineage(
-            &lineage.job,
-            &selection.job,
-            &lineage.run_id,
-            &selection.run_id,
-            attempt(&lineage.attempt)?,
-            attempt(&selection.attempt)?,
-        )
-    {
-        return Err(error("selected artifact lineage mismatch"));
-    }
-    let started = receipt["started_ns"]
-        .as_u64()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| error("missing original unit start"))?;
-    let finished = receipt["finished_ns"]
-        .as_u64()
-        .ok_or_else(|| error("missing original unit finish"))?;
-    if !policy::delivery::span_within_limit(
-        policy::delivery::elapsed_ns(started, finished),
+    check_record(
+        &Producer {
+            job: &lineage.job,
+            run: &lineage.run_id,
+            attempt: attempt(&lineage.attempt)?,
+            github: lineage.kind == Kind::Github,
+        },
+        &Producer {
+            job: &selection.job,
+            run: &selection.run_id,
+            attempt: attempt(&selection.attempt)?,
+            github: parent.kind == Kind::Github,
+        },
+        receipt["started_ns"].as_u64(),
+        receipt["finished_ns"].as_u64(),
         loaded.recipe.limits.unit_seconds,
-    ) {
-        return Err(error("original unit timing exceeds registered bound"));
-    }
-    for process in process_list(&receipt)? {
-        if process["exit_code"].as_i64() != Some(0) {
-            return Err(error("selected receipt contains original process failure"));
-        }
-        for stream in ["stdout", "stderr"] {
-            original(&directory, &process[stream])?;
-        }
-    }
-    let input = fs::read(original(&directory, &receipt["dependency_input"])?).map_err(error)?;
-    let origins: BTreeMap<String, Selection> = match receipt.get("retained_selections") {
-        None => BTreeMap::new(),
-        Some(origins) => serde_json::from_value(origins.clone()).map_err(error)?,
-    };
-    let selected = select_retained(loaded, Scope::Unit(unit.id()), &lineage, &input, &origins)?;
-    if !selection_matches(
-        &receipt["selected"],
-        &json!(selected.units),
-        &receipt["frontend_selection"],
-        || json!(selected.frontend),
-    ) {
-        return Err(error(
-            "selected dependencies differ from original current input",
-        ));
-    }
-    if let Some(frontend) = &selected.frontend {
-        if receipt["frontend_input"]["path"] != "frontend/frontend.json" {
-            return Err(error("missing original frontend metadata reference"));
-        }
-        original(&directory, &receipt["frontend_input"])?;
-        let declared = crate::frontend::declaration(loaded, frontend)?;
-        let source = crate::bootstrap::SourceObservation {
-            commit: Some(text(context, "source_commit")?.into()),
-            tree: Some(text(context, "source_tree")?.into()),
-            dirty: Some(false),
-            error: None,
-        };
-        let manifest = validate_frontend(&directory.join("frontend"), declared, &source, frontend)?;
-        let expected = crate::transport::ExecutableIdentity::from_receipt(&manifest["executable"])?;
-        let actual = crate::transport::ExecutableIdentity::from_receipt(&context["producer"])?;
-        if !policy::same_executable(
-            &actual.sha256,
-            actual.size,
-            actual.mode,
-            &expected.sha256,
-            expected.size,
-            expected.mode,
-        ) {
-            return Err(error(
-                "original unit producer differs from selected frontend",
-            ));
-        }
-    }
-    let identities = tools(loaded, unit, &receipt)?;
-    let git = text(&identities["git"], "path")?;
-    for (name, args, expected) in [
-        (
-            "source-identity",
-            vec!["rev-parse", "HEAD"],
-            text(context, "source_commit")?,
-        ),
-        (
-            "source-tree",
-            vec!["rev-parse", "HEAD^{tree}"],
-            text(context, "source_tree")?,
-        ),
-        (
-            "source-final",
-            vec!["rev-parse", "HEAD"],
-            text(context, "source_commit")?,
-        ),
-        (
-            "tree-final",
-            vec!["rev-parse", "HEAD^{tree}"],
-            text(context, "source_tree")?,
-        ),
-    ] {
-        let process = phase(&receipt, name, 1)?[0];
-        argv(
-            process,
-            &std::iter::once(git)
-                .chain(args)
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-        )?;
-        if observed_text(&directory, process)?.trim() != expected {
-            return Err(error("original source observation differs"));
-        }
-    }
-    for name in ["source-clean", "source-clean-final"] {
-        let process = phase(&receipt, name, 1)?[0];
-        argv(
-            process,
-            &[
-                git.into(),
-                "status".into(),
-                "--porcelain".into(),
-                "--untracked-files=normal".into(),
-            ],
-        )?;
-        if !fs::read(original(&directory, &process["stdout"])?)
-            .map_err(error)?
-            .is_empty()
-        {
-            return Err(error("selected source has no original clean observation"));
-        }
-    }
-    verify_toolchain(loaded, unit, &directory, &receipt, identities)?;
-    match unit {
-        Unit::Build { manifest, .. } => argv(
-            phase(&receipt, "build", 1)?[0],
-            &[
-                text(&identities["cargo"], "path")?.into(),
-                "build".into(),
-                "--release".into(),
-                "--locked".into(),
-                "--manifest-path".into(),
-                manifest.clone(),
-            ],
-        )?,
-        Unit::Verify { operation, .. } => {
-            let process = phase(&receipt, "verification", 1)?[0];
-            let action = &loaded.actions[operation];
-            if process["operation"] != *operation {
-                return Err(error("original verification operation differs"));
+        receipt["processes"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice),
+        |row| row["exit_code"].as_i64(),
+        |row, stream| original(&directory, &row[stream]).map(|_| ()),
+        || {
+            let input =
+                fs::read(original(&directory, &receipt["dependency_input"])?).map_err(error)?;
+            let origins: BTreeMap<String, Selection> = match receipt.get("retained_selections") {
+                None => BTreeMap::new(),
+                Some(origins) => serde_json::from_value(origins.clone()).map_err(error)?,
+            };
+            let selected =
+                select_retained(loaded, Scope::Unit(unit.id()), &lineage, &input, &origins)?;
+            if !selection_matches(
+                &receipt["selected"],
+                &json!(selected.units),
+                &receipt["frontend_selection"],
+                || json!(selected.frontend),
+            ) {
+                return Err(error(
+                    "selected dependencies differ from original current input",
+                ));
             }
-            let expected = std::iter::once(text(&identities[&action.tool], "path")?.to_owned())
-                .chain(action.argv.clone())
-                .collect::<Vec<_>>();
-            argv(process, &expected)?;
-        }
-    }
+            if let Some(frontend) = &selected.frontend {
+                if !delivery::text_fields(&[(
+                    receipt["frontend_input"]["path"].as_str(),
+                    "frontend/frontend.json",
+                )]) {
+                    return Err(error("missing original frontend metadata reference"));
+                }
+                original(&directory, &receipt["frontend_input"])?;
+                let declared = crate::frontend::declaration(loaded, frontend)?;
+                let source = crate::bootstrap::SourceObservation {
+                    commit: Some(text(context, "source_commit")?.into()),
+                    tree: Some(text(context, "source_tree")?.into()),
+                    dirty: Some(false),
+                    error: None,
+                };
+                let manifest =
+                    validate_frontend(&directory.join("frontend"), declared, &source, frontend)?;
+                let expected =
+                    crate::transport::ExecutableIdentity::from_receipt(&manifest["executable"])?;
+                let actual =
+                    crate::transport::ExecutableIdentity::from_receipt(&context["producer"])?;
+                if !policy::same_executable(
+                    &actual.sha256,
+                    actual.size,
+                    actual.mode,
+                    &expected.sha256,
+                    expected.size,
+                    expected.mode,
+                ) {
+                    return Err(error(
+                        "original unit producer differs from selected frontend",
+                    ));
+                }
+            }
+            Ok(())
+        },
+        || {
+            let identities = tools(loaded, unit, &receipt)?;
+            let git = text(&identities["git"], "path")?;
+            check_source(
+                text(context, "source_commit")?,
+                text(context, "source_tree")?,
+                |name, expected| {
+                    let process = phase(&receipt, name, 1)?[0];
+                    if let Some((object, wanted)) = expected {
+                        argv(process, &[git.into(), "rev-parse".into(), object.into()])?;
+                        if observed_text(&directory, process)?.trim() != wanted {
+                            return Err(error("original source observation differs"));
+                        }
+                    } else {
+                        argv(
+                            process,
+                            &[
+                                git.into(),
+                                "status".into(),
+                                "--porcelain".into(),
+                                "--untracked-files=normal".into(),
+                            ],
+                        )?;
+                        if !fs::read(original(&directory, &process["stdout"])?)
+                            .map_err(error)?
+                            .is_empty()
+                        {
+                            return Err(error("selected source has no original clean observation"));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            verify_toolchain(loaded, unit, &directory, &receipt, identities)?;
+            match unit {
+                Unit::Build { manifest, .. } => argv(
+                    phase(&receipt, "build", 1)?[0],
+                    &execution::build_args(text(&identities["cargo"], "path")?.into(), manifest),
+                )?,
+                Unit::Verify { operation, .. } => {
+                    let process = phase(&receipt, "verification", 1)?[0];
+                    let action = &loaded.actions[operation];
+                    if !delivery::text_fields(&[(
+                        process["operation"].as_str(),
+                        operation.as_str(),
+                    )]) {
+                        return Err(error("original verification operation differs"));
+                    }
+                    let expected = execution::verification_args(
+                        text(&identities[&action.tool], "path")?.into(),
+                        &action.argv,
+                    );
+                    argv(process, &expected)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(Verified {
         directory,
         receipt,

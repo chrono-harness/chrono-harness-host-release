@@ -1941,7 +1941,8 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         .recipe
         .unit_costs
         .insert("second".into(), "registered".into());
-    let methods = recipe_files(&root, loaded);
+    let mut methods = recipe_files(&root, loaded);
+    methods["check"][0]["argv"] = json!(["--assets", "tool and other"]);
     let source = "a".repeat(40);
     let tree = "b".repeat(40);
     let call = |program: &str, args: &[&str], stdout: &str| json!({"program":program,"args":args,"stdout":stdout,"stderr":"","exit":0});
@@ -2048,7 +2049,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                     "pack output",
                 )
             } else {
-                call("unused", &[], "check output")
+                call("unused", &["--assets", "tool and other"], "check output")
             };
             if drift {
                 child["fault"] = json!("drift");
@@ -2211,6 +2212,39 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let before = fs::read(&file).unwrap();
     let original_context = fs::read(&context).unwrap();
     for (dir, expected) in [
+        (
+            "changed-operation",
+            "original verification operation differs",
+        ),
+        ("changed-argument", "original registered invocation differs"),
+        ("changed-stderr", "missing original size"),
+        (
+            "changed-exit",
+            "selected receipt contains original process failure",
+        ),
+        (
+            "changed-no-exit",
+            "selected receipt contains original process failure",
+        ),
+        ("changed-both", "missing sha256"),
+        ("changed-early-stream", "missing original size"),
+        ("changed-no-process", "missing original processes"),
+        ("changed-start", "missing original unit start"),
+        ("changed-finish", "missing original unit finish"),
+        (
+            "changed-deadline",
+            "original unit timing exceeds registered bound",
+        ),
+        ("changed-owner", "selected artifact lineage mismatch"),
+        ("changed-run", "selected artifact lineage mismatch"),
+        (
+            "changed-source-final",
+            "original source observation differs",
+        ),
+        (
+            "changed-clean-final",
+            "selected source has no original clean observation",
+        ),
         ("changed-version", "selected compiler version differs"),
         (
             "changed-components",
@@ -2235,6 +2269,75 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         let mut changed = ok.clone();
         let processes = changed["processes"].as_array_mut().unwrap();
         match dir {
+            "changed-operation" | "changed-argument" => {
+                let check = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "verification")
+                    .unwrap();
+                check["argv"].as_array_mut().unwrap().swap(1, 2);
+                if dir == "changed-operation" {
+                    check["operation"] = json!("wrong");
+                }
+            }
+            "changed-stderr" => {
+                processes.last_mut().unwrap()["stderr"]["size"] = Value::Null;
+            }
+            "changed-exit" => {
+                let last = processes.last_mut().unwrap();
+                last["exit_code"] = json!(9);
+                last["stdout"] = Value::Null;
+            }
+            "changed-no-exit" => {
+                assert_eq!(
+                    processes
+                        .last_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("exit_code"),
+                    Some(json!(0))
+                );
+            }
+            "changed-both" => {
+                let last = processes.last_mut().unwrap();
+                last["stdout"]["sha256"] = Value::Null;
+                last["stderr"]["size"] = Value::Null;
+            }
+            "changed-early-stream" => {
+                assert!(processes.len() > 1);
+                processes[0]["stderr"]["size"] = Value::Null;
+                processes.last_mut().unwrap()["exit_code"] = json!(1);
+            }
+            "changed-no-process" => processes.clear(),
+            "changed-start" => {
+                changed["started_ns"] = json!(0);
+                changed["finished_ns"] = Value::Null;
+            }
+            "changed-finish" => changed["finished_ns"] = Value::Null,
+            "changed-deadline" => {
+                changed["started_ns"] = json!(2);
+                changed["finished_ns"] = json!(1);
+            }
+            "changed-owner" => {
+                changed["lineage"]["kind"] = json!("github");
+                changed["started_ns"] = Value::Null;
+            }
+            "changed-run" => changed["lineage"]["run_id"] = json!("43"),
+            "changed-source-final" | "changed-clean-final" => {
+                let observed = processes
+                    .iter()
+                    .find(|p| p["phase"] == "verification")
+                    .unwrap()["stdout"]
+                    .clone();
+                let name = if dir == "changed-source-final" {
+                    "source-final"
+                } else {
+                    "source-clean-final"
+                };
+                let source = processes.iter_mut().find(|p| p["phase"] == name).unwrap();
+                assert_ne!(source["stdout"], observed);
+                source["stdout"] = observed;
+            }
             "changed-version" => {
                 changed["toolchain"]["versions"]["rustc"] = json!("rustc 1.100.10 (fixture)");
             }

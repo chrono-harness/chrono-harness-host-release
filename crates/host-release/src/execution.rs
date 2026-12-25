@@ -489,6 +489,33 @@ pub(crate) fn install_args(rustup: &str, version: &str, components: &[String]) -
     args
 }
 
+/// The producer and the reader use the same recipe to form the full argv.
+pub(crate) fn build_args(cargo: String, manifest: &str) -> (args: Vec<String>)
+    ensures args.len() == 6, args@[0]@ == cargo@, args@[1]@ == "build"@,
+        args@[2]@ == "--release"@, args@[3]@ == "--locked"@,
+        args@[4]@ == "--manifest-path"@, args@[5]@ == manifest@,
+{
+    vec![cargo, "build".to_string(), "--release".to_string(), "--locked".to_string(),
+        "--manifest-path".to_string(), manifest.to_string()]
+}
+
+pub(crate) fn verification_args(tool: String, options: &[String]) -> (args: Vec<String>)
+    ensures args.len() == options.len() + 1, args@[0]@ == tool@,
+        forall|i:int| 0 <= i < options.len() ==> args@[i + 1]@ == #[trigger] options@[i]@,
+{
+    let mut args = vec![tool];
+    let mut i = 0;
+    while i < options.len()
+        invariant i <= options.len(), args.len() == i + 1, args@[0]@ == tool@,
+            forall|j:int| 0 <= j < i ==> args@[j + 1]@ == #[trigger] options@[j]@,
+        decreases options.len() - i,
+    {
+        args.push(options[i].as_str().to_string());
+        i += 1;
+    }
+    args
+}
+
 pub(crate) fn selector_args(rustup: &str, version: &str, tool: &str) -> (args: Vec<String>)
     ensures args.len() == 5, args@[0]@ == rustup@, args@[1]@ == "which"@,
         args@[2]@ == "--toolchain"@, args@[3]@ == version@, args@[4]@ == tool@,
@@ -1394,7 +1421,7 @@ fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Va
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dc21f096de618ab6b857bdc9ef990ef01da27136d94d242da4439bc351f2af15 Resolve the unit scope, run the original build path and pass the selected recipe to run_selected.
+// verus-boundary 96534dcf2d251b9db8a2dcc2977c4ef4c6f0cf8fa59f8667788310097ac4ea60 Resolve the unit scope, run the original build path and pass the selected recipe to run_selected.
 fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String> {
     let loaded = execution.loaded;
     if let Scope::Unit(id) = execution.scope {
@@ -1408,14 +1435,7 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
         {
             execution.run(
                 "build",
-                vec![
-                    path_text(&execution.tools["cargo"])?,
-                    "build".into(),
-                    "--release".into(),
-                    "--locked".into(),
-                    "--manifest-path".into(),
-                    manifest.clone(),
-                ],
+                build_args(path_text(&execution.tools["cargo"])?, manifest),
                 None,
             )?;
             let source = &loaded.plan.assets[asset];
@@ -1635,15 +1655,16 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         self.execution.report["consumer_staging"] = stage.receipt();
     }
 
-    // verus-boundary a7d2381f70f27f5b2423d5c404beaa33e6f1d7e1a0c0b75eafd21230a3e8aca8 Resolve verification argv or materialize the versioned release plan for the package tool.
+    // verus-boundary c5ade45987aedee56df61319c3af92399ece20bc9036afcc95cfc728eeb2753c Resolve verification argv or materialize the versioned release plan for the package tool.
     fn plan(&mut self, op: Option<&str>) -> Result<Vec<String>, String> {
         let execution = &mut *self.execution;
         let loaded = execution.loaded;
         if let Some(operation) = op {
             let action = &loaded.actions[operation];
-            return Ok(std::iter::once(path_text(&execution.tools[&action.tool])?)
-                .chain(action.argv.clone())
-                .collect());
+            return Ok(verification_args(
+                path_text(&execution.tools[&action.tool])?,
+                &action.argv,
+            ));
         }
         let program = no_symlink_parents(
             &execution.root,
