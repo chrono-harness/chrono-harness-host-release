@@ -523,6 +523,47 @@ pub(crate) fn finish_installation<T,F>(commit:&str, tree:&str, installed:Result<
     Ok(value)
 }
 
+/// Preview selection has no result payload. Every command needs a written
+/// receipt for success. A write error must preserve any earlier failure.
+pub(crate) fn finish_delivery<T,W>(outcome:Result<Option<T>,String>, write:W) -> (out:Result<i32,String>)
+    where W:FnOnce(&'static str,Option<T>,Option<String>)->Result<(),String>,
+    requires match outcome {
+        Ok(value) => write.requires(("passed",value,None)),
+        Err(first) => write.requires(("failed",None,Some(first))),
+    },
+    ensures match outcome {
+        Ok(value) => exists|written:Result<(),String>|
+            #[trigger] write.ensures(("passed",value,None),written) &&
+            match written { Ok(_) => out == Ok(0i32), Err(io) => out == Err(io) },
+        Err(first) => out is Err && exists|written:Result<(),String>|
+            #[trigger] write.ensures(("failed",None,Some(first)),written) &&
+            match written {
+                Ok(_) => (out->Err_0)@ == first@,
+                Err(io) => (out->Err_0)@ == first@ + "\nreceipt.json: "@ + io@,
+            },
+    },
+{
+    match outcome {
+        Ok(value) => {
+            let written = write("passed",value,None);
+            assert(write.ensures(("passed",value,None),written));
+            written?;
+            Ok(0)
+        }
+        Err(first) => {
+            let mut diagnostic = first.as_str().to_string();
+            assert(diagnostic@ == first@);
+            let written = write("failed",None,Some(first));
+            assert(write.ensures(("failed",None,Some(first)),written));
+            if let Err(io) = written {
+                diagnostic.push_str("\nreceipt.json: ");
+                diagnostic.push_str(io.as_str());
+            }
+            Err(diagnostic)
+        }
+    }
+}
+
 /// Only the requested release may adopt these two fixed host paths.
 pub(crate) fn adopted_host(version:&str, actual:Option<&str>, lock:Option<&str>,
     bootstrap:Option<&str>) -> (ok:bool)
@@ -1300,7 +1341,7 @@ fn perform(
 
 #[cfg(not(verus_keep_ghost))]
 /// 自动预发布从固定落地集合选择组件。读取远端所用的 Git、gh 和原流沿用发布执行器。
-// verus-boundary b9c7d6024dfee9f172ddc8b7a97b391f451684895202a9a7a54a17a7717938d7 Supply the workflow environment and output path to the delivery entry point.
+// verus-boundary b0f8029b643344adf3ad07064fcf64ccc6b575270b2032443e8e8e5a85c6fe4f Supply the selected preview and workflow environment to the command and record the outcome without a result payload.
 pub fn select_preview(
     root: &Path,
     output: &Path,
@@ -1352,20 +1393,11 @@ pub fn select_preview(
             &mut executor,
         )
     })();
-    match &result {
-        Ok(_) => executor.report["status"] = json!("passed"),
-        Err(failure) => executor.report["failure"] = json!(failure),
-    }
-    fs::write(
-        output.join("receipt.json"),
-        serde_json::to_vec_pretty(&executor.report).map_err(error)?,
-    )
-    .map_err(error)?;
-    result.map(|_| 0)
+    write_delivery(&output, executor.report, result.map(|()| None))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c42863297aa0ceb74380a8587795a7ba23bb1a740578ccecd90df5aa55669b7 Supply the workflow environment and output path to the delivery entry point.
+// verus-boundary 2a3b48790cf412c104c1c43e546713131e7e0fa510ea1c4e3cda5ed125e96fe3 Supply the workflow environment and output path to perform and write_delivery.
 pub fn run(
     root: &Path,
     output: &Path,
@@ -1407,21 +1439,30 @@ pub fn run(
         bodies: 0,
     };
     let outcome = perform(&root, &output, &config, &loaded, environment, &mut executor);
-    match &outcome {
-        Ok(result) => {
-            executor.report["status"] = json!("passed");
-            executor.report["result"] = result.clone();
+    write_delivery(&output, executor.report, outcome.map(Some))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary c79bf5ddb7609c9c61441210445eb0c8fad688601733beb03b72f27e8101e750 Serialize the status and payload selected by finish_delivery and return the receipt write result.
+fn write_delivery(
+    directory: &Path,
+    mut report: Value,
+    outcome: Result<Option<Value>, String>,
+) -> Result<i32, String> {
+    finish_delivery(outcome, |status, result, failure| {
+        report["status"] = json!(status);
+        if let Some(value) = result {
+            report["result"] = value;
         }
-        Err(error) => {
-            executor.report["failure"] = json!(error);
+        if let Some(message) = failure {
+            report["failure"] = Value::String(message);
         }
-    }
-    fs::write(
-        output.join("receipt.json"),
-        serde_json::to_vec_pretty(&executor.report).map_err(error)?,
-    )
-    .map_err(error)?;
-    outcome.map(|_| 0)
+        fs::write(
+            directory.join("receipt.json"),
+            serde_json::to_vec_pretty(&report).map_err(error)?,
+        )
+        .map_err(error)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1686,7 +1727,7 @@ pub fn verify_installation_stdout(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 52efe59e5c4b2f781463cd5cabe16bda384cb027bcbfe4bfe0c40a3e50ed24a5 Supply JSON, selected workflow jobs, frontend and Git observations to publication_lineage and finish_installation. Write the resulting receipt.
+// verus-boundary cc3380f54454f6988ba8bc52ac513995eaf0be514f169cca2068244b762e9bd2 Supply JSON, selected workflow jobs, frontend and Git observations to publication_lineage and finish_installation. Write the resulting receipt.
 pub fn install(
     root: &Path,
     output: &Path,
@@ -1798,21 +1839,7 @@ pub fn install(
         );
         finish_installation(&commit, &tree, installed, || source(&mut executor))
     })();
-    match &outcome {
-        Ok(result) => {
-            executor.report["status"] = json!("passed");
-            executor.report["result"] = result.clone();
-        }
-        Err(error) => {
-            executor.report["failure"] = json!(error);
-        }
-    }
-    fs::write(
-        report.join("receipt.json"),
-        serde_json::to_vec_pretty(&executor.report).map_err(error)?,
-    )
-    .map_err(error)?;
-    outcome.map(|_| 0)
+    write_delivery(&report, executor.report, outcome.map(Some))
 }
 
 /// 晋升沿用本发布者；IO 编排不另建发布入口。
