@@ -8519,6 +8519,100 @@ mod dependency_landing {
         }
     }
 
+    fn mismatched_recovery(number: u64, revision: &str) {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        let mut data = fixture();
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        let mut r = Replay::new();
+        r.read(true, "pulls/108".into(), &data["pull"]);
+        r.pages(
+            &format!("actions/runs?event=dynamic&head_sha={sha}"),
+            1,
+            std::slice::from_ref(&data["run"]),
+        );
+
+        // The attempt and all subsequent originals agree with each other.
+        // Only the initial request can distinguish the wrong landing.
+        data["run"]["head_sha"] = json!(revision);
+        data["associated"][0]["number"] = json!(number);
+        data["associated"][0]["merge_commit_sha"] = json!(revision);
+        data["pull"]["number"] = json!(number);
+        data["pull"]["merge_commit_sha"] = json!(revision);
+        data["commit"]["sha"] = json!(revision);
+        r.read(
+            true,
+            "actions/runs/45895050659/attempts/1".into(),
+            &data["run"],
+        );
+        r.read(
+            true,
+            format!("commits/{revision}/pulls?per_page=100&page=1"),
+            &data["associated"],
+        );
+        r.read(true, format!("pulls/{number}"), &data["pull"]);
+        r.read(true, format!("git/commits/{revision}"), &data["commit"]);
+        let mut stderr = Vec::new();
+        assert_eq!(
+            recover(&mut r, REPO, 108, Some("copier.yml"), &mut stderr),
+            Err("selected landing differs from the requested PR".into())
+        );
+        assert!(stderr.is_empty());
+        r.drained();
+    }
+
+    #[test]
+    fn recovery_rejects_another_pr_at_the_same_commit_before_reading_history() {
+        mismatched_recovery(109, fixture()["run"]["head_sha"].as_str().unwrap());
+    }
+
+    #[test]
+    fn recovery_rejects_another_commit_for_the_same_pr_before_reading_history() {
+        mismatched_recovery(108, &"b".repeat(40));
+    }
+
+    #[test]
+    fn recovery_counts_all_matches_before_decoding_the_unique_attempt() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        let data = fixture();
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        let mut missing = data["run"].clone();
+        missing["id"] = Value::Null;
+        missing["run_attempt"] = Value::Null;
+        let mut invalid_attempt = missing.clone();
+        invalid_attempt["id"] = json!(3);
+        let mut failed = missing.clone();
+        failed["conclusion"] = json!("failure");
+        let mut other = missing.clone();
+        other["head_sha"] = json!("c".repeat(40));
+        let mut unrelated = missing.clone();
+        unrelated["path"] = json!("other");
+        for (mut rows, expected) in [
+            (
+                vec![missing.clone(); 3],
+                format!("expected one successful CodeQL run for {sha}, found 3"),
+            ),
+            (vec![missing], "invalid id".into()),
+            (vec![invalid_attempt], "invalid run_attempt".into()),
+        ] {
+            rows.insert(0, failed.clone());
+            rows.extend([other.clone(), unrelated.clone()]);
+            let mut r = Replay::new();
+            r.read(true, "pulls/108".into(), &data["pull"]);
+            r.pages(
+                &format!("actions/runs?event=dynamic&head_sha={sha}"),
+                rows.len(),
+                &rows,
+            );
+            let mut stderr = Vec::new();
+            assert_eq!(
+                recover(&mut r, REPO, 108, Some("copier.yml"), &mut stderr),
+                Err(expected)
+            );
+            assert!(stderr.is_empty());
+            r.drained();
+        }
+    }
+
     #[test]
     fn recovery_binds_the_original_codeql_attempt_before_dispatching_once_or_reusing_a_run() {
         use chrono_host_release::verified_recipe::template_plan::host::recover;

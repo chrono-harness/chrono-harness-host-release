@@ -123,9 +123,22 @@ pub(crate) fn event_result<T>(source: LandingEvent, selected: Option<T>,
         }
         return Ok(None);
     };
+    let (run, number) = run_locator(id, attempt)?;
+    Ok(Some((value, landing_receipt(matches!(source, LandingEvent::Pull(_)), run, number))))
+}
+
+/// Check the ID before the attempt, both for a listed run and for its readback.
+pub(crate) fn run_locator(id: Option<u64>, attempt: Option<u64>)
+    -> (out: Result<(u64, u64), &'static str>)
+    ensures out == match (id, attempt) {
+        (None, _) => Err("invalid id"),
+        (Some(_), None) => Err("invalid run_attempt"),
+        (Some(run), Some(number)) => Ok((run, number)),
+    },
+{
     let Some(run) = id else { return Err("invalid id"); };
     let Some(number) = attempt else { return Err("invalid run_attempt"); };
-    Ok(Some((value, landing_receipt(matches!(source, LandingEvent::Pull(_)), run, number))))
+    Ok((run, number))
 }
 
 /// Both the event selector and the release planner record the upstream run, not the wrapper.
@@ -153,6 +166,84 @@ pub fn recovery_mode(workflow: bool, previous: usize) -> (mode: Recovery)
 pub fn recovery_source(codeql: bool, same_sha: bool, success: bool) -> (accept: bool)
     ensures accept == (codeql && same_sha && success),
 { codeql && same_sha && success }
+
+pub(crate) fn recovery_row(path: Option<&str>, commit: Option<&str>, conclusion: Option<&str>,
+    revision: &str) -> (ok: bool)
+    ensures ok == (text_pair((path, "dynamic/github-code-scanning/codeql"))
+        && text_pair((commit, revision)) && text_pair((conclusion, "success"))),
+{
+    recovery_source(text_fields(&[(path, "dynamic/github-code-scanning/codeql")]),
+        text_fields(&[(commit, revision)]), text_fields(&[(conclusion, "success")]))
+}
+
+pub(crate) open spec fn recovery_count(matches: Seq<bool>) -> nat
+    decreases matches.len(),
+{
+    if matches.len() == 0 { 0 }
+    else { recovery_count(matches.drop_last()) + if matches.last() { 1nat } else { 0nat } }
+}
+
+/// The diagnostic needs the exact count even after the second match.
+/// Keep the observations only in the proof, not in a second runtime vector.
+pub(crate) fn unique_recovery<F: Fn(usize) -> bool>(len: usize, eligible: F)
+    -> (out: Result<usize, usize>)
+    requires forall|i:usize| i < len ==> eligible.requires((i,)),
+    ensures match out {
+        Ok(k) => k < len && eligible.ensures((k,), true)
+            && forall|i:usize| i < len && i != k ==> eligible.ensures((i,), false),
+        Err(n) => n != 1 && exists|flags:Seq<bool>| flags.len() == len
+            && #[trigger] recovery_count(flags) == n
+            && forall|j:usize| j < len ==> eligible.ensures((j,), #[trigger] flags[j as int]),
+    },
+{
+    let mut count = 0usize;
+    let mut selected = 0usize;
+    let mut i = 0usize;
+    let ghost mut flags = Seq::<bool>::empty();
+    while i < len
+        invariant
+            count <= i <= len,
+            flags.len() == i, recovery_count(flags) == count,
+            forall|j:usize| j < len ==> eligible.requires((j,)),
+            forall|j:usize| j < i ==> eligible.ensures((j,), #[trigger] flags[j as int]),
+            count == 1 ==> selected < i && eligible.ensures((selected,), true),
+            forall|j:usize| j < i && (count == 0 || (count == 1 && j != selected))
+                ==> #[trigger] eligible.ensures((j,), false),
+        decreases len - i,
+    {
+        let hit = eligible(i);
+        assert(eligible.ensures((i,), hit));
+        if hit {
+            selected = i;
+            count += 1;
+        }
+        proof {
+            let next = flags.push(hit);
+            assert(next.drop_last() =~= flags);
+            assert(recovery_count(next) == count);
+            flags = next;
+        }
+        i += 1;
+    }
+    if count == 1 { Ok(selected) } else { Err(count) }
+}
+
+pub(crate) fn recovery_merge(merged: Option<bool>, revision: &[u8]) -> (valid: bool)
+    ensures valid == (merged == Some(true) && revision.len() == 40
+        && super::delivery::lower_hex(revision@)),
+{
+    merged == Some(true) && super::component_pin::source_commit(revision)
+}
+
+/// Bind the independently selected landing to both parts of the original request.
+pub(crate) fn recovery_target(number: Option<u64>, commit: Option<&str>, pr: u64, revision: &str)
+    -> (out: Result<(), &'static str>)
+    ensures out == (if number == Some(pr) && text_pair((commit, revision)) { Ok(()) }
+        else { Err("selected landing differs from the requested PR") }),
+{
+    if number == Some(pr) && text_fields(&[(commit, revision)]) { Ok(()) }
+    else { Err("selected landing differs from the requested PR") }
+}
 
 pub fn recovery_run(title: bool, dispatch: bool, automatic: bool) -> (reuse: bool)
     ensures reuse == (title && (dispatch || automatic)),
@@ -2244,7 +2335,7 @@ pub mod host {
         Ok(format!("{{{}}}", pairs.join(", ")))
     }
 
-    // verus-boundary bf3e0b4feb1c64fa522a6d4b7c8ac6f9c0b1e28f3dea126e9a4fcdf94446668b Fetch and dispatch GitHub runs according to recovery_mode and recovery_run.
+    // verus-boundary a233229e2d344d991e210670704e22dd53884b172e3bb8e51df4ba5077f3bfdd Project GitHub rows for unique_recovery and recovery_target, serialize history and execute recovery_mode.
     pub fn recover(
         commands: &mut impl Commands,
         repo: &str,
@@ -2257,7 +2348,7 @@ pub mod host {
         let pr = api.get(repo, &format!("pulls/{n}"))?;
         let revision = pr["merge_commit_sha"].as_str().unwrap_or("");
         check(
-            pr["merged"] == true && sha(revision),
+            super::recovery_merge(pr["merged"].as_bool(), revision.as_bytes()),
             &format!("PR #{n} has no completed merge"),
         )?;
         let rows = recovery_runs(
@@ -2265,27 +2356,22 @@ pub mod host {
             repo,
             &format!("actions/runs?event=dynamic&head_sha={revision}"),
         )?;
-        let sources = rows
-            .iter()
-            .filter(|r| {
-                super::recovery_source(
-                    r["path"] == "dynamic/github-code-scanning/codeql",
-                    r["head_sha"] == revision,
-                    r["conclusion"] == "success",
-                )
-            })
-            .collect::<Vec<_>>();
-        let [source] = sources.as_slice() else {
-            return Err(format!(
-                "expected one successful CodeQL run for {revision}, found {}",
-                sources.len()
-            ));
-        };
-        let attempt = format!(
-            "{}/{}",
-            integer(source, "id")?,
-            integer(source, "run_attempt")?
-        );
+        let index = super::unique_recovery(rows.len(), |i| {
+            let row = &rows[i];
+            super::recovery_row(
+                row["path"].as_str(),
+                row["head_sha"].as_str(),
+                row["conclusion"].as_str(),
+                revision,
+            )
+        })
+        .map_err(|count| {
+            format!("expected one successful CodeQL run for {revision}, found {count}")
+        })?;
+        let source = &rows[index];
+        let (run, number) =
+            super::run_locator(source["id"].as_u64(), source["run_attempt"].as_u64())?;
+        let attempt = format!("{run}/{number}");
         let selected = select_event(
             &mut api,
             repo,
@@ -2294,9 +2380,11 @@ pub mod host {
             None,
         )?
         .ok_or("recovery requires a landed dependency merge by GitHub Actions")?;
-        check(
-            selected["pr"] == n && selected["sha"] == revision,
-            "selected landing differs from the requested PR",
+        super::recovery_target(
+            selected["pr"].as_u64(),
+            selected["sha"].as_str(),
+            n,
+            revision,
         )?;
         let landing = ordered(
             &["pr", "base", "head", "sha", "codeql_run", "codeql_attempt"]
