@@ -3488,6 +3488,202 @@ fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn release_cli_selects_tag_destination_after_git_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let destination = root.join("job outputs");
+    mock(root, "git");
+    let sha = "a".repeat(40);
+    let head = json!({"program":"git","args":["rev-parse","HEAD"],"stdout":format!("{sha}\n")});
+    let main =
+        json!({"program":"git","args":["rev-parse","refs/remotes/origin/main"],"stdout":sha});
+    let dev = json!({"program":"git","args":["merge-base","--is-ancestor",sha,"refs/remotes/origin/dev"],"stdout":""});
+    let failure = json!({"program":"git","args":["rev-parse","HEAD"],"exit":37,"stdout":sha,"stderr":"probe failed\n"});
+    for (args, calls, file, code, stdout, stderr, appended) in [
+        (
+            &["v1.2.3", "--github-output"][..],
+            vec![&head, &main],
+            true,
+            0,
+            "",
+            "",
+            "prerelease=false\n",
+        ),
+        (
+            &["v1.2.3-rc.1", "--github-output"],
+            vec![&head, &dev],
+            true,
+            0,
+            "",
+            "",
+            "prerelease=true\n",
+        ),
+        (
+            &["v1.2.3-rc.1", "--prerelease"],
+            vec![&head, &dev],
+            true,
+            0,
+            "true\n",
+            "",
+            "",
+        ),
+        (&["v1.2.3"], vec![&head, &main], true, 0, "", "", ""),
+        (
+            &["v1.2.3", "--github-output"],
+            vec![&head, &main],
+            false,
+            2,
+            "",
+            "missing GITHUB_OUTPUT\n",
+            "",
+        ),
+        (
+            &["v1.2.3", "--github-output"],
+            vec![&failure],
+            false,
+            2,
+            "",
+            "probe failed\ngit rev-parse HEAD exited 37\n",
+            "",
+        ),
+        (
+            &["not-a-tag", "--github-output"],
+            vec![],
+            true,
+            2,
+            "",
+            "Unsupported release tag: not-a-tag\n",
+            "",
+        ),
+    ] {
+        fs::write(&destination, "previous=value\n").unwrap();
+        fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let vars = [("GITHUB_OUTPUT", destination.to_str().unwrap())];
+        let out = run_cli(
+            root,
+            "check-pushed-tag",
+            args,
+            b"",
+            if file { &vars } else { &[] },
+        );
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert_eq!(out.stdout, stdout.as_bytes(), "{args:?}");
+        assert_eq!(out.stderr, stderr.as_bytes(), "{args:?}");
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            format!("previous=value\n{appended}")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn release_cli_preserves_reserved_prefixes_and_rejects_incomplete_requests() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let checkout = "checkout-dependency-landing";
+    let component = "publish-component-action";
+    for (command, args, code, error) in [
+        (checkout, &[][..], 1, "missing CANDIDATE"),
+        (
+            checkout,
+            &["--python-entry", "file with spaces"],
+            1,
+            "missing CANDIDATE",
+        ),
+        (
+            checkout,
+            &["--prepare", "source", "output"],
+            1,
+            "missing CANDIDATE",
+        ),
+        (checkout, &["--pin", "a", "b"], 1, "missing CANDIDATE"),
+        (checkout, &["--bind"], 1, "missing CANDIDATE"),
+        (checkout, &["--head"], 1, "missing CANDIDATE"),
+        (
+            "select-dependency-landing",
+            &["--copier-diagnostic", "log"],
+            1,
+            "missing GITHUB_EVENT_NAME",
+        ),
+        (
+            component,
+            &["--copier-cli"],
+            2,
+            "missing Copier launcher path",
+        ),
+        (
+            component,
+            &["--copier-cli", "launcher"],
+            2,
+            "missing Copier terminal columns",
+        ),
+        (
+            component,
+            &["--copier-cli", "launcher", "NaN"],
+            2,
+            "missing Copier terminal columns",
+        ),
+        (
+            "cleanup-created-assets",
+            &["--copier-diagnostic", "log"],
+            2,
+            "unknown Copier release command",
+        ),
+        (
+            "match-release-assets",
+            &["extra"],
+            2,
+            "usage: chrono-host-release match-release-assets < inventory.json",
+        ),
+    ] {
+        let out = cli(root, command, args, b"");
+        assert_eq!(out.status.code(), Some(code), "{command} {args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("{error}\n").as_bytes(),
+            "{command} {args:?}"
+        );
+    }
+    let help = cli(
+        root,
+        "recover-dependency-landing",
+        &["--copier-diagnostic", "--help"],
+        b"",
+    );
+    assert!(help.status.success() && help.stderr.is_empty());
+    assert!(help.stdout.starts_with(b"usage: recover_landing.py "));
+    assert!(!root.join("log").exists());
+    for (flag, expected) in [
+        (
+            "--script",
+            "expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION",
+        ),
+        ("--scripts", "non UTF-8 release argument"),
+    ] {
+        let out = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+            .env_clear()
+            .env("PATH", root)
+            .current_dir(root)
+            .args(["build-template-binary", flag])
+            .arg(OsString::from_vec(vec![0xff]))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("{expected}\n").as_bytes());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn install_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
     cli(root, "resolve-install-v1", args, input)
 }
