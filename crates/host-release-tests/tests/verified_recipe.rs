@@ -1826,6 +1826,7 @@ fn verified_recovery_selects_one_action_and_requires_protected_parent() {
     expect_recipe(matches!(recovery_mode(true, 0), Recovery::Dispatch));
     expect_recipe(matches!(recovery_mode(true, 1), Recovery::Existing));
     expect_recipe(recovery_run(true, true, false) && recovery_run(true, false, true));
+    expect_recipe(!recovery_run(true, false, false) && recovery_run(true, true, true));
     expect_recipe(!recovery_run(false, true, true));
     expect_recipe(!recovery_complete(1, 2) && recovery_complete(2, 2));
     expect_recipe(!recovery_source(true, false, true));
