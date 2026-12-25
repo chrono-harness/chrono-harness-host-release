@@ -6865,6 +6865,125 @@ fn release_plan_selects_only_the_producers_published_preview() {
         serde_json::from_slice::<Value>(&rendered).unwrap(),
         json!({"mode":"preview","sha":SHA,"tag":TAG})
     );
+
+    // The latest stable release already contains this preview. Replaying it
+    // must still validate the origin, but tests ancestry in the other direction.
+    const LATEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    struct Rolling {
+        producer: Producer,
+        calls: Vec<String>,
+        covered: &'static str,
+    }
+    impl Commands for Rolling {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("unexpected write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            assert_eq!(program, "gh");
+            let path = args
+                .last()
+                .unwrap()
+                .strip_prefix("repos/owner/copier/")
+                .unwrap();
+            if path.starts_with("actions/") {
+                assert_eq!(&args[..args.len() - 1], ["api", "--paginate", "--slurp"]);
+            } else {
+                assert_eq!(&args[..args.len() - 1], ["api"]);
+            }
+            self.calls.push(path.to_string());
+            let data = if path == format!("contents/.chrono-harness/release.json?ref={SHA}") {
+                let config = json!({"kind":"copier","version":"0.1.0","version_policy":"next_patch","check":{"file":"check.yml"}});
+                json!({"content":encode_content(config.to_string().as_bytes())})
+            } else if path == "releases?per_page=100&page=1" {
+                json!([{"tag_name":"v0.1.1","draft":false,"prerelease":false,"published_at":"2026-12-02T00:00:00Z"}])
+            } else if path == "git/ref/tags/v0.1.1" {
+                json!({"object":{"type":"commit","sha":LATEST}})
+            } else if path == format!("compare/{LATEST}...main") {
+                json!({"status":"identical"})
+            } else if path == format!("compare/{LATEST}...{SHA}") {
+                json!({"status":"behind"})
+            } else if path == format!("compare/{SHA}...main") {
+                json!({"status":self.covered})
+            } else {
+                return self.producer.execute(program, args);
+            };
+            Ok(Reply {
+                exit: 0,
+                stdout: serde_json::to_vec(&data).unwrap(),
+            })
+        }
+    }
+    let mut replay = Rolling {
+        producer: Producer {
+            draft: false,
+            number: 15,
+            comparison: "behind",
+        },
+        calls: Vec::new(),
+        covered: "ahead",
+    };
+    let config = format!("contents/.chrono-harness/release.json?ref={SHA}");
+    let history = [
+        config.clone(),
+        "releases?per_page=100&page=1".to_string(),
+        "git/ref/tags/v0.1.1".to_string(),
+        format!("compare/{LATEST}...main"),
+        format!("git/ref/tags/{TAG}"),
+        config,
+        format!("releases/tags/{TAG}"),
+        format!(
+            "actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={SHA}&per_page=100"
+        ),
+        format!("compare/{LATEST}...{SHA}"),
+        format!("compare/{SHA}...dev"),
+        format!("compare/{SHA}...main"),
+    ];
+    let plan = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SHA);
+    assert_eq!(replay.calls, history);
+    assert_eq!(
+        plan.unwrap().fields(),
+        [
+            ("mode", "complete".into()),
+            ("sha", LATEST.into()),
+            ("tag", "v0.1.1".into())
+        ]
+    );
+    replay.covered = "behind";
+    replay.calls.clear();
+    let failure = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SHA);
+    assert_eq!(replay.calls, history);
+    assert_eq!(
+        failure.err().unwrap(),
+        "preview is outside development or main cannot fast-forward"
+    );
+    replay.producer.number = 16;
+    replay.calls.clear();
+    let failure = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SHA);
+    assert_eq!(replay.calls, &history[..8]);
+    assert!(
+        failure
+            .err()
+            .unwrap()
+            .contains("no successful check.yml dev push 15")
+    );
+    replay.calls.clear();
+    let main_event = json!({"repository":{"full_name":REPO},"workflow_run":{"head_branch":"main"}});
+    let ignored = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &main_event, "workflow_run", SHA)
+    .unwrap();
+    assert_eq!(ignored.fields(), [("mode", "complete".into())]);
+    assert!(replay.calls.is_empty());
 }
 
 #[cfg(not(verus_keep_ghost))]

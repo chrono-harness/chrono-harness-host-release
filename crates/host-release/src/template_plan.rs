@@ -371,6 +371,125 @@ pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
 pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: bool, same_repo: bool, head: bool) -> (valid: bool)
     ensures valid == (same_commit && two_parents && valid_ids && same_repo && head),
 { same_commit && two_parents && valid_ids && same_repo && head }
+
+pub(crate) enum PlanStart<T> { Ignore, Continue(Option<T>) }
+
+/// Preserve lazy input checks. A main event cannot fall through to
+/// configuration loading, and only a dispatch consumes preview inputs.
+pub(crate) fn start_plan<T, E, P>(route: &Trigger, preview: P)
+    -> (out: Result<PlanStart<T>, E>)
+    where P: FnOnce() -> Result<T, E>,
+    requires *route is Dispatch ==> preview.requires(()),
+    ensures match *route {
+        Trigger::Main => out == Ok(PlanStart::Ignore),
+        Trigger::Dispatch => match out {
+            Err(e) => preview.ensures((), Err(e)),
+            Ok(PlanStart::Continue(Some(tag))) => preview.ensures((), Ok(tag)),
+            _ => false,
+        },
+        _ => out == Ok(PlanStart::Continue(None)),
+    },
+{
+    match route {
+        Trigger::Main => Ok(PlanStart::Ignore),
+        Trigger::Dispatch => Ok(PlanStart::Continue(Some(preview()?))),
+        _ => Ok(PlanStart::Continue(None)),
+    }
+}
+
+/// Prefer the landing receipt over the wrapper revision. When there is
+/// no receipt, a dispatch uses the workflow revision, not a run field.
+pub(crate) fn fixed_source<'a, E, R>(
+    landing: Option<&'a str>, route: &Trigger, workflow: &'a str, read: R,
+) -> (out: Result<&'a str, E>)
+    where R: FnOnce() -> Result<&'a str, E>,
+    requires landing is None && !(*route is Dispatch) ==> read.requires(()),
+    ensures match landing {
+        Some(selected) => out == Ok(selected),
+        None => if *route is Dispatch { out == Ok(workflow) } else { read.ensures((), out) },
+    },
+{
+    if let Some(selected) = landing { return Ok(selected); }
+    if matches!(route, Trigger::Dispatch) { return Ok(workflow); }
+    read()
+}
+
+/// A covered development commit still needs an accepted run. On a
+/// miss, only configured landing sources may continue to the tag check.
+pub(crate) fn dev_replay<C, T, J, F>(
+    session: C, landing: bool, copier: bool, enabled: bool, run: J, complete: F,
+) -> (out: Result<Option<T>, String>)
+    where J: FnOnce(C) -> Result<C, String>, F: FnOnce(C) -> Result<Option<T>, String>,
+    requires
+        (!landing || copier) ==> run.requires((session,)),
+        forall|next:C| (!landing || copier) && run.ensures((session,), Ok(next))
+            ==> #[trigger] complete.requires((next,)),
+    ensures
+        landing && !copier ==> (out matches Err(e) && e@ == "unconfigured landing release"@),
+        (!landing || copier) ==> (out matches Err(e) && run.ensures((session,), Err(e)))
+            || exists|next:C| #[trigger] run.ensures((session,), Ok(next)) && (
+                (out matches Err(e) && complete.ensures((next,), Err(e)))
+                || (out matches Ok(Some(done)) && complete.ensures((next,), Ok(Some(done))))
+                || (complete.ensures((next,), Ok(None)) &&
+                    if landing && !enabled { (out matches Err(e) && e@ == "source did not configure landing releases"@) } else { out == Ok(None) })),
+{
+    if landing && !copier { return Err("unconfigured landing release".to_string()); }
+    let checked = run(session);
+    assert(run.ensures((session,), checked));
+    let next = checked?;
+    assert(run.ensures((session,), Ok(next)));
+    let prior = complete(next);
+    assert(complete.ensures((next,), prior));
+    if let Some(done) = prior? { return Ok(Some(done)); }
+    if landing && !enabled { return Err("source did not configure landing releases".to_string()); }
+    Ok(None)
+}
+
+/// On replay the selected preview must already be in main. A new
+/// promotion instead has to fast-forward main to the selected commit.
+pub(crate) fn validate_promotion<'a, P, T, E, R, V>(
+    complete: Option<P>, selected: &'a str, series: &'a str, version: &'a str,
+    compare: R, verify: V,
+) -> (out: Result<Option<P>, E>)
+    where
+        R: FnOnce(&'a str, &'a str) -> Result<T, E>,
+        V: FnOnce(T, &'a str) -> Result<(), E>,
+    requires
+        complete is Some ==> compare.requires((selected, "main")),
+        complete is None ==> compare.requires(("main", selected)),
+        forall|v:T| complete is Some && compare.ensures((selected, "main"), Ok(v))
+            ==> #[trigger] verify.requires((v, series)),
+        forall|v:T| complete is None && compare.ensures(("main", selected), Ok(v))
+            ==> #[trigger] verify.requires((v, version)),
+    ensures
+        out is Ok ==> out == Ok(complete),
+        complete is Some ==> (out matches Err(e) && compare.ensures((selected, "main"), Err(e)))
+            || exists|v:T| #[trigger] compare.ensures((selected, "main"), Ok(v))
+                && match out {
+                    Err(e) => verify.ensures((v, series), Err(e)),
+                    Ok(_) => verify.ensures((v, series), Ok(())),
+                },
+        complete is None ==> (out matches Err(e) && compare.ensures(("main", selected), Err(e)))
+            || exists|v:T| #[trigger] compare.ensures(("main", selected), Ok(v))
+                && match out {
+                    Err(e) => verify.ensures((v, version), Err(e)),
+                    Ok(_) => verify.ensures((v, version), Ok(())),
+                },
+{
+    let (base, head, expected) = if complete.is_some() {
+        (selected, "main", series)
+    } else {
+        ("main", selected, version)
+    };
+    let observation = compare(base, head);
+    assert(compare.ensures((base, head), observation));
+    let main = observation?;
+    assert(compare.ensures((base, head), Ok(main)));
+    let checked = verify(main, expected);
+    assert(verify.ensures((main, expected), checked));
+    checked?;
+    Ok(complete)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1248,7 +1367,7 @@ pub mod host {
             )
         }
 
-        // verus-boundary e8b7ab2f142ea3cbdb94ecd49bbe6e20cc3c6e19951588400c232105ccb3dbc7 Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
+        // verus-boundary 0859e1454e1ff1acf3515fcd376dc16442600c859878bc73f562b8f583d1321d Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
         fn select(
             &mut self,
             repo: &str,
@@ -1289,14 +1408,12 @@ pub mod host {
             ).map_err(|e| Failure::from(e).at("judge.raise").at("route.judge").at("event.route"))?;
             use super::Trigger;
             let route = super::trigger(route.as_str());
-            if route == Trigger::Main {
-                return Ok(Plan::ignored());
-            }
-            let preview = if route == Trigger::Dispatch {
+            let super::PlanStart::Continue(preview) = super::start_plan(&route, || {
                 let tag = field(&event["inputs"], "preview")?;
-                Some((tag, preview_id(tag)?))
-            } else {
-                None
+                Ok::<_, String>((tag, preview_id(tag)?))
+            })?
+            else {
+                return Ok(Plan::ignored());
             };
             let landing = if super::needs_landing(
                 source == PlanSource::Template,
@@ -1331,11 +1448,15 @@ pub mod host {
             } else {
                 None
             };
-            let fixed = match &landing {
-                Some(binding) => field(&binding.receipt, "sha")?,
-                None if route == Trigger::Dispatch => workflow_sha,
-                None => field(run, "head_sha")?,
-            };
+            let fixed = super::fixed_source(
+                landing
+                    .as_ref()
+                    .map(|binding| field(&binding.receipt, "sha"))
+                    .transpose()?,
+                &route,
+                workflow_sha,
+                || field(run, "head_sha"),
+            )?;
             let source_config = match config {
                 Some(config) => config.clone(),
                 None => self.config(repo, fixed).map_err(|e| {
@@ -1373,28 +1494,25 @@ pub mod host {
             let workflow = field(&config["check"], "file")?;
             if route == Trigger::Dev {
                 let evidence = landing.as_ref().map(|v| &v.evidence);
-                if evidence.is_some() {
-                    check(
-                        route == Trigger::Dev && config["kind"] == "copier",
-                        "unconfigured landing release",
-                    )?;
-                }
-                judge.run(run_request(
-                    run,
-                    repo,
-                    field(run, "head_branch")?,
-                    workflow,
-                    fixed,
-                    evidence,
-                ))?;
-                if let Some(done) = self.complete(repo, &latest, fixed, judge)? {
+                if let Some(done) = super::dev_replay(
+                    &mut *judge,
+                    evidence.is_some(),
+                    config["kind"] == "copier",
+                    config["check"]["dependency_landings"] == true,
+                    |judge| {
+                        judge.run(run_request(
+                            run,
+                            repo,
+                            field(run, "head_branch")?,
+                            workflow,
+                            fixed,
+                            evidence,
+                        ))?;
+                        Ok(judge)
+                    },
+                    |judge| self.complete(repo, &latest, fixed, judge),
+                )? {
                     return Ok(done);
-                }
-                if evidence.is_some() {
-                    check(
-                        config["check"]["dependency_landings"] == true,
-                        "source did not configure landing releases",
-                    )?;
                 }
                 check(sha(fixed), "invalid source commit")?;
                 let comparison = self.compare(repo, fixed, "dev")?;
@@ -1437,23 +1555,31 @@ pub mod host {
                 self.preview_origin(repo, workflow, &selected, number, &release)?;
             let complete = self.complete(repo, &latest, &selected, judge)?;
             let development = self.compare(repo, &selected, "dev")?;
-            let main = if complete.is_some() {
-                // A replayed preview must already be included in main.
-                self.compare(repo, &selected, "main")?
-            } else {
-                self.compare(repo, "main", &selected)?
-            };
-            let expected_version = if complete.is_some() { series } else { version };
-            let mut request = json!({"kind":"adopted","checked_main":null,"selected":selected,"tag":tag,"version":expected_version,
-                "repository":repo,"workflow":workflow,"origin":origin,"development":development,"main":main});
-            if let Some(binding) = evidence {
-                check(
-                    config["kind"] == "copier" && config["check"]["dependency_landings"] == true,
-                    "source did not configure landing releases",
-                )?;
-                request["landing"] = binding;
-            }
-            judge.promotion(request)?;
+            let complete = super::validate_promotion(
+                complete,
+                &selected,
+                series,
+                version,
+                |base, head| self.compare(repo, base, head),
+                |main, expected_version| {
+                    let mut request = json!({
+                        "kind": "adopted", "checked_main": null, "selected": selected,
+                        "tag": tag, "version": expected_version, "repository": repo,
+                        "workflow": workflow, "origin": origin,
+                        "development": development, "main": main,
+                    });
+                    if let Some(binding) = evidence {
+                        check(
+                            config["kind"] == "copier"
+                                && config["check"]["dependency_landings"] == true,
+                            "source did not configure landing releases",
+                        )?;
+                        request["landing"] = binding;
+                    }
+                    judge.promotion(request)?;
+                    Ok(())
+                },
+            )?;
             if let Some(done) = complete {
                 return Ok(done);
             }

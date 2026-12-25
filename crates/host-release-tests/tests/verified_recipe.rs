@@ -51,6 +51,74 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn main_never_reads_preview_and_landing_owns_the_revision() {
+    use policy::template_plan::{Trigger, PlanStart, start_plan, fixed_source};
+    let ignored = start_plan(&Trigger::Main,
+        || -> (out:Result<u8,u8>) requires false { Err(1) });
+    assert(ignored == Ok(PlanStart::Ignore));
+    let invalid = start_plan(&Trigger::Dispatch,
+        || -> (out:Result<u8,u8>) ensures out == Err(2) { Err(2) });
+    assert(invalid == Err(2));
+    let dev = start_plan(&Trigger::Dev,
+        || -> (out:Result<u8,u8>) requires false { Err(3) });
+    assert(dev == Ok(PlanStart::Continue(None)));
+    let selected = fixed_source(Some("landed"),&Trigger::Dev,"wrapper",
+        || -> (out:Result<&'static str,u8>) requires false { Err(4) });
+    assert(selected == Ok("landed"));
+    let manual = fixed_source(None,&Trigger::Dispatch,"workflow",
+        || -> (out:Result<&'static str,u8>) requires false { Err(5) });
+    assert(manual == Ok("workflow"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn dev_verifies_the_run_before_returning_a_covered_landing() {
+    use policy::template_plan::dev_replay;
+    let unsupported = dev_replay(1u8,true,false,true,
+        |_:u8| -> (r:Result<u8,String>) requires false { Ok(1) },
+        |_:u8| -> (r:Result<Option<u8>,String>) requires false { Ok(None) });
+    assert(unsupported matches Err(e) && e@ == "unconfigured landing release"@);
+    let failed = dev_replay(1u8,true,true,false,
+        |_:u8| -> (r:Result<u8,String>)
+            ensures r matches Err(e) && e@ == "run"@,
+        { Err("run".to_string()) },
+        |_:u8| -> (r:Result<Option<u8>,String>) requires false { Ok(None) });
+    assert(failed matches Err(e) && e@ == "run"@);
+    let done = dev_replay(1u8,true,true,false,
+        |c:u8| -> (r:Result<u8,String>) requires c==1, ensures r==Ok(2u8) { Ok(2) },
+        |c:u8| -> (r:Result<Option<u8>,String>) requires c==2, ensures r==Ok(Some(9u8)) { Ok(Some(9)) });
+    assert(done == Ok(Some(9u8)));
+    let blocked = dev_replay(1u8,true,true,false,
+        |_:u8| -> (r:Result<u8,String>) ensures r==Ok(2u8) { Ok(2) },
+        |c:u8| -> (r:Result<Option<u8>,String>) requires c==2, ensures r==Ok(None) { Ok(None) });
+    assert(blocked matches Err(e) && e@ == "source did not configure landing releases"@);
+    let direct = dev_replay(1u8,false,false,false,
+        |_:u8| -> (r:Result<u8,String>) ensures r==Ok(2u8) { Ok(2) },
+        |c:u8| -> (r:Result<Option<u8>,String>) requires c==2, ensures r==Ok(None) { Ok(None) });
+    assert(direct == Ok(None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn replay_uses_the_original_series_and_requires_ancestry() {
+    use policy::template_plan::validate_promotion;
+    let replay = validate_promotion(Some(7u8),"preview","0.1.0","0.1.2",
+        |base:&str, head:&str| -> (r:Result<u8,u8>)
+            requires base == "preview", head == "main", ensures r == Ok(1u8) { Ok(1) },
+        |main:u8, version:&str| -> (r:Result<(),u8>)
+            requires main == 1, version == "0.1.0", ensures r == Ok(()) { Ok(()) });
+    assert(replay == Ok(Some(7u8)));
+    let fresh = validate_promotion(None::<u8>,"preview","0.1.0","0.1.2",
+        |base:&str, head:&str| -> (r:Result<u8,u8>)
+            requires base == "main", head == "preview", ensures r == Ok(2u8) { Ok(2) },
+        |main:u8, version:&str| -> (r:Result<(),u8>)
+            requires main == 2, version == "0.1.2", ensures r == Err(3u8) { Err(3) });
+    assert(fresh == Err(3u8));
+    let unknown = validate_promotion(Some(8u8),"preview","0.1.0","0.1.2",
+        |_:&str,_:&str| -> (r:Result<u8,u8>) ensures r == Err(4u8) { Err(4) },
+        |_:u8,_:&str| -> (r:Result<(),u8>) requires false { Ok(()) });
+    assert(unknown == Err(4u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn missing_uploads_preserve_order_and_fail_closed() {
     use policy::template_publish::{update_notes, upload_files};
     let skipped = update_notes(false,
