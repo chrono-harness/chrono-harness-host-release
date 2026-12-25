@@ -1,4 +1,8 @@
 //! 本地发布驱动：固定 Git 源、独立检出、有限并发和原生阻塞完成通道。
+#[cfg(verus_keep_ghost)]
+use super::delivery;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::delivery;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -27,6 +31,103 @@ pub fn claim_output<E, F>(parents: Result<(), E>, final_directory: F) -> (result
         Err(error) => Err(error),
     }
 }
+
+/// Build both Git commands from the same checkout request. Keep the
+/// destination independent and the commit pinned even for local clones.
+pub(crate) fn checkout_args(git:String, root:String, clone:String, source:&str)
+    -> (out:(Vec<String>,Vec<String>))
+    ensures out.0.len() == 6, out.1.len() == 4,
+        out.0@[0]@ == git@, out.0@[1]@ == "clone"@, out.0@[2]@ == "--no-hardlinks"@,
+        out.0@[3]@ == "--no-checkout"@, out.0@[4]@ == root@, out.0@[5]@ == clone@,
+        out.1@[0]@ == git@, out.1@[1]@ == "checkout"@,
+        out.1@[2]@ == "--detach"@, out.1@[3]@ == source@,
+{
+    (vec![git.as_str().to_string(),"clone".to_string(),"--no-hardlinks".to_string(),
+        "--no-checkout".to_string(),root,clone],
+     vec![git,"checkout".to_string(),"--detach".to_string(),source.to_string()])
+}
+
+pub(crate) fn stage_handoff<'a,E,F>(name:&'a str, result:Option<&str>, copy:F)
+    -> (out:Result<(),E>)
+    where F:FnOnce(&'a str)->Result<(),E>,
+    requires delivery::text_pair((result,"success")) ==> copy.requires((name,)),
+    ensures if delivery::text_pair((result,"success")) { copy.ensures((name,),out) }
+        else { out == Ok(()) },
+{
+    if delivery::text_fields(&[(result,"success")]) { copy(name) } else { Ok(()) }
+}
+
+pub(crate) fn child_environment<'a>(run:&'a str, job:&'a str, dependencies:&'a str)
+    -> (out:[(&'a str,&'a str);5])
+    ensures out[0] == ("CHRONO_RELEASE_LOCAL","1"),
+        out[1] == ("CHRONO_RELEASE_RUN",run),
+        out[2] == ("CHRONO_RELEASE_ATTEMPT","1"),
+        out[3] == ("CHRONO_RELEASE_JOB",job),
+        out[4] == ("CHRONO_RELEASE_DEPENDENCIES",dependencies),
+{
+    [("CHRONO_RELEASE_LOCAL","1"),("CHRONO_RELEASE_RUN",run),
+     ("CHRONO_RELEASE_ATTEMPT","1"),("CHRONO_RELEASE_JOB",job),
+     ("CHRONO_RELEASE_DEPENDENCIES",dependencies)]
+}
+
+/// Only collection writes dependency metadata. A failed write leaves
+/// no executable request for the caller.
+pub(crate) fn write_dependencies<E,F>(collect:bool, metadata:F) -> (out:Result<(),E>)
+    where F:FnOnce()->Result<(),E>,
+    requires collect ==> metadata.requires(()),
+    ensures if collect { metadata.ensures((),out) } else { out == Ok(()) },
+{
+    if collect { metadata() } else { Ok(()) }
+}
+
+pub(crate) fn child_command(program:String, root:String, output:String, job:&str, collect:bool)
+    -> (args:Vec<String>)
+    ensures args.len() == (if collect { 4int } else { 5int }),
+        args@[0]@ == program@ && args@[1]@ == root@ && args@[2]@ == output@,
+        if collect { args@[3]@ == "--collect"@ }
+        else { args@[3]@ == "--unit"@ && args@[4]@ == job@ },
+{
+    let mut args = vec![program,root,output];
+    if collect {
+        args.push("--collect".to_string());
+    } else {
+        args.push("--unit".to_string());
+        args.push(job.to_string());
+    }
+    args
+}
+
+/// Exact lineage forbids additional fields as well as wrong or missing ones.
+pub(crate) fn child_receipt(status:Option<&str>, commit:Option<&str>,
+    fields:&[Option<&str>;4], count:Option<usize>, source:&str, run:&str, job:&str) -> (ok:bool)
+    ensures ok == (delivery::text_pair((status,"passed")) && delivery::text_pair((commit,source))
+        && count == Some(4usize) && delivery::text_pair((fields[0],"local"))
+        && delivery::text_pair((fields[1],run)) && delivery::text_pair((fields[2],"1"))
+        && delivery::text_pair((fields[3],job))),
+{
+    accept_child(delivery::text_fields(&[(status,"passed")]),delivery::text_fields(&[(commit,source)]),
+        count == Some(4usize) && delivery::text_fields(&[
+            (fields[0],"local"),(fields[1],run),(fields[2],"1"),(fields[3],job)]))
+}
+
+/// Keep the original failure and failed checkout together. Cleanup errors
+/// supplement a successful result without changing the receipt it published.
+pub(crate) fn finish_child<T,E,F,G>(outcome:Result<T,E>, remove:F, present:G)
+    -> (out:Result<(T,Result<(),E>),(E,bool)>)
+    where F:FnOnce()->Result<(),E>, G:FnOnce()->bool,
+    requires outcome is Ok ==> remove.requires(()),
+        outcome is Err ==> present.requires(()),
+    ensures match out {
+        Ok((value,cleanup)) => outcome == Ok(value) && remove.ensures((),cleanup),
+        Err((error,retain)) => outcome == Err(error) && present.ensures((),retain),
+    },
+{
+    match outcome {
+        Ok(value) => Ok((value,remove())),
+        Err(error) => Err((error,present())),
+    }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -240,113 +341,104 @@ impl Driver<'_> {
         Ok(observed.stdout_bytes)
     }
 
-    // verus-boundary c844323a60413434bfdae4d57127dc726df43c7d887b07d6ebff80b0f9727464 Create a detached local checkout, run the unit and decode its original receipt for accept_child.
+    // verus-boundary 6db38b24a3a47ca3ce00e446031674f43dcf21e9001173ac613e0bea0576d56f Supply paths and JSON fields for checkout_args, stage_handoff, child_environment, write_dependencies, child_command and child_receipt. Record processes and apply finish_child to the owned checkout.
     fn invoke(&self, id: &str, dependencies: Value, collect: bool) -> Value {
         let clone = self.output.join("roots").join(id);
         let logs = self.output.join("driver-processes").join(id);
         let handoff = self.output.join("units").join(id);
         let mut records = Vec::new();
-        let mut outputs = json!({});
-        let outcome = (|| -> Result<(), String> {
+        let outcome = (|| -> Result<Value, String> {
             fs::create_dir_all(clone.parent().ok_or_else(|| error("clone parent"))?)
                 .map_err(error)?;
-            let git = text(&self.git)?;
-            self.process(
-                &self.root,
-                &logs,
-                &mut records,
-                vec![
-                    git.clone(),
-                    "clone".into(),
-                    "--no-hardlinks".into(),
-                    "--no-checkout".into(),
-                    text(&self.root)?,
-                    text(&clone)?,
-                ],
-                &self.environment,
-            )?;
-            self.process(
-                &clone,
-                &logs,
-                &mut records,
-                vec![
-                    git,
-                    "checkout".into(),
-                    "--detach".into(),
-                    self.source.clone(),
-                ],
-                &self.environment,
-            )?;
-            for (need, dependency) in dependencies
+            let (copy, detach) = checkout_args(
+                text(&self.git)?,
+                text(&self.root)?,
+                text(&clone)?,
+                &self.source,
+            );
+            self.process(&self.root, &logs, &mut records, copy, &self.environment)?;
+            self.process(&clone, &logs, &mut records, detach, &self.environment)?;
+            let rows = dependencies
                 .as_object()
                 .ok_or_else(|| error("dependency outcomes are not an object"))?
-            {
-                if dependency["result"] != "success" {
-                    continue;
-                }
-                let destination = no_symlink_parents(&clone, self.loaded.unit(need)?.handoff())?;
-                fs::create_dir_all(
-                    destination
-                        .parent()
-                        .ok_or_else(|| error("handoff parent"))?,
-                )
-                .map_err(error)?;
-                copy_tree(&self.output.join("units").join(need), &destination)?;
-            }
+                .iter()
+                .collect::<Vec<_>>();
+            crate::recipe::check_rows(&rows, |_, &(need, dependency)| {
+                stage_handoff(need, dependency["result"].as_str(), |need| {
+                    let destination =
+                        no_symlink_parents(&clone, self.loaded.unit(need)?.handoff())?;
+                    fs::create_dir_all(
+                        destination
+                            .parent()
+                            .ok_or_else(|| error("handoff parent"))?,
+                    )
+                    .map_err(error)?;
+                    copy_tree(&self.output.join("units").join(need), &destination)
+                })
+            })?;
             let mut environment = self.environment.clone();
-            for (name, value) in [
-                ("CHRONO_RELEASE_LOCAL", "1"),
-                ("CHRONO_RELEASE_RUN", &self.run_id),
-                ("CHRONO_RELEASE_ATTEMPT", "1"),
-                ("CHRONO_RELEASE_JOB", id),
-            ] {
+            let serialized = dependencies.to_string();
+            for (name, value) in child_environment(&self.run_id, id, &serialized) {
                 environment.insert(name.into(), value.into());
             }
-            environment.insert(
-                "CHRONO_RELEASE_DEPENDENCIES".into(),
-                dependencies.to_string().into(),
-            );
-            if collect {
+            write_dependencies(collect, || {
                 write(
                     &no_symlink_parents(&clone, &self.loaded.recipe.collector.dependency_metadata)?,
-                    &serde_json::to_vec(&dependencies).map_err(error)?,
-                )?;
-            }
-            let mut argv = vec![text(&self.executable)?, text(&clone)?, text(&handoff)?];
-            if collect {
-                argv.push("--collect".into());
-            } else {
-                argv.extend(["--unit".into(), id.into()]);
-            }
+                    serialized.as_bytes(),
+                )
+            })?;
+            let argv = child_command(
+                text(&self.executable)?,
+                text(&clone)?,
+                text(&handoff)?,
+                id,
+                collect,
+            );
             self.process(&clone, &logs, &mut records, argv, &environment)?;
             let raw = fs::read(handoff.join("receipt.json")).map_err(error)?;
             let receipt = crate::codec::json(&raw)?;
-            if !accept_child(
-                receipt["status"] == "passed",
-                receipt["context"]["source_commit"] == self.source,
-                receipt["lineage"]
-                    == json!({"kind":"local","run_id":self.run_id,"attempt":"1","job":id}),
+            let lineage = &receipt["lineage"];
+            if !child_receipt(
+                receipt["status"].as_str(),
+                receipt["context"]["source_commit"].as_str(),
+                &[
+                    lineage["kind"].as_str(),
+                    lineage["run_id"].as_str(),
+                    lineage["attempt"].as_str(),
+                    lineage["job"].as_str(),
+                ],
+                lineage.as_object().map(|fields| fields.len()),
+                &self.source,
+                &self.run_id,
+                id,
             ) {
                 return Err(error(
                     "local child has no matching passing original receipt",
                 ));
             }
-            outputs = json!({"artifact_id":crate::files::sha256(&raw),"run_id":self.run_id,"attempt":"1"});
-            Ok(())
+            Ok(json!({"artifact_id":crate::files::sha256(&raw),"run_id":self.run_id,"attempt":"1"}))
         })();
-        let mut result = json!({"result":if outcome.is_ok() {"success"} else {"failure"},"outputs":outputs,"processes":records});
-        if let Err(failure) = outcome {
-            result["error"] = json!(failure);
-        }
-        // 失败检出保留原件；成功后只回收本次 clone，原回执／两流继续归 output。
-        if result["result"] == "success" {
-            if let Err(failure) = fs::remove_dir_all(&clone) {
-                result["cleanup_error"] = json!(failure.to_string());
+        match finish_child(
+            outcome,
+            || fs::remove_dir_all(&clone).map_err(|e| e.to_string()),
+            || clone.exists(),
+        ) {
+            Ok((outputs, cleanup)) => {
+                let mut result = json!({"result":"success","outputs":outputs,"processes":records});
+                if let Err(failure) = cleanup {
+                    result["cleanup_error"] = json!(failure);
+                }
+                result
             }
-        } else if clone.exists() {
-            result["retained_root"] = json!(clone);
+            Err((failure, retain)) => {
+                let mut result =
+                    json!({"result":"failure","outputs":{},"processes":records,"error":failure});
+                if retain {
+                    result["retained_root"] = json!(clone);
+                }
+                result
+            }
         }
-        result
     }
 
     // verus-boundary 434b08e1731770b9eb70e9a2625cbbea609b86b2650404574588e7a1b1d86833 Wait on native worker handles and launch eligible units within worker_slot.
