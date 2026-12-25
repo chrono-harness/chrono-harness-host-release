@@ -8504,7 +8504,11 @@ mod dependency_landing {
         }
 
         fn pages(&mut self, path: &str, total: usize, rows: &[Value]) {
-            let body = json!([{"total_count":total,"workflow_runs":[]},{"workflow_runs":rows}]);
+            self.split_pages(path, total, &[], rows);
+        }
+
+        fn split_pages(&mut self, path: &str, total: usize, first: &[Value], last: &[Value]) {
+            let body = json!([{"total_count":total,"workflow_runs":first},{"workflow_runs":last}]);
             self.raw(
                 "gh",
                 &[
@@ -8693,6 +8697,140 @@ mod dependency_landing {
                 assert_eq!(result["receipt"], "recovery run URL");
             }
             assert_eq!(err.is_empty(), action != "dispatched");
+            r.drained();
+        }
+    }
+
+    fn recovery_history(total: usize, first: &[Value], last: &[Value]) -> Replay {
+        let data = fixture();
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        let mut run = data["run"].clone();
+        run["run_attempt"] = json!(2);
+        run["created_at"] = json!("2026-11-27T00:00:00Z");
+        let mut r = Replay::new();
+        r.read(true, "pulls/108".into(), &data["pull"]);
+        r.pages(
+            &format!("actions/runs?event=dynamic&head_sha={sha}"),
+            1,
+            std::slice::from_ref(&run),
+        );
+        r.read(true, "actions/runs/45895050659/attempts/2".into(), &run);
+        r.read(
+            true,
+            format!("commits/{sha}/pulls?per_page=100&page=1"),
+            &data["associated"],
+        );
+        r.read(true, "pulls/108".into(), &data["pull"]);
+        r.read(true, format!("git/commits/{sha}"), &data["commit"]);
+        r.split_pages(
+            "actions/workflows/landing.yaml/runs?branch=dev&created=%3E%3D2026-11-27T00%3A00%3A00Z",
+            total,
+            first,
+            last,
+        );
+        r
+    }
+
+    #[test]
+    fn recovery_keeps_both_pages_in_order_and_never_dispatches_on_incomplete_history() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        let first = json!({"display_title":"CodeQL 45895050659/2","event":"workflow_run",
+            "html_url":"first","run_attempt":3,"status":"completed","conclusion":"failure"});
+        let last = json!({"display_title":"CodeQL 45895050659/2","event":"workflow_dispatch",
+            "html_url":"last","run_attempt":1,"status":"queued","conclusion":null});
+        let mut errors = Vec::new();
+        let mut r = recovery_history(2, &[first], &[last]);
+        let raw = recover(&mut r, REPO, 108, Some("landing.yaml"), &mut errors).unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["outcome"], "existing");
+        assert_eq!(
+            result["runs"],
+            json!([
+                {"url":"first","attempt":3,"status":"completed","conclusion":"failure"},
+                {"url":"last","attempt":1,"status":"queued","conclusion":null}
+            ])
+        );
+        r.drained();
+        let mut missing = recovery_history(2, &[json!({"event":"push"})], &[]);
+        assert_eq!(
+            recover(&mut missing, REPO, 108, Some("landing.yaml"), &mut errors),
+            Err("GitHub returned an incomplete run list".into())
+        );
+        assert!(errors.is_empty());
+        missing.drained();
+    }
+
+    #[test]
+    fn recovery_ignores_unrelated_runs_and_stops_at_the_first_dispatch_error() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        use std::io::{self, Write};
+        struct Notice {
+            fail: &'static str,
+            bytes: Vec<u8>,
+            flushed: bool,
+        }
+        impl Write for Notice {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.fail == "write" {
+                    return Err(io::Error::other("write"));
+                }
+                self.bytes.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                assert!(!self.flushed);
+                self.flushed = true;
+                if self.fail == "flush" {
+                    Err(io::Error::other("flush"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let push = json!({"display_title":"CodeQL 45895050659/2","event":"push"});
+        let other = json!({"display_title":"CodeQL 45895050659/1","event":"workflow_dispatch"});
+        for fail in ["write", "flush", "command"] {
+            let mut r =
+                recovery_history(2, std::slice::from_ref(&push), std::slice::from_ref(&other));
+            let mut notice = Notice {
+                fail,
+                bytes: vec![],
+                flushed: false,
+            };
+            if fail == "command" {
+                r.raw(
+                    "gh",
+                    &[
+                        "workflow",
+                        "run",
+                        "landing.yaml",
+                        "--repo",
+                        REPO,
+                        "--ref",
+                        "dev",
+                        "-f",
+                        "codeql_attempt=45895050659/2",
+                    ],
+                    37,
+                    "ignored",
+                );
+            }
+            let error = recover(&mut r, REPO, 108, Some("landing.yaml"), &mut notice).unwrap_err();
+            if fail == "command" {
+                assert!(
+                    error.ends_with("returned non-zero exit status 37."),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(error, fail);
+            }
+            assert_eq!(notice.flushed, fail != "write");
+            if fail != "write" {
+                assert_eq!(
+                    notice.bytes,
+                    format!("Dispatching {REPO}/landing.yaml on dev for CodeQL 45895050659/2\n")
+                        .as_bytes()
+                );
+            }
             r.drained();
         }
     }
