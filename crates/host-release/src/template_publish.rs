@@ -51,6 +51,169 @@ pub fn resume_draft<T, E, F>(action: &str, invalid: E, resume: F) -> (out: Resul
         _ => Err(invalid),
     }
 }
+/// A draft with no provenance obligations needs no body lookup or edit.
+pub(crate) fn update_notes<E, R, W>(origins: bool, inspect: R, write: W)
+    -> (out: Result<(), E>)
+    where R: FnOnce(bool) -> Result<bool, E>, W: FnOnce() -> Result<(), E>,
+    requires
+        origins ==> inspect.requires((false,)),
+        origins && inspect.ensures((false,), Ok(true)) ==> write.requires(()),
+    ensures
+        !origins ==> out == Ok(()),
+        origins ==> (out matches Err(e) && inspect.ensures((false,), Err(e)))
+            || (inspect.ensures((false,), Ok(false)) && out == Ok(()))
+            || (inspect.ensures((false,), Ok(true)) && write.ensures((), out)),
+{
+    if !origins { return Ok(()); }
+    let changed = inspect(false);
+    assert(inspect.ensures((false,), changed));
+    if changed? { write() } else { Ok(()) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn upload_prefix<E, F: Fn(usize) -> Result<String, E>>(
+    tag: &str, path: F, args: Seq<String>, n: nat,
+) -> bool {
+    args.len() == n + 2 && args[0]@ == "upload"@ && args[1]@ == tag@
+        && forall|j: int| 2 <= j < n + 2 ==>
+            path.ensures(((j - 2) as usize,), Ok(#[trigger] args[j]))
+}
+
+/// Send one ordered command only after every path in the missing set decoded.
+pub(crate) fn upload_files<E, F, U>(tag: &str, count: usize, path: F, send: U)
+    -> (out: Result<(), E>)
+    where F: Fn(usize) -> Result<String, E>, U: FnOnce(Vec<String>) -> Result<(), E>,
+    requires
+        forall|j: usize| j < count ==> path.requires((j,)),
+        forall|args: Vec<String>| count > 0 && upload_prefix(tag, path, args@, count as nat)
+            ==> #[trigger] send.requires((args,)),
+    ensures
+        count == 0 ==> out == Ok(()),
+        count > 0 ==> (exists|args: Vec<String>| upload_prefix(tag, path, args@, count as nat)
+            && #[trigger] send.ensures((args,), out))
+            || (out matches Err(e) && exists|i: usize, prefix: Seq<String>| i < count
+                && #[trigger] upload_prefix(tag, path, prefix, i as nat) && path.ensures((i,), Err(e))),
+{
+    if count == 0 { return Ok(()); }
+    let mut args = Vec::new();
+    args.push("upload".to_string());
+    args.push(tag.to_string());
+    let mut i = 0usize;
+    while i < count
+        invariant
+            i <= count,
+            upload_prefix(tag, path, args@, i as nat),
+            forall|j: usize| j < count ==> path.requires((j,)),
+        decreases count - i,
+    {
+        let next = path(i);
+        assert(path.ensures((i,), next));
+        let value = next?;
+        assert(path.ensures((i,), Ok(value)));
+        let ghost before = args@;
+        args.push(value);
+        assert forall|j: int| 2 <= j <= i + 2 implies
+            path.ensures(((j - 2) as usize,), Ok(#[trigger] args@[j])) by {
+            if j < i + 2 { assert(path.ensures(((j - 2) as usize,), Ok(before[j]))); }
+        }
+        i += 1;
+    }
+    send(args)
+}
+
+/// Only a stable release can move main. Verify either the observed reference
+/// or the response to a non-forced fast-forward before exposing the draft.
+pub(crate) fn confirm_main<C, T, E, R, W, V>(
+    session: C, stable: bool, read: R, write: W, verify: V,
+) -> (out: Result<C, E>)
+    where R: FnOnce(C) -> Result<(C, T, bool), E>,
+          W: FnOnce(C, bool) -> Result<(C, T), E>,
+          V: FnOnce(C, T) -> Result<C, E>,
+    requires
+        stable ==> read.requires((session,)),
+        forall|c: C| stable ==> #[trigger] write.requires((c, false)),
+        forall|c: C, value: T| stable ==> #[trigger] verify.requires((c, value)),
+    ensures
+        !stable ==> out == Ok(session),
+        stable ==> (out matches Err(e) && read.ensures((session,), Err(e)))
+            || exists|s: C, current: T, advance: bool|
+                #[trigger] read.ensures((session,), Ok((s, current, advance))) &&
+                if advance {
+                    (out matches Err(e) && write.ensures((s, false), Err(e)))
+                    || exists|next: C, reply: T| #[trigger] write.ensures((s, false), Ok((next, reply)))
+                        && verify.ensures((next, reply), out)
+                } else { verify.ensures((s, current), out) },
+{
+    if !stable { return Ok(session); }
+    let seen = read(session);
+    assert(read.ensures((session,), seen));
+    let (s, current, advance) = seen?;
+    assert(read.ensures((session,), Ok((s, current, advance))));
+    if !advance { return verify(s, current); }
+    let written = write(s, false);
+    assert(write.ensures((s, false), written));
+    let (next, reply) = written?;
+    assert(write.ensures((s, false), Ok((next, reply))));
+    verify(next, reply)
+}
+
+pub(crate) open spec fn preview_channel(stable: bool) -> bool { !stable }
+
+/// Advance only from a newly read, checked draft. The last validation must
+/// inspect the response to the write, even when the request itself succeeded.
+pub(crate) fn finish_draft<C,T,E,R,V,A,P>(
+    session: C, stable: bool, origins: bool, read: R, verify: V, refs: A, publish: P,
+) -> (out: Result<(),E>)
+    where
+        R: FnOnce(C) -> Result<(C,T),E>,
+        V: Fn(C,T,bool,bool,bool) -> Result<C,E>,
+        A: FnOnce(C,bool) -> Result<C,E>,
+        P: FnOnce(C,bool) -> Result<(C,T),E>,
+    requires
+        read.requires((session,)),
+        forall|s:C, row:T, preview:bool| preview != stable ==> #[trigger] verify.requires((s,row,preview,true,origins)),
+        forall|s:C| #[trigger] refs.requires((s,stable)),
+        forall|s:C| #[trigger] publish.requires((s,false)),
+        forall|s:C, row:T, preview:bool| preview != stable ==> #[trigger] verify.requires((s,row,preview,false,false)),
+    ensures
+        (out matches Err(e) && read.ensures((session,),Err(e)))
+        || exists|s:C, draft:T| #[trigger] read.ensures((session,),Ok((s,draft))) && (
+            (out matches Err(e) && verify.ensures((s,draft,preview_channel(stable),true,origins),Err(e)))
+            || exists|checked:C| #[trigger] verify.ensures((s,draft,preview_channel(stable),true,origins),Ok(checked)) && (
+                (out matches Err(e) && refs.ensures((checked,stable),Err(e)))
+                || exists|ready:C| #[trigger] refs.ensures((checked,stable),Ok(ready)) && (
+                    (out matches Err(e) && publish.ensures((ready,false),Err(e)))
+                    || exists|last:C, reply:T| #[trigger] publish.ensures((ready,false),Ok((last,reply)))
+                        && match out {
+                            Err(e) => verify.ensures((last,reply,preview_channel(stable),false,false),Err(e)),
+                            Ok(()) => exists|end:C| #[trigger] verify.ensures((last,reply,preview_channel(stable),false,false),Ok(end)),
+                        }
+                )
+            )
+        ),
+{
+    let observed = read(session);
+    assert(read.ensures((session,),observed));
+    let (s,draft) = observed?;
+    assert(read.ensures((session,),Ok((s,draft))));
+    let inspected = verify(s,draft,!stable,true,origins);
+    assert(verify.ensures((s,draft,preview_channel(stable),true,origins),inspected));
+    let checked = inspected?;
+    assert(verify.ensures((s,draft,preview_channel(stable),true,origins),Ok(checked)));
+    let guarded = refs(checked,stable);
+    assert(refs.ensures((checked,stable),guarded));
+    let ready = guarded?;
+    assert(refs.ensures((checked,stable),Ok(ready)));
+    let patched = publish(ready,false);
+    assert(publish.ensures((ready,false),patched));
+    let (last,reply) = patched?;
+    assert(publish.ensures((ready,false),Ok((last,reply))));
+    let accepted = verify(last,reply,!stable,false,false);
+    assert(verify.ensures((last,reply,preview_channel(stable),false,false),accepted));
+    let _ = accepted?;
+    Ok(())
+}
+
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum Existing { Unrelated, Verify, Unfinished }
@@ -615,7 +778,7 @@ pub mod host {
         publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
     }
 
-    // verus-boundary a86a237baa858a82f06dfd613ee43cb3385ddba4731f04aebbb9babd5ef3b872 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and typed publication actions.
+    // verus-boundary bf1d6b9f2a787afec7819c13d414ad3f8ac0490384548da45a90d1dd097e0967 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and the ordered draft, upload, ref and reply checks.
     fn publish_from<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -801,45 +964,75 @@ pub mod host {
             Failure::from("expected a verified draft".to_string()),
             || {
                 let has_origins = origins.is_some() || landing;
-                if has_origins && draft_notes(&current, &notes, false, judge)? {
-                    gh.write("PATCH", &address, json!({"body":notes}))?;
-                }
+                super::update_notes(
+                    has_origins,
+                    |verify| draft_notes(&current, &notes, verify, judge).map_err(Failure::from),
+                    || {
+                        gh.write("PATCH", &address, json!({"body":notes}))
+                            .map(|_| ())
+                    },
+                )?;
                 let missing = decision["missing"].as_array().ok_or("invalid upload set")?;
-                if !missing.is_empty() {
-                    let mut args = vec!["upload".into(), tag.into()];
-                    for asset in missing {
-                        let path = dist.join(asset.as_str().ok_or("invalid asset name")?);
-                        args.push(path.to_str().ok_or("invalid release directory")?.to_owned());
-                    }
-                    gh.release_command(&args)?;
-                }
-                let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
-                check_release(&draft, tag, !stable, true, &assets, judge)?;
-                if has_origins {
-                    draft_notes(&draft, &notes, true, judge)?;
-                }
-                check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
-                if stable {
-                    let mut main = gh
-                        .get("git/ref/heads/main")
-                        .map_err(|e| e.at("main.head"))?;
-                    if judge.judge(
-                        "template-publication-v1",
-                        json!({"kind":"main","source":sha,"reference":main}),
-                    )? == true
-                    {
-                        main = gh.write(
-                            "PATCH",
-                            "git/refs/heads/main",
-                            json!({"sha":sha,"force":false}),
-                        )?;
-                    }
-                    check_ref("heads/main", sha, main, judge)?;
-                }
-                let published = gh
-                    .write("PATCH", &address, json!({"draft":false}))
-                    .map_err(|e| e.at("main.publish"))?;
-                check_release(&published, tag, !stable, false, &assets, judge)?;
+                super::upload_files(
+                    tag,
+                    missing.len(),
+                    |i| {
+                        let path = dist.join(missing[i].as_str().ok_or("invalid asset name")?);
+                        Ok(path.to_str().ok_or("invalid release directory")?.to_owned())
+                    },
+                    |args| gh.release_command(&args),
+                )?;
+                super::finish_draft(
+                    (gh, judge),
+                    stable,
+                    has_origins,
+                    |(gh, judge)| {
+                        let draft = gh.get(&address).map_err(|e| e.at("main.draft"))?;
+                        Ok::<_, Failure>(((gh, judge), draft))
+                    },
+                    |(gh, judge), row, preview, draft, verify_notes| {
+                        check_release(&row, tag, preview, draft, &assets, judge)?;
+                        if verify_notes {
+                            draft_notes(&row, &notes, true, judge)?;
+                        }
+                        Ok((gh, judge))
+                    },
+                    |(gh, judge), stable| {
+                        check_ref(&name, sha, gh.get(&format!("git/ref/{name}"))?, judge)?;
+                        super::confirm_main(
+                            (gh, judge),
+                            stable,
+                            |(gh, judge)| {
+                                let main = gh
+                                    .get("git/ref/heads/main")
+                                    .map_err(|e| e.at("main.head"))?;
+                                let advance = judge.judge(
+                                    "template-publication-v1",
+                                    json!({"kind":"main","source":sha,"reference":main}),
+                                )? == true;
+                                Ok(((gh, judge), main, advance))
+                            },
+                            |(gh, judge), force| {
+                                let reply = gh.write(
+                                    "PATCH",
+                                    "git/refs/heads/main",
+                                    json!({"sha":sha,"force":force}),
+                                )?;
+                                Ok(((gh, judge), reply))
+                            },
+                            |(gh, judge), main| {
+                                check_ref("heads/main", sha, main, judge)?;
+                                Ok((gh, judge))
+                            },
+                        )
+                    },
+                    |(gh, judge), draft| {
+                        let reply = gh
+                            .write("PATCH", &address, json!({"draft":draft}))
+                            .map_err(|e| e.at("main.publish"))?;
+                        Ok(((gh, judge), reply))
+                    },
+                )?;
                 Ok(None)
             },
         )
