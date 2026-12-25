@@ -3404,6 +3404,129 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn install_checks_the_selected_publication_before_the_frontend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let methods = recipe_files(&root, release_inputs());
+    for tool in ["chrono-judge-registration", "git"] {
+        mock(&root, tool);
+    }
+    let config = json!({"schema":"chrono-release-delivery/v1",
+        "publication":{"repository":"x/y","workflow_id":87,"workflow_path":".github/workflows/check.yml",
+            "branch":"dev","stable_branch":"main"},
+        "packages":{},"frontend":"cli","tools":{"git":"git"},"curl":"curl",
+        "installation":{"publisher":"publish","directory":"publication","shell":"sh"}});
+    fs::write(root.join("config"), config.to_string()).unwrap();
+    fs::create_dir(root.join("publication")).unwrap();
+    let lineage = "E_RELEASE_DELIVERY: selected publication lineage differs";
+    let rejected = "E_RELEASE_DELIVERY: current dependency cannot select publish";
+    let invalid = "E_RELEASE_DELIVERY: invalid run, attempt or artifact identity";
+    for (fault, count, expected) in [
+        ("head", 1, "E_RELEASE_DELIVERY: original git exited 37"),
+        ("tree", 2, "E_RELEASE_DELIVERY: original git exited 38"),
+        ("status", 3, "E_RELEASE_DELIVERY: original git exited 39"),
+        (
+            "newline",
+            3,
+            "E_RELEASE_DELIVERY: delivery requires fixed clean source",
+        ),
+        ("failed", 3, rejected),
+        ("other", 3, rejected),
+        ("future", 3, rejected),
+        ("attempt", 3, invalid),
+        ("artifact", 3, invalid),
+        ("wrong-kind", 3, lineage),
+        ("wrong-job", 3, lineage),
+        ("wrong-run", 3, lineage),
+        ("other-attempt", 3, lineage),
+        ("noncanonical", 3, lineage),
+        ("earlier", 3, "unknown installation frontend"),
+    ] {
+        let git = |args: &[&str], stdout: &str, stage: &str, exit: i32| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":if stage==fault {exit} else {0}});
+        let calls = [
+            git(
+                &["rev-parse", "HEAD"],
+                &format!(" {}\n", "a".repeat(40)),
+                "head",
+                37,
+            ),
+            git(
+                &["rev-parse", "HEAD^{tree}"],
+                &format!("{}\r\n", "b".repeat(40)),
+                "tree",
+                38,
+            ),
+            git(
+                &["status", "--porcelain", "--untracked-files=normal"],
+                if fault == "newline" { "\n" } else { "" },
+                "status",
+                39,
+            ),
+        ];
+        let mut script = json!({"job":"install","units":calls});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let mut needs = json!({"publish":{"result":"success","outputs":{"run_id":"42","attempt":"1","artifact_id":"8"}}});
+        let mut receipt =
+            json!({"lineage":{"kind":"github","job":"publish","run_id":"42","attempt":"1"}});
+        match fault {
+            "failed" | "other" => {
+                if fault == "failed" {
+                    needs["publish"]["result"] = json!("failure");
+                } else {
+                    needs["publish"]["outputs"]["run_id"] = json!("43");
+                }
+                needs["publish"]["outputs"]["attempt"] = json!("bad");
+            }
+            "future" => needs["publish"]["outputs"]["attempt"] = json!("3"),
+            "attempt" => needs["publish"]["outputs"]["attempt"] = json!("01"),
+            "artifact" => needs["publish"]["outputs"]["artifact_id"] = json!("0"),
+            "wrong-kind" => receipt["lineage"]["kind"] = json!("local"),
+            "wrong-job" => receipt["lineage"]["job"] = json!("install"),
+            "wrong-run" => receipt["lineage"]["run_id"] = json!("43"),
+            "other-attempt" => receipt["lineage"]["attempt"] = json!("2"),
+            "noncanonical" => receipt["lineage"]["attempt"] = json!("01"),
+            _ => {}
+        }
+        fs::write(root.join("publication/receipt.json"), receipt.to_string()).unwrap();
+        let out = run_cli(
+            &root,
+            ".",
+            &[fault, "--install", "config", "absent"],
+            b"",
+            &[
+                ("CHRONO_RELEASE_RUN", "42"),
+                ("CHRONO_RELEASE_ATTEMPT", "2"),
+                ("CHRONO_RELEASE_JOB", "install"),
+                ("CHRONO_RELEASE_CHANNEL", "build"),
+                ("CHRONO_RELEASE_DEPENDENCIES", &needs.to_string()),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2), "{fault}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{expected}\n"),
+            "{fault}"
+        );
+        let record: Value = serde_json::from_slice(
+            &fs::read(root.join(fault).join("report/receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["status"], "failed");
+        assert_eq!(record["failure"], expected);
+        assert!(record.get("result").is_none());
+        assert_eq!(record["processes"].as_array().unwrap().len(), count);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            count.to_string()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -11296,6 +11419,9 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
             let host = self.host.to_str().unwrap();
             let release = self.release.to_str().unwrap();
             let mut adopted = json!({"version":"v1.2.3","lock":".chrono-harness/distribution.json","bootstrap":".chrono-harness/install.sh"});
+            if self.fault == "version" {
+                adopted["version"] = json!("v1.2.4");
+            }
             if self.fault == "bootstrap" {
                 adopted["bootstrap"] = json!("install.sh");
             }
@@ -11306,7 +11432,7 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
                 (1, true) => {
                     assert_eq!(program, format!("{release}/{FILE}"));
                     assert_eq!(
-                        args,
+                        &args[..7],
                         [
                             "adopt",
                             "--host-root",
@@ -11315,10 +11441,13 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
                             &format!("{release}/release.json"),
                             "--source-dir",
                             release,
-                            "--tool",
-                            TOOL
                         ]
                     );
+                    if self.fault == "multiple" {
+                        assert_eq!(&args[7..], ["--tool", "alpha", "--tool", TOOL]);
+                    } else {
+                        assert_eq!(&args[7..], ["--tool", TOOL]);
+                    }
                     if self.fault == "exit" {
                         return Ok(Reply {
                             exit: 17,
@@ -11375,6 +11504,11 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
                     }
                     let bin = self.host.join(".chrono-harness/bin");
                     fs::create_dir_all(&bin).unwrap();
+                    if self.fault == "multiple" {
+                        let other = bin.join("alpha");
+                        fs::copy(self.release.join("alpha-linux-x64"), &other).unwrap();
+                        fs::set_permissions(other, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
                     let tool = bin.join(TOOL);
                     fs::copy(self.release.join(FILE), &tool).unwrap();
                     fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
@@ -11394,6 +11528,8 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
     }
 
     for (channel, fault, calls, error) in [
+        (Channel::Build, "version", 1, Some(ADOPTION)),
+        (Channel::Build, "multiple", 2, None),
         (Channel::Build, "bootstrap", 1, Some(ADOPTION)),
         (Channel::Build, "exit", 1, Some("exited 17")),
         (Channel::Preview, "download", 1, Some(CHANGED)),
@@ -11429,12 +11565,20 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
         } else {
             FILE
         };
-        let manifest = json!({"schema":"chrono-release/v1","version":identity.version,
+        let mut manifest = json!({"schema":"chrono-release/v1","version":identity.version,
             "source_commit":identity.source_commit,"source_tree":identity.source_tree,
             "platforms":{"linux-x64":{(TOOL):{"file":file,"size":4,"sha256":tool["sha256"]}}}});
-        let mut assets = json!({
-            "release.json": original(&release,"release.json",manifest.to_string().as_bytes()),
-            "install.sh":original(&release,"install.sh",b"init"),(FILE):tool});
+        let mut members = BTreeSet::from([TOOL.to_string()]);
+        let mut assets = json!({"install.sh":original(&release,"install.sh",b"init"),(FILE):tool});
+        if fault == "multiple" {
+            members.insert("alpha".to_string());
+            let extra = original(&release, "alpha-linux-x64", b"first");
+            manifest["platforms"]["linux-x64"]["alpha"] =
+                json!({"file":"alpha-linux-x64","size":5,"sha256":extra["sha256"]});
+            assets["alpha-linux-x64"] = extra;
+        }
+        assets["release.json"] =
+            original(&release, "release.json", manifest.to_string().as_bytes());
         if fault == "name" {
             assets["release.json"]["sha256"] = json!("0".repeat(64));
         }
@@ -11449,9 +11593,12 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
         if fault == "stream" {
             fs::write(root.join("stdout"), b"no").unwrap();
         }
-        let installed = json!({"schema":"chrono-install-result/v1","version":identity.version,
+        let mut installed = json!({"schema":"chrono-install-result/v1","version":identity.version,
             "source_commit":identity.source_commit,"source_tree":identity.source_tree,"platform":"linux-x64",
             "installed":[{"name":TOOL,"path":".chrono-harness/bin/chrono-distribution","sha256":tool["sha256"],"size":4}]});
+        if fault == "multiple" {
+            installed["installed"].as_array_mut().unwrap().push(json!({"name":"alpha","path":".chrono-harness/bin/alpha","size":5,"sha256":assets["alpha-linux-x64"]["sha256"]}));
+        }
         let mut commands = Installer {
             host: &host,
             release: &release,
@@ -11465,7 +11612,7 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
             &host,
             &identity,
             "linux-x64",
-            &BTreeSet::from([TOOL.to_string()]),
+            &members,
             "shell",
             "curl",
             "org/product",
