@@ -9216,6 +9216,7 @@ mod dependency_landing {
         let row = &data["associated"][0];
         let mut other = row.clone();
         other["base"]["ref"] = json!("main");
+        other["number"] = json!(109);
         for case in ["absent", "manual", "later", "duplicate", "missing-number"] {
             let mut replay = Replay::new();
             let (name, event) = if case == "manual" {
