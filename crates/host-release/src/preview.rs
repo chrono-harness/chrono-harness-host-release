@@ -5,11 +5,165 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::super::same_text;
+use super::super::{delivery, receipt::Field, same_text};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::same_text;
+use crate::verified_recipe::{delivery, receipt::Field, same_text};
 
 verus! {
+/// Map the collector's architecture to the native frontend only after the
+/// package suffix matches. Darwin names aarch64 as arm64 on the host.
+pub(crate) fn retained_platform<'a>(system: Option<&'a str>, arch: Option<&'a str>, platform: &str)
+    -> (out: Option<(&'a str,&'a str)>)
+    ensures out == match (system,arch) {
+        (Some(s),Some(a)) =>
+            if s@ == "Linux"@ && platform@ == "linux-"@ + a@ { Some((s,a)) }
+            else if s@ == "Darwin"@ && platform@ == "macos-"@ + a@ {
+                Some((s, if a@ == "aarch64"@ { "arm64" } else { a }))
+            } else { None },
+        _ => None,
+    },
+{
+    let (Some(s),Some(a)) = (system,arch) else { return None; };
+    let linux = same_text(s,"Linux");
+    let mut expected = if linux { "linux-".to_string() }
+        else if same_text(s,"Darwin") { "macos-".to_string() }
+        else { return None; };
+    expected.push_str(a);
+    if !same_text(platform,expected.as_str()) { return None; }
+    if !linux && same_text(a,"aarch64") { Some((s,"arm64")) }
+    else { Some((s,a)) }
+}
+
+/// The public API carries a qualified digest. Keep the original JSON size
+/// comparison, including its type, instead of converting numbers to strings.
+pub(crate) fn retained_public<T: Field>(state: Option<&str>, size: &T, expected: &T,
+    digest: Option<&str>, hash: &str) -> (ok: bool)
+    ensures ok == (delivery::text_pair((state,"uploaded")) && size.equals(expected)
+        && (digest matches Some(value) && value@ == "sha256:"@ + hash@)),
+{
+    if !delivery::text_fields(&[(state,"uploaded")]) || !size.agrees(expected) { return false; }
+    let mut qualified = "sha256:".to_string();
+    qualified.push_str(hash);
+    delivery::text_fields(&[(digest,qualified.as_str())])
+}
+
+/// Compare the original field values, keeping absent or ill-typed values
+/// under the same decoder semantics as the receipt reader.
+pub(crate) fn retained_fields<T: Field>(pairs: &[(&T,&T)]) -> (ok: bool)
+    ensures ok == (forall|i:int| 0 <= i < pairs.len() ==>
+        #[trigger] pairs@[i].0.equals(pairs@[i].1)),
+{
+    let mut i = 0;
+    while i < pairs.len()
+        invariant i <= pairs.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] pairs@[j].0.equals(pairs@[j].1),
+        decreases pairs.len() - i,
+    {
+        if !pairs[i].0.agrees(pairs[i].1) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) enum ReceiptError { Inherited, Declared }
+
+pub(crate) fn retained_receipt(inherited: Option<&str>, path: Option<&str>,
+    digest: Option<&str>, actual: &str) -> (out: Result<(),ReceiptError>)
+    ensures out == if inherited matches Some(pin) && pin@ != actual@ {
+            Err(ReceiptError::Inherited)
+        } else if delivery::text_pair((path,"receipt.json")) && delivery::text_pair((digest,actual)) {
+            Ok(())
+        } else { Err(ReceiptError::Declared) },
+{
+    if let Some(pin) = inherited {
+        if !same_text(pin,actual) { return Err(ReceiptError::Inherited); }
+    }
+    if !delivery::text_fields(&[(path,"receipt.json"),(digest,actual)]) {
+        return Err(ReceiptError::Declared);
+    }
+    Ok(())
+}
+
+/// Each requested job contributes its own verified origin. Other units
+/// neither change the source cache nor supply any evidence.
+#[verifier::prophetic]
+pub(crate) open spec fn origin_prefix<'a,C,T,V,F>(rows: Seq<(&'a str,&'a T)>,
+    required: Set<Seq<char>>, read:F, path:Seq<C>, n:int, values:Seq<(&'a str,V)>) -> bool
+    where F: Fn(C,&'a str,&'a T)->Result<(C,V),String>,
+    decreases n,
+{
+    if n <= 0 { n == 0 && values.len() == 0 }
+    else {
+        let row = rows[n-1];
+        if required.contains(row.0@) {
+            values.len() > 0 && values.last().0 == row.0
+                && read.ensures((path[n-1],row.0,row.1),Ok((path[n],values.last().1)))
+                && origin_prefix(rows,required,read,path.drop_last(),n-1,values.drop_last())
+        } else {
+            path[n] == path[n-1] && origin_prefix(rows,required,read,path.drop_last(),n-1,values)
+        }
+    }
+}
+
+pub(crate) fn read_origins<'a,C,T,V,N:Names,F>(initial:C, rows:&[(&'a str,&'a T)],
+    required:&N, read:F) -> (out:Result<Vec<(&'a str,V)>,String>)
+    where F: Fn(C,&'a str,&'a T)->Result<(C,V),String>,
+    requires forall|c:C,i:int| 0 <= i < rows.len() && required.keys().contains(rows@[i].0@)
+        ==> #[trigger] read.requires((c,rows@[i].0,rows@[i].1)),
+    ensures match out {
+        Ok(values) => exists|path:Seq<C>| path.len() == rows.len()+1 && path[0] == initial
+            && #[trigger] origin_prefix(rows@,required.keys(),read,path,rows.len() as int,values@),
+        Err(e) => exists|path:Seq<C>,i:int,values:Seq<(&'a str,V)>|
+            0 <= i < rows.len() && path.len() == i+1 && path[0] == initial
+            && #[trigger] origin_prefix(rows@,required.keys(),read,path,i,values)
+            && required.keys().contains(rows@[i].0@)
+            && read.ensures((path[i],rows@[i].0,rows@[i].1),Err(e)),
+    },
+{
+    let mut cache = initial;
+    let ghost mut path = seq![initial];
+    let mut values:Vec<(&'a str,V)> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), path.len() == i+1, path[0] == initial, path[i as int] == cache,
+            origin_prefix(rows@,required.keys(),read,path,i as int,values@),
+            forall|c:C,j:int| 0 <= j < rows.len() && required.keys().contains(rows@[j].0@)
+                ==> #[trigger] read.requires((c,rows@[j].0,rows@[j].1)),
+        decreases rows.len() - i,
+    {
+        let (job,unit) = rows[i];
+        let ghost before = cache;
+        let ghost prior = values@;
+        if required.has(job) {
+            let result = read(cache,job,unit);
+            assert(read.ensures((before,job,unit),result));
+            let (next,value) = match result {
+                Err(e) => {
+                    assert(read.ensures((path[i as int],job,unit),Err(e)));
+                    assert(origin_prefix(rows@,required.keys(),read,path,i as int,values@));
+                    return Err(e);
+                },
+                Ok(pair) => pair,
+            };
+            assert(read.ensures((before,job,unit),Ok((next,value))));
+            cache = next;
+            values.push((job,value));
+            assert(values@.drop_last() =~= prior);
+            assert(values@.last() == (job,value));
+        }
+        proof {
+            let next = path.push(cache);
+            assert(next.drop_last() =~= path);
+            assert(origin_prefix(rows@,required.keys(),read,next,i+1,values@));
+            path = next;
+        }
+        i += 1;
+    }
+    let result:Result<Vec<(&'a str,V)>,String> = Ok(values);
+    assert(origin_prefix(rows@,required.keys(),read,path,rows.len() as int,result->Ok_0@));
+    result
+}
+
 pub fn requires_build(platform: bool, current_changed: bool, previous_changed: bool,
     same_contract: bool) -> (required: bool)
     ensures !required == (platform && !current_changed && !previous_changed && same_contract),
@@ -1012,7 +1166,7 @@ mod native {
         Ok(members)
     }
 
-    // verus-boundary 776d5603811525e65439db3e3812bbabdf13c0006c3478b5e5af048037cf1bde Read retained platform files, original receipts and producer metadata for inherited_origin and retained_asset.
+    // verus-boundary d0bbd445f28a54b04c5af488dc6904341a44a78d6cefedf901c1f813326cc4bf Read prior files, project ordered job and asset fields for check_rows, retained_platform, retained_public, read_origins, retained_fields and retained_receipt, and store verified origins by job.
     fn retained_origins(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1039,28 +1193,23 @@ mod native {
             .get(platform)
             .ok_or("missing previous native jobs")?;
         let package_selection = &original.selection;
-        if bindings.get(&loaded.recipe.collector.id) != Some(&package_selection.job) {
+        if !super::delivery::text_fields(&[(
+            bindings
+                .get(&loaded.recipe.collector.id)
+                .map(String::as_str),
+            &package_selection.job,
+        )]) {
             return Err("previous collector differs from the registered platform".into());
         }
         let report =
             crate::delivery::verify_package(root, loaded, package, package_selection, previous)?;
         let context = &report["context"];
-        let (system, machine) = match (context["system"].as_str(), context["machine"].as_str()) {
-            (Some("Linux"), Some(arch)) if package.platform == format!("linux-{arch}") => {
-                ("Linux", arch)
-            }
-            (Some("Darwin"), Some("aarch64")) if package.platform == "macos-aarch64" => {
-                ("Darwin", "arm64")
-            }
-            (Some("Darwin"), Some(arch)) if package.platform == format!("macos-{arch}") => {
-                ("Darwin", arch)
-            }
-            _ => {
-                return Err(
-                    "previous collector execution platform differs from its package".into(),
-                );
-            }
-        };
+        let (system, machine) = super::retained_platform(
+            context["system"].as_str(),
+            context["machine"].as_str(),
+            &package.platform,
+        )
+        .ok_or("previous collector execution platform differs from its package")?;
         let native = crate::bootstrap::NativePlatform {
             system: system.into(),
             machine: machine.into(),
@@ -1076,7 +1225,7 @@ mod native {
         let packaged = report["package"]["assets"]
             .as_object()
             .ok_or("missing previous package assets")?;
-        for asset in packaged.values() {
+        recipe::check_rows(&packaged.values().collect::<Vec<_>>(), |_, asset| {
             let name = asset["path"].as_str().ok_or("missing released file name")?;
             let public = members
                 .get(name)
@@ -1084,15 +1233,19 @@ mod native {
             let hash = asset["sha256"]
                 .as_str()
                 .ok_or("missing packaged asset digest")?;
-            if public["state"] != "uploaded"
-                || public["size"] != asset["size"]
-                || public["digest"] != format!("sha256:{hash}")
-            {
+            if !super::retained_public(
+                public["state"].as_str(),
+                &public["size"],
+                &asset["size"],
+                public["digest"].as_str(),
+                hash,
+            ) {
                 return Err(format!(
                     "public asset differs from previous collector: {name}"
                 ));
             }
-        }
+            Ok(())
+        })?;
         let parent = Lineage {
             kind: Kind::Github,
             job: package_selection.job.clone(),
@@ -1116,141 +1269,173 @@ mod native {
             &fs::read(input).map_err(|e| e.to_string())?,
             &retained_selections,
         )?;
-        if report["selected"] != serde_json::json!(selected.units) {
+        if !super::retained_fields(&[(&report["selected"], &serde_json::json!(selected.units))]) {
             return Err("platform collector selection differs from its original needs".into());
         }
-        let mut previous_sources = BTreeMap::new();
-        let mut origins = BTreeMap::new();
-        for unit in &loaded.recipe.units {
-            let job = &bindings[unit.id()];
-            if !jobs.needs_original.contains(job) {
-                continue;
-            }
-            let selected: Selection = serde_json::from_value(report["selected"][unit.id()].clone())
-                .map_err(|e| format!("invalid previous selection for {job}: {e}"))?;
-            if selected.job != *job {
-                return Err(format!("previous unit selected another job: {job}"));
-            }
-            let directory = crate::files::no_symlink_parents(
-                &package_root,
-                &format!("originals/{}", unit.id()),
-            )?;
-            let inherited = retained.get(job);
-            let original_context;
-            let inherited_parent;
-            let (source_recipe, source_producer, source_context, collector) =
-                if let Some(origin) = inherited {
-                    if !super::inherited_origin(
-                        origin.selection == selected,
-                        origin.release.channel == Channel::Preview,
-                        origin.collector.job == parent.job,
-                        origin.collector.run_id == selected.run_id,
-                    ) {
-                        return Err("previous collector retained a different original".into());
-                    }
-                    original_context =
-                        recipe::read_json(&directory, "receipt.json")?["context"].clone();
-                    if original_context["release_identity"] != serde_json::json!(origin.release)
-                        || original_context["source_commit"] != origin.release.source_commit
-                        || original_context["source_tree"] != origin.release.source_tree
-                        || original_context["system"] != context["system"]
-                        || original_context["machine"] != context["machine"]
-                    {
-                        return Err("retained producer source or platform differs".into());
-                    }
-                    let key = (
-                        origin.release.source_commit.clone(),
-                        origin.release.source_tree.clone(),
-                    );
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        previous_sources.entry(key.clone())
-                    {
-                        let fixed = Committed::new(root, environment, &key.0, &key.1)?;
-                        let recipe =
-                            Loaded::load_from(root, |path| crate::codec::json(&fixed.read(path)?))?;
-                        entry.insert(recipe);
-                    }
-                    let recipe = &previous_sources[&key];
-                    inherited_parent = Lineage {
-                        kind: Kind::Github,
-                        job: origin.collector.job.clone(),
-                        run_id: origin.collector.run_id.clone(),
-                        attempt: origin.collector.attempt.clone(),
-                    };
-                    (
-                        recipe,
-                        (&origin.release.source_commit, &origin.release.source_tree),
-                        &original_context,
-                        &inherited_parent,
-                    )
-                } else {
-                    (
-                        loaded,
-                        (&previous.source_commit, &previous.source_tree),
-                        context,
-                        &parent,
-                    )
-                };
-            let verified = receipt::read_at(
-                source_recipe,
-                directory,
-                source_context,
-                collector,
-                unit,
-                &selected,
-                |directory, declared, source, selection| {
-                    if declared.job != frontend.job {
-                        return Err("previous unit consumed another platform frontend".into());
-                    }
-                    crate::frontend::validate_producer_metadata(
-                        root,
-                        directory,
-                        declared,
-                        &native,
-                        source,
-                        selection,
-                        Some((source_producer.0.as_str(), source_producer.1.as_str())),
-                        loaded.recipe.limits.unit_seconds,
-                    )
-                },
-            )?;
-            if inherited.is_some_and(|origin| origin.receipt_sha256 != verified.sha256) {
-                return Err("retained receipt differs from its original collector".into());
-            }
-            let declaration = &report["originals"][unit.id()]["receipt.json"];
-            if declaration["path"] != "receipt.json" || declaration["sha256"] != verified.sha256 {
-                return Err(format!(
-                    "original receipt disagrees with previous collector: {job}"
-                ));
-            }
-            if let Some(asset) = unit.asset() {
-                let expected = &verified.receipt["assets"][asset];
-                let packaged = &report["package"]["assets"][asset];
-                let used = &report["assets"][asset];
-                if !super::retained_asset(
-                    used["receipt_sha256"] == verified.sha256,
-                    used["selection"] == serde_json::json!(selected),
-                    used["identity"] == *expected,
-                    ["sha256", "size", "mode"]
-                        .into_iter()
-                        .all(|k| expected[k] == packaged[k]),
-                ) {
-                    return Err(format!(
-                        "previous platform member differs from its producer: {asset}"
-                    ));
+        let rows: Vec<_> = loaded
+            .recipe
+            .units
+            .iter()
+            .map(|unit| (bindings[unit.id()].as_str(), unit))
+            .collect();
+        let checked = super::read_origins(
+            BTreeMap::new(),
+            &rows,
+            &jobs.needs_original,
+            |mut previous_sources, job, unit| {
+                let selected: Selection =
+                    serde_json::from_value(report["selected"][unit.id()].clone())
+                        .map_err(|e| format!("invalid previous selection for {job}: {e}"))?;
+                if !super::same_text(&selected.job, job) {
+                    return Err(format!("previous unit selected another job: {job}"));
                 }
-            } else {
-                receipt::verify_consumption(loaded, &verified, &report["assets"])?;
-            }
-            origins.insert(
-                job.clone(),
-                serde_json::json!({
-                    "selection": selected, "receipt_sha256": verified.sha256, "release": inherited.map_or(previous, |origin| &origin.release),
-                    "collector": inherited.map_or(package_selection, |origin| &origin.collector),
-                }),
-            );
-        }
-        if origins.len() != jobs.needs_original.len() {
+                let directory = crate::files::no_symlink_parents(
+                    &package_root,
+                    &format!("originals/{}", unit.id()),
+                )?;
+                let inherited = retained.get(job);
+                let original_context;
+                let inherited_parent;
+                let (source_recipe, source_producer, source_context, collector) =
+                    if let Some(origin) = inherited {
+                        if !super::inherited_origin(
+                            origin.selection == selected,
+                            origin.release.channel == Channel::Preview,
+                            origin.collector.job == parent.job,
+                            origin.collector.run_id == selected.run_id,
+                        ) {
+                            return Err("previous collector retained a different original".into());
+                        }
+                        original_context =
+                            recipe::read_json(&directory, "receipt.json")?["context"].clone();
+                        if !receipt::bound_source(
+                            original_context["release_identity"]
+                                == serde_json::json!(origin.release),
+                            original_context["source_commit"] == origin.release.source_commit,
+                            original_context["source_tree"] == origin.release.source_tree,
+                        ) || !super::retained_fields(&[
+                            (&original_context["system"], &context["system"]),
+                            (&original_context["machine"], &context["machine"]),
+                        ]) {
+                            return Err("retained producer source or platform differs".into());
+                        }
+                        let key = (
+                            origin.release.source_commit.clone(),
+                            origin.release.source_tree.clone(),
+                        );
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            previous_sources.entry(key.clone())
+                        {
+                            let fixed = Committed::new(root, environment, &key.0, &key.1)?;
+                            let recipe = Loaded::load_from(root, |path| {
+                                crate::codec::json(&fixed.read(path)?)
+                            })?;
+                            entry.insert(recipe);
+                        }
+                        let recipe = &previous_sources[&key];
+                        inherited_parent = Lineage {
+                            kind: Kind::Github,
+                            job: origin.collector.job.clone(),
+                            run_id: origin.collector.run_id.clone(),
+                            attempt: origin.collector.attempt.clone(),
+                        };
+                        (
+                            recipe,
+                            (&origin.release.source_commit, &origin.release.source_tree),
+                            &original_context,
+                            &inherited_parent,
+                        )
+                    } else {
+                        (
+                            loaded,
+                            (&previous.source_commit, &previous.source_tree),
+                            context,
+                            &parent,
+                        )
+                    };
+                let verified = receipt::read_at(
+                    source_recipe,
+                    directory,
+                    source_context,
+                    collector,
+                    unit,
+                    &selected,
+                    |directory, declared, source, selection| {
+                        if !super::same_text(&declared.job, &frontend.job) {
+                            return Err("previous unit consumed another platform frontend".into());
+                        }
+                        crate::frontend::validate_producer_metadata(
+                            root,
+                            directory,
+                            declared,
+                            &native,
+                            source,
+                            selection,
+                            Some((source_producer.0.as_str(), source_producer.1.as_str())),
+                            loaded.recipe.limits.unit_seconds,
+                        )
+                    },
+                )?;
+                let declaration = &report["originals"][unit.id()]["receipt.json"];
+                match super::retained_receipt(
+                    inherited.map(|origin| origin.receipt_sha256.as_str()),
+                    declaration["path"].as_str(),
+                    declaration["sha256"].as_str(),
+                    &verified.sha256,
+                ) {
+                    Err(super::ReceiptError::Inherited) => {
+                        return Err("retained receipt differs from its original collector".into());
+                    }
+                    Err(super::ReceiptError::Declared) => {
+                        return Err(format!(
+                            "original receipt disagrees with previous collector: {job}"
+                        ));
+                    }
+                    Ok(()) => (),
+                }
+                if let Some(asset) = unit.asset() {
+                    let expected = &verified.receipt["assets"][asset];
+                    let packaged = &report["package"]["assets"][asset];
+                    let used = &report["assets"][asset];
+                    if !super::retained_asset(
+                        used["receipt_sha256"] == verified.sha256,
+                        used["selection"] == serde_json::json!(selected),
+                        used["identity"] == *expected,
+                        super::retained_fields(&[
+                            (&expected["sha256"], &packaged["sha256"]),
+                            (&expected["size"], &packaged["size"]),
+                            (&expected["mode"], &packaged["mode"]),
+                        ]),
+                    ) {
+                        return Err(format!(
+                            "previous platform member differs from its producer: {asset}"
+                        ));
+                    }
+                } else {
+                    receipt::verify_consumption(loaded, &verified, &report["assets"])?;
+                }
+                Ok((
+                    previous_sources,
+                    serde_json::json!({
+                        "selection": selected, "receipt_sha256": verified.sha256,
+                        "release": inherited.map_or(previous, |origin| &origin.release),
+                        "collector": inherited.map_or(package_selection, |origin| &origin.collector),
+                    }),
+                ))
+            },
+        )?;
+        let origins: BTreeMap<_, _> = checked
+            .into_iter()
+            .map(|(job, value)| (job.to_owned(), value))
+            .collect();
+        if !recipe::ordered_members(
+            &origins.keys().map(String::as_str).collect::<Vec<_>>(),
+            &jobs
+                .needs_original
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        ) {
             return Err("missing original job from previous release".into());
         }
         Ok(origins)

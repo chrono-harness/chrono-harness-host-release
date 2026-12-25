@@ -10428,7 +10428,7 @@ mod preview_native {
                 ("registry", projects.to_string()),
                 (
                     "workflow.json",
-                    json!({"workflow_path":WORKFLOW}).to_string(),
+                    json!({"workflow_path":WORKFLOW,"jobs":[{"id":"aggregate","artifact_name":"platform"}]}).to_string(),
                 ),
                 (WORKFLOW, workflow.to_string()),
                 (PROFILE, profile.to_string()),
@@ -10568,6 +10568,145 @@ mod preview_native {
             &["verify_job"],
             &["compile"],
         );
+    }
+
+    // Supply the fixed prior package. Change one public or inherited field
+    // and check that its error precedes the deliberately bad next input.
+    fn previous_package(root: &Path, request: &mut Value, fault: &str) {
+        let script_path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&script_path).unwrap()).unwrap();
+        let calls = script["sequence"].as_array_mut().unwrap();
+        let prior = calls[..3].to_vec();
+        calls.extend(prior);
+        fs::write(script_path, script.to_string()).unwrap();
+
+        let previous = &request["previous"];
+        let package = root.join("package");
+        fs::create_dir(&package).unwrap();
+        let store = |path: &str, data: &[u8]| {
+            fs::write(package.join(path), data).unwrap();
+            json!({"path":path, "size":data.len(), "sha256":sha(data)})
+        };
+        let asset = store("tool-linux-x64", b"tool");
+        let release = json!({"schema":"chrono-release/v1","version":previous["version"],
+            "source_commit":OLD,"source_tree":OLD_TREE,"platforms":{"linux-x64":{"tool":{
+                "file":asset["path"],"sha256":asset["sha256"],"size":4}}}});
+        let manifest = store("release.json", release.to_string().as_bytes());
+        let stream = store("stream", b"");
+        let needs = |id: &str| {
+            json!({"result":"success",
+            "outputs":{"artifact_id":id,"run_id":"29","attempt":"1"}})
+        };
+        let input = json!({"compile":needs("31"),"verify_job":needs("32"),"producer":needs("33")});
+        let dependencies = store("needs", input.to_string().as_bytes());
+        let mut receipt = json!({"schema":"chrono-release-unit/v1","status":"passed","failure":null,
+            "lineage":{"kind":"github","run_id":"29","attempt":"1","job":"aggregate"},
+            "unit":super::release_inputs().recipe.collector,
+            "started_ns":3,"finished_ns":4,"platform_started_ns":1,"platform_span_ns":3,
+            "context":{"release_identity":previous,"source_commit":OLD,"source_tree":OLD_TREE,
+                "system":"Linux","machine":"x64"},
+            "package":{"release_sha256":manifest["sha256"],"assets":{"tool":asset}},
+            "originals":{"build":{},"verify":{}},"dependency_input":dependencies,
+            "processes":[{"exit_code":0,"stdout":stream,"stderr":stream}],"selected":{}});
+        let run = json!({"id":29,"run_attempt":2,"workflow_id":2,"path":WORKFLOW,
+            "repository":{"full_name":"x/y"},"event":"workflow_run","head_sha":OLD,
+            "head_branch":"dev","status":"completed","conclusion":"success"});
+        let artifact = json!({"id":42,"expired":false,"size_in_bytes":19,
+            "workflow_run":{"id":29,"head_sha":OLD},"name":"platform-29-1"});
+        let mut public = json!({"draft":false,"prerelease":true,"tag_name":previous["version"],
+            "target_commitish":OLD,"assets":[{"name":asset["path"],"state":"uploaded","size":4,
+                "digest":format!("sha256:{}",sha(b"tool"))}]});
+        let mut job = "aggregate";
+        match fault {
+            "collector" => job = "different",
+            "machine" => receipt["context"]["machine"] = json!("aarch64"),
+            "missing" => public["assets"][0]["name"] = json!("other"),
+            "state" => public["assets"][0]["state"] = json!("new"),
+            "size" => public["assets"][0]["size"] = json!(5),
+            "digest" => public["assets"][0]["digest"] = json!(format!("sha256:{}", sha(b"Tool"))),
+            "selection" => (),
+            "earlier" | "other-tree" | "other-machine" | "producer" => {
+                let mut input = input;
+                let source = if fault == "producer" { "29" } else { "18" };
+                let build =
+                    json!({"job":"compile","run_id":source,"attempt":"1","artifact_id":"31"});
+                receipt["selected"] = json!({"build":build,"verify":{"job":"verify_job",
+                    "run_id":"29","attempt":"1","artifact_id":"32"}});
+                let mut context = receipt["context"].clone();
+                if fault != "producer" {
+                    input["compile"] = json!({"result":"skipped","outputs":{}});
+                    receipt["dependency_input"] = store("needs", input.to_string().as_bytes());
+                    let parent_run = if fault == "earlier" { "19" } else { "18" };
+                    receipt["retained_origins"] = json!({"compile":{"selection":build,
+                        "release":previous,"receipt_sha256":"0".repeat(64),
+                        "collector":{"job":"aggregate","run_id":parent_run,"attempt":"1","artifact_id":"21"}}});
+                }
+                if fault == "other-tree" {
+                    context["source_tree"] = json!(NEW_TREE);
+                }
+                if fault == "other-machine" {
+                    context["machine"] = json!("aarch64");
+                }
+                fs::create_dir_all(package.join("originals/build")).unwrap();
+                let original = json!({"context":context,"status":"failed"});
+                let mut entry = store(
+                    "originals/build/receipt.json",
+                    original.to_string().as_bytes(),
+                );
+                entry["path"] = json!("receipt.json");
+                receipt["originals"]["build"]["receipt.json"] = entry;
+            }
+            _ => unreachable!(),
+        }
+        store("receipt.json", receipt.to_string().as_bytes());
+        for (path, value) in [("run", run), ("artifact", artifact), ("public", public)] {
+            fs::write(root.join(path), value.to_string()).unwrap();
+        }
+        request["previous_package"] = json!({"selection":{"job":job,"artifact_id":"42",
+            "run_id":"29","attempt":"1"},"run":"run","artifact":"artifact","release":"public"});
+    }
+
+    #[test]
+    fn previous_collector_and_public_asset_must_match_before_reusing_jobs() {
+        let mismatch = "public asset differs from previous collector: tool-linux-x64";
+        for (fault, first) in [
+            (
+                "collector",
+                "previous collector differs from the registered platform",
+            ),
+            (
+                "machine",
+                "previous collector execution platform differs from its package",
+            ),
+            ("missing", "missing public asset: tool-linux-x64"),
+            ("state", mismatch),
+            ("digest", mismatch),
+            (
+                "selection",
+                "platform collector selection differs from its original needs",
+            ),
+            ("size", mismatch),
+            (
+                "earlier",
+                "previous collector retained a different original",
+            ),
+            ("other-tree", "retained producer source or platform differs"),
+            (
+                "other-machine",
+                "retained producer source or platform differs",
+            ),
+            (
+                "producer",
+                "E_RELEASE_RECEIPT: incompatible or failed selected receipt",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, fault);
+            rejected(&root, &request, first, "9");
+        }
     }
 
     fn rejected(root: &Path, request: &Value, first: &str, calls: &str) {
