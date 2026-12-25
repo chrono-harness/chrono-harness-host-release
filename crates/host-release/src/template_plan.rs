@@ -74,6 +74,69 @@ pub fn landing_invocation(count: usize, first: &str, event: &str) -> (mode: Land
     } else { LandingInvocation::Invalid }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LandingEvent<'a> { Pull(&'a str), Codeql, Recovery }
+
+/// A PR workflow is exclusive. Only a manual CodeQL event may read a locator.
+pub(crate) fn landing_event<'a>(workflow: Option<&'a str>, name: &str)
+    -> (out: Result<LandingEvent<'a>, &'static str>)
+    ensures out == match workflow {
+        Some(path) => if name@ == "workflow_run"@ { Ok(LandingEvent::Pull(path)) }
+            else { Err("expected a workflow_run for --pr-check WORKFLOW_PATH") },
+        None => if name@ == "workflow_run"@ { Ok(LandingEvent::Codeql) }
+            else if name@ == "workflow_dispatch"@ { Ok(LandingEvent::Recovery) }
+            else { Err("unsupported landing event") },
+    },
+{
+    if let Some(path) = workflow {
+        if name != "workflow_run" { return Err("expected a workflow_run for --pr-check WORKFLOW_PATH"); }
+        return Ok(LandingEvent::Pull(path));
+    }
+    if name == "workflow_run" { return Ok(LandingEvent::Codeql); }
+    if name == "workflow_dispatch" { return Ok(LandingEvent::Recovery); }
+    Err("unsupported landing event")
+}
+
+pub(crate) type LandingReceipt = [(&'static str, u64); 2];
+
+pub(crate) open spec fn receipt_fields(pull: bool, id: u64, attempt: u64) -> LandingReceipt {
+    if pull { [("pr_check_run", id), ("pr_check_attempt", attempt)] }
+    else { [("codeql_run", id), ("codeql_attempt", attempt)] }
+}
+
+/// A miss has no receipt. When selected, validate the run before the attempt.
+pub(crate) fn event_result<T>(source: LandingEvent, selected: Option<T>,
+    id: Option<u64>, attempt: Option<u64>) -> (out: Result<Option<(T, LandingReceipt)>, &'static str>)
+    ensures out == match selected {
+        None => if source is Recovery { Err("recovery requires a landed dependency merge by GitHub Actions") }
+            else { Ok(None) },
+        Some(value) => match (id, attempt) {
+            (None, _) => Err("invalid id"),
+            (Some(_), None) => Err("invalid run_attempt"),
+            (Some(run), Some(number)) => Ok(Some((value, receipt_fields(source is Pull, run, number)))),
+        },
+    },
+{
+    let Some(value) = selected else {
+        if matches!(source, LandingEvent::Recovery) {
+            return Err("recovery requires a landed dependency merge by GitHub Actions");
+        }
+        return Ok(None);
+    };
+    let Some(run) = id else { return Err("invalid id"); };
+    let Some(number) = attempt else { return Err("invalid run_attempt"); };
+    Ok(Some((value, landing_receipt(matches!(source, LandingEvent::Pull(_)), run, number))))
+}
+
+/// Both the event selector and the release planner record the upstream run, not the wrapper.
+pub(crate) fn landing_receipt(pull: bool, id: u64, attempt: u64)
+    -> (fields: LandingReceipt)
+    ensures fields == receipt_fields(pull, id, attempt),
+{
+    if pull { [("pr_check_run", id), ("pr_check_attempt", attempt)] }
+    else { [("codeql_run", id), ("codeql_attempt", attempt)] }
+}
+
 pub enum Recovery { Identify, Existing, Dispatch }
 
 pub fn recovery_mode(workflow: bool, previous: usize) -> (mode: Recovery)
@@ -1488,7 +1551,7 @@ pub mod host {
     }
 
     impl<C: Commands> Github<'_, C> {
-        // verus-boundary 1fd7eab798b3b35d71f74b4bbd64dfe991eea7fe0389eeb699efcc7e24cbe126 Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary 37177f4a80cc21e9d3db30db543a415fffafaf2836c097efe612843bb23d2662 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn landing(&mut self, repo: &str, run: &Value) -> Result<Option<Landing>, String> {
             let fixed = field(run, "head_sha")?;
             check(sha(fixed), "invalid landing workflow revision")?;
@@ -1541,12 +1604,8 @@ pub mod host {
                 },
                 |api, merge| api.get(repo, &format!("commits/{}", field(merge, "sha")?)),
             )?;
-            if pull {
-                source["pr_check_run"] = json!(up_id);
-                source["pr_check_attempt"] = json!(up_attempt);
-            } else {
-                source["codeql_run"] = json!(up_id);
-                source["codeql_attempt"] = json!(up_attempt);
+            for (key, value) in super::landing_receipt(pull, up_id, up_attempt) {
+                source[key] = json!(value);
             }
             let mut evidence = source.clone();
             evidence["jobs"] = json!(jobs);
@@ -1962,7 +2021,7 @@ pub mod host {
         }
     }
     /// Execute the original workflow's event with an injectable GitHub boundary.
-    // verus-boundary 3489a5a3322c958f4f27dcc26f1ad073ff61444106cd39ae26d35ff5b7a84750 Supply the event representation, plan source and judge implementation.
+    // verus-boundary 6b1827e604e0a342484ba86be2b5b60424359c91aa624a335918ffc525c203ed Decode the event, invoke the selected GitHub operation and write the verified source fields to JSON.
     pub fn select_event(
         api: &mut impl LandingApi,
         repo: &str,
@@ -1970,42 +2029,36 @@ pub mod host {
         event: &Value,
         workflow: Option<&str>,
     ) -> Result<Option<Value>, String> {
-        if let Some(workflow) = workflow {
-            check(
-                event_name == "workflow_run",
-                "expected a workflow_run for --pr-check WORKFLOW_PATH",
-            )?;
-            let run = &event["workflow_run"];
-            let selected = api.pull_check(repo, workflow, run, true)?;
-            if let Some((mut value, _)) = selected {
-                value["pr_check_run"] = json!(integer(run, "id")?);
-                value["pr_check_attempt"] = json!(integer(run, "run_attempt")?);
-                return Ok(Some(value));
-            }
-            return Ok(None);
-        }
+        use super::LandingEvent;
+        let source = super::landing_event(workflow, event_name)?;
         let recovered;
-        let run = match event_name {
-            "workflow_run" => &event["workflow_run"],
-            "workflow_dispatch" => {
+        let run = match source {
+            LandingEvent::Pull(_) | LandingEvent::Codeql => &event["workflow_run"],
+            LandingEvent::Recovery => {
                 let (run, attempt) = locator(field(&event["inputs"], "codeql_attempt")?, "")
                     .map_err(|_| "expected a CodeQL run ID and attempt")?;
                 recovered =
                     api.checked_attempt(repo, run, attempt, "unexpected CodeQL run or attempt")?;
                 &recovered
             }
-            _ => return Err("unsupported landing event".into()),
         };
-        let Some(mut selected) = api.codeql_select(repo, run)? else {
-            check(
-                event_name != "workflow_dispatch",
-                "recovery requires a landed dependency merge by GitHub Actions",
-            )?;
+        let selected = match source {
+            LandingEvent::Pull(path) => api.pull_check(repo, path, run, true)?.map(|(v, _)| v),
+            LandingEvent::Codeql | LandingEvent::Recovery => api.codeql_select(repo, run)?,
+        };
+        let Some((mut value, fields)) = super::event_result(
+            source,
+            selected,
+            run["id"].as_u64(),
+            run["run_attempt"].as_u64(),
+        )?
+        else {
             return Ok(None);
         };
-        selected["codeql_run"] = json!(integer(run, "id")?);
-        selected["codeql_attempt"] = json!(integer(run, "run_attempt")?);
-        Ok(Some(selected))
+        for (key, number) in fields {
+            value[key] = json!(number);
+        }
+        Ok(Some(value))
     }
 
     pub struct EventSource<'a, C> {

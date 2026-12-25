@@ -766,6 +766,38 @@ fn public_assets_require_the_same_release_and_inventory() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn event_sources_preserve_selection_and_attempt(id: u64, attempt: u64) {
+    use policy::template_plan::{LandingEvent, landing_event, event_result, landing_receipt};
+    proof { reveal_strlit("workflow_run"); reveal_strlit("workflow_dispatch"); reveal_strlit("push"); }
+    let pr = landing_event(Some("check.yml"), "workflow_run");
+    assert(pr == Ok(LandingEvent::Pull("check.yml")));
+    let refused = landing_event(Some("check.yml"), "workflow_dispatch");
+    assert(refused == Err("expected a workflow_run for --pr-check WORKFLOW_PATH"));
+    let auto = landing_event(None, "workflow_run");
+    let manual = landing_event(None, "workflow_dispatch");
+    let push = landing_event(None, "push");
+    assert(auto == Ok(LandingEvent::Codeql));
+    assert(manual == Ok(LandingEvent::Recovery));
+    assert(push == Err("unsupported landing event"));
+    let skipped = event_result::<u8>(LandingEvent::Pull("check.yml"), None, None, None);
+    let absent = event_result::<u8>(LandingEvent::Codeql, None, None, None);
+    let missing = event_result::<u8>(LandingEvent::Recovery, None, Some(id), Some(attempt));
+    assert(skipped == Ok(None) && absent == Ok(None));
+    assert(missing == Err("recovery requires a landed dependency merge by GitHub Actions"));
+    let no_id = event_result(LandingEvent::Codeql, Some(4u8), None, None);
+    let no_attempt = event_result(LandingEvent::Pull("check.yml"), Some(5u8), Some(id), None);
+    assert(no_id == Err("invalid id") && no_attempt == Err("invalid run_attempt"));
+    let selected = event_result(LandingEvent::Recovery, Some(6u8), Some(id), Some(attempt));
+    let checked = landing_receipt(true, id, attempt);
+    let scanned = landing_receipt(false, id, attempt);
+    let pulled = event_result(LandingEvent::Pull("check.yml"), Some(7u8), Some(id), Some(attempt));
+    assert(selected == Ok(Some((6u8, scanned))));
+    assert(pulled == Ok(Some((7u8, checked))));
+    assert(checked[0] == ("pr_check_run", id) && checked[1] == ("pr_check_attempt", attempt));
+    assert(scanned[0] == ("codeql_run", id) && scanned[1] == ("codeql_attempt", attempt));
+}
+
+#[cfg(verus_keep_ghost)]
 fn landing_locator_uses_the_matching_source_and_preserves_the_first_failure() {
     use policy::template_plan::landing_locator;
     let disabled = landing_locator(true,false,true,false,
