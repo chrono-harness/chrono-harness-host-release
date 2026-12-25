@@ -51,6 +51,61 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn observed_asset_creation_cannot_transfer_ownership() {
+    use policy::publication::asset_creation;
+    let created = asset_creation(Ok(Some(7u8)), 10u8,
+        || -> (r: Result<Option<u8>, u8>) requires false { Ok(None) });
+    assert(created == Ok((7u8, true)));
+    let found = asset_creation(Err(23u8), 10u8,
+        || -> (r: Result<Option<u8>, u8>) ensures r == Ok(Some(7u8)) { Ok(Some(7)) });
+    assert(found == Ok((7u8, false)));
+    let missing = asset_creation(Err(23u8), 10u8,
+        || -> (r: Result<Option<u8>, u8>) ensures r == Ok(None) { Ok(None) });
+    assert(missing == Err(23u8));
+    let unreadable = asset_creation(Ok(None), 10u8,
+        || -> (r: Result<Option<u8>, u8>) ensures r == Err(24u8) { Err(24) });
+    assert(unreadable == Err(24u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn lost_patch_allows_reuse_only_for_the_original_public_id() {
+    use policy::publication::asset_patch;
+    let direct = asset_patch(7, Ok(Some((7, false))), 10u8,
+        |_:u64| -> (r: Option<(u64,bool)>) requires false { None });
+    assert(direct == Ok(true));
+    let recovered = asset_patch(7, Err(23u8), 10u8,
+        |id:u64| -> (r: Option<(u64,bool)>) requires id==7, ensures r==Some((7u64,false)) { Some((7,false)) });
+    assert(recovered == Ok(false));
+    let other = asset_patch(7, Err(23u8), 10u8,
+        |id:u64| -> (r: Option<(u64,bool)>) requires id==7, ensures r==Some((8u64,false)) { Some((8,false)) });
+    assert(other == Err(23u8));
+    let draft = asset_patch(7, Ok(Some((8, false))), 10u8,
+        |id:u64| -> (r: Option<(u64,bool)>) requires id==7, ensures r==Some((7u64,true)) { Some((7,true)) });
+    assert(draft == Err(10u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn public_assets_require_the_same_release_and_inventory() {
+    use policy::publication::final_assets;
+    let other = final_assets(1u8,7,(8,false),true,9u8,
+        |_:u8,_:u64| -> (r:Result<(u8,bool),u8>) requires false { Err(1) },
+        |_:u8,_:bool| -> (r:Result<(),u8>) requires false { Ok(()) });
+    assert(other==Err(9u8));
+    let changed = final_assets(1u8,7,(7,false),true,9u8,
+        |c:u8,id:u64| -> (r:Result<(u8,bool),u8>) requires c==1,id==7, ensures r==Ok((2u8,false)) { Ok((2,false)) },
+        |_:u8,_:bool| -> (r:Result<(),u8>) requires false { Ok(()) });
+    assert(changed==Err(9u8));
+    let reused = final_assets(1u8,7,(7,false),false,9u8,
+        |c:u8,id:u64| -> (r:Result<(u8,bool),u8>) requires c==1,id==7, ensures r==Ok((2u8,true)) { Ok((2,true)) },
+        |_:u8,_:bool| -> (r:Result<(),u8>) requires false { Ok(()) });
+    assert(reused==Ok(()));
+    let moved = final_assets(1u8,7,(7,false),true,9u8,
+        |c:u8,id:u64| -> (r:Result<(u8,bool),u8>) requires c==1,id==7, ensures r==Ok((2u8,true)) { Ok((2,true)) },
+        |c:u8,allow:bool| -> (r:Result<(),u8>) requires c==2,!allow, ensures r==Err(5u8) { Err(5) });
+    assert(moved==Err(5u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn landing_locator_uses_the_matching_source_and_preserves_the_first_failure() {
     use policy::template_plan::landing_locator;
     let disabled = landing_locator(true,false,true,false,

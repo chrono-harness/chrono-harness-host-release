@@ -566,6 +566,87 @@ pub fn publish_validated<E, F>(draft: bool, complete: bool, valid: bool, unchang
     }
 }
 
+/// Only a direct reply can enter the ownership check. Rediscovery
+/// permits use of the record but never confirms who created it.
+pub(crate) fn asset_creation<T, E, R>(created: Result<Option<T>, E>, absent: E, lookup: R)
+    -> (out: Result<(T, bool), E>)
+    where R: FnOnce() -> Result<Option<T>, E>,
+    requires !(created matches Ok(Some(_))) ==> lookup.requires(()),
+    ensures match created {
+        Ok(Some(record)) => out == Ok((record, true)),
+        _ => match out {
+            Ok((found, direct)) => !direct && lookup.ensures((), Ok(Some(found))),
+            Err(e) => lookup.ensures((), Err(e)) || (lookup.ensures((), Ok(None)) &&
+                e == match created { Err(original) => original, _ => absent }),
+        },
+    },
+{
+    let failed = match created {
+        Ok(Some(record)) => return Ok((record, true)),
+        Err(e) => e,
+        Ok(None) => absent,
+    };
+    match lookup() {
+        Ok(Some(found)) => Ok((found, false)),
+        Ok(None) => Err(failed),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolve a single PATCH without issuing another write. Observing a
+/// completed release after an ambiguous response grants reuse only.
+pub(crate) fn asset_patch<E, R>(id: u64, reply: Result<Option<(u64, bool)>, E>, rejected: E, read: R)
+    -> (out: Result<bool, E>)
+    where R: FnOnce(u64) -> Option<(u64, bool)>,
+    requires reply != Ok(Some((id, false))) ==> read.requires((id,)),
+    ensures
+        if reply == Ok(Some((id, false))) { out == Ok(true) }
+        else { exists|found: Option<(u64, bool)>| #[trigger] read.ensures((id,), found)
+            && if found == Some((id, false)) { out == Ok(false) }
+               else { out == Err(match reply { Err(e) => e, _ => rejected }) }
+        },
+{
+    let failed = match reply {
+        Ok(Some((seen, false))) if seen == id => return Ok(true),
+        Err(e) => e,
+        _ => rejected,
+    };
+    let found = read(id);
+    assert(read.ensures((id,), found));
+    if matches!(found, Some((seen, false)) if seen == id) { return Ok(false); }
+    Err(failed)
+}
+
+/// Validate the public record by tag before reading its inventory by ID.
+/// Only a confirmed write needs the additional source ref check.
+pub(crate) fn final_assets<C, E, R, V>(session: C, id: u64, record: (u64, bool),
+    published: bool, rejected: E, inventory: R, verify: V) -> (out: Result<(), E>)
+    where R: FnOnce(C, u64) -> Result<(C, bool), E>,
+          V: FnOnce(C, bool) -> Result<(), E>,
+    requires
+        record == (id, false) ==> inventory.requires((session, id)),
+        forall|c: C| published && record == (id, false)
+            && inventory.ensures((session, id), Ok((c, true))) ==> #[trigger] verify.requires((c, false)),
+    ensures
+        if record != (id, false) { out == Err(rejected) }
+        else {
+            (out matches Err(e) && inventory.ensures((session, id), Err(e))) ||
+            exists|c: C, same: bool| #[trigger] inventory.ensures((session, id), Ok((c, same))) &&
+                if !same { out == Err(rejected) }
+                else if published { verify.ensures((c, false), out) }
+                else { out == Ok(()) }
+        },
+{
+    let matches = record.0 == id && !record.1;
+    if !matches { return Err(rejected); }
+    let fresh = inventory(session, id);
+    assert(inventory.ensures((session, id), fresh));
+    let (next, same) = fresh?;
+    assert(inventory.ensures((session, id), Ok((next, same))));
+    if !release_confirmed(matches, same) { return Err(rejected); }
+    if published { verify(next, false) } else { Ok(()) }
+}
+
 /// A create response identifies an owned draft only when it confirms the requested identity.
 pub fn confirmed_draft_id(id: Option<u64>, draft: Option<bool>, same_tag: bool, same_target: bool) -> (owned: Option<u64>)
     ensures owned == (if draft == Some(true) && same_tag && same_target && id is Some && id.unwrap() > 0 { id } else { None }),
@@ -2013,7 +2094,7 @@ pub mod content {
         Ok(())
     }
 
-    // verus-boundary d514e6dc8e5a0234b142cd492837295b0e088ccb4dea59d8abff85971bead847 Bind original files, validator exit and GitHub asset observations to draft_target, asset_bytes, stable_validation, publish_validated and release_confirmed.
+    // verus-boundary 3a3d9f1e9b19771c99536b6e4924a791c1f319bb2b4718de1fb223316984e110 Bind files, validator exit, GitHub headers, events and asset inventory to asset_creation, stable_validation, publish_validated, asset_patch and final_assets.
     pub fn publish_assets(
         args: &[String],
         commands: &mut impl AssetCommands,
@@ -2146,32 +2227,29 @@ pub mod content {
                     Some(request),
                     false,
                 );
-                match created {
-                    Ok(Some(record)) => {
-                        let id = confirmed_draft_id(
-                            record["id"].as_u64(),
-                            record["draft"].as_bool(),
-                            record["tag_name"].as_str() == Some(tag),
-                            record["target_commitish"].as_str() == Some(oid),
-                        )
-                        .ok_or_else(|| {
-                            error("creation response did not confirm the requested draft")
-                        })?;
-                        record_event(
-                            &mut events,
-                            json!({
-                                "event":"draft-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id
-                            }),
-                        )?;
-                        owned_draft = events.is_some();
-                        record
-                    }
-                    failed => release_by_pending_tag(repo, tag, commands)?.ok_or_else(|| {
-                        failed
-                            .err()
-                            .unwrap_or_else(|| error("draft creation failed"))
-                    })?,
+                let (record, direct) =
+                    asset_creation(created, error("draft creation failed"), || {
+                        release_by_pending_tag(repo, tag, commands)
+                    })?;
+                if direct {
+                    let id = confirmed_draft_id(
+                        record["id"].as_u64(),
+                        record["draft"].as_bool(),
+                        record["tag_name"].as_str() == Some(tag),
+                        record["target_commitish"].as_str() == Some(oid),
+                    )
+                    .ok_or_else(|| {
+                        error("creation response did not confirm the requested draft")
+                    })?;
+                    record_event(
+                        &mut events,
+                        json!({
+                            "event":"draft-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id
+                        }),
+                    )?;
+                    owned_draft = events.is_some();
                 }
+                record
             }
         };
         let (id, draft) = header(&release, tag)?;
@@ -2296,35 +2374,41 @@ pub mod content {
                     Some(json!({"draft":false,"make_latest":"false"})),
                     false,
                 );
-                let published = matches!(result,Ok(Some(ref r)) if header(r,tag)==Ok((id,false)));
-                if !published
-                    && !read_api(commands, format!("repos/{repo}/releases/{id}"))
-                        .is_ok_and(|r| header(&r, tag) == Ok((id, false)))
-                {
-                    return Err(result
-                        .err()
-                        .unwrap_or_else(|| error("draft publication failed")));
-                }
-                Ok(published)
+                asset_patch(
+                    id,
+                    result.map(|reply| reply.and_then(|r| header(&r, tag).ok())),
+                    error("draft publication failed"),
+                    |key| {
+                        read_api(commands, format!("repos/{repo}/releases/{key}"))
+                            .ok()
+                            .and_then(|r| header(&r, tag).ok())
+                    },
+                )
             },
         )?;
         let public = read_api(commands, format!("repos/{repo}/releases/tags/{tag}"))?;
-        let header_matches = header(&public, tag)? == (id, false);
-        let unchanged = header_matches && inventory(repo, id, &assets, commands)? == remote;
-        if !release_confirmed(header_matches, unchanged) {
-            return Err(error("public release verification failed"));
-        }
-        if published {
-            verify_tag(
-                repo,
-                tag,
-                source
-                    .as_deref()
-                    .ok_or_else(|| error("missing publication target"))?,
-                commands,
-                false,
-            )?;
-        }
+        final_assets(
+            commands,
+            id,
+            header(&public, tag)?,
+            published,
+            error("public release verification failed"),
+            |commands, key| {
+                let unchanged = inventory(repo, key, &assets, commands)? == remote;
+                Ok((commands, unchanged))
+            },
+            |commands, allow_absent| {
+                verify_tag(
+                    repo,
+                    tag,
+                    source
+                        .as_deref()
+                        .ok_or_else(|| error("missing publication target"))?,
+                    commands,
+                    allow_absent,
+                )
+            },
+        )?;
         Ok(format!(
             "{} {tag}",
             if published { "published" } else { "reused" }

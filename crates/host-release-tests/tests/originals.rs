@@ -3802,6 +3802,9 @@ mod content_assets {
         tag: Option<String>,
         replacement: bool,
         lose_create_response: bool,
+        recovery: Option<&'static str>,
+        after_validation: Vec<&'static str>,
+        lookup_count: usize,
         moved_on_push: bool,
         keep_release: bool,
         keep_tag: bool,
@@ -4150,7 +4153,7 @@ mod content_assets {
             let method = args[2].as_str();
             let endpoint = &args[3];
             let mut exit = 0;
-            let json = match (method, endpoint.as_str()) {
+            let mut json = match (method, endpoint.as_str()) {
                 ("POST", "graphql") => {
                     if self.replace_after_delete && self.deletions > 0 {
                         self.replacement = true;
@@ -4278,6 +4281,63 @@ mod content_assets {
                 }
                 pair => panic!("unexpected command {pair:?}"),
             };
+            if let Some(case) = self.recovery {
+                assert_eq!(&args[..2], ["api", "--method"]);
+                if endpoint == "graphql" {
+                    self.lookup_count += 1;
+                    assert_eq!(
+                        self.request["variables"],
+                        json!({"owner":"org","repo":"repo","tag":"content-123"})
+                    );
+                }
+                if self.validations != 0 {
+                    let step = match (method, endpoint.as_str()) {
+                        ("PATCH", "repos/org/repo/releases/7") => {
+                            assert_eq!(self.request, json!({"draft":false,"make_latest":"false"}));
+                            assert_eq!(&args[4..], ["--input", "body.json"]);
+                            if case != "confirmed" {
+                                exit = 23;
+                                json = json!({"message":"connection lost"});
+                            }
+                            "PATCH"
+                        }
+                        ("GET", "repos/org/repo/releases/7") => {
+                            if self.patches == 0 {
+                                if case == "stale" {
+                                    json["id"] = json!(8);
+                                }
+                                "validated"
+                            } else {
+                                match case {
+                                    "missing" => exit = 24,
+                                    "replaced" => json["id"] = json!(8),
+                                    "hidden" => json["draft"] = json!(true),
+                                    _ => {}
+                                }
+                                "by-id"
+                            }
+                        }
+                        ("GET", "repos/org/repo/releases/tags/content-123") => {
+                            if case == "moved" {
+                                json["id"] = json!(8);
+                            }
+                            "by-tag"
+                        }
+                        ("GET", "repos/org/repo/releases/7/assets?per_page=100") => {
+                            if case == "changed" && self.patches > 0 {
+                                json[0]["id"] = json!(99);
+                            }
+                            "assets"
+                        }
+                        ("GET", "repos/org/repo/git/ref/tags/content-123") => "ref",
+                        pair => panic!("unexpected operation {pair:?}"),
+                    };
+                    if method == "GET" {
+                        assert_eq!(args.len(), 4);
+                    }
+                    self.after_validation.push(step);
+                }
+            }
             Ok(Reply {
                 exit,
                 stdout: serde_json::to_vec(&json).unwrap(),
@@ -4402,6 +4462,74 @@ mod content_assets {
         assert!(publish_assets(&args, &mut gh).is_err());
         assert_eq!(n, gh.upload_count);
         assert_eq!(gh.draft, Some(false));
+    }
+    #[test]
+    fn lost_publication_rechecks_identity_without_repeating_the_write() {
+        for case in [
+            "lost",
+            "missing",
+            "replaced",
+            "hidden",
+            "moved",
+            "changed",
+            "stale",
+            "concurrent",
+            "confirmed",
+        ] {
+            let (tmp, args) = request();
+            let (publish, clean) = event_request(tmp.path(), &args, "events");
+            let mut gh = Github {
+                lose_create_response: true,
+                concurrent: case == "concurrent",
+                recovery: Some(case),
+                ..Default::default()
+            };
+            let result = publish_assets(&publish, &mut gh);
+            let log = events(&clean);
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0]["event"], "draft-create-requested");
+            assert_eq!(gh.tag_posts, Vec::<String>::new());
+            assert_eq!(
+                (gh.create_count, gh.upload_count, gh.validations),
+                (1, 2, 1)
+            );
+            assert_eq!(gh.deletions + gh.ref_deletions, 0);
+            let early = case == "stale";
+            let writes = u32::from(!early && case != "concurrent");
+            assert_eq!(gh.patches, writes, "{case}");
+            assert_eq!(gh.lookup_count, 2);
+            let expected = match case {
+                "stale" => "validated",
+                "concurrent" => "validated assets by-tag assets",
+                "confirmed" => "validated assets ref PATCH by-tag assets ref",
+                "missing" | "replaced" | "hidden" => "validated assets ref PATCH by-id",
+                "moved" => "validated assets ref PATCH by-id by-tag",
+                "lost" | "changed" => "validated assets ref PATCH by-id by-tag assets",
+                _ => unreachable!(),
+            };
+            assert_eq!(gh.after_validation.join(" "), expected, "{case}");
+            match case {
+                "lost" | "concurrent" => assert_eq!(result.unwrap(), "reused content-123"),
+                "confirmed" => assert_eq!(result.unwrap(), "published content-123"),
+                "missing" | "replaced" | "hidden" => {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .ends_with("GitHub API exited 23: repos/org/repo/releases/7")
+                    );
+                }
+                "stale" => assert!(
+                    result
+                        .unwrap_err()
+                        .ends_with("release identity changed during validation")
+                ),
+                _ => assert!(
+                    result
+                        .unwrap_err()
+                        .ends_with("public release verification failed")
+                ),
+            }
+        }
     }
     fn event_request(tmp: &Path, args: &[String], filename: &str) -> (Vec<String>, Vec<String>) {
         let path = tmp.join(filename).to_str().unwrap().to_owned();
