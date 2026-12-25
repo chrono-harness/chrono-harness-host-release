@@ -103,6 +103,73 @@ fn local_receipt_is_exact_and_cleanup_is_secondary() {
 
 
 #[cfg(verus_keep_ghost)]
+fn installation_adoption_strict() {
+    use policy::native_delivery::adopted_host;
+    let lock = Some(".chrono-harness/distribution.json");
+    let launcher = Some(".chrono-harness/install.sh");
+    proof {
+        reveal_strlit("v"); reveal_strlit("w");
+        reveal_strlit(".chrono-harness/distribution.json");
+        reveal_strlit(".chrono-harness/install.sh");
+    }
+    expect_recipe(adopted_host("v",Some("v"),lock,launcher));
+    expect_recipe(!adopted_host("v",Some("w"),lock,launcher));
+    expect_recipe(!adopted_host("v",Some("v"),None,launcher));
+    expect_recipe(!adopted_host("v",Some("v"),lock,lock));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installation_files_strict() {
+    use policy::native_delivery::{installation_entry,installation_files};
+    proof {
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("-");
+        reveal_strlit("p"); reveal_strlit("a-p"); reveal_strlit("b-p");
+        assert("a-p"@ =~= "a"@ + "-"@ + "p"@);
+        assert("b-p"@ =~= "b"@ + "-"@ + "p"@);
+    }
+    let first = ("a",Some("a-p"));
+    let entries = [first,("b",Some("b-p"))];
+    let names = installation_files("p",&entries);
+    assert(names is Some);
+    let files = names.unwrap();
+    assert(files.len() == 4 && files@[0]@ == "release.json"@ && files@[1]@ == "install.sh"@);
+    assert(files@[2]@ == "a-p"@ && files@[3]@ == "b-p"@);
+    let missing = [first,("b",None)];
+    let wrong = [first,("b",Some("a-p"))];
+    let absent = installation_files("p",&missing);
+    let swapped = installation_files("p",&wrong);
+    assert(!installation_entry(missing@[1],"p"));
+    assert(!installation_entry(wrong@[1],"p"));
+    assert(absent is None && swapped is None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn installation_launcher_strict() {
+    use policy::native_delivery::install_launcher;
+    use policy::workflow_identity::Channel;
+    let local = install_launcher(&Channel::Build,1u8,
+        |n:u8| -> (r:Result<(u8,u8),u8>) requires n == 1 ensures r == Ok((2u8,3u8)) { Ok((2u8,3u8)) },
+        |a:u8| -> (r:Result<(),u8>) requires a == 3 ensures r == Ok(()) { Ok(()) },
+        |_:u8| -> (r:Result<u8,u8>) requires false { Ok(0u8) });
+    assert(local == Ok((2u8,".chrono-harness/install.sh")));
+    let invalid = install_launcher(&Channel::Build,1u8,
+        |_:u8| -> (r:Result<(u8,u8),u8>) ensures r == Ok((2u8,3u8)) { Ok((2u8,3u8)) },
+        |_:u8| -> (r:Result<(),u8>) ensures r == Err(4u8) { Err(4u8) },
+        |_:u8| -> (r:Result<u8,u8>) requires false { Ok(0u8) });
+    assert(invalid == Err(4u8));
+    let published = install_launcher(&Channel::Preview,1u8,
+        |_:u8| -> (r:Result<(u8,u8),u8>) requires false { Err(1u8) },
+        |_:u8| -> (r:Result<(),u8>) requires false { Err(2u8) },
+        |n:u8| -> (r:Result<u8,u8>) requires n == 1 ensures r == Ok(5u8) { Ok(5u8) });
+    assert(published is Ok && (published->Ok_0).0 == 5 && (published->Ok_0).1@ == "install.sh"@);
+    let failed = install_launcher(&Channel::Stable,1u8,
+        |_:u8| -> (r:Result<(u8,u8),u8>) requires false { Err(1u8) },
+        |_:u8| -> (r:Result<(),u8>) requires false { Err(2u8) },
+        |_:u8| -> (r:Result<u8,u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(failed == Err(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn installation_inventory_strict() {
     use policy::native_delivery::installation_inventory;
     proof { reveal_strlit("a"); reveal_strlit("b"); }
