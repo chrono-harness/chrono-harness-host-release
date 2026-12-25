@@ -1416,6 +1416,16 @@ impl crate::verified_recipe::delivery::PendingAssets
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl crate::verified_recipe::delivery::PublicationInventory
+    for std::collections::BTreeMap<String, String>
+{
+    // verus-boundary ec2f6249e0138cc3951cd3b2e2089f1fbd78e9013aefa5e54a23de4c25c84672 Read the number of entries left in the native asset map after removal.
+    fn remaining(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 // verus-boundary 363887c8758a33a94c384d124b72a39c7df824535d9fb06d809c1b27b2eef9a2 Parse the checksum file for the verified line comparison.
 pub(crate) fn verify_manifest_lines(
     mut expected: Vec<String>,
@@ -1433,7 +1443,7 @@ pub(crate) fn verify_manifest_lines(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3b7d510bbb705b726ece076cbbab64da7f688faa350c3cf3fd99964214e1e294 Translate publication JSON into draft_notes, main_ref, consume_assets and publication_state inputs.
+// verus-boundary 036067d626f1176aa2271f25770de4fb36a32a3cc74444d3e9944f76148ce04d Decode publication fields and digest rows in provider order and serialize verified decisions and missing names.
 pub fn publication(input: impl Read) -> Result<Value, String> {
     use crate::verified_recipe::delivery as policy;
     use serde_json::json;
@@ -1500,60 +1510,56 @@ pub fn publication(input: impl Read) -> Result<Value, String> {
                 .split_once("-alpha.")
                 .map_or((version, None), |(core, serial)| (core, Some(serial)));
             let parts: Vec<_> = core.split('.').collect();
-            if (prerelease && !policy::consumer_series(false, core, &parts, core, serial))
-                || (!prerelease && !policy::version_numbers(&parts))
-                || (!prerelease && serial.is_some())
-            {
-                return Err("tag does not identify the selected publication channel".into());
-            }
-            if assets.values().any(|hash| !policy::valid_digest(hash)) {
-                return Err("invalid expected publication digest".into());
-            }
+            let pins: Vec<_> = assets.values().map(String::as_str).collect();
+            policy::publication_request(prerelease, core, &parts, serial, &pins)?;
             let reference = ref_status(&reference, &format!("refs/tags/{tag}"), &source);
-            let mut missing = assets;
-            if !release.is_null() {
-                if !policy::positive(release["id"].as_u64())
-                    || !policy::text_fields(&[(release["tag_name"].as_str(), &tag)])
-                    || !policy::boolean_fields(&[(release["prerelease"].as_bool(), prerelease)])
-                {
-                    return Err("existing release identity or channel differs".into());
-                }
-                let assets = release["assets"]
-                    .as_array()
-                    .ok_or("missing release assets array")?;
-                let rows: Vec<_> = assets
+            let rows = release["assets"].as_array().map(|items| {
+                items
                     .iter()
                     .map(crate::publication::observed_asset)
-                    .collect();
-                policy::consume_assets(&mut missing, &rows).map_err(|(i, cause)| {
-                    use policy::PublicationAssetError;
-                    match cause {
+                    .collect::<Vec<_>>()
+            });
+            let existing = (!release.is_null()).then(|| policy::ExistingRelease {
+                id: release["id"].as_u64(),
+                tag: release["tag_name"].as_str(),
+                preview: release["prerelease"].as_bool(),
+                draft: release["draft"].as_bool(),
+                target: release["target_commitish"].as_str(),
+                assets: rows.as_deref(),
+            });
+            let mut missing = assets;
+            let (action, create_tag) = policy::decide_publication(
+                &mut missing,
+                &tag,
+                prerelease,
+                &source,
+                reference,
+                existing,
+            )
+            .map_err(|failure| {
+                use policy::{PublicationAssetError, PublicationFailure};
+                match failure {
+                    PublicationFailure::Identity => {
+                        "existing release identity or channel differs".to_owned()
+                    }
+                    PublicationFailure::NoAssets => "missing release assets array".to_owned(),
+                    PublicationFailure::Conflict => {
+                        "release or tag conflicts with the selected publication".to_owned()
+                    }
+                    PublicationFailure::Asset((i, cause)) => match cause {
                         PublicationAssetError::MissingName => "missing asset name".to_owned(),
                         PublicationAssetError::UnexpectedName => {
                             "unexpected or duplicate existing asset".to_owned()
                         }
                         PublicationAssetError::DifferentBytes => format!(
                             "existing release asset differs from selected bytes: {}",
-                            rows[i].0.unwrap()
+                            rows.as_ref().unwrap()[i].0.unwrap()
                         ),
-                    }
-                })?;
-            }
-            let action = match policy::publication_state(
-                !release.is_null(),
-                reference,
-                release["draft"].as_bool(),
-                release["target_commitish"].as_str(),
-                &source,
-                missing.len(),
-            ) {
-                0 => "create",
-                1 => "resume",
-                2 => "replay",
-                _ => return Err("release or tag conflicts with the selected publication".into()),
-            };
+                    },
+                }
+            })?;
             Ok(
-                json!({"action":action, "create_tag":reference==0, "missing":missing.keys().collect::<Vec<_>>()}),
+                json!({"action":action, "create_tag":create_tag, "missing":missing.keys().collect::<Vec<_>>()}),
             )
         }
     }

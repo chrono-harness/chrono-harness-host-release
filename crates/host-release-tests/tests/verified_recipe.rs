@@ -51,6 +51,76 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn publication_request_respects_channel_and_last_pin(good: &str)
+    requires good.spec_bytes().len() == 64, delivery::lower_hex(good.spec_bytes()),
+{
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("0"); reveal_strlit("1"); reveal_strlit("");
+        assert(vstd::string::is_ascii("1") && vstd::string::is_ascii("0") && vstd::string::is_ascii(""));
+        assert(delivery::decimal("1".spec_bytes(),false));
+        assert(delivery::decimal("0".spec_bytes(),true));
+    }
+    let parts = ["1","0","0"];
+    let pins = [good,good];
+    let bad = [good,""];
+    let stable = delivery::publication_request(false,"1.0.0",&parts,None,&pins);
+    let preview = delivery::publication_request(true,"1.0.0",&parts,Some("1"),&pins);
+    let mixed = delivery::publication_request(false,"1.0.0",&parts,Some("1"),&bad);
+    let invalid = delivery::publication_request(true,"1.0.0",&parts,Some("1"),&bad);
+    assert(stable is Ok && preview is Ok);
+    assert(mixed == Err::<(),&str>("tag does not identify the selected publication channel"));
+    assert(invalid == Err::<(),&str>("invalid expected publication digest"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn public_replay_checks_the_unconsumed_names<A: delivery::PublicationInventory>(
+    pins: &mut A, name: &str, other: &str, digest: &str, draft: bool,
+)
+    requires
+        old(pins).pins().contains_key(name@),
+        old(pins).pins()[name@] == digest@,
+        old(pins).pins().contains_key(other@),
+        name@ != other@,
+        digest.spec_bytes().len() == 64,
+        delivery::lower_hex(digest.spec_bytes()),
+{
+    let rows = [(Some(name),Some("uploaded"),Some(digest))];
+    let current = delivery::ExistingRelease {
+        id: Some(7), tag: Some("v1.0.0"), preview: Some(false), draft: Some(draft),
+        target: None, assets: Some(&rows),
+    };
+    let result = delivery::decide_publication(pins,"v1.0.0",false,"sha",1,Some(current));
+    proof {
+        reveal_with_fuel(delivery::remaining_after,3);
+        assert(pins.pins().contains_key(other@));
+        assert(!pins.pins().contains_key(name@));
+        assert(pins.pins() != Map::empty());
+        if draft { assert(result == Ok(("resume",false))); }
+        else { assert(result == Err(delivery::PublicationFailure::Conflict)); }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn replay_needs_the_matching_tag<A: delivery::PublicationInventory>(
+    pins: &mut A, reference: u8,
+)
+    requires old(pins).pins() == Map::empty(),
+{
+    let rows: [delivery::ObservedAsset;0] = [];
+    let current = delivery::ExistingRelease {
+        id: Some(1), tag: Some("v2.0.0"), preview: Some(false), draft: Some(false),
+        target: Some("sha"), assets: Some(&rows),
+    };
+    let result = delivery::decide_publication(pins,"v2.0.0",false,"sha",reference,Some(current));
+    proof {
+        reveal_with_fuel(delivery::remaining_after,2);
+        if reference == 1 { assert(result == Ok(("replay",false))); }
+        else { assert(result == Err(delivery::PublicationFailure::Conflict)); }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn recursive_evidence_keeps_older_siblings() {
     use policy::evidence::{schedule_children,primary_files};
     let mut stack = Vec::new();
