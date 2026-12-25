@@ -16,7 +16,7 @@
   {"requirement":"host-release/product-release-identity","criterion":"c568c8339c124df8245586fa1cb529548c41ba3d","kind":"source","path":"crates/host-release/src/main.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"c568c8339c124df8245586fa1cb529548c41ba3d","kind":"test","path":"crates/host-release-tests/tests/originals.rs","owner":"host-release-tests"},
   {"requirement":"host-release/product-release-identity","criterion":"c568c8339c124df8245586fa1cb529548c41ba3d","kind":"document","path":"README.md","owner":"host"},
-  {"requirement":"host-release/product-release-identity","criterion":"c568c8339c124df8245586fa1cb529548c41ba3d","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"6fb206367f0034f519dd0fc1b066949427341708eededf31c98e110e876c8e02"},
+  {"requirement":"host-release/product-release-identity","criterion":"c568c8339c124df8245586fa1cb529548c41ba3d","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"c4b31f3753eb242c7bfb331a1e197dddb182d219d23b2a59d059aabb8cbd6e06"},
 
   {"requirement":"host-release/product-release-identity","criterion":"c52190f9936a0d2a4588adf0327b8e9953f302e4","kind":"source","path":"crates/host-release/src/template_run.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"c52190f9936a0d2a4588adf0327b8e9953f302e4","kind":"source","path":"crates/host-release/src/main.rs","owner":"host-release"},
@@ -34,7 +34,7 @@
   {"requirement":"host-release/product-release-identity","criterion":"771ce85b620661f0c0df2f4ab0e89308dccfe145","kind":"proof","path":"crates/host-release/src/publication.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"771ce85b620661f0c0df2f4ab0e89308dccfe145","kind":"test","path":"crates/host-release-tests/tests/proof_support/host-release/publication.rs","owner":"host-release-tests"},
   {"requirement":"host-release/product-release-identity","criterion":"771ce85b620661f0c0df2f4ab0e89308dccfe145","kind":"host","path":".github/workflows/qualify-publication.yml","owner":"host"},
-  {"requirement":"host-release/product-release-identity","criterion":"771ce85b620661f0c0df2f4ab0e89308dccfe145","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"f632ce486893b590a310dbff5fa9e3f7e8a9211b6d62b9483540778e14eb511d"},
+  {"requirement":"host-release/product-release-identity","criterion":"771ce85b620661f0c0df2f4ab0e89308dccfe145","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"8d3750e74830bccf55446fad6c7b62348fe02a03148619f71f8a2a8e407b1cfc"},
 
   {"requirement":"host-release/product-release-identity","criterion":"8eeef826b715437540561e13382cf506483fd376","kind":"source","path":"crates/host-release/src/publication.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"8eeef826b715437540561e13382cf506483fd376","kind":"proof","path":"crates/host-release/src/publication.rs","owner":"host-release"},
@@ -83,7 +83,7 @@
   {"requirement":"host-release/publish-from-landing","criterion":"b80da836852aefc1f463d5810baace6a19d5f9c5","kind":"source","path":"crates/host-release/src/template_plan.rs","owner":"host-release"},
   {"requirement":"host-release/publish-from-landing","criterion":"b80da836852aefc1f463d5810baace6a19d5f9c5","kind":"test","path":"crates/host-release-tests/tests/originals.rs","owner":"host-release-tests"},
   {"requirement":"host-release/publish-from-landing","criterion":"b80da836852aefc1f463d5810baace6a19d5f9c5","kind":"test","path":"crates/host-release-tests/tests/verified_recipe.rs","owner":"host-release-tests"},
-  {"requirement":"host-release/publish-from-landing","criterion":"b80da836852aefc1f463d5810baace6a19d5f9c5","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"6fb206367f0034f519dd0fc1b066949427341708eededf31c98e110e876c8e02"},
+  {"requirement":"host-release/publish-from-landing","criterion":"b80da836852aefc1f463d5810baace6a19d5f9c5","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"c4b31f3753eb242c7bfb331a1e197dddb182d219d23b2a59d059aabb8cbd6e06"},
 
   {"requirement":"host-release/publish-from-landing","criterion":"736155c08bda3a4f762d5b543a50fe9e1c3b3d46","kind":"source","path":"crates/host-release/src/delivery.rs","owner":"host-release"},
   {"requirement":"host-release/publish-from-landing","criterion":"736155c08bda3a4f762d5b543a50fe9e1c3b3d46","kind":"source","path":"crates/host-release/src/publication.rs","owner":"host-release"},
@@ -117,7 +117,7 @@
 
   {"requirement":"host-release/version-policy","criterion":"6e39edb8b084af670432889ba738ab6dc37bf08e","kind":"host","path":"spec/catalog.json","owner":"host"},
   {"requirement":"host-release/version-policy","criterion":"6e39edb8b084af670432889ba738ab6dc37bf08e","kind":"document","path":"README.md","owner":"host"},
-  {"requirement":"host-release/version-policy","criterion":"6e39edb8b084af670432889ba738ab6dc37bf08e","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"6fb206367f0034f519dd0fc1b066949427341708eededf31c98e110e876c8e02"},
+  {"requirement":"host-release/version-policy","criterion":"6e39edb8b084af670432889ba738ab6dc37bf08e","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"c4b31f3753eb242c7bfb331a1e197dddb182d219d23b2a59d059aabb8cbd6e06"},
 
   {"requirement":"host-release/version-policy","criterion":"a7de27e675b0758f4177911dfadfc58ac0e91ee2","kind":"host","path":"spec/catalog.json","owner":"host"},
   {"requirement":"host-release/version-policy","criterion":"a7de27e675b0758f4177911dfadfc58ac0e91ee2","kind":"host","path":".github/workflows/release.yml","owner":"host"},
@@ -127,7 +127,7 @@
 
   {"requirement":"host-release/version-policy","criterion":"68949fdf7ad92d3e0f1f12b408ffba5549f2e3d1","kind":"host","path":"spec/catalog.json","owner":"host"},
   {"requirement":"host-release/version-policy","criterion":"68949fdf7ad92d3e0f1f12b408ffba5549f2e3d1","kind":"document","path":"README.md","owner":"host"},
-  {"requirement":"host-release/version-policy","criterion":"68949fdf7ad92d3e0f1f12b408ffba5549f2e3d1","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"6fb206367f0034f519dd0fc1b066949427341708eededf31c98e110e876c8e02"},
+  {"requirement":"host-release/version-policy","criterion":"68949fdf7ad92d3e0f1f12b408ffba5549f2e3d1","kind":"rule","rule":"goal.deliverable","repository":"chrono-harness/chrono-harness-instructions","sha256":"c4b31f3753eb242c7bfb331a1e197dddb182d219d23b2a59d059aabb8cbd6e06"},
 
   {"requirement":"host-release/product-release-identity","criterion":"7fa3f099cd446392259d29fa5d5813b87c48102e","kind":"source","path":"crates/host-release/src/template_run.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"7fa3f099cd446392259d29fa5d5813b87c48102e","kind":"source","path":"crates/host-release/src/main.rs","owner":"host-release"},
