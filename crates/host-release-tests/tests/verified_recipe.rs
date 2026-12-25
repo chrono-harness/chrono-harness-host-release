@@ -103,6 +103,64 @@ fn local_receipt_is_exact_and_cleanup_is_secondary() {
 
 
 #[cfg(verus_keep_ghost)]
+fn installation_inventory_strict() {
+    use policy::native_delivery::installation_inventory;
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let pair = (Some("a"),"a");
+    let fields = [pair,pair,pair,pair,pair];
+    let expected:&[&str] = &["a","b"];
+    expect_recipe(installation_inventory(&fields,2,expected,expected));
+    expect_recipe(!installation_inventory(&fields,3,expected,expected));
+    expect_recipe(!installation_inventory(&fields,2,&["a","a"],expected));
+    let wrong = [pair,pair,pair,pair,(None,"")];
+    expect_recipe(!installation_inventory(&wrong,2,expected,expected));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installation_file_strict() {
+    use policy::native_delivery::installed_file;
+    proof { reveal_strlit("s"); reveal_strlit("x"); }
+    let row = (Some("p"),Some("s"),Some(9u64));
+    let asset = (Some("s"),Some(9u64));
+    let executable = installed_file("p","s",9,row,asset,
+        || -> (r:Result<u32,u8>) ensures r == Ok(0o100001u32) { Ok(0o100001u32) });
+    assert((0o100001u32 & 73u32) != 0) by(bit_vector);
+    assert(executable == Ok(true));
+    let denied = installed_file("p","s",9,row,asset,
+        || -> (r:Result<u32,u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(denied == Err(7u8));
+    let changed = installed_file("p","s",9,row,(Some("x"),Some(9)),
+        || -> (r:Result<u32,u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(changed == Ok(false));
+    let truncated = installed_file("p","s",9,row,(Some("s"),Some(8)),
+        || -> (r:Result<u32,u8>) ensures r == Err(7u8) { Err(7u8) });
+    assert(truncated == Ok(false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installation_records_strict() {
+    use policy::native_delivery::installation_records;
+    use policy::workflow_identity::Channel;
+    let first:&[u8] = &[1u8];
+    let second:&[u8] = &[2u8];
+    let build = installation_records(&Channel::Build,&[first],
+        |_:&[u8]| -> (r:Result<(),String>) requires false { Ok(()) },
+        |s:&[u8]| -> (r:Result<u8,String>) requires s.len() == 1
+            ensures r == Ok(s[0]) { Ok(s[0]) });
+    assert(build == Ok(1u8));
+    let published = installation_records(&Channel::Stable,&[first,second],
+        |s:&[u8]| -> (r:Result<(),String>) requires s == first ensures r == Ok(()) { Ok(()) },
+        |s:&[u8]| -> (r:Result<u8,String>) requires s.len() == 1
+            ensures r == Ok(s[0]) { Ok(s[0]) });
+    assert(published == Ok(2u8));
+    let failed = installation_records(&Channel::Preview,&[first,second],
+        |_:&[u8]| -> (r:Result<(),String>) ensures r is Err && (r->Err_0)@ == "prior"@
+            { Err("prior".to_string()) },
+        |_:&[u8]| -> (r:Result<u8,String>) ensures r == Ok(9u8) { Ok(9u8) });
+    assert(failed is Err && (failed->Err_0)@ == "prior"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn delivery_inventory_and_output_bind_platform_names() {
     use policy::native_delivery::{registered_delivery,assembled,package_name,publication_route,Route};
     use policy::workflow_identity::Channel;

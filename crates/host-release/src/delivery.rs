@@ -369,6 +369,99 @@ pub fn process_receipt(no_failure: bool, no_signal: bool, same_exit: bool) -> (a
     ensures accepted == (no_failure && no_signal && same_exit),
 { no_failure && no_signal && same_exit }
 
+/// JSON lines are projected by the caller. A bad JSON result takes priority
+/// over later surplus output, including on the two-line public launcher.
+#[verifier::prophetic]
+pub(crate) open spec fn decoded<'a, T, D: FnOnce(&'a [u8]) -> Result<T, String>>(
+    lines: Seq<&'a [u8]>, index: int, decode: D, out: Result<T, String>,
+) -> bool {
+    if index >= lines.len() {
+        out is Err && (out->Err_0)@ == "missing installation stdout"@
+    } else if index + 1 == lines.len() {
+        decode.ensures((lines[index],), out)
+    } else {
+        (out is Err && decode.ensures((lines[index],), out)) ||
+        (out is Err && (out->Err_0)@ == "E_RELEASE_DELIVERY: unexpected output after installation result"@
+            && exists|v:T| decode.ensures((lines[index],), Ok(v)))
+    }
+}
+
+pub(crate) fn installation_records<'a,T,A,D>(channel:&Channel, lines:&[&'a [u8]], adopt:A, decode:D)
+    -> (out:Result<T,String>)
+    where A:FnOnce(&'a [u8])->Result<(),String>, D:FnOnce(&'a [u8])->Result<T,String>,
+    requires
+        !(channel is Build) && lines.len() > 0 ==> adopt.requires((lines[0],)),
+        forall|i:int| 0 <= i < lines.len() ==> #[trigger] decode.requires((lines[i],)),
+    ensures
+        if channel is Build { decoded(lines@,0,decode,out) }
+        else if lines.len() == 0 { out is Err && (out->Err_0)@ == "missing adoption stdout"@ }
+        else {
+            (out is Err && adopt.ensures((lines[0],),Err((out->Err_0)))) ||
+            (adopt.ensures((lines[0],),Ok(())) && decoded(lines@,1,decode,out))
+        },
+{
+    let index:usize = match channel {
+        Channel::Build => 0,
+        _ => {
+            if lines.is_empty() { return Err("missing adoption stdout".to_string()); }
+            adopt(lines[0])?;
+            1
+        },
+    };
+    if lines.len() <= index { return Err("missing installation stdout".to_string()); }
+    let parsed = decode(lines[index]);
+    let value = parsed?;
+    if lines.len() > index + 1 {
+        assert(decode.ensures((lines[index as int],),Ok(value)));
+        return Err("E_RELEASE_DELIVERY: unexpected output after installation result".to_string());
+    }
+    Ok(value)
+}
+
+/// Compare the sorted name projection, retaining the original row count so
+/// a missing or non-string name cannot disappear during projection.
+pub(crate) fn installation_inventory(fields:&[(Option<&str>,&str);5], count:usize,
+    names:&[&str], members:&[&str]) -> (ok:bool)
+    ensures ok == ((forall|i:int| 0 <= i < 5 ==> policy::text_pair(fields@[i]))
+        && count == members.len() && names.len() == members.len()
+        && forall|i:int| 0 <= i < names.len() ==> names@[i]@ == members@[i]@),
+{
+    policy::text_fields(fields) && count == members.len() && recipe::ordered_members(names,members)
+}
+
+/// Compare both independent declarations to the measured file. Do not
+/// replace an existing mismatch with a later failure reading permissions.
+pub(crate) fn installed_file<E, F:FnOnce()->Result<u32,E>>(
+    path:&str, digest:&str, size:u64, row:(Option<&str>,Option<&str>,Option<u64>),
+    asset:(Option<&str>,Option<u64>), mode:F) -> (out:Result<bool,E>)
+    requires mode.requires(()),
+    ensures
+        if policy::text_pair((row.0,path)) && policy::text_pair((row.1,digest))
+            && policy::text_pair((asset.0,digest)) && row.2 == Some(size) && asset.1 == Some(size) {
+            match out {
+                Err(e) => mode.ensures((),Err(e)),
+                Ok(valid) => exists|bits:u32| mode.ensures((),Ok(bits)) && valid == (bits & 73u32 != 0),
+            }
+        } else { out == Ok(false) },
+{
+    let text = [(row.0,path),(row.1,digest),(asset.0,digest)];
+    let sizes = [(row.2,size),(asset.1,size)];
+    if !policy::text_fields(&text) || !policy::number_fields(&sizes) {
+        proof {
+            if !(forall|i:int| 0 <= i < 3 ==> policy::text_pair(text@[i])) {
+                let i = choose|i:int| 0 <= i < 3 && !policy::text_pair(text@[i]);
+                assert(i == 0 || i == 1 || i == 2);
+            } else {
+                let i = choose|i:int| 0 <= i < 2 && sizes@[i].0 != Some(sizes@[i].1);
+                assert(i == 0 || i == 1);
+            }
+        }
+        return Ok(false);
+    }
+    let bits = mode()?;
+    Ok(bits & 0o111 != 0)
+}
+
 pub fn canonical_positive(value: u64, canonical: bool) -> (valid: bool)
     ensures valid == (value > 0 && canonical),
 {
@@ -1280,7 +1373,7 @@ pub fn install_release(
 
 /// A public launcher reports adoption and installation. An adopted launcher reports installation alone.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 574db6914a8fd41b65496a208f814e1e6eaa18696d19d4cf8437b148c45918ab Decode launcher stdout and measure installed files for text_fields and number_fields.
+// verus-boundary 4abce115a21a2fad639db8cd4dddcf0e70a2192c53eb75a02ad3690f585f887f Supply nonblank LF records, decoded JSON, sorted member names and filesystem measurements to installation_records, installation_inventory, check_rows and installed_file.
 pub fn verify_installation_stdout(
     stdout: &[u8],
     host: &Path,
@@ -1289,54 +1382,63 @@ pub fn verify_installation_stdout(
     members: &BTreeSet<String>,
     tools: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
-    use crate::verified_recipe::delivery::{number_fields, text_fields};
-    let mut lines = stdout
+    let lines: Vec<_> = stdout
         .split(|b| *b == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
-    if identity.channel != identity::Channel::Build {
-        adoption_result(
-            lines.next().ok_or("missing adoption stdout")?,
-            &identity.version,
-        )?;
-    }
-    let installed = crate::codec::json(lines.next().ok_or("missing installation stdout")?)?;
-    if lines.next().is_some() {
-        return Err(error("unexpected output after installation result"));
-    }
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .take(3)
+        .collect();
+    let installed = installation_records(
+        &identity.channel,
+        &lines,
+        |bytes| adoption_result(bytes, &identity.version),
+        crate::codec::json,
+    )?;
     let rows = installed["installed"]
         .as_array()
         .ok_or("missing installed members")?;
-    if !text_fields(&[
-        (installed["schema"].as_str(), "chrono-install-result/v1"),
-        (installed["version"].as_str(), &identity.version),
-        (installed["source_commit"].as_str(), &identity.source_commit),
-        (installed["source_tree"].as_str(), &identity.source_tree),
-        (installed["platform"].as_str(), platform),
-    ]) || rows.len() != members.len()
-        || rows
-            .iter()
-            .filter_map(|row| row["name"].as_str())
-            .collect::<BTreeSet<_>>()
-            != members.iter().map(String::as_str).collect()
-    {
+    let mut names: Vec<_> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+    names.sort_unstable();
+    let expected: Vec<_> = members.iter().map(String::as_str).collect();
+    if !installation_inventory(
+        &[
+            (installed["schema"].as_str(), "chrono-install-result/v1"),
+            (installed["version"].as_str(), &identity.version),
+            (installed["source_commit"].as_str(), &identity.source_commit),
+            (installed["source_tree"].as_str(), &identity.source_tree),
+            (installed["platform"].as_str(), platform),
+        ],
+        rows.len(),
+        &names,
+        &expected,
+    ) {
         return Err(error("actual installation receipt differs"));
     }
-    for row in rows {
+    recipe::check_rows(rows, |_, row| {
         let name = text(row, "name")?;
         let path = format!(".chrono-harness/bin/{name}");
         let actual = no_symlink_parents(host, &path)?;
         let (sha, size) = file_identity(&actual)?;
         let asset = tools.get(name).ok_or("missing installation asset")?;
-        if !text_fields(&[
-            (row["path"].as_str(), &path),
-            (row["sha256"].as_str(), &sha),
-            (asset["sha256"].as_str(), &sha),
-        ]) || !number_fields(&[(row["size"].as_u64(), size), (asset["size"].as_u64(), size)])
-            || fs::metadata(actual).map_err(error)?.permissions().mode() & 0o111 == 0
-        {
+        if !installed_file(
+            &path,
+            &sha,
+            size,
+            (
+                row["path"].as_str(),
+                row["sha256"].as_str(),
+                row["size"].as_u64(),
+            ),
+            (asset["sha256"].as_str(), asset["size"].as_u64()),
+            || {
+                fs::metadata(actual)
+                    .map(|m| m.permissions().mode())
+                    .map_err(error)
+            },
+        )? {
             return Err(error(format!("installed member differs: {name}")));
         }
-    }
+        Ok(())
+    })?;
     Ok(installed)
 }
 
