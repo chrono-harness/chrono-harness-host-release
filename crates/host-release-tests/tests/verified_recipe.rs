@@ -50,6 +50,57 @@ mod staging_fixture;
 mod tool_fixture;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn compatible_update_needs_both_files() {
+    use policy::compatible_update::{Change, Commit, Update, eligible, matches_update,
+        observed_file, accepted_prefix, version};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("1"); reveal_strlit("0"); reveal_strlit("/api"); reveal_strlit("p");
+        reveal_strlit("dev"); reveal_strlit(""); reveal_strlit("api"); reveal_strlit("other");
+        assert(vstd::string::is_ascii("1") && vstd::string::is_ascii("0"));
+        assert(vstd::string::is_ascii("/api"));
+        assert(delivery::decimal("1".spec_bytes(),false));
+        assert(delivery::decimal("0".spec_bytes(),true));
+        assert(policy::version_order::earlier("0".spec_bytes(),"1".spec_bytes()));
+    }
+    let old = ["1","0","1"];
+    let new = ["1","1","0"];
+    let u = Update { eco:"cargo", group:"", unchanged:true, kind:"direct:production",
+        old:"1.0.1", new:"1.1.0", previous:&old, next:&new, level:"version-update:semver-minor",
+        dependency:"p", path:"/api", target:"dev" };
+    let c = Commit { single:true, head:"a", observed:"a", branch:true, login:"dependabot[bot]",
+        signed:true, bumps:1, name:"p", from:"1.0.1", to:"1.1.0", entries:1, grouped:false,
+        base:"dev", actual:"/api", qualified:"/api/dev", matching_ref:true, parent:"api", expected:Some(2) };
+    assert(matches_update(&u,&c,2));
+    let decode = |id:&u8| -> (r:Change<'_>)
+        ensures r.status@ == "modified"@, r.parent@ == (if *id == 2 { "other"@ } else { "api"@ }),
+            r.name@ == (if *id == 0 { "Cargo.lock"@ } else { "Cargo.toml"@ }),
+        {
+            if *id == 0 { Change { path:"api/Cargo.lock",parent:"api",name:"Cargo.lock",status:"modified" } }
+            else if *id == 2 { Change { path:"other/Cargo.toml",parent:"other",name:"Cargo.toml",status:"modified" } }
+            else { Change { path:"api/Cargo.toml",parent:"api",name:"Cargo.toml",status:"modified" } }
+        };
+    let good = [0u8,1u8];
+    assert forall|i:int| 0 <= i < 2 implies !(#[trigger] observed_file(u.eco,c.parent,&good[i],decode,false)) by {
+        assert(i == 0 || i == 1);
+    }
+    let ok = eligible(&u,&c,&good,decode);
+    assert(ok);
+    let bad = [0u8,2u8];
+    assert(!observed_file(u.eco,c.parent,&bad[1],decode,true));
+    let mixed = eligible(&u,&c,&bad,decode);
+    if mixed { assert(accepted_prefix(u.eco,c.parent,&bad,decode,2)); }
+    assert(!mixed);
+    let short = eligible(&u,&c,&[0u8],decode);
+    assert(!short);
+    let zero = version(&["0","0","1"],&["0","1","0"],"version-update:semver-minor");
+    assert(!zero);
+    let missing = Commit { expected:None, ..c };
+    let unknown = eligible(&u,&missing,&good,decode);
+    assert(!unknown);
+}
+
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn method_cardinality() {
