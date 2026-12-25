@@ -490,6 +490,112 @@ pub(crate) fn validate_promotion<'a, P, T, E, R, V>(
     checked?;
     Ok(complete)
 }
+/// The PR workflow must opt in before its locator is read. CodeQL
+/// locators are parsed before the event check to keep the first error.
+pub(crate) fn landing_locator<L>(
+    pull: bool, enabled: bool, automatic: bool, manual: bool, parse: L,
+) -> (out: Result<(u64, u64), String>)
+    where L: FnOnce(&'static str) -> Result<(u64, u64), String>,
+    requires
+        pull && enabled && automatic ==> parse.requires(("PR check ",)),
+        !pull ==> parse.requires(("CodeQL ",)),
+    ensures
+        pull && !(enabled && automatic) ==> (out matches Err(e)
+            && e@ == "PR check landing is not enabled for this workflow"@),
+        pull && enabled && automatic ==> parse.ensures(("PR check ",), out),
+        !pull && (automatic || manual) ==> parse.ensures(("CodeQL ",), out),
+        !pull && !automatic && !manual ==> (out matches Err(e) && (
+            parse.ensures(("CodeQL ",), Err(e)) || (e@ == "invalid landing event or CodeQL locator"@
+                && exists|p:(u64,u64)| #[trigger] parse.ensures(("CodeQL ",), Ok(p))))),
+{
+    if pull {
+        super::require(enabled && automatic, "PR check landing is not enabled for this workflow")?;
+        return parse("PR check ");
+    }
+    let pair = parse("CodeQL ");
+    assert(parse.ensures(("CodeQL ",), pair));
+    let ids = pair?;
+    assert(parse.ensures(("CodeQL ",), Ok(ids)));
+    super::require(automatic || manual, "invalid landing event or CodeQL locator")?;
+    Ok(ids)
+}
+
+
+/// The wrapper is never allowed to merge a PR while reconstructing its origin.
+/// Absence is only an error for an explicit recovery request.
+pub(crate) fn landing_origin<C, R, S, P, A, B>(
+    session: C, run: R, pull: bool, automatic: bool, checked: A, codeql: B,
+) -> (out: Result<Option<(S, Option<(R, P)>)>, String>)
+    where
+        A: FnOnce(C, &R, bool) -> Result<Option<(S, P)>, String>,
+        B: FnOnce(C, &R) -> Result<Option<S>, String>,
+    requires
+        pull ==> checked.requires((session, &run, false)),
+        !pull ==> codeql.requires((session, &run)),
+    ensures
+        pull ==> match out {
+            Ok(Some((s, Some((r, p))))) => r == run && checked.ensures((session, &run, false), Ok(Some((s, p)))),
+            Ok(Some((_, None))) => false,
+            Ok(None) => checked.ensures((session, &run, false), Ok(None)),
+            Err(e) => checked.ensures((session, &run, false), Err(e)),
+        },
+        !pull ==> match out {
+            Ok(Some((s, None))) => codeql.ensures((session, &run), Ok(Some(s))),
+            Ok(Some((_, Some(_)))) => false,
+            Ok(None) => automatic && codeql.ensures((session, &run), Ok(None)),
+            Err(e) => codeql.ensures((session, &run), Err(e))
+                || (!automatic && codeql.ensures((session, &run), Ok(None))
+                    && e@ == "recovery requires an eligible dependency merge"@),
+        },
+{
+    if pull {
+        let result = checked(session, &run, false);
+        assert(checked.ensures((session, &run, false), result));
+        let Some((selected, pr)) = result? else { return Ok(None); };
+        return Ok(Some((selected, Some((run, pr)))));
+    }
+    let result = codeql(session, &run);
+    assert(codeql.ensures((session, &run), result));
+    let Some(selected) = result? else {
+        super::require(automatic, "recovery requires an eligible dependency merge")?;
+        return Ok(None);
+    };
+    Ok(Some((selected, None)))
+}
+
+/// Always request jobs for the wrapper attempt. For PR sources, re-read
+/// the selected merge after the jobs, before sending evidence to the judge.
+pub(crate) fn landing_records<C, S, X, J, M, E, A, B>(
+    session: C, wrapper: (u64, u64), selected: &S, extra: Option<X>, jobs: A, commit: B,
+) -> (out: Result<(J, Option<(X, M)>), E>)
+    where
+        A: FnOnce(C, u64, u64) -> Result<(C, J), E>,
+        B: FnOnce(C, &S) -> Result<M, E>,
+    requires
+        jobs.requires((session, wrapper.0, wrapper.1)),
+        forall|next:C, j:J| extra is Some && #[trigger] jobs.ensures((session, wrapper.0, wrapper.1), Ok((next, j)))
+            ==> commit.requires((next, selected)),
+    ensures
+        (out matches Err(e) && jobs.ensures((session, wrapper.0, wrapper.1), Err(e)))
+        || exists|next:C, j:J| #[trigger] jobs.ensures((session, wrapper.0, wrapper.1), Ok((next, j)))
+            && match extra {
+                None => out == Ok((j, None)),
+                Some(x) => match out {
+                    Err(e) => commit.ensures((next, selected), Err(e)),
+                    Ok((rows, Some((detail, m)))) => rows == j && detail == x && commit.ensures((next, selected), Ok(m)),
+                    _ => false,
+                },
+            },
+{
+    let read = jobs(session, wrapper.0, wrapper.1);
+    assert(jobs.ensures((session, wrapper.0, wrapper.1), read));
+    let (next, rows) = read?;
+    assert(jobs.ensures((session, wrapper.0, wrapper.1), Ok((next, rows))));
+    let Some(detail) = extra else { return Ok((rows, None)); };
+    let found = commit(next, selected);
+    assert(commit.ensures((next, selected), found));
+    Ok((rows, Some((detail, found?))))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1130,7 +1236,7 @@ pub mod host {
     }
 
     impl<C: Commands> Github<'_, C> {
-        // verus-boundary ba78134535af96b8c2be6dd2139d42b00e2f533e8f3feafbd6e1088cacd0de4d Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary 1fd7eab798b3b35d71f74b4bbd64dfe991eea7fe0389eeb699efcc7e24cbe126 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn landing(&mut self, repo: &str, run: &Value) -> Result<Option<Landing>, String> {
             let fixed = field(run, "head_sha")?;
             check(sha(fixed), "invalid landing workflow revision")?;
@@ -1139,51 +1245,63 @@ pub mod host {
             let attempt = integer(run, "run_attempt")?;
             let mut source = json!({"id":id,"attempt":attempt,"event":run["event"]});
             let title = field(run, "display_title")?;
-            let (selected, extras) = if run["path"] == ".github/workflows/dependency-landing.yml" {
-                let config = self.config(repo, fixed)?;
-                check(
-                    config["check"]["pr_check_landings"] == true && run["event"] == "workflow_run",
-                    "PR check landing is not enabled for this workflow",
-                )?;
-                let (up_id, up_attempt) = locator(title, "PR check ")?;
-                let check_run = self.attempts(repo, up_id, up_attempt)?;
-                let Some((selected, pr)) = self.pull_check(
-                    repo,
-                    &format!(".github/workflows/{}", field(&config["check"], "file")?),
-                    &check_run,
-                    false,
-                )?
-                else {
-                    return Ok(None);
-                };
+            let pull = run["path"] == ".github/workflows/dependency-landing.yml";
+            let config = if pull {
+                self.config(repo, fixed)?
+            } else {
+                Value::Null
+            };
+            let automatic = run["event"] == "workflow_run";
+            let (up_id, up_attempt) = super::landing_locator(
+                pull,
+                config["check"]["pr_check_landings"] == true,
+                automatic,
+                run["event"] == "workflow_dispatch",
+                |prefix| locator(title, prefix),
+            )?;
+            let upstream = self.attempts(repo, up_id, up_attempt)?;
+            let Some((selected, extras)) = super::landing_origin(
+                &mut *self,
+                upstream,
+                pull,
+                automatic,
+                |api, check_run, may_merge| {
+                    api.pull_check(
+                        repo,
+                        &format!(".github/workflows/{}", field(&config["check"], "file")?),
+                        check_run,
+                        may_merge,
+                    )
+                },
+                |api, codeql| api.codeql_select(repo, codeql),
+            )?
+            else {
+                return Ok(None);
+            };
+            let (jobs, details) = super::landing_records(
+                self,
+                (id, attempt),
+                &selected,
+                extras,
+                |api, run, number| {
+                    let jobs = api.jobs(repo, run, number)?;
+                    Ok((api, jobs))
+                },
+                |api, merge| api.get(repo, &format!("commits/{}", field(merge, "sha")?)),
+            )?;
+            if pull {
                 source["pr_check_run"] = json!(up_id);
                 source["pr_check_attempt"] = json!(up_attempt);
-                (selected, Some((check_run, pr)))
             } else {
-                let (up_id, up_attempt) = locator(title, "CodeQL ")?;
-                check(
-                    run["event"] == "workflow_run" || run["event"] == "workflow_dispatch",
-                    "invalid landing event or CodeQL locator",
-                )?;
-                let codeql = self.attempts(repo, up_id, up_attempt)?;
-                let Some(selected) = self.codeql_select(repo, &codeql)? else {
-                    check(
-                        run["event"] == "workflow_run",
-                        "recovery requires an eligible dependency merge",
-                    )?;
-                    return Ok(None);
-                };
                 source["codeql_run"] = json!(up_id);
                 source["codeql_attempt"] = json!(up_attempt);
-                (selected, None)
-            };
+            }
             let mut evidence = source.clone();
-            evidence["jobs"] = json!(self.jobs(repo, id, attempt)?);
-            if let Some((check_run, pr)) = extras {
+            evidence["jobs"] = json!(jobs);
+            if let Some(((check_run, pr), commit)) = details {
                 evidence["pr_check"] = check_run;
                 evidence["pull_request"] = pr;
-                evidence["commit"] =
-                    self.get(repo, &format!("commits/{}", field(&selected, "sha")?))?;
+                evidence["commit"] = commit;
             }
             let mut receipt = source;
             receipt

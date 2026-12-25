@@ -7670,6 +7670,172 @@ mod dependency_landing {
     }
 
     #[test]
+    fn planning_binds_wrapper_jobs_and_selects_the_source_run_number() {
+        use chrono_host_release::verified_recipe::template_plan::host::Github;
+        let data = fixture();
+        let merge = data["commit"]["sha"].as_str().unwrap();
+        let parent = &data["commit"]["parents"][0]["sha"];
+        let head = data["pull"]["head"]["sha"].as_str().unwrap();
+        let wrapper = "c".repeat(40);
+        let config = json!({"kind":"copier","version":"0.1.0",
+            "check":{"file":"copier.yml","dependency_landings":true,"pr_check_landings":true}});
+        let contents = json!({"content":super::encode_content(config.to_string().as_bytes())});
+        let file = |sha: &str| format!("contents/.chrono-harness/release.json?ref={sha}");
+        let job = |name: &str, step: &str| {
+            json!({
+                "name":name,"head_sha":wrapper,"status":"completed","conclusion":"success",
+                "run_id":912,"run_attempt":3,"steps":[{"name":step,"conclusion":"success"}]
+            })
+        };
+        let rows = json!([
+            {"jobs":[job("Select landed dependency","Select the landed commit")]},
+            {"jobs":[job(&format!("Check landed {merge}"),"Check the landed commit")]}
+        ]);
+        for case in ["PR", "CodeQL", "closed", "unlinked", "manual", "stale"] {
+            let pr = matches!(case, "PR" | "closed" | "stale");
+            let event = if case == "manual" {
+                "workflow_dispatch"
+            } else {
+                "workflow_run"
+            };
+            let (title, path) = if pr {
+                ("PR check 771/2", ".github/workflows/dependency-landing.yml")
+            } else {
+                ("CodeQL 45895050659/1", ".github/workflows/copier.yml")
+            };
+            let message = json!({"repository":{"full_name":REPO},"workflow_run":{
+                "repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+                "display_title":title,"path":path,"event":event,"head_sha":wrapper,"head_branch":"dev",
+                "status":"completed","conclusion":"success","id":912,"run_number":15,"run_attempt":3}});
+            let mut replay = Replay::new();
+            replay.read(true, file(&wrapper), &contents);
+            replay.read(
+                true,
+                format!("compare/{wrapper}...dev"),
+                &json!({"status":"ahead"}),
+            );
+            if pr {
+                replay.read(true, file(&wrapper), &contents);
+                let branch = "dependabot/github_actions/dev/update";
+                let mut pull = data["pull"].clone();
+                pull["head"]["ref"] = json!(branch);
+                if case == "closed" {
+                    pull["merged"] = json!(false);
+                    pull["state"] = json!("closed");
+                }
+                let check = json!({"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+                    "event":"pull_request","id":771,"run_attempt":2,"run_number":37,
+                    "head_sha":head,"head_branch":branch,"actor":{"login":"dependabot[bot]"},
+                    "path":".github/workflows/copier.yml","status":"completed","conclusion":"success"});
+                replay.read(true, "actions/runs/771/attempts/2".into(), &check);
+                replay.read(
+                    true,
+                    format!("commits/{head}/pulls?per_page=100&page=1"),
+                    &json!([pull]),
+                );
+                replay.read(true, "pulls/108".into(), &pull);
+            } else {
+                replay.read(
+                    true,
+                    "actions/runs/45895050659/attempts/1".into(),
+                    &data["run"],
+                );
+                let associated = if case == "CodeQL" {
+                    data["associated"].clone()
+                } else {
+                    json!([])
+                };
+                replay.read(
+                    true,
+                    format!("commits/{merge}/pulls?per_page=100&page=1"),
+                    &associated,
+                );
+                if case == "CodeQL" {
+                    replay.read(true, "pulls/108".into(), &data["pull"]);
+                }
+            }
+            if matches!(case, "PR" | "CodeQL" | "stale") {
+                replay.read(true, format!("git/commits/{merge}"), &data["commit"]);
+                replay.raw(
+                    "gh",
+                    &[
+                        "api",
+                        "--paginate",
+                        "--slurp",
+                        &format!("repos/{REPO}/actions/runs/912/attempts/3/jobs?per_page=100"),
+                    ],
+                    0,
+                    &rows.to_string(),
+                );
+                if pr {
+                    let mut commit = data["commit"].clone();
+                    if case == "stale" {
+                        commit["parents"][1]["sha"] = json!(wrapper);
+                    }
+                    replay.read(true, format!("commits/{merge}"), &commit);
+                }
+                replay.read(true, file(merge), &contents);
+                if case != "stale" {
+                    replay.read(
+                        true,
+                        format!("compare/{merge}...dev"),
+                        &json!({"status":"ahead"}),
+                    );
+                    replay.read(true, "git/matching-refs/tags/v0.1.0".into(), &json!([]));
+                }
+            }
+            let result = Github {
+                commands: &mut replay,
+            }
+            .plan(REPO, &message, "workflow_run", &wrapper);
+            replay.drained();
+            match case {
+                "manual" => assert_eq!(
+                    result.unwrap_err(),
+                    "recovery requires an eligible dependency merge"
+                ),
+                "closed" | "unlinked" => {
+                    assert_eq!(result.unwrap().fields(), [("mode", "complete".into())])
+                }
+                "stale" => assert_eq!(
+                    result.unwrap_err(),
+                    "PR check does not bind the selected dependency merge"
+                ),
+                _ => {
+                    let plan = result.unwrap();
+                    let tag = if pr {
+                        "v0.1.0-alpha.37"
+                    } else {
+                        "v0.1.0-alpha.15"
+                    };
+                    assert_eq!(
+                        &plan.fields()[..3],
+                        [
+                            ("mode", "preview".into()),
+                            ("sha", merge.into()),
+                            ("tag", tag.into())
+                        ]
+                    );
+                    let mut receipt = json!({"id":912,"attempt":3,"event":event,"pr":108,"sha":merge,"base":parent,"head":head});
+                    if pr {
+                        receipt["pr_check_run"] = json!(771);
+                        receipt["pr_check_attempt"] = json!(2);
+                    } else {
+                        receipt["codeql_run"] = json!(45895050659_u64);
+                        receipt["codeql_attempt"] = json!(1);
+                    }
+                    assert_eq!(plan.fields().len(), 4);
+                    assert_eq!(plan.fields()[3].0, "landing");
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&plan.fields()[3].1).unwrap(),
+                        receipt
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn anonymous_rate_limit_reports_the_http_failure() {
         use chrono_host_release::verified_recipe::template_plan::host::LandingApi;
         let mut replay = Replay::new();

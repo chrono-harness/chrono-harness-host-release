@@ -51,6 +51,62 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn landing_locator_uses_the_matching_source_and_preserves_the_first_failure() {
+    use policy::template_plan::landing_locator;
+    let disabled = landing_locator(true,false,true,false,
+        |_:&'static str| -> (r:Result<(u64,u64),String>) requires false { Ok((0,0)) });
+    assert(disabled matches Err(e) && e@ == "PR check landing is not enabled for this workflow"@);
+    let pr = landing_locator(true,true,true,false,
+        |prefix:&'static str| -> (r:Result<(u64,u64),String>)
+           requires prefix=="PR check ", ensures r == Ok((771u64,2u64)) { Ok((771,2)) });
+    assert(pr == Ok((771u64,2u64)));
+    let code = landing_locator(false,false,false,true,
+        |prefix:&'static str| -> (r:Result<(u64,u64),String>)
+            requires prefix=="CodeQL ", ensures r == Ok((9u64,1u64)) { Ok((9,1)) });
+    assert(code == Ok((9u64,1u64)));
+    let unreadable = landing_locator(false,false,false,false,
+        |_:&'static str| -> (r:Result<(u64,u64),String>)
+            ensures r matches Err(e) && e@=="bad locator"@ { Err("bad locator".to_string()) });
+    assert(unreadable matches Err(e) && e@=="bad locator"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn wrapper_cannot_merge_and_manual_recovery_requires_a_selection(automatic:bool) {
+    use policy::template_plan::landing_origin;
+    let selected = landing_origin(1u8,2u8,true,true,
+        |c:u8,r:&u8,merge:bool| -> (out:Result<Option<(u8,u8)>,String>)
+            requires c==1, *r==2, !merge, ensures out==Ok(Some((3u8,4u8))) { Ok(Some((3,4))) },
+        |_:u8,_:&u8| -> (out:Result<Option<u8>,String>) requires false { Ok(None) });
+    assert(selected == Ok(Some((3u8,Some((2u8,4u8))))));
+    let miss = landing_origin(1u8,2u8,false,automatic,
+        |_:u8,_:&u8,_:bool| -> (out:Result<Option<(u8,u8)>,String>) requires false { Ok(None) },
+        |_:u8,r:&u8| -> (out:Result<Option<u8>,String>) requires *r==2, ensures out==Ok(None) { Ok(None) });
+    if automatic { assert(miss==Ok(None)); }
+    else { assert(miss matches Err(e) && e@=="recovery requires an eligible dependency merge"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn wrapper_attempt_and_selected_commit_survive_the_evidence_reads() {
+    use policy::template_plan::landing_records;
+    let selected = 4u8;
+    let pr = landing_records(1u8,(912,3),&selected,Some(7u8),
+        |c:u8,id:u64,n:u64| -> (r:Result<(u8,u8),u8>)
+            requires c==1, id==912, n==3, ensures r==Ok((2u8,5u8)) { Ok((2,5)) },
+        |c:u8,s:&u8| -> (r:Result<u8,u8>)
+            requires c==2, *s==4, ensures r==Ok(6u8) { Ok(6) });
+    assert(pr==Ok((5u8,Some((7u8,6u8)))));
+    let code = landing_records(1u8,(913,4),&selected,None::<u8>,
+        |_:u8,id:u64,n:u64| -> (r:Result<(u8,u8),u8>)
+            requires id==913, n==4, ensures r==Ok((2u8,8u8)) { Ok((2,8)) },
+        |_:u8,_:&u8| -> (r:Result<u8,u8>) requires false { Ok(0) });
+    assert(code==Ok((8u8,None)));
+    let failed = landing_records(1u8,(912,3),&selected,Some(7u8),
+        |_:u8,_:u64,_:u64| -> (r:Result<(u8,u8),u8>) ensures r==Err(9u8) { Err(9) },
+        |_:u8,_:&u8| -> (r:Result<u8,u8>) requires false { Ok(0) });
+    assert(failed==Err(9u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn main_never_reads_preview_and_landing_owns_the_revision() {
     use policy::template_plan::{Trigger, PlanStart, start_plan, fixed_source};
     let ignored = start_plan(&Trigger::Main,
