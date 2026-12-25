@@ -1758,6 +1758,67 @@ fn landing_readbacks_use_the_selected_revision_and_comparison_status() {
     expect_recipe(landing_exit(New, 43, &head, &head, &base) == 43);
 }
 
+#[cfg(verus_keep_ghost)]
+fn recovery_checks_the_original_merge_before_reading_history(sha: &[u8])
+    requires sha.len() == 40, delivery::lower_hex(sha@),
+{
+    use policy::template_plan::{recovery_merge, recovery_row, recovery_target, run_locator};
+    let ready = recovery_merge(Some(true), sha);
+    let open = recovery_merge(Some(false), sha);
+    let absent = recovery_merge(None, sha);
+    let short = recovery_merge(Some(true), &[]);
+    assert(ready && !open && !absent && !short);
+    let path = Some("dynamic/github-code-scanning/codeql");
+    let valid = recovery_row(path, Some("merge"), Some("success"), "merge");
+    let foreign = recovery_row(None, Some("merge"), Some("success"), "merge");
+    let stale = recovery_row(path, Some("other"), Some("success"), "merge");
+    let failed = recovery_row(path, Some("merge"), Some("failure"), "merge");
+    assert(valid && !foreign && !stale && !failed);
+    let missing = run_locator(None, None);
+    let partial = run_locator(Some(9), None);
+    let pair = run_locator(Some(9), Some(2));
+    assert(missing == Err("invalid id") && partial == Err("invalid run_attempt") && pair == Ok((9,2)));
+    let same = recovery_target(Some(7), Some("merge"), 7, "merge");
+    let other_pr = recovery_target(Some(8), Some("merge"), 7, "merge");
+    let other_sha = recovery_target(Some(7), Some("other"), 7, "merge");
+    let no_sha = recovery_target(Some(7), None, 7, "merge");
+    assert(same == Ok(()) && other_pr == Err("selected landing differs from the requested PR"));
+    assert(other_sha == other_pr && no_sha == other_pr);
+}
+
+#[cfg(verus_keep_ghost)]
+fn recovery_counts_every_match_and_returns_only_the_unique_index() {
+    use policy::template_plan::{unique_recovery, recovery_count};
+    let empty = unique_recovery(0, |_:usize| -> (ok:bool) ensures !ok { false });
+    assert(empty == Err(0usize));
+    let last = |i:usize| -> (ok:bool) ensures ok == (i == 2) { i == 2 };
+    let only = unique_recovery(3, last);
+    if let Err(n) = only {
+        proof {
+            let flags = choose|flags:Seq<bool>| flags.len() == 3 && #[trigger] recovery_count(flags) == n
+                && forall|j:usize| j < 3 ==> last.ensures((j,), #[trigger] flags[j as int]);
+            assert(flags[0] == false && flags[1] == false && flags[2] == true);
+            reveal_with_fuel(recovery_count, 4);
+            assert(recovery_count(flags) == 1);
+        }
+    }
+    if let Ok(i) = only { assert(last.ensures((i,), true)); }
+    assert(only == Ok(2usize));
+    let all = |_:usize| -> (ok:bool) ensures ok { true };
+    let many = unique_recovery(3, all);
+    assert(!all.ensures((0usize,), false) && !all.ensures((1usize,), false));
+    if let Err(n) = many {
+        proof {
+            let flags = choose|flags:Seq<bool>| flags.len() == 3 && #[trigger] recovery_count(flags) == n
+                && forall|j:usize| j < 3 ==> all.ensures((j,), #[trigger] flags[j as int]);
+            assert(flags[0] && flags[1] && flags[2]);
+            reveal_with_fuel(recovery_count, 4);
+            assert(recovery_count(flags) == 3);
+        }
+    }
+    assert(many == Err(3usize));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn verified_recovery_selects_one_action_and_requires_protected_parent() {
     use policy::template_plan::{checkout_allowed, recovery_mode, Recovery, recovery_run, recovery_complete, recovery_source};
