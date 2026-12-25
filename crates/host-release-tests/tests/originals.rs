@@ -1326,6 +1326,103 @@ fn failure_evidence_uses_the_first_stream_marker_and_shares_the_copy_budget() {
         }
         assert!(result.registered.is_none());
     }
+
+    // Visiting a nonempty directory must not consume pending siblings.
+    let preparation = nested.path().join("state/collection/preparation");
+    let registered = root.path().join("registered");
+    for dir in [&preparation, &registered] {
+        for (name, byte) in [("b/deep/last", 255u8), ("a/other", 10), ("a/deep/first", 0)] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, [byte]).unwrap();
+        }
+    }
+    let output = tempfile::tempdir().unwrap();
+    let r = retain(
+        root.path(),
+        output.path(),
+        "verify",
+        &["missing/".into(), "registered/".into()],
+        &[],
+        valid.as_bytes(),
+    );
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    for (group, start, prefix, path) in [
+        (
+            r.nested.unwrap(),
+            3,
+            "state/collection/preparation",
+            "failure-evidence/verify",
+        ),
+        (
+            r.registered.unwrap(),
+            0,
+            "registered",
+            "failure-evidence/registered/verify",
+        ),
+    ] {
+        assert_eq!(group["status"], "retained");
+        let rows = group["files"].as_array().unwrap();
+        assert_eq!(rows.len(), start + 3, "{group}");
+        assert_eq!(group["bytes"], if start == 3 { 8 } else { 3 });
+        for (row, (leaf, byte)) in
+            rows[start..]
+                .iter()
+                .zip([("a/deep/first", 0u8), ("a/other", 10), ("b/deep/last", 255)])
+        {
+            let name = format!("{prefix}/{leaf}");
+            assert_eq!(row["source"], name);
+            assert_eq!(row["status"], "retained");
+            assert_eq!(row["bytes"], 1);
+            assert_eq!(row["path"], format!("{path}/{name}"));
+            let bytes = fs::read(output.path().join(row["path"].as_str().unwrap())).unwrap();
+            assert_eq!(bytes, [byte]);
+            assert_eq!(
+                row["sha256"],
+                match byte {
+                    0 => "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    10 => "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+                    255 => "a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89",
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+
+    // A later bad source or entry changes the group, even after a success.
+    fs::write(root.path().join("plain"), b"x").unwrap();
+    fs::write(registered.join("z"), b"x").unwrap();
+    std::os::unix::fs::symlink("z", registered.join("bad")).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let both = retain(
+        root.path(),
+        output.path(),
+        "verify",
+        &["registered/".into(), "missing/".into()],
+        &[],
+        &[],
+    );
+    let g = both.registered.unwrap();
+    assert!(both.nested.is_none());
+    assert_eq!(g["status"], "partial");
+    assert_eq!(g["files"][3]["source"], "registered/bad");
+    assert_eq!(g["files"][3]["status"], "unavailable");
+    assert_eq!(g["files"][4]["source"], "registered/z");
+    assert_eq!(g["files"][4]["status"], "retained");
+    assert_eq!(both.failures, [g["files"][3]["reason"].as_str().unwrap()]);
+    let last = retain(
+        root.path(),
+        output.path(),
+        "verify",
+        &["missing/".into(), "plain/".into()],
+        &[],
+        &[],
+    );
+    let g = last.registered.unwrap();
+    assert_eq!(g["status"], "partial");
+    assert_eq!(g["sources"][0]["status"], "absent");
+    assert_eq!(g["sources"][1]["status"], "unavailable");
+    assert_eq!(g["files"], json!([]));
 }
 
 #[test]

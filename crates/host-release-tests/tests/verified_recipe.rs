@@ -51,6 +51,75 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn recursive_evidence_keeps_older_siblings() {
+    use policy::evidence::{schedule_children,primary_files};
+    let mut stack = Vec::new();
+    stack.push(9u8);
+    let mut children = Vec::new();
+    children.push(2u8);
+    children.push(3u8);
+    assert(children@[0] == 2 && children@[1] == 3);
+    schedule_children(&mut stack,children);
+    let next = stack.pop();
+    assert(next == Some(2u8));
+    let mut deeper = Vec::new();
+    deeper.push(4u8);
+    assert(deeper@[0] == 4);
+    schedule_children(&mut stack,deeper);
+    let deep = stack.pop();
+    let adjacent = stack.pop();
+    let older = stack.pop();
+    assert(deep == Some(4u8) && adjacent == Some(3u8) && older == Some(9u8) && stack.len() == 0);
+    proof {
+        reveal_strlit("stdout"); reveal_strlit("stderr"); reveal_strlit("process.json");
+        assert("stdout"@ != "stderr"@);
+    }
+    let (end, records) = primary_files(0u8,
+        |state:u8, label:&'static str| -> (out:(u8,u8))
+            ensures out == (if state == 0 && label@ == "stdout"@ { (1u8,8u8) }
+                else if state == 1 && label@ == "stderr"@ { (2u8,0u8) }
+                else if state == 2 && label@ == "process.json"@ { (3u8,9u8) } else { (0u8,0u8) }),
+        {
+            if state == 0 && label == "stdout" { (1u8,8u8) }
+            else if state == 1 && label == "stderr" { (2u8,0u8) }
+            else if state == 2 && label == "process.json" { (3u8,9u8) }
+            else { (0u8,0u8) }
+        });
+    assert(end == 3 && records@ == seq![8u8,0u8,9u8]);
+}
+
+#[cfg(verus_keep_ghost)]
+fn evidence_status_covers_later_source_and_file() {
+    use policy::evidence::{report_status,reported,incomplete,checked_reports};
+    proof {
+        reveal_strlit("observed"); reveal_strlit("absent"); reveal_strlit("retained");
+        reveal_strlit("unavailable"); reveal_strlit("partial");
+    }
+    let read = |s:&&'static str| -> (r:&str) ensures r@ == (*s)@ { *s };
+    let sources = ["absent","observed"];
+    let files = ["retained","retained"];
+    let bad = ["observed","unavailable"];
+    let partial = ["retained","unavailable"];
+    let all = report_status(&sources,&files,read);
+    let source_failure = report_status(&bad,&files,read);
+    let file_failure = report_status(&sources,&partial,read);
+    assert(!incomplete(&sources,read,true)) by {
+        assert forall|i:int| 0 <= i < 2 implies !reported(&sources[i],read,true,false) by {
+            assert(i == 0 || i == 1);
+        }
+    }
+    assert(!incomplete(&files,read,false));
+    assert(all@ == "retained"@);
+    assert(!checked_reports(&bad,read,true,2)) by {
+        assert(!reported(&bad[1],read,true,true));
+    }
+    assert(!checked_reports(&partial,read,false,2)) by {
+        assert(!reported(&partial[1],read,false,true));
+    }
+    assert(source_failure@ == "partial"@ && file_failure@ == "partial"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn compatible_update_needs_both_files() {
     use policy::compatible_update::{Change, Commit, Update, eligible, matches_update,
         observed_file, accepted_prefix, version};

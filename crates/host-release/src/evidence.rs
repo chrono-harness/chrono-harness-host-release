@@ -133,6 +133,123 @@ pub(crate) fn nested_eligible(absolute: bool, directory: bool, parent_is_temp: b
 pub(crate) fn group_status(sources_available: bool, all_files_retained: bool) -> (label: &'static str)
     ensures label@ == (if sources_available && all_files_retained { "retained"@ } else { "partial"@ }),
 { if sources_available && all_files_retained { "retained" } else { "partial" } }
+
+/// A depth-first walk pops from the back. Keep every older sibling below
+/// the newly observed entries and visit those entries in ascending order.
+pub(crate) fn schedule_children<T>(pending: &mut Vec<T>, mut entries: Vec<T>)
+    ensures
+        final(pending).len() == old(pending).len() + entries.len(),
+        forall|i:int| 0 <= i < old(pending).len() ==> final(pending)@[i] == old(pending)@[i],
+        forall|i:int| 0 <= i < entries.len()
+            ==> final(pending)@[final(pending).len() - 1 - i] == entries@[i],
+{
+    let ghost sorted = entries@;
+    let ghost base = pending@;
+    while entries.len() > 0
+        invariant
+            pending.len() + entries.len() == base.len() + sorted.len(),
+            entries.len() <= sorted.len(),
+            forall|i:int| 0 <= i < entries.len() ==> entries@[i] == sorted[i],
+            forall|i:int| 0 <= i < base.len() ==> pending@[i] == base[i],
+            forall|i:int| entries.len() <= i < sorted.len()
+                ==> pending@[base.len() + sorted.len() - 1 - i] == sorted[i],
+        decreases entries.len(),
+    {
+        let child = entries.pop().unwrap();
+        pending.push(child);
+    }
+}
+
+/// Keep the three attempts in order, including their failure records.
+/// Each copy receives the state (including remaining space) of its predecessor.
+pub(crate) fn primary_files<S,T,F>(state: S, copy: F) -> (out: (S, Vec<T>))
+    where F: Fn(S,&'static str) -> (S,T)
+    requires
+        copy.requires((state,"stdout")),
+        forall|s:S| #[trigger] copy.requires((s,"stderr")),
+        forall|s:S| #[trigger] copy.requires((s,"process.json")),
+    ensures
+        out.1.len() == 3,
+        exists|a:S,b:S| #[trigger] copy.ensures((state,"stdout"),(a,out.1@[0]))
+            && #[trigger] copy.ensures((a,"stderr"),(b,out.1@[1]))
+            && copy.ensures((b,"process.json"),(out.0,out.1@[2])),
+{
+    let (a, first) = copy(state,"stdout");
+    let (b, second) = copy(a,"stderr");
+    let (last, process) = copy(b,"process.json");
+    let mut files = Vec::new();
+    files.push(first);
+    files.push(second);
+    files.push(process);
+    assert(copy.ensures((state,"stdout"),(a,files@[0])));
+    assert(copy.ensures((a,"stderr"),(b,files@[1])));
+    assert(copy.ensures((b,"process.json"),(last,files@[2])));
+    (last,files)
+}
+
+/// Absent directories are legitimate. For a file, only a retained copy
+/// counts, including when it is empty.
+pub(crate) open spec fn acceptable(source: bool, status: &str) -> bool {
+    if source { status@ == "observed"@ || status@ == "absent"@ }
+    else { status@ == "retained"@ }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn reported<'a,T,F>(row: &'a T, read: F, source: bool, ok: bool) -> bool
+    where F: Fn(&'a T) -> &'a str
+{
+    exists|status:&str| #[trigger] read.ensures((row,),status) && acceptable(source,status) == ok
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn checked_reports<'a,T,F>(rows: &'a [T], read: F, source: bool, n: int) -> bool
+    where F: Fn(&'a T) -> &'a str
+{
+    0 <= n <= rows.len() && forall|i:int| 0 <= i < n ==> reported(&rows[i],read,source,true)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn incomplete<'a,T,F>(rows: &'a [T], read: F, source: bool) -> bool
+    where F: Fn(&'a T) -> &'a str
+{
+    exists|i:int| 0 <= i < rows.len() && #[trigger] checked_reports(rows,read,source,i)
+        && reported(&rows[i],read,source,false)
+}
+
+fn complete<'a,T,F>(rows: &'a [T], read: &F, source: bool) -> (ok: bool)
+    where F: Fn(&'a T) -> &'a str
+    requires forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],)),
+    ensures if ok { checked_reports(rows,*read,source,rows.len() as int) }
+        else { incomplete(rows,*read,source) },
+{
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), checked_reports(rows,*read,source,i as int),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] read.requires((&rows[j],)),
+        decreases rows.len() - i,
+    {
+        let status = read(&rows[i]);
+        let ok = if source { status == "observed" || status == "absent" } else { status == "retained" };
+        assert(read.ensures((&rows[i as int],),status));
+        assert(reported(&rows[i as int],*read,source,ok));
+        if !ok { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn report_status<'a,T,F>(sources: &'a [T], files: &'a [T], read: F) -> (status: &'static str)
+    where F: Fn(&'a T) -> &'a str
+    requires
+        forall|i:int| 0 <= i < sources.len() ==> #[trigger] read.requires((&sources[i],)),
+        forall|i:int| 0 <= i < files.len() ==> #[trigger] read.requires((&files[i],)),
+    ensures
+        (status@ == "retained"@ && checked_reports(sources,read,true,sources.len() as int)
+            && checked_reports(files,read,false,files.len() as int))
+        || (status@ == "partial"@ && (incomplete(sources,read,true) || incomplete(files,read,false))),
+{
+    group_status(complete(sources,&read,true),complete(files,&read,false))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -232,7 +349,7 @@ impl Collector<'_> {
         record
     }
 
-    // verus-boundary 5f5e5fab5ac1e719e1e28a300ac14e9af94d42d30a69987e7604c28e24344476 Enumerate directory entries and preserve inaccessible and symlink errors.
+    // verus-boundary 0b08c5170663f4cc6b3fc038908d5006f4678ba0c7e8e8258b8535f65a970db7 Supply sorted filesystem entries to schedule_children and report path and read errors.
     fn tree(&mut self, root: &Path, start: &Path, prefix: &str) -> Vec<Value> {
         let mut pending = vec![start.to_owned()];
         let mut records = Vec::new();
@@ -259,7 +376,7 @@ impl Collector<'_> {
                     }) {
                         Ok(mut entries) => {
                             entries.sort();
-                            pending.extend(entries.into_iter().rev());
+                            schedule_children(&mut pending, entries);
                         }
                         Err(failure) => {
                             self.failures.push(failure.to_string());
@@ -278,15 +395,9 @@ impl Collector<'_> {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 0d80bf98094dfe85d689aba3d7e63dff582df1251c99d081925d2f3f22f3d718 Project the retained status column of file reports into group_status.
-fn all_retained(files: &[Value]) -> bool {
-    files.iter().all(|f| f["status"] == "retained")
-}
-
 /// 非 UTF-8 业务输出仍是原字节；仅标记中的路径要求 UTF-8。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d2f143d43b1b3e53bcd09e34231bf2659b198b9e4fa5a8b882b8684a64bbcff9 Walk the registered filesystem sources and use nested_eligible and group_status to report retention.
+// verus-boundary b8a4f1421b44cf52ee628a1dd530ba890d930952cbb941be0013a012b485ccff Walk the registered filesystem sources and use nested_eligible and report_status to report retention.
 pub fn retain(
     root: &Path,
     output: &Path,
@@ -302,29 +413,46 @@ pub fn retain(
     };
     let marker = b"original native publication process evidence: ";
     let source = marked_directory(stdout, stderr, marker);
-    let nested=source.map(|source| {
-        let result=(|| -> Result<PathBuf,String> {
-            let source=PathBuf::from(std::str::from_utf8(source).map_err(|e|e.to_string())?.trim());
-            let metadata=fs::symlink_metadata(&source).map_err(|e|e.to_string())?;
-            let temp=fs::canonicalize(std::env::temp_dir()).map_err(|e|e.to_string())?;
-            let resolved=fs::canonicalize(&source).map_err(|e|e.to_string())?;
-            if !nested_eligible(source.is_absolute(), metadata.is_dir(), resolved.parent()==Some(temp.as_path()), resolved.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("chrono-native-publication-failure-"))) {return Err("retained directory is outside the native fixture boundary".into());}
+    let nested = source.map(|source| {
+        let result = (|| -> Result<PathBuf, String> {
+            let source = PathBuf::from(std::str::from_utf8(source).map_err(|e|e.to_string())?.trim());
+            let metadata = fs::symlink_metadata(&source).map_err(|e|e.to_string())?;
+            let temp = fs::canonicalize(std::env::temp_dir()).map_err(|e|e.to_string())?;
+            let resolved = fs::canonicalize(&source).map_err(|e|e.to_string())?;
+            if !nested_eligible(
+                source.is_absolute(),
+                metadata.is_dir(),
+                resolved.parent() == Some(temp.as_path()),
+                resolved.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("chrono-native-publication-failure-")),
+            ) {
+                return Err("retained directory is outside the native fixture boundary".into());
+            }
             Ok(resolved)
         })();
         match result {
-            Ok(source)=>{
-                let mut files=Vec::new();let prefix=format!("failure-evidence/{phase}");
-                for name in ["stdout","stderr","process.json"] {files.push(collector.file(&source,&source.join(name),&format!("{prefix}/{name}")));}
-                let preparation=source.join("state/collection/preparation");
+            Ok(source) => {
+                let prefix = format!("failure-evidence/{phase}");
+                let (state, mut files) = primary_files(&mut collector, |state, name| {
+                    let file = state.file(&source,&source.join(name),&format!("{prefix}/{name}"));
+                    (state,file)
+                });
+                let preparation = source.join("state/collection/preparation");
                 match fs::symlink_metadata(&preparation) {
-                    Ok(metadata) if metadata.is_dir()=>files.extend(collector.tree(&source,&preparation,&prefix)),
-                    Ok(_)=>files.push(json!({"source":"state/collection/preparation","status":"omitted","reason":"not a regular retained directory"})),
-                    Err(failure) if failure.kind()==std::io::ErrorKind::NotFound=>{},
-                    Err(failure)=>{collector.failures.push(failure.to_string());files.push(json!({"source":"state/collection/preparation","status":"unavailable","reason":failure.to_string()}));}
+                    Ok(metadata) if metadata.is_dir() => files.extend(state.tree(&source,&preparation,&prefix)),
+                    Ok(_) => files.push(json!({"source":"state/collection/preparation","status":"omitted","reason":"not a regular retained directory"})),
+                    Err(failure) if failure.kind()==std::io::ErrorKind::NotFound => {},
+                    Err(failure) => {
+                        state.failures.push(failure.to_string());
+                        files.push(json!({"source":"state/collection/preparation","status":"unavailable","reason":failure.to_string()}));
+                    }
                 }
-                json!({"status":group_status(true, all_retained(&files)),"source":source.file_name().and_then(|s|s.to_str()),"files":files,"bytes":collector.used,"bound_bytes":BOUND})
+                let status = report_status(&[], &files, |f| f["status"].as_str().unwrap_or_default());
+                json!({"status":status,"source":source.file_name().and_then(|s|s.to_str()),"files":files,"bytes":state.used,"bound_bytes":BOUND})
             }
-            Err(failure)=>{collector.failures.push(failure.clone());json!({"status":"unavailable","reason":failure})}
+            Err(failure) => {
+                collector.failures.push(failure.clone());
+                json!({"status":"unavailable","reason":failure})
+            }
         }
     });
     let registered = if directories.is_empty() {
@@ -348,11 +476,11 @@ pub fn retain(
                 Err(failure)=>{collector.failures.push(failure.clone());sources.push(json!({"source":directory,"status":"unavailable","reason":failure}));}
             }
         }
-        let sources_available = sources
-            .iter()
-            .all(|s| s["status"] == "observed" || s["status"] == "absent");
+        let status = report_status(&sources, &files, |f| {
+            f["status"].as_str().unwrap_or_default()
+        });
         Some(
-            json!({"status":group_status(sources_available, all_retained(&files)),"sources":sources,"files":files,"bytes":collector.used-before,"bound_bytes":BOUND-before}),
+            json!({"status":status,"sources":sources,"files":files,"bytes":collector.used-before,"bound_bytes":BOUND-before}),
         )
     };
     Retained {
