@@ -2262,6 +2262,68 @@ fn every_run_identity_field_is_required(omitted: usize)
 }
 
 #[cfg(verus_keep_ghost)]
+fn landing_and_assets_reserve_their_whole_request() {
+    proof {
+        reveal_strlit("recover-dependency-landing"); reveal_strlit("checkout-dependency-landing");
+        reveal_strlit("publish-component-action"); reveal_strlit("select-dependency-landing");
+        reveal_strlit("publish-assets"); reveal_strlit("--copier-diagnostic"); reveal_strlit("--");
+    }
+    let recovery = ["recover-dependency-landing".to_string(),
+        "--copier-diagnostic".to_string(), "--help".to_string()];
+    let r = command::named_command(&recovery);
+    assert(r is Recover && (r->Recover_0)@ == recovery@.skip(1));
+    let assets = ["publish-assets".to_string(), "--copier-diagnostic".to_string(), "--".to_string()];
+    let selected = command::named_command(&assets);
+    assert(assets@.skip(1)[1]@ == "--"@);
+    assert(command::has_separator(assets@.skip(1)));
+    assert(selected is Content && (selected->Content_0)@ == assets@.skip(1));
+}
+
+#[cfg(verus_keep_ghost)]
+fn copier_route_keeps_paths_and_empty_arguments(args:&[String])
+    requires args.len() == 6, args@[0]@ == "publish-component-action"@,
+        args@[1]@ == "--copier-cli"@, args@[2]@ == "path to launcher"@,
+        args@[3]@ == "80"@, args@[4]@ == ""@, args@[5]@ == "last value"@,
+{
+    proof {
+        reveal_strlit("recover-dependency-landing"); reveal_strlit("checkout-dependency-landing");
+        reveal_strlit("publish-component-action");
+    }
+    let r = command::named_command(args);
+    assert(r is Copier && (r->Copier_0)@ == "path to launcher"@ && (r->Copier_1)@ == "80"@);
+    assert((r->Copier_2)@.len() == 2 && (r->Copier_2)@[0]@ == ""@
+        && (r->Copier_2)@[1]@ == "last value"@);
+    let missing = command::named_command(&args[..2]);
+    assert(missing == command::Route::Invalid("missing Copier launcher path"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn script_and_workflow_results_keep_the_original_failure(reason:String) {
+    let script = command::script_prefix(Some("build-template-binary"), Some("--script"));
+    let other = command::script_prefix(None, Some("--script"));
+    assert(script && !other);
+    let failed = command::workflow_completion(Err(reason));
+    let signal = command::workflow_completion(Ok(143));
+    assert(failed == (1i32, Some(reason)) && signal == (143i32, None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn github_field_preserves_writer_errors() {
+    let result = command::emit_tag("false\n", true,
+        |_:&str| -> (r:Result<(),u8>) requires false { Ok(()) },
+        |key:&str, line:&str| -> (r:Result<(),u8>)
+            requires key@ == "prerelease="@, line@ == "false\n"@,
+            ensures r == Err(37u8),
+        { Err(37) });
+    assert(result == Err(37u8));
+    let plain = command::emit_tag("true\n", false,
+        |line:&str| -> (r:Result<(),u8>) requires line@ == "true\n"@
+            ensures r == Ok(()) { Ok(()) },
+        |_:&str, _:&str| -> (r:Result<(),u8>) requires false { Err(1) });
+    assert(plain == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn roadmap_language_defaults_to_english() {
     proof {
         reveal_strlit("zh-CN");

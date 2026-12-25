@@ -353,6 +353,268 @@ pub fn dispatch_recipe<'a, T, F>(args: &'a [String], execute: F) -> (out: Option
     };
     Some(execute(&args[0], &args[1], mode))
 }
+
+/// Decode only the two discriminator words. Script operands remain native OS strings.
+pub fn script_prefix(command: Option<&str>, flag: Option<&str>) -> (yes: bool)
+    ensures yes == (command is Some && command.unwrap()@ == "build-template-binary"@
+        && flag is Some && flag.unwrap()@ == "--script"@),
+{
+    match (command, flag) {
+        (Some(c), Some(f)) => same_text(c, "build-template-binary") && same_text(f, "--script"),
+        _ => false,
+    }
+}
+
+pub enum Adapter<'a> { Native, Copier, Diagnostic(&'a String) }
+
+/// Requests borrow the original operands, including empty strings and paths with spaces.
+pub enum Route<'a> {
+    Recover(&'a [String]),
+    Checkout(Option<&'a String>),
+    Workflow(&'a [String]),
+    Pin(&'a [String]),
+    Copier(&'a String, &'a String, &'a [String]),
+    Selector(&'a [String]),
+    Assets(&'a [String]),
+    Content(&'a [String]),
+    SelfRelease(&'a String),
+    Build(&'a String),
+    Plan(Adapter<'a>),
+    Publish(Adapter<'a>),
+    Qualify(&'a String),
+    Document(&'a [String]),
+    History(&'a [String]),
+    Stage(&'a [String]),
+    Readback(&'a [String]),
+    Cleanup(&'a [String]),
+    Update(&'a [String]),
+    Match,
+    Tag(&'a String, bool, bool),
+    Client,
+    Sync(&'a String, &'a String, &'a String),
+    Issue(&'a String, &'a String),
+    Roadmap,
+    Invalid(&'static str),
+    Other,
+}
+
+/// Tag output is requested only for the two explicit flags. GitHub output
+/// also carries the field name, while --prerelease prints just the value.
+fn tag_or_roadmap(args: &[String]) -> (out: Route<'_>)
+    ensures trailing(args, out),
+{
+    if let Some(print) = pushed_tag_command(args) {
+        return Route::Tag(&args[1], print, false);
+    }
+    if args.is_empty() { return Route::Other; }
+    let name = args[0].as_str();
+    if args.len() == 3 && same_text(name, "check-pushed-tag")
+        && same_text(args[2].as_str(), "--github-output") {
+        Route::Tag(&args[1], true, true)
+    } else if args.len() == 1 && same_text(name, "roadmap-client-v1") {
+        Route::Client
+    } else if args.len() == 4 && same_text(name, "sync-roadmap") {
+        Route::Sync(&args[1], &args[2], &args[3])
+    } else if args.len() == 3 && same_text(name, "sync-release-issue") {
+        Route::Issue(&args[1], &args[2])
+    } else if args.len() == 1 && same_text(name, "roadmap-v1") {
+        Route::Roadmap
+    } else { Route::Other }
+}
+
+pub open spec fn trailing<'a>(args: &'a [String], out: Route<'a>) -> bool {
+    if args.len() == 0 { out == Route::Other }
+    else if args@[0]@ == "check-pushed-tag"@ && args.len() == 2 {
+        out == Route::Tag(&args[1], false, false)
+    } else if args@[0]@ == "check-pushed-tag"@ && args.len() == 3
+        && (args@[2]@ == "--github-output"@ || args@[2]@ == "--prerelease"@) {
+        out == Route::Tag(&args[1], true, args@[2]@ == "--github-output"@)
+    } else if args.len() == 1 && args@[0]@ == "roadmap-client-v1"@ { out == Route::Client }
+    else if args.len() == 4 && args@[0]@ == "sync-roadmap"@ {
+        out == Route::Sync(&args[1], &args[2], &args[3])
+    } else if args.len() == 3 && args@[0]@ == "sync-release-issue"@ {
+        out == Route::Issue(&args[1], &args[2])
+    } else if args.len() == 1 && args@[0]@ == "roadmap-v1"@ { out == Route::Roadmap }
+    else { out == Route::Other }
+}
+
+/// Publication commands take precedence over positional recipes. Only the
+/// inventory matcher consumes stdin without accepting a tail.
+pub open spec fn publication_route<'a>(args: &'a [String], out: Route<'a>) -> bool {
+    let name = args@[0]@;
+    if args.len() == 2 && name == "qualify-publication"@ { out == Route::Qualify(&args[1]) }
+    else if name == "release-document"@ { out is Document && (out->Document_0)@ == args@.skip(1) }
+    else if name == "source-tag-history"@ { out is History && (out->History_0)@ == args@.skip(1) }
+    else if name == "stage-release-asset"@ { out is Stage && (out->Stage_0)@ == args@.skip(1) }
+    else if name == "verify-release-readback"@ { out is Readback && (out->Readback_0)@ == args@.skip(1) }
+    else if name == "cleanup-created-assets"@ { out is Cleanup && (out->Cleanup_0)@ == args@.skip(1) }
+    else if name == "update-release-page"@ { out is Update && (out->Update_0)@ == args@.skip(1) }
+    else if name == "match-release-assets"@ {
+        if args.len() == 1 { out == Route::Match }
+        else { out == Route::Invalid("usage: chrono-host-release match-release-assets < inventory.json") }
+    } else { trailing(args, out) }
+}
+
+fn publication_command(args: &[String]) -> (out: Route<'_>)
+    requires args.len() > 0,
+    ensures publication_route(args, out),
+{
+    let name = args[0].as_str();
+    let rest = &args[1..];
+    if args.len() == 2 && same_text(name, "qualify-publication") { Route::Qualify(&args[1]) }
+    else if same_text(name, "release-document") { Route::Document(rest) }
+    else if same_text(name, "source-tag-history") { Route::History(rest) }
+    else if same_text(name, "stage-release-asset") { Route::Stage(rest) }
+    else if same_text(name, "verify-release-readback") { Route::Readback(rest) }
+    else if same_text(name, "cleanup-created-assets") { Route::Cleanup(rest) }
+    else if same_text(name, "update-release-page") { Route::Update(rest) }
+    else if same_text(name, "match-release-assets") {
+        if args.len() == 1 { Route::Match }
+        else { Route::Invalid("usage: chrono-host-release match-release-assets < inventory.json") }
+    } else { tag_or_roadmap(args) }
+}
+
+/// A three-word diagnostic request reserves the flag even for unknown
+/// commands. An unknown two-word Copier request can still be a local recipe.
+pub open spec fn template_route<'a>(args: &'a [String], out: Route<'a>) -> bool {
+    let name = args@[0]@;
+    let diagnostic = args.len() == 3 && args@[1]@ == "--copier-diagnostic"@;
+    let copier = args.len() == 2 && args@[1]@ == "--copier-cli"@;
+    let adapter = if diagnostic { Adapter::Diagnostic(&args[2]) }
+        else if copier { Adapter::Copier } else { Adapter::Native };
+    if args.len() == 1 && (name == "stage-self-release"@ || name == "publish-self-release"@) {
+        out == Route::SelfRelease(&args[0])
+    } else if args.len() == 1 && (name == "bind-template-source"@
+        || name == "build-template-binary"@ || name == "record-template-artifact"@) {
+        out == Route::Build(&args[0])
+    } else if (args.len() == 1 || diagnostic || copier) && name == "plan-template-release"@ {
+        out == Route::Plan(adapter)
+    } else if (args.len() == 1 || diagnostic || copier) && name == "publish-template-release"@ {
+        out == Route::Publish(adapter)
+    } else if diagnostic { out == Route::Invalid("unknown Copier release command") }
+    else { publication_route(args, out) }
+}
+
+fn template_command(args: &[String]) -> (out: Route<'_>)
+    requires args.len() > 0,
+    ensures template_route(args, out),
+{
+    let name = args[0].as_str();
+    if args.len() == 1 {
+        if same_text(name, "stage-self-release") || same_text(name, "publish-self-release") {
+            return Route::SelfRelease(&args[0]);
+        }
+        if same_text(name, "bind-template-source") || same_text(name, "build-template-binary")
+            || same_text(name, "record-template-artifact") {
+            return Route::Build(&args[0]);
+        }
+    }
+    let adapter = if args.len() == 1 { Adapter::Native }
+    else if args.len() == 2 && same_text(args[1].as_str(), "--copier-cli") { Adapter::Copier }
+    else if args.len() == 3 && same_text(args[1].as_str(), "--copier-diagnostic") {
+        Adapter::Diagnostic(&args[2])
+    } else { return publication_command(args); };
+    if same_text(name, "plan-template-release") { Route::Plan(adapter) }
+    else if same_text(name, "publish-template-release") { Route::Publish(adapter) }
+    else if args.len() == 3 { Route::Invalid("unknown Copier release command") }
+    else { publication_command(args) }
+}
+
+/// Landing flags hand the entire original request to the workflow parser.
+/// Do not fall through to positional recipes when a required operand is missing.
+pub open spec fn named_route<'a>(args: &'a [String], out: Route<'a>) -> bool {
+    if args.len() == 0 { out == Route::Other } else {
+        let cmd = args@[0]@;
+        if cmd == "recover-dependency-landing"@ {
+            out is Recover && (out->Recover_0)@ == args@.skip(1)
+        } else if cmd == "checkout-dependency-landing"@ && args.len() == 1 {
+            out == Route::Checkout(None)
+        } else if cmd == "checkout-dependency-landing"@ && args.len() == 3 && args@[1]@ == "--python-entry"@ {
+            out == Route::Checkout(Some(&args[2]))
+        } else if cmd == "checkout-dependency-landing"@ && args.len() >= 2 && (
+            args@[1]@ == "--prepare"@ || args@[1]@ == "--bind"@ ||
+            args@[1]@ == "--pin"@ || args@[1]@ == "--head"@) {
+            out is Workflow && (out->Workflow_0)@ == args@.skip(1)
+        } else if cmd == "publish-component-action"@ {
+            if args.len() < 2 || args@[1]@ != "--copier-cli"@ {
+                out is Pin && (out->Pin_0)@ == args@.skip(1)
+            } else if args.len() == 2 { out == Route::Invalid("missing Copier launcher path") }
+            else if args.len() == 3 { out == Route::Invalid("missing Copier terminal columns") }
+            else { out is Copier && out->Copier_0 == &args[2] && out->Copier_1 == &args[3]
+                && (out->Copier_2)@ == args@.skip(4) }
+        } else if cmd == "select-dependency-landing"@ {
+            out is Selector && (out->Selector_0)@ == args@.skip(1)
+        } else if cmd == "publish-assets"@ {
+            if has_separator(args@.skip(1)) { out is Content && (out->Content_0)@ == args@.skip(1) }
+            else { out is Assets && (out->Assets_0)@ == args@.skip(1) }
+        } else { template_route(args, out) }
+    }
+}
+
+pub fn named_command<'a>(args: &'a [String]) -> (out: Route<'a>)
+    ensures named_route(args, out),
+{
+    if args.is_empty() { return Route::Other; }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    if same_text(cmd, "recover-dependency-landing") { return Route::Recover(rest); }
+    if same_text(cmd, "checkout-dependency-landing") {
+        if args.len() == 1 { return Route::Checkout(None); }
+        let flag = args[1].as_str();
+        if args.len() == 3 && same_text(flag, "--python-entry") {
+            return Route::Checkout(Some(&args[2]));
+        }
+        if same_text(flag, "--prepare") || same_text(flag, "--bind")
+            || same_text(flag, "--pin") || same_text(flag, "--head") {
+            return Route::Workflow(rest);
+        }
+    }
+    if same_text(cmd, "publish-component-action") {
+        if args.len() == 1 || !same_text(args[1].as_str(), "--copier-cli") {
+            return Route::Pin(rest);
+        }
+        if args.len() < 3 { return Route::Invalid("missing Copier launcher path"); }
+        if args.len() < 4 { return Route::Invalid("missing Copier terminal columns"); }
+        return Route::Copier(&args[2], &args[3], &args[4..]);
+    }
+    if same_text(cmd, "select-dependency-landing") { return Route::Selector(rest); }
+    if let Some(route) = dispatch_assets(args,
+        |tail: &'a [String]| -> (r: Route<'a>) ensures r == Route::Assets(tail) { Route::Assets(tail) },
+        |tail: &'a [String]| -> (r: Route<'a>) ensures r == Route::Content(tail) { Route::Content(tail) },
+    ) { return route; }
+    template_command(args)
+}
+
+/// Report workflow errors on stderr with status 1. Keep explicit exit
+/// codes from the selected operation, including usage errors and signals.
+pub fn workflow_completion(observed: Result<i32, String>) -> (out: (i32, Option<String>))
+    ensures match observed {
+        Ok(code) => out == (code, None::<String>),
+        Err(reason) => out == (1i32, Some(reason)),
+    },
+{
+    match observed {
+        Ok(code) => (code, None),
+        Err(error) => (1, Some(error)),
+    }
+}
+
+/// Preserve the original writer failure and never redirect a missing or
+/// unwritable workflow output to stdout.
+pub fn emit_tag<'a, E, S, G>(line: &'a str, github: bool, stdout: S, append: G)
+    -> (out: Result<(), E>)
+    where S: FnOnce(&'a str) -> Result<(), E>,
+          G: FnOnce(&'static str, &'a str) -> Result<(), E>,
+    requires
+        !github ==> stdout.requires((line,)),
+        github ==> append.requires(("prerelease=", line)),
+    ensures
+        if github { append.ensures(("prerelease=", line), out) }
+        else { stdout.ensures((line,), out) },
+{
+    if github { append("prerelease=", line) } else { stdout(line) }
+}
+
 }
 #[cfg(not(verus_keep_ghost))]
 use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
@@ -360,11 +622,11 @@ use chrono_host_release::{delivery, execution, frontend, local, recipe::Scope};
 use std::{path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary af704f52a983081399fe26822e288b0761e29d79486a091e5354928788d74b2f Connect typed template and recipe modes to native handlers and streams, and retain process argument routing for other commands.
+// verus-boundary e369d84024357def648d2256682d3c7f3c6e7ad7eb531410983cac64bc89d166 Supply OS strings, paths, parsers, streams and native handlers to script_prefix, named_command, workflow_completion, emit_tag and the template, install and recipe dispatchers.
 fn run() -> Result<i32, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, mode, rest @ ..] = arguments.as_slice() {
-        if command == "build-template-binary" && mode == "--script" {
+        if script_prefix(command.to_str(), mode.to_str()) {
             return chrono_host_release::verified_recipe::template_build::host::run_script(rest);
         }
     }
@@ -383,217 +645,163 @@ fn run() -> Result<i32, String> {
         }
         return Ok(code);
     }
-    use chrono_host_release::verified_recipe::template_plan::host::{run_checkout, run_recovery};
-    let landing = match args.as_slice() {
-        [cmd, rest @ ..] if cmd == "recover-dependency-landing" => Some(run_recovery(rest)),
-        [cmd] if cmd == "checkout-dependency-landing" => Some(run_checkout(None)),
-        [cmd, flag, script] if cmd == "checkout-dependency-landing" && flag == "--python-entry" => {
-            Some(run_checkout(Some(script)))
-        }
-        [cmd, flag, ..]
-            if cmd == "checkout-dependency-landing"
-                && matches!(flag.as_str(), "--prepare" | "--bind" | "--pin" | "--head") =>
-        {
-            Some(
-                chrono_host_release::verified_recipe::template_plan::host::run_workflow_git(
-                    &args[1..],
-                ),
-            )
-        }
-        _ => None,
+    use chrono_host_release::publication::content;
+    use chrono_host_release::verified_recipe::{
+        component_cli, component_pin, roadmap, template_build, template_plan, template_publish,
     };
-    if let Some(result) = landing {
-        return Ok(result.unwrap_or_else(|error| {
+    let report = |result| {
+        let (code, diagnostic) = workflow_completion(result);
+        if let Some(error) = diagnostic {
             eprintln!("{error}");
-            1
-        }));
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "publish-component-action")
-    {
-        if args.get(1).is_some_and(|mode| mode == "--copier-cli") {
-            let launcher = args.get(2).ok_or("missing Copier launcher path")?;
-            let columns = args
-                .get(3)
-                .and_then(|value| value.parse::<usize>().ok())
-                .ok_or("missing Copier terminal columns")?;
-            return Ok(
-                chrono_host_release::verified_recipe::component_cli::host::run(
-                    Path::new(launcher),
-                    columns,
-                    &args[4..],
-                ),
-            );
         }
-        let commit = chrono_host_release::verified_recipe::component_pin::host::run(&args[1..])?;
-        println!("{commit}");
-        return Ok(0);
-    }
-    if args
-        .first()
-        .is_some_and(|name| name == "select-dependency-landing")
-    {
-        return match chrono_host_release::verified_recipe::template_plan::host::run_selector(
-            &args[1..],
-        ) {
-            Ok(()) => Ok(0),
-            Err(error) => {
-                eprintln!("{error}");
-                Ok(1)
-            }
-        };
-    }
-    if let Some(result) = dispatch_assets(
-        &args,
-        |request| {
-            Ok(
-                chrono_host_release::verified_recipe::template_build::host::run_publish_assets(
-                    request,
-                )
-                .unwrap_or_else(|message| {
-                    eprintln!("{message}");
-                    1
-                }),
-            )
-        },
-        |request| {
-            println!(
-                "{}",
-                chrono_host_release::publication::content::run(request)?
-            );
+        Ok(code)
+    };
+    let finish = |adapter: Adapter<'_>, result| match adapter {
+        Adapter::Native => {
+            result?;
             Ok(0)
-        },
-    ) {
-        return result;
-    }
-    if let [command] = args.as_slice() {
-        if matches!(
-            command.as_str(),
-            "stage-self-release" | "publish-self-release"
-        ) {
-            return Ok(
-                chrono_host_release::verified_recipe::template_build::host::run_self_release(
-                    command,
-                )
-                .unwrap_or_else(|message| {
-                    eprintln!("{message}");
-                    1
-                }),
-            );
         }
-        if matches!(
-            command.as_str(),
-            "bind-template-source" | "build-template-binary" | "record-template-artifact"
-        ) {
-            return Ok(chrono_host_release::verified_recipe::template_build::host::run(command));
+        Adapter::Copier => Ok(component_cli::host::finish(result)),
+        Adapter::Diagnostic(file) => {
+            component_cli::host::finish_diagnostic(result, Path::new(file))
         }
-    }
-    if args.len() == 3 && args[1] == "--copier-diagnostic" {
-        use chrono_host_release::verified_recipe::{
-            component_cli, template_plan, template_publish,
-        };
-        let result = match args[0].as_str() {
-            "plan-template-release" => template_plan::host::run(),
-            "publish-template-release" => template_publish::host::run_mode(true),
-            _ => return Err("unknown Copier release command".into()),
-        };
-        return component_cli::host::finish_diagnostic(result, Path::new(&args[2]));
-    }
-    if let [command, adapter] = args.as_slice() {
-        if adapter == "--copier-cli" {
-            use chrono_host_release::verified_recipe::{
-                component_cli, template_plan, template_publish,
+    };
+    let language = || roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref());
+    match named_command(&args) {
+        Route::Recover(rest) => return report(template_plan::host::run_recovery(rest)),
+        Route::Checkout(script) => {
+            return report(template_plan::host::run_checkout(
+                script.map(String::as_str),
+            ));
+        }
+        Route::Workflow(rest) => return report(template_plan::host::run_workflow_git(rest)),
+        Route::Selector(rest) => {
+            return report(template_plan::host::run_selector(rest).map(|()| 0));
+        }
+        Route::Copier(launcher, columns, rest) => {
+            let columns = columns
+                .parse::<usize>()
+                .map_err(|_| "missing Copier terminal columns")?;
+            return Ok(component_cli::host::run(Path::new(launcher), columns, rest));
+        }
+        Route::Pin(rest) => {
+            println!("{}", component_pin::host::run(rest)?);
+            return Ok(0);
+        }
+        Route::Assets(request) => return report(template_build::host::run_publish_assets(request)),
+        Route::Content(request) => {
+            println!("{}", content::run(request)?);
+            return Ok(0);
+        }
+        Route::SelfRelease(cmd) => return report(template_build::host::run_self_release(cmd)),
+        Route::Build(cmd) => return Ok(template_build::host::run(cmd)),
+        Route::Plan(adapter) => return finish(adapter, template_plan::host::run()),
+        Route::Publish(adapter) => {
+            let result = match adapter {
+                Adapter::Native => template_publish::host::run(),
+                _ => template_publish::host::run_mode(true),
             };
-            match command.as_str() {
-                "plan-template-release" => {
-                    return Ok(component_cli::host::finish(template_plan::host::run()));
-                }
-                "publish-template-release" => {
-                    return Ok(component_cli::host::finish(
-                        template_publish::host::run_mode(true),
-                    ));
-                }
-                _ => {}
-            }
+            return finish(adapter, result);
         }
-    }
-    if args.as_slice() == ["plan-template-release"] {
-        chrono_host_release::verified_recipe::template_plan::host::run()?;
-        return Ok(0);
-    }
-    if let [command, step] = args.as_slice() {
-        if command == "qualify-publication" {
-            return Ok(
-                chrono_host_release::publication::content::run_qualification(step).unwrap_or_else(
-                    |error| {
-                        eprintln!("{error}");
-                        1
-                    },
-                ),
+        Route::Qualify(step) => return report(content::run_qualification(step)),
+        Route::Document(rest) => {
+            chrono_host_release::verified_recipe::release_document::run(
+                rest,
+                std::io::stdout().lock(),
+            )?;
+            return Ok(0);
+        }
+        Route::History(rest) => {
+            chrono_host_release::verified_recipe::source_history::run(
+                rest,
+                &mut std::io::stdout().lock(),
+            )?;
+            return Ok(0);
+        }
+        Route::Stage(rest) => {
+            println!("{}", content::run_stage_asset(rest)?);
+            return Ok(0);
+        }
+        Route::Readback(rest) => {
+            let digest = chrono_host_release::publication::verify_release_readback(
+                rest,
+                std::io::stdin().lock(),
+            )?;
+            println!("{digest}");
+            return Ok(0);
+        }
+        Route::Cleanup(rest) => {
+            content::run_cleanup(rest)?;
+            return Ok(0);
+        }
+        Route::Update(rest) => return report(content::run_update_page(rest)),
+        Route::Match => {
+            let names =
+                chrono_host_release::publication::match_release_assets(std::io::stdin().lock())?;
+            serde_json::to_writer(std::io::stdout().lock(), &names)
+                .map_err(|err| err.to_string())?;
+            println!();
+            return Ok(0);
+        }
+        Route::Tag(tag, requested, github_output) => {
+            use chrono_host_release::identity::{admitted_tag_branch, pushed_tag_output};
+            use std::io::Write;
+            let branch = admitted_tag_branch(tag, |args| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .stderr(std::process::Stdio::inherit())
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    output.status.code().unwrap_or(-1),
+                    String::from_utf8(output.stdout).map_err(|e| e.to_string())?,
+                ))
+            })?;
+            let line = pushed_tag_output(&branch, requested);
+            emit_tag(
+                line,
+                github_output,
+                |line| {
+                    std::io::stdout()
+                        .lock()
+                        .write_all(line.as_bytes())
+                        .map_err(|e| e.to_string())
+                },
+                |key, line| {
+                    let path = std::env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?;
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .map_err(|e| e.to_string())?;
+                    write!(file, "{key}{line}").map_err(|e| e.to_string())
+                },
+            )?;
+            return Ok(0);
+        }
+        Route::Client => {
+            return roadmap::client::run(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                language(),
             );
         }
-    }
-    if args.first().is_some_and(|cmd| cmd == "release-document") {
-        chrono_host_release::verified_recipe::release_document::run(
-            &args[1..],
-            std::io::stdout().lock(),
-        )?;
-        return Ok(0);
-    }
-    if args.first().is_some_and(|cmd| cmd == "source-tag-history") {
-        chrono_host_release::verified_recipe::source_history::run(
-            &args[1..],
-            &mut std::io::stdout().lock(),
-        )?;
-        return Ok(0);
-    }
-    if matches!(
-        args.first().map(String::as_str),
-        Some("stage-release-asset")
-    ) {
-        let row = chrono_host_release::publication::content::run_stage_asset(&args[1..])?;
-        println!("{row}");
-        return Ok(0);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "verify-release-readback")
-    {
-        let digest = chrono_host_release::publication::verify_release_readback(
-            &args[1..],
-            std::io::stdin().lock(),
-        )?;
-        println!("{digest}");
-        return Ok(0);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "cleanup-created-assets")
-    {
-        chrono_host_release::publication::content::run_cleanup(&args[1..])?;
-        return Ok(0);
-    }
-    if args.first().is_some_and(|cmd| cmd == "update-release-page") {
-        let code = chrono_host_release::publication::content::run_update_page(&args[1..])
-            .unwrap_or_else(|error| {
-                eprintln!("{error}");
-                1
-            });
-        return Ok(code);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "match-release-assets")
-    {
-        if args.len() != 1 {
-            return Err("usage: chrono-host-release match-release-assets < inventory.json".into());
+        Route::Sync(repo, plan, tag) => {
+            roadmap::run_reconcile(repo, Path::new(plan), Some(tag), language())?;
+            return Ok(0);
         }
-        let names =
-            chrono_host_release::publication::match_release_assets(std::io::stdin().lock())?;
-        serde_json::to_writer(std::io::stdout().lock(), &names).map_err(|err| err.to_string())?;
-        println!();
-        return Ok(0);
+        Route::Issue(repo, run) => {
+            let commands = &mut content::roadmap_commands()?;
+            roadmap::sync_release_issue(
+                commands,
+                repo,
+                run.parse().map_err(|_| "invalid workflow run ID")?,
+                language(),
+            )?;
+            return Ok(0);
+        }
+        Route::Roadmap => return roadmap::run(std::io::stdin().lock(), std::io::stdout().lock()),
+        Route::Invalid(reason) => return Err(reason.into()),
+        Route::Other => {}
     }
     use chrono_host_release::template_run;
     if let Some(result) = dispatch_template(
@@ -623,37 +831,6 @@ fn run() -> Result<i32, String> {
         },
     ) {
         return result;
-    }
-    let github_output = matches!(args.as_slice(), [cmd, _, flag] if cmd == "check-pushed-tag" && flag == "--github-output");
-    if let Some(requested) = pushed_tag_command(&args).or(github_output.then_some(true)) {
-        use chrono_host_release::identity::{admitted_tag_branch, pushed_tag_output};
-        use std::io::Write;
-        let branch = admitted_tag_branch(&args[1], |args| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .stderr(std::process::Stdio::inherit())
-                .output()
-                .map_err(|e| e.to_string())?;
-            Ok((
-                output.status.code().unwrap_or(-1),
-                String::from_utf8(output.stdout).map_err(|e| e.to_string())?,
-            ))
-        })?;
-        let line = pushed_tag_output(&branch, requested);
-        if github_output {
-            let path = std::env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?;
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(path)
-                .map_err(|e| e.to_string())?;
-            write!(file, "prerelease={line}").map_err(|e| e.to_string())?;
-        } else {
-            std::io::stdout()
-                .lock()
-                .write_all(line.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        return Ok(0);
     }
     if let Some(result) = dispatch_install(
         &args,
@@ -702,31 +879,7 @@ fn run() -> Result<i32, String> {
     ) {
         return result;
     }
-    match args.as_slice() {
-        [cmd] if cmd == "roadmap-client-v1" => {
-            chrono_host_release::verified_recipe::roadmap::client::run(std::io::stdin().lock(),std::io::stdout().lock(),roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref()))
-        }
-        [cmd, repo, plan, tag] if cmd == "sync-roadmap" => {
-            let english = roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref());
-            chrono_host_release::verified_recipe::roadmap::run_reconcile(
-                repo, Path::new(plan), Some(tag), english,
-            )?;
-            Ok(0)
-        }
-        [cmd, repo, run] if cmd == "sync-release-issue" => {
-            let commands = &mut chrono_host_release::publication::content::roadmap_commands()?;
-            chrono_host_release::verified_recipe::roadmap::sync_release_issue(
-                commands, repo, run.parse().map_err(|_| "invalid workflow run ID")?,
-                roadmap_english(std::env::var("CHRONO_ROADMAP_LANGUAGE").ok().as_deref()),
-            )?;
-            Ok(0)
-        }
-        [command] if command == "publish-template-release" => {
-            chrono_host_release::verified_recipe::template_publish::host::run()?;
-            Ok(0)
-        },
-        [command] if command == "roadmap-v1" => chrono_host_release::verified_recipe::roadmap::run(std::io::stdin().lock(), std::io::stdout().lock()),
-        _ => dispatch_recipe(&args, |root, output, mode| {
+    dispatch_recipe(&args, |root, output, mode| {
             let root = Path::new(root);
             let output = Path::new(output);
             let env = std::env::vars_os().collect();
@@ -750,8 +903,7 @@ fn run() -> Result<i32, String> {
                 }
             }
         })
-        .unwrap_or_else(|| Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1\nSee README.md (English) or README.zh-CN.md (简体中文) for commands and recovery.".into())),
-    }
+        .unwrap_or_else(|| Err("usage: chrono-host-release ROOT ABSENT_OUTPUT [--unit ID | --collect | --export-frontend | --deliver CONFIG | --install CONFIG NATIVE | --plan-preview CONFIG REQUEST | --select-preview CONFIG COLLECTION]\n       chrono-host-release check-pushed-tag TAG [--prerelease] | roadmap-v1 | template-run-v1 | template-acceptance-v1 | template-next-version-v1 | template-promotion-v1 | template-release-v1 | template-consumer-pin-v1\nSee README.md (English) or README.zh-CN.md (简体中文) for commands and recovery.".into()))
 }
 
 #[cfg(not(verus_keep_ghost))]
