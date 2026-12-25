@@ -6182,6 +6182,8 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         creation_ref: Value,
         draft: Option<Value>,
         fail_update: bool,
+        draft_reads: usize,
+        changed_at: Option<usize>,
         duplicate: bool,
         writes: Vec<String>,
         body: Value,
@@ -6254,7 +6256,14 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                     json!({"status":"404","message":"Not Found"})
                 }
                 ("GET", "git/ref/heads/main") => reference("heads/main", &self.main),
-                ("GET", "releases/10") => self.draft.clone().unwrap(),
+                ("GET", "releases/10") => {
+                    self.draft_reads += 1;
+                    let mut observed = self.draft.clone().unwrap();
+                    if self.changed_at == Some(self.draft_reads) {
+                        observed["prerelease"] = json!(true);
+                    }
+                    observed
+                }
                 ("POST", "git/refs") => {
                     assert_eq!(
                         self.body,
@@ -6289,7 +6298,11 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
                     assert_eq!(self.body, json!({"draft":false}));
                     let pending = self.draft.as_mut().unwrap();
                     pending["draft"] = json!(false);
-                    pending.clone()
+                    let mut reply = pending.clone();
+                    if self.changed_at == Some(3) {
+                        reply["draft"] = json!(true);
+                    }
+                    reply
                 }
                 _ => panic!("unexpected {method} {path}"),
             };
@@ -6327,6 +6340,8 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
         creation_ref: reference(&format!("tags/{TAG}"), SHA),
         draft: None,
         fail_update: true,
+        draft_reads: 0,
+        changed_at: None,
         duplicate: true,
         writes: vec![],
         body: Value::Null,
@@ -6357,6 +6372,28 @@ fn template_release_preserves_drafts_and_advances_main_only_after_validation() {
     assert!(state.writes.is_empty());
     state.duplicate = false;
     let clean = state.clone();
+    // A changed second observation must stop both writes. Check the reply
+    // separately: a successful PATCH alone cannot establish public state.
+    for change in [2, 1, 3] {
+        let mut attempt = clean.clone();
+        attempt.fail_update = false;
+        attempt.changed_at = Some(change);
+        let result = run(&mut attempt);
+        let mut writes = vec!["POST git/refs", "POST releases"];
+        if change == 3 {
+            writes.extend(["PATCH git/refs/heads/main", "PATCH releases/10"]);
+        }
+        assert_eq!(attempt.writes, writes, "observation {change}: {result:?}");
+        assert_eq!(attempt.draft_reads, change.min(2));
+        assert_eq!(attempt.main, if change == 3 { SHA } else { BEFORE });
+        let error = result.unwrap_err();
+        let expected = if change == 1 {
+            "existing release identity or channel differs"
+        } else {
+            "unexpected release tag, draft or prerelease status"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
     let error = run(&mut state).unwrap_err();
     assert!(
         error.contains("422 Unprocessable Entity (PATCH git/refs/heads/main)"),

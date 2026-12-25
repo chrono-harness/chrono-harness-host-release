@@ -51,6 +51,85 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn missing_uploads_preserve_order_and_fail_closed() {
+    use policy::template_publish::{update_notes, upload_files};
+    let skipped = update_notes(false,
+        |_:bool| -> (out:Result<bool,u8>) requires false { Ok(true) },
+        || -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(skipped == Ok(()));
+    let failed = update_notes(true,
+        |check:bool| -> (out:Result<bool,u8>) requires !check, ensures out == Ok(true) { Ok(true) },
+        || -> (out:Result<(),u8>) ensures out == Err(7) { Err(7) });
+    assert(failed == Err(7));
+    let none = upload_files("v1",0,
+        |_:usize| -> (out:Result<String,u8>) requires false { Err(1) },
+        |_:Vec<String>| -> (out:Result<(),u8>) requires false { Err(2) });
+    assert(none == Ok(()));
+    let broken = |i:usize| -> (out:Result<String,u8>)
+        ensures if i == 0 { out is Ok } else { out == Err(3) },
+    { if i == 0 { Ok("A".to_string()) } else { Err(3) } };
+    assert forall|args:Vec<String>| !policy::template_publish::upload_prefix("v1",broken,#[trigger] args@,2) by {
+        if policy::template_publish::upload_prefix("v1",broken,args@,2) {
+            assert(args@.len()==4);
+            let ghost last = args@[3];
+            assert(broken.ensures((1usize,),Ok(last)));
+        }
+    }
+    let bad = upload_files("v1",2,broken,
+        |_:Vec<String>| -> (out:Result<(),u8>) requires false { Err(4) });
+    assert(bad == Err(3));
+    let complete = upload_files("v1",2,
+        |i:usize| -> (out:Result<String,u8>)
+            ensures out is Ok && out->Ok_0@ == (if i == 0 { "B"@ } else { "A"@ }),
+        { if i == 0 { Ok("B".to_string()) } else { Ok("A".to_string()) } },
+        |args:Vec<String>| -> (out:Result<(),u8>)
+            requires args.len()==4, args[0]@=="upload"@, args[1]@=="v1"@,
+                args[2]@=="B"@, args[3]@=="A"@,
+            ensures out == Ok(()),
+        { Ok(()) });
+    assert(complete == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
+fn main_update_uses_the_nonforced_reply(advance: bool) {
+    use policy::template_publish::confirm_main;
+    let preview = confirm_main(1u8,false,
+        |_:u8| -> (out:Result<(u8,u8,bool),u8>) requires false { Err(3) },
+        |_:u8,_:bool| -> (out:Result<(u8,u8),u8>) requires false { Err(4) },
+        |_:u8,_:u8| -> (out:Result<u8,u8>) requires false { Err(5) });
+    assert(preview == Ok(1u8));
+    let stable = confirm_main(1u8,true,
+        |_:u8| -> (out:Result<(u8,u8,bool),u8>) ensures out == Ok((2u8,8u8,advance)) { Ok((2,8,advance)) },
+        |_:u8, force:bool| -> (out:Result<(u8,u8),u8>) requires !force, ensures out == Ok((3u8,9u8)) { Ok((3,9)) },
+        |c:u8, row:u8| -> (out:Result<u8,u8>) ensures out == Ok(row) { Ok(row) });
+    assert(stable == Ok::<u8,u8>(if advance { 9 } else { 8 }));
+}
+
+#[cfg(verus_keep_ghost)]
+fn reject_drift_before_writes_and_bad_reply_after_patch(drift: bool, public: bool) {
+    let result = policy::template_publish::finish_draft(1u8,true,true,
+        |_:u8| -> (out:Result<(u8,bool),u8>) ensures out == Ok((2u8,drift)) { Ok((2,drift)) },
+        |c:u8, changed:bool, preview:bool, draft:bool, notes:bool| -> (out:Result<u8,u8>)
+            requires !preview, draft == notes,
+            ensures out == (if draft {
+                if c==2 && !changed { Ok(3u8) } else { Err(11u8) }
+            } else if c==5 && !changed { Ok(6u8) } else { Err(12u8) }),
+        {
+            if draft { if c==2 && !changed { Ok(3) } else { Err(11) } }
+            else if c==5 && !changed { Ok(6) } else { Err(12) }
+        },
+        |c:u8, stable:bool| -> (out:Result<u8,u8>) requires stable,
+            ensures out == (if c==3 { Ok(4u8) } else { Err(13u8) }),
+        { if c==3 { Ok(4) } else { Err(13) } },
+        |c:u8, draft:bool| -> (out:Result<(u8,bool),u8>) requires !draft,
+            ensures out == (if c==4 { Ok((5u8,!public)) } else { Err(14u8) }),
+        { if c==4 { Ok((5,!public)) } else { Err(14) } });
+    if drift { assert(result == Err(11u8)); }
+    else if !public { assert(result == Err(12u8)); }
+    else { assert(result is Ok); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_request_respects_channel_and_last_pin(good: &str)
     requires good.spec_bytes().len() == 64, delivery::lower_hex(good.spec_bytes()),
 {
