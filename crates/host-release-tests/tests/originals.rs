@@ -534,6 +534,105 @@ fn compatible_update_binds_commit_and_exact_output() {
         (1, Some("timeout".into()))
     );
     assert_eq!(fs::read(out).unwrap(), b"previous\neligible=true\n");
+    // The eligibility flag controls a separate write job. A later bad file
+    // must leave existing output untouched, even with a valid first entry.
+    let pair = |second: Value, count: usize, eligible: bool| {
+        let mut event = pull.clone();
+        event["changed_files"] = json!(count);
+        let mut two = commit.clone();
+        two["files"].as_array_mut().unwrap().push(second);
+        let mut api = Api(Ok(Reply {
+            exit: 0,
+            stdout: serde_json::to_vec(&two).unwrap(),
+        }));
+        let mut notice = Vec::new();
+        let mut requested = false;
+        let target = tmp.path().join("pair");
+        fs::write(&target, b"retained=1\n").unwrap();
+        classify(
+            "o/r",
+            &event,
+            &updates,
+            &mut api,
+            || {
+                requested = true;
+                Ok(target.clone())
+            },
+            &mut notice,
+        )
+        .unwrap();
+        assert!(matches!(api.0, Err(ref s) if s == "duplicate request"));
+        assert_eq!(requested, eligible, "{two}");
+        if eligible {
+            assert_eq!(fs::read(target).unwrap(), b"retained=1\neligible=true\n");
+            assert!(notice.is_empty());
+        } else {
+            assert_eq!(fs::read(target).unwrap(), b"retained=1\n");
+            assert_eq!(notice, format!("{NOTICE}\n").as_bytes());
+        }
+    };
+    let manifest = json!({"filename":"api/Cargo.toml","status":"modified"});
+    pair(manifest.clone(), 2, true);
+    pair(
+        json!({"filename":"other/Cargo.toml","status":"modified"}),
+        2,
+        false,
+    );
+    pair(
+        json!({"filename":"api/Cargo.toml","status":"added"}),
+        2,
+        false,
+    );
+    pair(
+        json!({"filename":"api/lib.rs","status":"modified"}),
+        2,
+        false,
+    );
+    pair(
+        json!({"filename":"api/package.json","status":"modified"}),
+        2,
+        false,
+    );
+    pair(json!({"status":"modified"}), 2, false);
+    pair(manifest.clone(), 1, false);
+    pair(manifest, 3, false);
+    let mut root_pull = pull.clone();
+    root_pull["head"]["ref"] = json!("dependabot/cargo/foo-1.10.0");
+    let mut root_update = updates.clone();
+    root_update[0]["directory"] = json!("/");
+    let mut root = commit.clone();
+    root["files"][0]["filename"] = json!("Cargo.lock");
+    assert!(admit(&root_pull, &root, &root_update));
+    root["files"][0]["filename"] = json!("/Cargo.lock");
+    assert!(!admit(&root_pull, &root, &root_update));
+    for count in [Value::Null, json!("1"), json!(1.5), json!(-1)] {
+        let mut wrong_count = pull.clone();
+        wrong_count["changed_files"] = count;
+        assert!(!admit(&wrong_count, &commit, &updates));
+    }
+
+    for key in [
+        "dependencyGroup",
+        "maintainerChanges",
+        "dependencyName",
+        "directory",
+        "targetBranch",
+    ] {
+        let mut absent = updates.clone();
+        absent[0].as_object_mut().unwrap().remove(key).unwrap();
+        assert!(!admit(&pull, &commit, &absent), "{key}");
+    }
+    let mut unverified = commit.clone();
+    unverified["commit"]["verification"]["verified"] = Value::Null;
+    assert!(!admit(&pull, &unverified, &updates));
+    let mut extra = commit.clone();
+    extra["commit"]["message"] =
+        json!("Bumps foo from 1.9.9 to 1.10.0.\n- dependency-name: foo\n- dependency-name: other");
+    assert!(!admit(&pull, &extra, &updates));
+    let mut several = pull.clone();
+    several["commits"] = json!(2);
+    assert!(!admit(&several, &commit, &updates));
+    assert!(!admit(&pull, &commit, &json!([updates[0], updates[0]])));
     let mut literal = commit.clone();
     literal["files"][0]["filename"] = json!("api/dev/Cargo.lock");
     assert!(admit(&pull, &literal, &updates));

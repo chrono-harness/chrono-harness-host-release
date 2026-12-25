@@ -36,18 +36,21 @@ pub fn metadata(eco: &str, group: &str, unchanged: bool, kind: &str) -> (valid: 
         && (kind == "direct:production" || kind == "direct:development")
 }
 
+pub open spec fn compatible_version(old: &[&str], new: &[&str], kind: &str) -> bool {
+    old.len() == 3 && new.len() == 3
+    && (forall|i:int| 0 <= i < 3 ==> delivery::decimal(old@[i].spec_bytes(), true))
+    && (forall|i:int| 0 <= i < 3 ==> delivery::decimal(new@[i].spec_bytes(), true))
+    && delivery::decimal(old@[0].spec_bytes(), false)
+    && old@[0].spec_bytes() == new@[0].spec_bytes()
+    && ((version_order::earlier(old@[1].spec_bytes(), new@[1].spec_bytes())
+            && kind@ == "version-update:semver-minor"@)
+        || (old@[1].spec_bytes() == new@[1].spec_bytes()
+            && version_order::earlier(old@[2].spec_bytes(), new@[2].spec_bytes())
+            && kind@ == "version-update:semver-patch"@))
+}
+
 pub fn version(old: &[&str], new: &[&str], kind: &str) -> (yes: bool)
-    ensures yes == (
-        old.len() == 3 && new.len() == 3
-        && (forall|i:int| 0 <= i < 3 ==> delivery::decimal(old@[i].spec_bytes(), true))
-        && (forall|i:int| 0 <= i < 3 ==> delivery::decimal(new@[i].spec_bytes(), true))
-        && delivery::decimal(old@[0].spec_bytes(), false)
-        && old@[0].spec_bytes() == new@[0].spec_bytes()
-        && ((version_order::earlier(old@[1].spec_bytes(), new@[1].spec_bytes())
-                && kind@ == "version-update:semver-minor"@)
-            || (old@[1].spec_bytes() == new@[1].spec_bytes()
-                && version_order::earlier(old@[2].spec_bytes(), new@[2].spec_bytes())
-                && kind@ == "version-update:semver-patch"@))),
+    ensures yes == compatible_version(old,new,kind),
 {
     if !delivery::version_numbers(old) || !delivery::version_numbers(new)
         || !delivery::decimal_text(old[0].as_bytes(), false)
@@ -96,6 +99,127 @@ pub fn file(eco: &str, status: &str, same_directory: bool, name: &str) -> (ok: b
             || (eco == "npm_and_yarn" && (name == "package.json" || name == "package-lock.json")))
 }
 
+/// File names and statuses are projected from one GitHub response. The
+/// first path fixes the directory; every entry, including the first, counts.
+pub(crate) struct Change<'a> {
+    pub path: &'a str,
+    pub parent: &'a str,
+    pub name: &'a str,
+    pub status: &'a str,
+}
+
+pub(crate) open spec fn allowed_file(eco: &str, parent: &str, row: &Change) -> bool {
+    row.status@ == "modified"@ && row.parent@ == parent@
+        && (parent@ != ""@ || row.path@ == row.name@)
+        && ((eco@ == "cargo"@ && (row.name@ == "Cargo.toml"@ || row.name@ == "Cargo.lock"@))
+            || (eco@ == "npm_and_yarn"@ && (row.name@ == "package.json"@ || row.name@ == "package-lock.json"@)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_file<'a,T,F>(eco: &str, parent: &str, item: &'a T, decode: F, ok: bool) -> bool
+    where F: Fn(&'a T) -> Change<'a>
+{
+    exists|row:Change<'a>| #[trigger] decode.ensures((item,),row)
+        && allowed_file(eco,parent,&row) == ok
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn accepted_prefix<'a,T,F>(eco: &str, parent: &str, files: &'a [T], decode: F, n: int) -> bool
+    where F: Fn(&'a T) -> Change<'a>
+{
+    0 <= n <= files.len() && forall|i:int| 0 <= i < n
+        ==> observed_file(eco,parent,&files[i],decode,true)
+}
+
+/// The native adapter supplies decoded fields and split version components.
+/// Keep declarations and observations separate, including their counts.
+pub(crate) struct Update<'a> {
+    pub eco: &'a str,
+    pub group: &'a str,
+    pub unchanged: bool,
+    pub kind: &'a str,
+    pub old: &'a str,
+    pub new: &'a str,
+    pub previous: &'a [&'a str],
+    pub next: &'a [&'a str],
+    pub level: &'a str,
+    pub dependency: &'a str,
+    pub path: &'a str,
+    pub target: &'a str,
+}
+
+pub(crate) struct Commit<'a> {
+    pub single: bool,
+    pub head: &'a str,
+    pub observed: &'a str,
+    pub branch: bool,
+    pub login: &'a str,
+    pub signed: bool,
+    pub bumps: usize,
+    pub name: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub entries: usize,
+    pub grouped: bool,
+    pub base: &'a str,
+    pub actual: &'a str,
+    pub qualified: &'a str,
+    pub matching_ref: bool,
+    pub parent: &'a str,
+    pub expected: Option<u64>,
+}
+
+pub(crate) open spec fn matches_update(u: &Update, c: &Commit, count: usize) -> bool {
+    (u.eco@ == "cargo"@ || u.eco@ == "npm_and_yarn"@) && u.group@ == ""@ && u.unchanged
+        && (u.kind@ == "direct:production"@ || u.kind@ == "direct:development"@)
+        && compatible_version(u.previous,u.next,u.level)
+        && c.single && c.head@ == c.observed@ && c.branch && c.login@ == "dependabot[bot]"@ && c.signed
+        && u.dependency@.len() > 0 && u.path.spec_bytes().len() > 0 && u.path.spec_bytes()[0] == 47
+        && c.bumps == 1 && c.name@ == u.dependency@ && c.from@ == u.old@ && c.to@ == u.new@
+        && c.entries == 1 && !c.grouped && c.base@ != ""@ && c.base@ == u.target@
+        && (u.path@ == c.actual@ || u.path@ == c.qualified@) && c.matching_ref
+        && count > 0 && c.expected.is_some() && c.expected.unwrap() as int == count as int
+}
+
+/// Decode files on demand, stopping at the first disallowed change.
+pub(crate) fn eligible<'a,T,F>(u: &Update, c: &Commit, files: &'a [T], decode: F) -> (ok: bool)
+    where F: Fn(&'a T) -> Change<'a>
+    requires forall|i:int| 0 <= i < files.len() ==> #[trigger] decode.requires((&files[i],)),
+    ensures
+        ok ==> matches_update(u,c,files.len()) && accepted_prefix(u.eco,c.parent,files,decode,files.len() as int),
+        !ok && matches_update(u,c,files.len()) ==> exists|i:int| 0 <= i < files.len()
+            && #[trigger] accepted_prefix(u.eco,c.parent,files,decode,i)
+            && observed_file(u.eco,c.parent,&files[i],decode,false),
+{
+    let path = u.path.as_bytes();
+    if !(metadata(u.eco,u.group,u.unchanged,u.kind)
+        && version(u.previous,u.next,u.level)
+        && origin(c.single,c.head,c.observed,c.branch,c.login,c.signed)
+        && !u.dependency.is_empty() && path.len() > 0 && path[0] == 47
+        && message(c.bumps,c.name,u.dependency,c.from,u.old,c.to,u.new,c.entries,c.grouped)
+        && directory(c.base,u.target,u.path,c.actual,c.qualified,c.matching_ref,
+            files.len() > 0,c.expected == Some(files.len() as u64))) {
+        return false;
+    }
+    let mut i = 0;
+    while i < files.len()
+        invariant i <= files.len(), matches_update(u,c,files.len()),
+            accepted_prefix(u.eco,c.parent,files,decode,i as int),
+            forall|j:int| 0 <= j < files.len() ==> #[trigger] decode.requires((&files[j],)),
+        decreases files.len() - i,
+    {
+        let row = decode(&files[i]);
+        let same = row.parent == c.parent && (c.parent != "" || row.path == row.name);
+        let valid = file(u.eco,row.status,same,row.name);
+        assert(decode.ensures((&files[i as int],),row));
+        assert(allowed_file(u.eco,c.parent,&row) == valid);
+        assert(observed_file(u.eco,c.parent,&files[i as int],decode,valid));
+        if !valid { return false; }
+        i += 1;
+    }
+    true
+}
+
 pub fn output(eligible: bool) -> (line: Option<&'static str>)
     ensures line.is_some() == eligible, eligible ==> line.unwrap()@ == "eligible=true"@,
 {
@@ -134,7 +258,7 @@ pub mod host {
         path.rsplit_once('/').unwrap_or(("", path))
     }
 
-    // verus-boundary 9fd5ea22fa8693e7d23e07d25648d9613f6227af918527c1db7cccabd052308a Extract the signed GitHub and Dependabot fields for metadata, version, origin and message.
+    // verus-boundary cec3da2c601cd833781cf9ff894c429b52f975990f2f851bcb375678ae92929d Decode the GitHub response, signed message and Dependabot fields for eligible.
     pub fn admit(pull: &Value, commit: &Value, updates: &Value) -> bool {
         let Some([update]) = updates.as_array().map(Vec::as_slice) else {
             return false;
@@ -146,57 +270,18 @@ pub mod host {
         };
         let old = field("prevVersion");
         let new = field("newVersion");
-        if !super::metadata(
-            eco,
-            group,
-            update["maintainerChanges"] == false,
-            field("dependencyType"),
-        ) || !super::version(
-            &old.split('.').collect::<Vec<_>>(),
-            &new.split('.').collect::<Vec<_>>(),
-            field("updateType"),
-        ) {
-            return false;
-        }
         let head = &pull["head"];
         let signed = &commit["commit"];
         let branch = head["ref"].as_str().unwrap_or_default();
         let Some(sha) = head["sha"].as_str() else {
             return false;
         };
-        if !super::origin(
-            pull["commits"] == 1,
-            sha,
-            commit["sha"].as_str().unwrap_or_default(),
-            branch.starts_with(&format!("dependabot/{eco}/")),
-            commit["author"]["login"].as_str().unwrap_or_default(),
-            signed["verification"]["verified"] == true,
-        ) {
-            return false;
-        }
-        let dependency = field("dependencyName");
         let path = field("directory");
-        if dependency.is_empty() || !path.starts_with('/') {
-            return false;
-        }
         let message = signed["message"].as_str().unwrap_or_default();
         let mut bumps = message.split('\n').filter_map(bump);
         let Some((name, from, to)) = bumps.next() else {
             return false;
         };
-        if !super::message(
-            1 + bumps.take(1).count(),
-            name,
-            dependency,
-            from,
-            old,
-            to,
-            new,
-            message.matches("\n- dependency-name: ").count(),
-            message.contains("dependency-group:"),
-        ) {
-            return false;
-        }
         let Some(files) = commit["files"].as_array() else {
             return false;
         };
@@ -208,28 +293,53 @@ pub mod host {
         let actual = format!("/{parent}");
         let qualified = format!("{}/{base}", actual.trim_end_matches('/'));
         let prefix = format!("dependabot/{eco}{}/", path.trim_end_matches('/'));
-        if !super::directory(
-            base,
-            field("targetBranch"),
-            path,
-            &actual,
-            &qualified,
-            branch.starts_with(&prefix),
-            !files.is_empty(),
-            pull["changed_files"] == files.len(),
-        ) {
-            return false;
-        }
-        files.iter().all(|f| {
-            let filename = f["filename"].as_str().unwrap_or_default();
-            let (dir, name) = split_file(filename);
-            super::file(
+        super::eligible(
+            &super::Update {
                 eco,
-                f["status"].as_str().unwrap_or_default(),
-                dir == parent && (!parent.is_empty() || filename == name),
+                group,
+                unchanged: update["maintainerChanges"] == false,
+                kind: field("dependencyType"),
+                old,
+                new,
+                previous: &old.split('.').collect::<Vec<_>>(),
+                next: &new.split('.').collect::<Vec<_>>(),
+                level: field("updateType"),
+                dependency: field("dependencyName"),
+                path,
+                target: field("targetBranch"),
+            },
+            &super::Commit {
+                single: pull["commits"] == 1,
+                head: sha,
+                observed: commit["sha"].as_str().unwrap_or_default(),
+                branch: branch.starts_with(&format!("dependabot/{eco}/")),
+                login: commit["author"]["login"].as_str().unwrap_or_default(),
+                signed: signed["verification"]["verified"] == true,
+                bumps: 1 + bumps.take(1).count(),
                 name,
-            )
-        })
+                from,
+                to,
+                entries: message.matches("\n- dependency-name: ").count(),
+                grouped: message.contains("dependency-group:"),
+                base,
+                actual: &actual,
+                qualified: &qualified,
+                matching_ref: branch.starts_with(&prefix),
+                parent,
+                expected: pull["changed_files"].as_u64(),
+            },
+            files,
+            |f| {
+                let path = f["filename"].as_str().unwrap_or_default();
+                let (parent, name) = split_file(path);
+                super::Change {
+                    path,
+                    parent,
+                    name,
+                    status: f["status"].as_str().unwrap_or_default(),
+                }
+            },
+        )
     }
 
     // verus-boundary 3e5af54846a4017c6a1976b57407f42b4f736e1ddf016f9f668f31103e22d0d6 Decode GitHub update inputs and render the admission result.
