@@ -1779,6 +1779,65 @@ fn release_plan_requires_an_eligible_landing_and_two_fixed_merge_parents() {
     expect_recipe(merge_parent_matches(true,true,true,true,true));
     expect_recipe(!merge_parent_matches(true,true,true,true,false));
     expect_recipe(!merge_parent_matches(true,false,true,true,true));
+    expect_recipe(!merge_parent_matches(false,true,true,true,true));
+    expect_recipe(!merge_parent_matches(true,true,false,true,true));
+    expect_recipe(!merge_parent_matches(true,true,true,false,true));
+}
+
+#[cfg(verus_keep_ghost)]
+fn codeql_association_is_unique_even_for_a_late_match() {
+    use policy::template_plan::unique_landing;
+    let none = unique_landing(100, |_:usize| -> (ok:bool) ensures !ok { false });
+    assert(none == Ok(None));
+    let at_end = |i:usize| -> (ok:bool) ensures ok == (i == 100) { i == 100 };
+    let last = unique_landing(101, at_end);
+    assert(!at_end.ensures((100usize,), false));
+    if let Ok(Some(k)) = last {
+        assert(at_end.ensures((k,), true));
+    }
+    assert(last == Ok(Some(100usize)));
+    let tail = |i:usize| -> (ok:bool) ensures ok == (i >= 99) { i >= 99 };
+    let two = unique_landing(101, tail);
+    assert(!tail.ensures((99usize,), false));
+    assert(!tail.ensures((100usize,), false));
+    assert(two matches Err(e) && e@ == "ambiguous landed dependency pull request"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn codeql_run_and_pr_detail_keep_the_same_landing(sha: &[u8])
+    requires sha.len() == 40 && delivery::lower_hex(sha@),
+{
+    use policy::template_plan::{codeql_source, dependency_landing, merge_detail, requested_attempt};
+    let run = [Some("dynamic/github-code-scanning/codeql"),Some("dynamic"),Some("dev"),
+        Some("completed"),Some("success")];
+    let same = requested_attempt(Some(2),Some(1),2,1,"wrong");
+    let changed = requested_attempt(Some(3),Some(1),2,1,"wrong");
+    let absent = requested_attempt(Some(2),None,2,1,"wrong");
+    assert(same == Ok(()) && changed == Err("wrong") && absent == Err("wrong"));
+    let accepted = codeql_source(true,&run,sha);
+    let foreign = codeql_source(false,&run,sha);
+    assert(accepted && !foreign);
+    let fields = [Some("commit"),Some("repo"),Some("dev"),Some("dependabot[bot]"),Some("time")];
+    let landed = dependency_landing(&fields,"repo","commit");
+    assert(landed);
+    let actor = Some("github-actions[bot]");
+    let both = merge_detail(Some(7),7,Some(true),landed,actor,actor);
+    let manual = merge_detail(Some(7),7,Some(true),landed,actor,None);
+    let stale = merge_detail(Some(8),7,Some(true),landed,None,None);
+    let missing = merge_detail(Some(7),7,None,landed,actor,actor);
+    assert(both == Ok(true) && manual == Ok(false) && stale.is_err() && missing.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn codeql_result_keeps_git_parent_order(base: &str, head: &str)
+    requires base@ != head@, base.spec_bytes().len() == 40, head.spec_bytes().len() == 40,
+        delivery::lower_hex(base.spec_bytes()), delivery::lower_hex(head.spec_bytes()),
+{
+    use policy::template_plan::bound_parents;
+    let valid = bound_parents(&[base,head],Some("merge"),"merge",Some("repo"),"repo",Some(head));
+    assert(valid == Ok((base,head)));
+    let reversed = bound_parents(&[head,base],Some("merge"),"merge",Some("repo"),"repo",Some(head));
+    assert(reversed.is_err());
 }
 
 

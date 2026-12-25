@@ -9155,6 +9155,197 @@ mod dependency_landing {
     }
 
     #[test]
+    fn recovery_rejects_a_different_run_even_when_the_attempt_matches() {
+        let mut replay = Replay::new();
+        let mut run = fixture()["run"].clone();
+        run["id"] = json!(3);
+        replay.read(true, "actions/runs/2/attempts/1".into(), &run);
+        let result = select_event(
+            &mut EventSource {
+                commands: &mut replay,
+                authenticated: true,
+            },
+            REPO,
+            "workflow_dispatch",
+            &json!({"inputs":{"codeql_attempt":"2/1"}}),
+            None,
+        );
+        assert_eq!(result.unwrap_err(), "unexpected CodeQL run or attempt");
+        replay.drained();
+    }
+
+    #[test]
+    fn codeql_source_rejects_wrong_identity_before_reading_associated_pulls() {
+        for (path, value) in [
+            ("/repository/full_name", "other/repo"),
+            ("/head_repository/full_name", "other/repo"),
+            ("/path", "another/workflow"),
+            ("/event", "push"),
+            ("/head_branch", "main"),
+            ("/status", "queued"),
+            ("/conclusion", "failure"),
+            ("/head_sha", "bad"),
+        ] {
+            let mut run = fixture()["run"].clone();
+            *run.pointer_mut(path).unwrap() = json!(value);
+            let mut replay = Replay::new();
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                "workflow_run",
+                &json!({"workflow_run":run}),
+                None,
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                "expected a successful CodeQL run on this repository's dev branch",
+                "{path}"
+            );
+            replay.drained();
+        }
+    }
+
+    #[test]
+    fn dependency_association_requires_one_match_across_all_pages_before_reading_details() {
+        let data = fixture();
+        let run = &data["run"];
+        let sha = run["head_sha"].as_str().unwrap();
+        let row = &data["associated"][0];
+        let mut other = row.clone();
+        other["base"]["ref"] = json!("main");
+        for case in ["absent", "manual", "later", "duplicate", "missing-number"] {
+            let mut replay = Replay::new();
+            let (name, event) = if case == "manual" {
+                replay.read(true, format!("actions/runs/{}/attempts/1", run["id"]), run);
+                (
+                    "workflow_dispatch",
+                    json!({"inputs":{"codeql_attempt":format!("{}/1", run["id"])}}),
+                )
+            } else {
+                ("workflow_run", json!({"workflow_run":run}))
+            };
+            let mut page = vec![other.clone(); 100];
+            if matches!(case, "duplicate" | "missing-number") {
+                page[99] = row.clone();
+                if case == "missing-number" {
+                    page[99]["number"] = Value::Null;
+                }
+            }
+            replay.read(
+                true,
+                format!("commits/{sha}/pulls?per_page=100&page=1"),
+                &json!(page),
+            );
+            let last = if matches!(case, "absent" | "manual") {
+                json!([])
+            } else {
+                json!([row])
+            };
+            replay.read(
+                true,
+                format!("commits/{sha}/pulls?per_page=100&page=2"),
+                &last,
+            );
+            if case == "later" {
+                replay.read(true, "pulls/108".into(), &data["pull"]);
+                replay.read(true, format!("git/commits/{sha}"), &data["commit"]);
+            }
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                name,
+                &event,
+                None,
+            );
+            match case {
+                "absent" => assert_eq!(result.unwrap(), None),
+                "manual" => assert_eq!(
+                    result.unwrap_err(),
+                    "recovery requires a landed dependency merge by GitHub Actions"
+                ),
+                "later" => assert_eq!(result.unwrap().unwrap()["pr"], 108),
+                _ => assert_eq!(
+                    result.unwrap_err(),
+                    "ambiguous landed dependency pull request"
+                ),
+            }
+            replay.drained();
+        }
+    }
+
+    #[test]
+    fn dependency_merge_rechecks_detail_before_reading_the_commit_and_binds_the_second_parent() {
+        let data = fixture();
+        let sha = data["run"]["head_sha"].as_str().unwrap();
+        for (path, value, stop) in [
+            ("/pull/number", json!(109), "detail"),
+            ("/pull/merged", json!(false), "detail"),
+            ("/pull/merged_at", json!(""), "detail"),
+            ("/pull/merge_commit_sha", json!("a".repeat(40)), "detail"),
+            ("/pull/base/repo/full_name", json!("other/repo"), "detail"),
+            ("/pull/base/ref", json!("main"), "detail"),
+            ("/pull/user/login", json!("other"), "detail"),
+            ("/pull/merged_by/login", json!("other"), "ignore"),
+            (
+                "/pull/auto_merge/enabled_by/login",
+                json!("other"),
+                "ignore",
+            ),
+            ("/pull/head/repo/full_name", json!("other/repo"), "parents"),
+            ("/commit/sha", json!("a".repeat(40)), "parents"),
+            ("/commit/parents/0/sha", json!("invalid"), "parents"),
+            (
+                "/commit/parents",
+                json!([data["commit"]["parents"][1], data["commit"]["parents"][0]]),
+                "parents",
+            ),
+        ] {
+            let mut changed = data.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            let mut replay = Replay::new();
+            replay.read(
+                true,
+                format!("commits/{sha}/pulls?per_page=100&page=1"),
+                &data["associated"],
+            );
+            replay.read(true, "pulls/108".into(), &changed["pull"]);
+            if stop == "parents" {
+                replay.read(true, format!("git/commits/{sha}"), &changed["commit"]);
+            }
+            let result = select_event(
+                &mut EventSource {
+                    commands: &mut replay,
+                    authenticated: true,
+                },
+                REPO,
+                "workflow_run",
+                &json!({"workflow_run":data["run"]}),
+                None,
+            );
+            match stop {
+                "detail" => assert_eq!(
+                    result.unwrap_err(),
+                    "pull request does not identify this merge",
+                    "{path}"
+                ),
+                "ignore" => assert_eq!(result.unwrap(), None, "{path}"),
+                _ => assert_eq!(
+                    result.unwrap_err(),
+                    "Git merge parents do not bind the dependency pull request head",
+                    "{path}"
+                ),
+            }
+            replay.drained();
+        }
+    }
+
+    #[test]
     fn fixed_codeql_event_and_manual_attempt_select_the_same_parents() {
         let data = fixture();
         let run = &data["run"];

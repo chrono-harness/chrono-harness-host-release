@@ -10,6 +10,10 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
+use super::delivery::text_fields;
+#[cfg(verus_keep_ghost)]
+use super::delivery::text_pair;
+
 verus! {
 pub enum LandingInvocation { Codeql, PullCheck, Invalid }
 
@@ -368,9 +372,138 @@ pub fn actions_merged(merger: bool, automatic: bool) -> (accepted: bool)
     ensures accepted == (merger && automatic),
 { merger && automatic }
 
+/// CodeQL is a dynamic run. The normal release workflow accepts different events.
+pub(crate) fn codeql_source(repositories: bool, fields: &[Option<&str>; 5], revision: &[u8]) -> (ok: bool)
+    ensures ok == (repositories
+        && text_pair((fields@[0], "dynamic/github-code-scanning/codeql"))
+        && text_pair((fields@[1], "dynamic")) && text_pair((fields@[2], "dev"))
+        && text_pair((fields@[3], "completed")) && text_pair((fields@[4], "success"))
+        && revision.len() == 40 && super::delivery::lower_hex(revision@)),
+{
+    let pairs = [(fields[0], "dynamic/github-code-scanning/codeql"),
+        (fields[1], "dynamic"), (fields[2], "dev"), (fields[3], "completed"),
+        (fields[4], "success")];
+    let valid = text_fields(&pairs);
+    proof {
+        if !valid {
+            let i = choose|i:int| 0 <= i < pairs.len() && !text_pair(pairs@[i]);
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+        }
+    }
+    repositories && valid && super::component_pin::source_commit(revision)
+}
+
+/// The associated row and the subsequently fetched PR must describe the same landing.
+pub(crate) fn dependency_landing(fields: &[Option<&str>; 5], repo: &str, revision: &str) -> (ok: bool)
+    ensures ok == (text_pair((fields@[0], revision)) && text_pair((fields@[1], repo))
+        && text_pair((fields@[2], "dev")) && text_pair((fields@[3], "dependabot[bot]"))
+        && fields@[4] is Some && fields@[4].unwrap()@ != ""@),
+{
+    let pairs = [(fields[0], revision), (fields[1], repo),
+        (fields[2], "dev"), (fields[3], "dependabot[bot]")];
+    let valid = text_fields(&pairs);
+    proof {
+        if !valid {
+            let i = choose|i:int| 0 <= i < pairs.len() && !text_pair(pairs@[i]);
+            assert(i == 0 || i == 1 || i == 2 || i == 3);
+        }
+    }
+    valid && match fields[4] { Some(time) => !super::same_text(time, ""), None => false }
+}
+
+/// Stop at the second match, before decoding a PR number or requesting its details.
+pub(crate) fn unique_landing<F: Fn(usize) -> bool>(len: usize, eligible: F)
+    -> (out: Result<Option<usize>, &'static str>)
+    requires forall|i: usize| i < len ==> eligible.requires((i,)),
+    ensures match out {
+        Ok(None) => forall|i:usize| i < len ==> eligible.ensures((i,), false),
+        Ok(Some(k)) => k < len && eligible.ensures((k,), true)
+            && forall|i:usize| i < len && i != k ==> eligible.ensures((i,), false),
+        Err(e) => e@ == "ambiguous landed dependency pull request"@
+            && exists|a:usize,b:usize| a < b < len && eligible.ensures((a,), true) && eligible.ensures((b,), true),
+    },
+{
+    let mut found = None;
+    let mut i = 0usize;
+    while i < len
+        invariant
+            i <= len,
+            found is Some ==> found.unwrap() < i && eligible.ensures((found.unwrap(),), true),
+            forall|j: usize| j < len ==> eligible.requires((j,)),
+            forall|j: usize| j < i && found != Some(j) ==> #[trigger] eligible.ensures((j,), false),
+        decreases len - i,
+    {
+        let selected = eligible(i);
+        assert(eligible.ensures((i,), selected));
+        if selected {
+            if let Some(first) = found {
+                assert(eligible.ensures((first,), true));
+                assert(eligible.ensures((i,), true));
+                return Err("ambiguous landed dependency pull request");
+            }
+            found = Some(i);
+        }
+        i += 1;
+    }
+    assert(i == len);
+    Ok(found)
+}
+
+/// A stale detail is an error, while a merge without both Actions identities is ignored.
+pub(crate) fn merge_detail(number: Option<u64>, expected: u64, merged: Option<bool>,
+    landing: bool, merger: Option<&str>, enabled: Option<&str>) -> (out: Result<bool, &'static str>)
+    ensures out == (if number == Some(expected) && merged == Some(true) && landing {
+        Ok(text_pair((merger, "github-actions[bot]")) && text_pair((enabled, "github-actions[bot]")))
+    } else { Err("pull request does not identify this merge") }),
+{
+    if number != Some(expected) || merged != Some(true) || !landing {
+        return Err("pull request does not identify this merge");
+    }
+    Ok(actions_merged(text_fields(&[(merger, "github-actions[bot]")]),
+        text_fields(&[(enabled, "github-actions[bot]")])))
+}
+
+pub(crate) fn requested_attempt<'a>(id: Option<u64>, attempt: Option<u64>, run: u64,
+    requested: u64, mismatch: &'a str) -> (out: Result<(), &'a str>)
+    ensures out == (if id == Some(run) && attempt == Some(requested) { Ok(()) } else { Err(mismatch) }),
+{
+    let fields = [(id, run), (attempt, requested)];
+    if super::delivery::number_fields(&fields) {
+        Ok(())
+    } else {
+        proof {
+            let i = choose|i:int| 0 <= i < fields.len() && fields@[i].0 != Some(fields@[i].1);
+            assert(i == 0 || i == 1);
+        }
+        Err(mismatch)
+    }
+}
+
 pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: bool, same_repo: bool, head: bool) -> (valid: bool)
     ensures valid == (same_commit && two_parents && valid_ids && same_repo && head),
 { same_commit && two_parents && valid_ids && same_repo && head }
+
+/// Return the two parents in Git order only after binding the PR head to parent two.
+pub(crate) fn bound_parents<'a>(ids: &[&'a str], commit: Option<&str>, revision: &str,
+    head_repo: Option<&str>, repo: &str, head: Option<&str>) -> (out: Result<(&'a str, &'a str), &'static str>)
+    ensures
+        out.is_ok() == (ids.len() == 2 && text_pair((commit,revision)) && text_pair((head_repo,repo))
+            && text_pair((head,ids@[1])) && ids@[0].spec_bytes().len() == 40 && ids@[1].spec_bytes().len() == 40
+            && super::delivery::lower_hex(ids@[0].spec_bytes()) && super::delivery::lower_hex(ids@[1].spec_bytes())),
+        out.is_ok() ==> out.unwrap() == (ids@[0],ids@[1]),
+        out.is_err() ==> out.unwrap_err()@ == "Git merge parents do not bind the dependency pull request head"@,
+{
+    let error = "Git merge parents do not bind the dependency pull request head";
+    let two = ids.len() == 2;
+    if !two { return Err(error); }
+    let valid = super::component_pin::source_commit(ids[0].as_bytes())
+        && super::component_pin::source_commit(ids[1].as_bytes());
+    if !merge_parent_matches(text_fields(&[(commit,revision)]), two, valid,
+        text_fields(&[(head_repo,repo)]), text_fields(&[(head,ids[1])])) {
+        return Err(error);
+    }
+    Ok((ids[0],ids[1]))
+}
 
 pub(crate) enum PlanStart<T> { Ignore, Continue(Option<T>) }
 
@@ -714,9 +847,22 @@ pub mod host {
         ))
     }
 
-    // verus-boundary 7da27277d8f3040898dd0f8bf4adc088f2437e50005bdd3afa1cd4d49d07c845 Extract the preview, repository and revision fields from GitHub data.
+    // verus-boundary c7bfa106c74b300a7fea0359c4a503d0920e90e204eea139631ec5da2ba2e531 Borrow the two repository names from the GitHub response for text_fields.
     fn same_repo(run: &Value, repo: &str) -> bool {
-        run["repository"]["full_name"] == repo && run["head_repository"]["full_name"] == repo
+        delivery::text_fields(&[
+            (run["repository"]["full_name"].as_str(), repo),
+            (run["head_repository"]["full_name"].as_str(), repo),
+        ])
+    }
+    // verus-boundary 59395a1bc6b3e426dcc429b4c4feec79fcb018d8712375f97fb92a493bd8ee5c Borrow the merge, base, actor and timestamp fields of either GitHub PR representation.
+    fn landing_fields(pr: &Value) -> [Option<&str>; 5] {
+        [
+            pr["merge_commit_sha"].as_str(),
+            pr["base"]["repo"]["full_name"].as_str(),
+            pr["base"]["ref"].as_str(),
+            pr["user"]["login"].as_str(),
+            pr["merged_at"].as_str(),
+        ]
     }
     // verus-boundary 68f5ecb48bde5d6b492bfb6149d746a1444dc4ac97b7bbd619c727ea3ad11842 Extract the preview, repository and revision fields from GitHub data.
     fn sha(s: &str) -> bool {
@@ -1048,7 +1194,7 @@ pub mod host {
         fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
             self.checked_attempt(repo, run, attempt, "different run or attempt")
         }
-        // verus-boundary 0787a4cb4643cc4b895aea7684023f6db74468ce594a75d07a02c54270401042 Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary b97055d74639bf2396670f84d4e623a7430184f5b990075997de3ac632766155 Read the requested GitHub attempt and pass both observed identifiers to requested_attempt.
         fn checked_attempt(
             &mut self,
             repo: &str,
@@ -1057,13 +1203,16 @@ pub mod host {
             mismatch: &str,
         ) -> Result<Value, String> {
             let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
-            check(
-                result["id"] == run && result["run_attempt"] == attempt,
+            super::requested_attempt(
+                result["id"].as_u64(),
+                result["run_attempt"].as_u64(),
+                run,
+                attempt,
                 mismatch,
             )?;
             Ok(result)
         }
-        // verus-boundary 1e1de33b5d3208e381ebcaa42f9d819cd69e6a4642e5c7a20011fa3cd9577f3c Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary dbf16bf052cd0a978a03c479ecbd44f3929e399e704dfc3ea6ec5db96b08a49e Supply PR and commit fields to merge_detail and bound_parents and serialize the selected parents.
         fn verified_merge(
             &mut self,
             repo: &str,
@@ -1071,20 +1220,14 @@ pub mod host {
             revision: &str,
             pr: &Value,
         ) -> Result<Option<Value>, String> {
-            check(
-                pr["number"] == n
-                    && pr["merged"] == true
-                    && pr["merged_at"].as_str().is_some_and(|d| !d.is_empty())
-                    && pr["merge_commit_sha"] == revision
-                    && pr["base"]["repo"]["full_name"] == repo
-                    && pr["base"]["ref"] == "dev"
-                    && pr["user"]["login"] == "dependabot[bot]",
-                "pull request does not identify this merge",
-            )?;
-            if !super::actions_merged(
-                pr["merged_by"]["login"] == "github-actions[bot]",
-                pr["auto_merge"]["enabled_by"]["login"] == "github-actions[bot]",
-            ) {
+            if !super::merge_detail(
+                pr["number"].as_u64(),
+                n,
+                pr["merged"].as_bool(),
+                super::dependency_landing(&landing_fields(pr), repo, revision),
+                pr["merged_by"]["login"].as_str(),
+                pr["auto_merge"]["enabled_by"]["login"].as_str(),
+            )? {
                 return Ok(None);
             }
             let commit = self.get(repo, &format!("git/commits/{revision}"))?;
@@ -1095,51 +1238,41 @@ pub mod host {
                 .iter()
                 .map(|p| field(p, "sha"))
                 .collect::<Result<_, _>>()?;
-            check(
-                super::merge_parent_matches(
-                    commit["sha"] == revision,
-                    ids.len() == 2,
-                    ids.iter().all(|id| sha(id)),
-                    pr["head"]["repo"]["full_name"] == repo,
-                    ids.get(1)
-                        .copied()
-                        .is_some_and(|id| pr["head"]["sha"] == id),
-                ),
-                "Git merge parents do not bind the dependency pull request head",
+            let (base, head) = super::bound_parents(
+                &ids,
+                commit["sha"].as_str(),
+                revision,
+                pr["head"]["repo"]["full_name"].as_str(),
+                repo,
+                pr["head"]["sha"].as_str(),
             )?;
-            Ok(Some(
-                json!({"pr":n,"base":ids[0],"head":ids[1],"sha":revision}),
-            ))
+            Ok(Some(json!({"pr":n,"base":base,"head":head,"sha":revision})))
         }
-        // verus-boundary 94f92c29562e4767b0f4be33e64ae94c598481497d9dd2d7c1f3e7844c3ce03d Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary cee162a1a1c37b97e4b4a42d3e48c4643e9f6f62522c95773ca0acb2339591b7 Decode the run, read associated PR pages for unique_landing and fetch the selected detail.
         fn codeql_select(&mut self, repo: &str, run: &Value) -> Result<Option<Value>, String> {
             let revision = field(run, "head_sha")?;
             check(
-                same_repo(run, repo)
-                    && run["path"] == "dynamic/github-code-scanning/codeql"
-                    && run["event"] == "dynamic"
-                    && run["head_branch"] == "dev"
-                    && run["status"] == "completed"
-                    && run["conclusion"] == "success"
-                    && sha(revision),
+                super::codeql_source(
+                    same_repo(run, repo),
+                    &[
+                        run["path"].as_str(),
+                        run["event"].as_str(),
+                        run["head_branch"].as_str(),
+                        run["status"].as_str(),
+                        run["conclusion"].as_str(),
+                    ],
+                    revision.as_bytes(),
+                ),
                 "expected a successful CodeQL run on this repository's dev branch",
             )?;
             let rows = self.all_pages(repo, &format!("commits/{revision}/pulls"))?;
-            let mut matching = rows.iter().filter(|p| {
-                p["merge_commit_sha"] == revision
-                    && p["merged_at"].as_str().is_some_and(|d| !d.is_empty())
-                    && p["base"]["ref"] == "dev"
-                    && p["base"]["repo"]["full_name"] == repo
-                    && p["user"]["login"] == "dependabot[bot]"
-            });
-            let Some(first) = matching.next() else {
+            let Some(index) = super::unique_landing(rows.len(), |i| {
+                super::dependency_landing(&landing_fields(&rows[i]), repo, revision)
+            })?
+            else {
                 return Ok(None);
             };
-            check(
-                matching.next().is_none(),
-                "ambiguous landed dependency pull request",
-            )?;
-            let n = integer(first, "number")?;
+            let n = integer(&rows[index], "number")?;
             let pr = self.get(repo, &format!("pulls/{n}"))?;
             self.verified_merge(repo, n, revision, &pr)
         }
