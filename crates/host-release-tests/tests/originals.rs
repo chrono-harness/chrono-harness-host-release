@@ -3190,6 +3190,94 @@ fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) ->
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let methods = recipe_files(&root, release_inputs());
+    for tool in ["chrono-judge-registration", "gh", "git"] {
+        mock(&root, tool);
+    }
+    let config = json!({"schema":"chrono-release-delivery/v1",
+        "publication":{"repository":"x/y","workflow_id":87,"workflow_path":".github/workflows/check.yml",
+            "branch":"dev","stable_branch":"main"},
+        "packages":{},"frontend":"cli","tools":{"gh":"gh","git":"git"},"curl":"curl",
+        "installation":{"publisher":"p","directory":"bin","shell":"sh"}});
+    let git = |args: &[&str], stdout: &str, exit: i32| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":exit});
+    let vars = [
+        ("CHRONO_RELEASE_RUN", "42"),
+        ("CHRONO_RELEASE_ATTEMPT", "2"),
+        ("CHRONO_RELEASE_JOB", "deliver"),
+        ("CHRONO_RELEASE_CHANNEL", "build"),
+        ("CHRONO_RELEASE_DEPENDENCIES", "{}"),
+    ];
+    let mismatch = "E_RELEASE_DELIVERY: delivery platform or tool registration mismatch";
+    for (dir, expected, count) in [
+        ("extra-platform", mismatch, 0),
+        ("missing-tool", mismatch, 0),
+        ("other-tool", mismatch, 0),
+        ("wrong-schema", mismatch, 0),
+        (
+            "failed-source",
+            "E_RELEASE_DELIVERY: original git exited 37",
+            1,
+        ),
+        (
+            "dirty",
+            "E_RELEASE_DELIVERY: delivery requires fixed clean source",
+            3,
+        ),
+        ("clean", "missing delivery frontend", 3),
+    ] {
+        let mut cfg = config.clone();
+        match dir {
+            "extra-platform" => {
+                cfg["packages"]["mac"] = json!({"platform":"aarch64","directory":"mac"})
+            }
+            "missing-tool" => cfg["tools"] = json!({"git":"git"}),
+            "other-tool" => cfg["tools"] = json!({"other":"gh","git":"git"}),
+            "wrong-schema" => cfg["schema"] = json!("chrono-release-delivery/v2"),
+            _ => {}
+        }
+        fs::write(root.join("config"), cfg.to_string()).unwrap();
+        let calls = [
+            git(
+                &["rev-parse", "HEAD"],
+                &"a".repeat(40),
+                if count == 3 { 0 } else { 37 },
+            ),
+            git(&["rev-parse", "HEAD^{tree}"], &"b".repeat(40), 0),
+            git(
+                &["status", "--porcelain", "--untracked-files=normal"],
+                if dir == "dirty" { " M src" } else { "" },
+                0,
+            ),
+        ];
+        let mut script = json!({"job":"deliver","units":calls});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(&root, ".", &[dir, "--deliver", "config"], b"", &vars);
+        assert_eq!(out.status.code(), Some(2), "{dir}: {out:?}");
+        let record: Value =
+            serde_json::from_slice(&fs::read(root.join(dir).join("receipt.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["failure"], expected, "{dir}: {out:?}");
+        assert_eq!(record["status"], "failed");
+        assert_eq!(record["processes"].as_array().unwrap().len(), count);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            count.to_string()
+        );
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{expected}\n")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

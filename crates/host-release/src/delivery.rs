@@ -110,16 +110,36 @@ pub(crate) fn origin_assets<'a, A, E, F>(expected:&[&str], actual:&[&'a str], mi
                 && actual[i]@ == expected[i]@ && read.ensures((actual[i],),Ok(rows@[i].1)),
         out matches Err(e) ==> (e == mismatch && (expected.len() != actual.len()
             || exists|i:int| 0 <= i < actual.len() && i < expected.len() && actual[i]@ != expected[i]@))
-            || exists|i:int| 0 <= i < actual.len() && #[trigger] read.ensures((actual[i],),Err(e))
-                && forall|j:int| 0 <= j < i ==> #[trigger] asset_read(read,actual[j]),
+            || inventory_error(read,actual@,e),
 {
     if !recipe::ordered_members(actual,expected) { return Err(mismatch); }
+    read_inventory(actual,read)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn inventory_error<'a,A,E,F:Fn(&'a str)->Result<A,E>>(
+    read:F, actual:Seq<&'a str>, error:E) -> bool {
+    exists|i:int| 0 <= i < actual.len() && #[trigger] read.ensures((actual[i],),Err(error))
+        && forall|j:int| 0 <= j < i ==> #[trigger] asset_read(read,actual[j])
+}
+
+/// Process the supplied map keys in order, stopping at the first error.
+/// The current delivery already checked these keys against the recipe.
+pub(crate) fn read_inventory<'a, A, E, F>(actual:&[&'a str], read:F)
+    -> (out:Result<Vec<(&'a str,A)>,E>)
+    where F:Fn(&'a str)->Result<A,E>,
+    requires forall|i:int| 0 <= i < actual.len() ==> #[trigger] read.requires((actual[i],)),
+    ensures match out {
+        Ok(rows) => rows.len() == actual.len()
+            && forall|i:int| 0 <= i < actual.len() ==> (#[trigger] rows@[i]).0 == actual[i]
+                && read.ensures((actual[i],),Ok(rows@[i].1)),
+        Err(e) => inventory_error(read,actual@,e),
+    },
+{
     let mut rows:Vec<(&'a str,A)> = Vec::new();
     let mut i = 0;
     while i < actual.len()
         invariant i <= actual.len(), rows.len() == i,
-            actual.len() == expected.len(),
-            forall|j:int| 0 <= j < actual.len() ==> actual[j]@ == expected[j]@,
             forall|j:int| 0 <= j < actual.len() ==> #[trigger] read.requires((actual[j],)),
             forall|j:int| 0 <= j < rows.len() ==> (#[trigger] rows@[j]).0 == actual[j]
                 && read.ensures((actual[j],),Ok(rows@[j].1)),
@@ -132,6 +152,8 @@ pub(crate) fn origin_assets<'a, A, E, F>(expected:&[&str], actual:&[&'a str], mi
             assert forall|j:int| 0 <= j < i implies #[trigger] asset_read(read,actual[j]) by {
                 assert(read.ensures((actual[j],),Ok(rows@[j].1)));
             }
+            assert(read.ensures((actual[i as int],),Err(e)));
+            assert(inventory_error(read,actual@,e));
             return Err(e);
         }};
         rows.push((name,value));
@@ -139,6 +161,167 @@ pub(crate) fn origin_assets<'a, A, E, F>(expected:&[&str], actual:&[&'a str], mi
     }
     Ok(rows)
 }
+
+/// The current source is fixed before this point. Only a stable release
+/// may read the selected preview and its package inventory.
+pub(crate) fn load_promotion<T,E,F>(channel:&Channel, prepare:F) -> (out:Result<Option<T>,E>)
+    where F:FnOnce()->Result<T,E>,
+    requires channel is Stable ==> prepare.requires(()),
+    ensures match out {
+        Ok(None) => !(channel is Stable),
+        Ok(Some(p)) => channel is Stable && prepare.ensures((),Ok(p)),
+        Err(e) => channel is Stable && prepare.ensures((),Err(e)),
+    },
+{
+    if matches!(route(channel,true), Route::PromotePreview) {
+        Ok(Some(prepare()?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The recipe and package keys come from ordered maps. Check the names,
+/// not just their number, before opening any source or package.
+pub(crate) fn registered_delivery(schema:&str, platforms:&[&str], expected:&[&str], tools:&[&str])
+    -> (ok:bool)
+    ensures ok == (schema@ == "chrono-release-delivery/v1"@
+        && platforms.len() == expected.len()
+        && (forall|i:int| 0 <= i < platforms.len() ==> platforms[i]@ == expected[i]@)
+        && tools.len() == 2 && tools[0]@ == "gh"@ && tools[1]@ == "git"@),
+{
+    delivery_inputs(str::eq(schema,"chrono-release-delivery/v1"),
+        recipe::ordered_members(platforms,expected),recipe::ordered_members(tools,&["gh","git"]))
+}
+
+/// A promotion already pins the producer. Only a fresh package can
+/// consult the current run. The verifier receives that exact selection.
+pub(crate) fn selected_package<'a,S,T,E,F,V>(prior:Option<S>, job:&'a str, run:&'a str,
+    attempt:&'a str, select:F, verify:V) -> (out:Result<T,E>)
+    where F:FnOnce(&'a str,&'a str,&'a str)->Result<S,E>, V:FnOnce(S)->Result<T,E>,
+    requires
+        prior is None ==> select.requires((job,run,attempt)),
+        forall|s:S| (prior == Some(s) || (prior is None && select.ensures((job,run,attempt),Ok(s))))
+            ==> #[trigger] verify.requires((s,)),
+    ensures match prior {
+        Some(s) => verify.ensures((s,),out),
+        None => (out matches Err(e) && select.ensures((job,run,attempt),Err(e)))
+            || exists|s:S| #[trigger] select.ensures((job,run,attempt),Ok(s)) && verify.ensures((s,),out),
+    },
+{
+    let selected = match prior {
+        Some(s) => s,
+        None => {
+            let result = select(job,run,attempt);
+            assert(select.ensures((job,run,attempt),result));
+            result?
+        },
+    };
+    verify(selected)
+}
+
+pub(crate) fn package_name(asset:&str, platform:&str) -> (out:String)
+    ensures out@ == asset@ + "-"@ + platform@,
+{
+    let mut name = asset.to_string();
+    name.push_str("-");
+    name.push_str(platform);
+    name
+}
+
+pub(crate) open spec fn header_size(from:Option<&str>) -> int {
+    if from is Some { 5int } else { 1int }
+}
+
+
+pub(crate) open spec fn assemble_input(args:Seq<String>, offset:int, inputs:Seq<&str>, i:int) -> bool {
+    args[offset+2*i]@ == "--input"@ && args[offset+2*i+1]@ == inputs[i]@
+}
+
+/// Keep each path as a separate argument, in package verification order.
+/// Version substitution belongs exclusively to preview promotion.
+pub(crate) fn assemble_args(from:Option<&str>, version:&str, inputs:&[&str], output:&str,
+    repo:&str, curl:&str) -> (args:Vec<String>)
+    ensures
+        args@[0]@ == "assemble"@,
+        args.len() == header_size(from) + 2*inputs.len() + 6,
+        from matches Some(v) ==> args@[1]@ == "--from-version"@ && args@[2]@ == v@
+            && args@[3]@ == "--version"@ && args@[4]@ == version@,
+        forall|i:int| 0 <= i < inputs.len() ==>
+            #[trigger] assemble_input(args@, header_size(from), inputs@, i),
+        args@[args.len()-6]@ == "--output"@ && args@[args.len()-5]@ == output@,
+        args@[args.len()-4]@ == "--base-url"@ && args@[args.len()-3]@
+            == "https://github.com/"@ + repo@ + "/releases/download/"@ + version@,
+        args@[args.len()-2]@ == "--curl"@ && args@[args.len()-1]@ == curl@,
+{
+    let mut args = vec!["assemble".to_string()];
+    if let Some(v) = from {
+        args.push("--from-version".to_string());
+        args.push(v.to_string());
+        args.push("--version".to_string());
+        args.push(version.to_string());
+    }
+    let ghost prefix = args@;
+    let mut i = 0;
+    while i < inputs.len()
+        invariant i <= inputs.len(), args.len() == prefix.len() + 2*i,
+            args@.take(prefix.len() as int) == prefix,
+            forall|j:int| 0 <= j < i ==> #[trigger] assemble_input(args@, prefix.len() as int, inputs@, j),
+        decreases inputs.len() - i,
+    {
+        let ghost before = args@;
+        args.push("--input".to_string());
+        args.push(inputs[i].to_string());
+        assert(args@.take(prefix.len() as int) =~= prefix);
+        assert forall|j:int| 0 <= j <= i implies #[trigger] assemble_input(args@,prefix.len() as int,inputs@,j) by {
+            if j < i { assert(assemble_input(before,prefix.len() as int,inputs@,j)); }
+        }
+        i += 1;
+    }
+    let ghost body = args@;
+    assert(body[0] == prefix[0]);
+    proof { if from is Some {
+        assert(body[1] == prefix[1] && body[2] == prefix[2]);
+        assert(body[3] == prefix[3] && body[4] == prefix[4]);
+    } }
+    let mut url = "https://github.com/".to_string();
+    url.push_str(repo);
+    url.push_str("/releases/download/");
+    url.push_str(version);
+    args.push("--output".to_string());
+    args.push(output.to_string());
+    args.push("--base-url".to_string());
+    args.push(url);
+    args.push("--curl".to_string());
+    args.push(curl.to_string());
+    assert forall|j:int| 0 <= j < inputs.len() implies
+        #[trigger] assemble_input(args@,prefix.len() as int,inputs@,j) by {
+        assert(assemble_input(body,prefix.len() as int,inputs@,j));
+    }
+    args
+}
+
+/// The JSON adapter supplies raw fields, including absent or mistyped ones.
+pub(crate) fn assembled(fields:&[Option<&str>;3], version:&str, commit:&str, tree:&str,
+    platforms:&[&str], expected:&[&str]) -> (ok:bool)
+    ensures ok == (policy::text_pair((fields[0],version)) && policy::text_pair((fields[1],commit))
+        && policy::text_pair((fields[2],tree)) && platforms.len() == expected.len()
+        && forall|i:int| 0 <= i < platforms.len() ==> platforms[i]@ == expected[i]@),
+{
+    policy::text_fields(&[(fields[0],version),(fields[1],commit),(fields[2],tree)])
+        && recipe::ordered_members(platforms,expected)
+}
+
+pub(crate) fn publication_route(channel:&Channel, commit:&str, tree:&str, current:&str, current_tree:&str)
+    -> (r:Route)
+    ensures
+        (r is Reject) == (current@ != commit@ || current_tree@ != tree@),
+        (r is AssembleOnly) == (current@ == commit@ && current_tree@ == tree@ && channel is Build),
+        (r is PublishPreview) == (current@ == commit@ && current_tree@ == tree@ && channel is Preview),
+        (r is PromotePreview) == (current@ == commit@ && current_tree@ == tree@ && channel is Stable),
+{
+    route(channel, str::eq(current,commit) && str::eq(current_tree,tree))
+}
+
 
 pub enum Route { AssembleOnly, PublishPreview, PromotePreview, Reject }
 
@@ -305,7 +488,7 @@ pub fn select(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fd7520e98e5c476b1a6eb3c65eb8029ea74b33cf27c24cbdfa50263b9e69e235 Open the platform package and original streams for passed_unit, original_spans, package_matches and file comparisons.
+// verus-boundary 74efebbacafaaf2f6532d0eb96e203f8d23ca5b7f7717e7b98f0da2b468e83a8 Open the platform package and original streams for passed_unit, original_spans, package_name, package_matches and file comparisons.
 pub fn verify_package(
     root: &Path,
     loaded: &Loaded,
@@ -370,7 +553,7 @@ pub fn verify_package(
         ));
     }
     for (asset, declared) in members {
-        let name = format!("{asset}-{}", package.platform);
+        let name = package_name(asset, &package.platform);
         let file = no_symlink_parents(&directory, &name)?;
         let (sha, size) = file_identity(&file)?;
         let observed = &report["package"]["assets"][asset];
@@ -584,7 +767,7 @@ fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ee64ee76923f8494187d1754dee18b913a39a6d5ff20d01f2c6e605e6ac419da Supply the pinned Git source, filesystem packages and assembler response to delivery_inputs, release_matches and route.
+// verus-boundary 5aff890d5e58d9b866fe600cfc9c9f2f4eb75dbcd8a871796f784beaf475b0df Project ordered package and job bindings for registered_delivery, load_promotion, read_inventory and selected_package. Supply paths, external fields and Git observations for assemble_args, assembled and publication_route.
 fn perform(
     root: &Path,
     output: &Path,
@@ -594,16 +777,21 @@ fn perform(
     executor: &mut Executor<'_>,
 ) -> Result<Value, String> {
     config.publication.validate()?;
-    if !delivery_inputs(
-        config.schema == "chrono-release-delivery/v1",
-        config.packages.keys().collect::<BTreeSet<_>>()
-            == loaded.recipe.native_jobs.keys().collect(),
-        config
-            .tools
+    let platforms = config
+        .packages
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !registered_delivery(
+        &config.schema,
+        &platforms,
+        &loaded
+            .recipe
+            .native_jobs
             .keys()
             .map(String::as_str)
-            .collect::<BTreeSet<_>>()
-            == BTreeSet::from(["gh", "git"]),
+            .collect::<Vec<_>>(),
+        &config.tools.keys().map(String::as_str).collect::<Vec<_>>(),
     ) {
         return Err(error("delivery platform or tool registration mismatch"));
     }
@@ -635,8 +823,8 @@ fn perform(
         Some(&std::env::current_exe().map_err(error)?),
         loaded.recipe.limits.unit_seconds,
     )?;
-    let promoted = if matches!(route(&identity.channel, true), Route::PromotePreview) {
-        Some(promotion::prepare(
+    let promoted = load_promotion(&identity.channel, || {
+        promotion::prepare(
             root,
             output,
             config,
@@ -644,27 +832,31 @@ fn perform(
             &identity,
             environment,
             executor,
-        )?)
-    } else {
-        None
-    };
+        )
+    })?;
     if let Some(origin) = &promoted {
         executor.report["promotion"] = origin.observation.clone();
     }
     let package_identity = promoted.as_ref().map_or(&identity, |p| &p.identity);
     let packages = promoted.as_ref().map_or(&config.packages, |p| &p.packages);
+    let rows = read_inventory(&platforms, |native| -> Result<_, String> {
+        let package = &packages[native];
+        let job = &loaded.recipe.native_jobs[native][&loaded.recipe.collector.id];
+        let report = selected_package(
+            promoted.as_ref().map(|p| p.selections[native].clone()),
+            job,
+            run,
+            attempt,
+            |job, run, attempt| select(job, &needs, run, attempt),
+            |selection| verify_package(root, loaded, package, &selection, package_identity),
+        )?;
+        Ok((report, no_symlink_parents(root, &package.directory)?))
+    })?;
     let mut inputs = Vec::new();
     let mut reports = BTreeMap::new();
-    for (native, package) in packages {
-        let job = &loaded.recipe.native_jobs[native][&loaded.recipe.collector.id];
-        let selection = if let Some(origin) = &promoted {
-            origin.selections[native].clone()
-        } else {
-            select(job, &needs, run, attempt)?
-        };
-        let report = verify_package(root, loaded, package, &selection, package_identity)?;
-        inputs.push(no_symlink_parents(root, &package.directory)?);
+    for (native, (report, path)) in rows {
         reports.insert(native, report);
+        inputs.push(path);
     }
     executor.report["selected"] = json!(
         reports
@@ -679,67 +871,62 @@ fn perform(
         .get(&config.frontend)
         .ok_or("missing native assembly package")?;
     let directory = no_symlink_parents(root, &native.directory)?;
-    let name = format!(
-        "{}-{}",
-        loaded.recipe.collector.package_asset, native.platform
-    );
+    let name = package_name(&loaded.recipe.collector.package_asset, &native.platform);
     let program = no_symlink_parents(&directory, &name)?;
-    let mode = reports[&config.frontend]["package"]["assets"]
+    let mode = reports[config.frontend.as_str()]["package"]["assets"]
         [&loaded.recipe.collector.package_asset]["mode"]
         .as_u64()
         .filter(|m| distribution_mode(*m))
         .ok_or("invalid distribution mode")?;
     fs::set_permissions(&program, fs::Permissions::from_mode(mode as u32)).map_err(error)?;
     let combined = output.join("release");
-    let mut args = vec!["assemble".into()];
-    if promoted.is_some() {
-        args.extend([
-            "--from-version".into(),
-            package_identity.version.clone(),
-            "--version".into(),
-            identity.version.clone(),
-        ]);
-    }
-    for input in inputs {
-        args.extend([
-            "--input".into(),
-            input.to_str().ok_or("invalid package path")?.into(),
-        ]);
-    }
-    args.extend([
-        "--output".into(),
-        combined.to_str().ok_or("invalid release output")?.into(),
-        "--base-url".into(),
-        format!(
-            "https://github.com/{}/releases/download/{}",
-            config.publication.repository, identity.version
-        ),
-        "--curl".into(),
-        config.curl.clone(),
-    ]);
+    let inputs = inputs
+        .iter()
+        .map(|p| p.to_str().ok_or("invalid package path"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let args = assemble_args(
+        promoted.as_ref().map(|p| p.identity.version.as_str()),
+        &identity.version,
+        &inputs,
+        combined.to_str().ok_or("invalid release output")?,
+        &config.publication.repository,
+        &config.curl,
+    );
     checked(
         executor,
         program.to_str().ok_or("invalid distribution executable")?,
         &args,
     )?;
     let release = recipe::read_json(&combined, "release.json")?;
-    if !release_matches(
-        release["version"] == identity.version,
-        release["source_commit"] == commit,
-        release["source_tree"] == tree,
-        release["platforms"]
-            .as_object()
-            .ok_or("missing combined platforms")?
-            .keys()
-            .collect::<BTreeSet<_>>()
-            == config.packages.values().map(|p| &p.platform).collect(),
+    let actual = release["platforms"]
+        .as_object()
+        .ok_or("missing combined platforms")?
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let expected = config
+        .packages
+        .values()
+        .map(|p| p.platform.as_str())
+        .collect::<BTreeSet<_>>();
+    if !assembled(
+        &[
+            release["version"].as_str(),
+            release["source_commit"].as_str(),
+            release["source_tree"].as_str(),
+        ],
+        &identity.version,
+        &commit,
+        &tree,
+        &actual.into_iter().collect::<Vec<_>>(),
+        &expected.into_iter().collect::<Vec<_>>(),
     ) {
         return Err(error("assembled release identity mismatch"));
     }
     let mut names = BTreeSet::from(["release.json".to_owned(), "install.sh".to_owned()]);
     for package in config.packages.values() {
         for asset in loaded.plan.assets.keys() {
-            names.insert(format!("{asset}-{}", package.platform));
+            names.insert(package_name(asset, &package.platform));
         }
     }
     let mut assets = BTreeMap::new();
@@ -755,7 +942,8 @@ fn perform(
             },
         );
     }
-    match route(&identity.channel, source(executor)? == (commit, tree)) {
+    let (current, current_tree) = source(executor)?;
+    match publication_route(&identity.channel, &commit, &tree, &current, &current_tree) {
         Route::Reject => Err(error("source changed before publication")),
         Route::AssembleOnly => Ok(json!({"mode":"build","identity":identity,"assets":assets})),
         Route::PublishPreview | Route::PromotePreview => publication::publish(
@@ -1571,7 +1759,7 @@ pub mod promotion {
     }
 
     /// 晋升和增量预发布均从同一公开测试版的原发布记录中选平台包。
-    // verus-boundary 72a052a1fe4a833ead245dc0cf8b067610b7ff7713dfd92bad7cdb91894abf37 Read workflow, publication and package facts and supply sorted inventory projections to attempt_endpoint, load_origin, preview_receipt, ordered_members and asset_bytes.
+    // verus-boundary abcdcbf1fe69455788ffcdb9d82f8e613133b9ce862a40ae72e4292c5e1b56ce Read workflow, publication and package facts and supply sorted inventory projections to attempt_endpoint, load_origin, preview_receipt, package_name, ordered_members and asset_bytes.
     pub(crate) fn read_preview_origin(
         root: &Path,
         output: &Path,
@@ -1725,7 +1913,7 @@ pub mod promotion {
                     BTreeSet::from(["install.sh".to_owned(), "release.json".to_owned()]);
                 for package in config.packages.values() {
                     for asset in loaded.plan.assets.keys() {
-                        names.insert(format!("{asset}-{}", package.platform));
+                        names.insert(delivery::package_name(asset, &package.platform));
                     }
                 }
                 let mut actual = declared.keys().map(String::as_str).collect::<Vec<_>>();
