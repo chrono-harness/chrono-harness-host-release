@@ -51,6 +51,58 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn local_command_keeps_the_checkout_and_job() {
+    use policy::local::{checkout_args,child_command,child_environment};
+    let (clone,checkout) = checkout_args("git".to_string(),"a b".to_string(),"work dir".to_string(),"pin");
+    assert(clone.len() == 6 && clone@[2]@ == "--no-hardlinks"@ && clone@[3]@ == "--no-checkout"@);
+    assert(clone@[4]@ == "a b"@ && clone@[5]@ == "work dir"@);
+    assert(checkout.len() == 4 && checkout@[2]@ == "--detach"@ && checkout@[3]@ == "pin"@);
+    let env = child_environment("r","j","{}");
+    assert(env[1] == ("CHRONO_RELEASE_RUN","r") && env[3] == ("CHRONO_RELEASE_JOB","j"));
+    assert(env[4] == ("CHRONO_RELEASE_DEPENDENCIES","{}"));
+    let unit = child_command("bin".to_string(),"dir".to_string(),"out".to_string(),"j",false);
+    assert(unit.len() == 5 && unit@[3]@ == "--unit"@ && unit@[4]@ == "j"@);
+    let collector = child_command("bin".to_string(),"dir".to_string(),"out".to_string(),"k",true);
+    assert(collector.len() == 4 && collector@[3]@ == "--collect"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn local_handoff_and_metadata_keep_first_errors() {
+    use policy::local::{stage_handoff,write_dependencies};
+    proof { reveal_strlit("success"); reveal_strlit("failure"); }
+    let skip = stage_handoff("b",Some("failure"),
+        |_:&str| -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(skip == Ok(()));
+    let refused = stage_handoff("b",Some("success"),
+        |s:&str| -> (out:Result<(),u8>) requires s@ == "b"@ ensures out == Err(1u8) { Err(1u8) });
+    assert(refused == Err(1u8));
+    let ordinary = write_dependencies(false,|| -> (out:Result<(),u8>) requires false { Ok(()) });
+    let metadata = write_dependencies(true,|| -> (out:Result<(),u8>) ensures out == Err(2u8) { Err(2u8) });
+    assert(ordinary == Ok(()) && metadata == Err(2u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn local_receipt_is_exact_and_cleanup_is_secondary() {
+    use policy::local::{child_receipt,finish_child};
+    let valid = [Some("local"),Some("r"),Some("1"),Some("j")];
+    proof { reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("r"); reveal_strlit("j"); }
+    expect_recipe(child_receipt(Some("passed"),Some("a"),&valid,Some(4),"a","r","j"));
+    expect_recipe(!child_receipt(Some("passed"),Some("b"),&valid,Some(4),"a","r","j"));
+    expect_recipe(!child_receipt(Some("passed"),Some("a"),&valid,Some(4),"a","j","r"));
+    expect_recipe(!child_receipt(Some("passed"),Some("a"),&valid,Some(5),"a","r","j"));
+    expect_recipe(!child_receipt(None,Some("a"),&valid,Some(4),"a","r","j"));
+    let failed = finish_child(Err::<u8,u8>(3u8),
+        || -> (out:Result<(),u8>) requires false { Ok(()) },
+        || -> (out:bool) ensures out { true });
+    assert(failed == Err((3u8,true)));
+    let success = finish_child(Ok(5u8),
+        || -> (out:Result<(),u8>) ensures out == Err(6u8) { Err(6u8) },
+        || -> (out:bool) requires false { false });
+    assert(success == Ok((5u8,Err(6u8))));
+}
+
+
+#[cfg(verus_keep_ghost)]
 fn delivery_inventory_and_output_bind_platform_names() {
     use policy::native_delivery::{registered_delivery,assembled,package_name,publication_route,Route};
     use policy::workflow_identity::Channel;

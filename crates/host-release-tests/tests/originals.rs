@@ -3190,6 +3190,123 @@ fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) ->
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut loaded = release_inputs();
+    loaded.recipe.tools.insert("git".into(), "git".into());
+    let methods = recipe_files(&root, loaded);
+    mock(&root, "chrono-judge-registration");
+    mock(&root, "git");
+    let executable = PathBuf::from(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
+        .canonicalize()
+        .unwrap();
+    let commit = "a".repeat(40);
+    for (change, failed) in [
+        ("source", "collect"),
+        ("job", "build"),
+        ("extra", "verify"),
+        ("exit", "verify"),
+        ("none", ""),
+    ] {
+        let out = root.join(change);
+        let mut calls = vec![
+            json!({"program":"git","args":["rev-parse","HEAD"],"stdout":commit,"stderr":"","exit":0}),
+            json!({"program":"git","args":["status","--porcelain","--untracked-files=normal"],"stdout":"","stderr":"","exit":0}),
+        ];
+        let mut needs = json!({});
+        for id in ["build", "verify", "collect"] {
+            let dir = out.join("roots").join(id);
+            let dest = out.join("units").join(id);
+            let args = if id == "collect" {
+                json!([dir, dest, "--collect"])
+            } else {
+                json!([dir, dest, "--unit", id])
+            };
+            let fault = if id == failed {
+                change
+            } else if id == "collect" && !failed.is_empty() {
+                "exit"
+            } else {
+                "none"
+            };
+            let exit = if fault == "exit" { 37 } else { 0 };
+            calls.push(json!({"program":"git","args":["clone","--no-hardlinks","--no-checkout",root,dir],
+                "stdout":"","stderr":"","exit":0,"clone":{"checkout":true,"units":[
+                    {"program":root.join("git"),"args":["checkout","--detach",commit],"stdout":"","stderr":"","exit":0},
+                    {"program":executable,"args":args,"child":id,"needs":needs,"change":fault,
+                     "stdout":"diagnostic","stderr":"original","exit":exit}
+                ]}}));
+            needs[id] = json!(if id == failed { "failure" } else { "success" });
+        }
+        let mut script = json!({"units":calls});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let result = run_cli(&root, ".", &[change], b"", &[]);
+        let ok = failed.is_empty();
+        assert_eq!(
+            result.status.code(),
+            Some(if ok { 0 } else { 2 }),
+            "{change}: {result:?}"
+        );
+        assert!(
+            result.stdout.is_empty() && result.stderr.is_empty(),
+            "{change}: {result:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "5");
+        let report: Value =
+            serde_json::from_slice(&fs::read(out.join("local.json")).unwrap()).unwrap();
+        assert_eq!(report["status"], if ok { "passed" } else { "failed" });
+        for id in ["build", "verify", "collect"] {
+            let unit = &report["units"][id];
+            let rejected = id == failed || (id == "collect" && !ok);
+            let checkout = out.join("roots").join(id);
+            assert_eq!(
+                unit["result"],
+                if rejected { "failure" } else { "success" },
+                "{change} {id}: {unit}"
+            );
+            assert_eq!(checkout.exists(), rejected);
+            assert_eq!(
+                unit["processes"].as_array().unwrap().len(),
+                3,
+                "{change} {id}: {unit}"
+            );
+            let last = &unit["processes"][2];
+            for (stream, bytes) in [("stdout", "diagnostic"), ("stderr", "original")] {
+                assert_eq!(
+                    fs::read(out.join(last[stream]["path"].as_str().unwrap())).unwrap(),
+                    bytes.as_bytes()
+                );
+            }
+            if rejected {
+                assert_eq!(unit["outputs"], json!({}));
+                assert_eq!(unit["retained_root"], json!(checkout));
+                if id == failed && change != "exit" {
+                    assert_eq!(last["exit_code"], 0);
+                    assert_eq!(
+                        unit["error"],
+                        "E_RELEASE_LOCAL: local child has no matching passing original receipt"
+                    );
+                } else {
+                    assert_eq!(last["exit_code"], 37);
+                }
+            } else {
+                assert_eq!(unit["outputs"]["run_id"], report["run_id"]);
+                assert_eq!(unit["outputs"]["attempt"], "1");
+                assert!(unit.get("retained_root").is_none());
+            }
+        }
+        assert_eq!(out.join("receipt.json").exists(), ok);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

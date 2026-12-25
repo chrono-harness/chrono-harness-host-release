@@ -135,6 +135,56 @@ fn capture_frames() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn local_child(reply: &Value, env: &Value) {
+    use std::path::Path;
+    let id = reply["child"].as_str().unwrap();
+    assert_eq!(env["CHRONO_RELEASE_LOCAL"], "1");
+    assert_eq!(env["CHRONO_RELEASE_ATTEMPT"], "1");
+    assert_eq!(env["CHRONO_RELEASE_JOB"], id);
+    let run = env["CHRONO_RELEASE_RUN"].as_str().unwrap();
+    assert!(!run.is_empty());
+    let dependencies: Value =
+        serde_json::from_str(env["CHRONO_RELEASE_DEPENDENCIES"].as_str().unwrap()).unwrap();
+    let expected = reply["needs"].as_object().unwrap();
+    assert_eq!(dependencies.as_object().unwrap().len(), expected.len());
+    for (unit, result) in expected {
+        let receipt = Path::new(&format!("{unit}-out")).join("receipt.json");
+        assert_eq!(dependencies[unit]["result"], *result);
+        if result == "success" {
+            let bytes = fs::read(receipt).unwrap();
+            assert_eq!(
+                dependencies[unit]["outputs"],
+                json!({"run_id":run,"attempt":"1","artifact_id":hash(&bytes)})
+            );
+        } else {
+            assert!(!receipt.exists());
+            assert_eq!(dependencies[unit]["outputs"], json!({}));
+        }
+    }
+    if id == "collect" {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read("metadata").unwrap()).unwrap(),
+            dependencies
+        );
+    } else {
+        assert!(!Path::new("metadata").exists());
+    }
+    let out = Path::new(reply["args"][1].as_str().unwrap());
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::create_dir(out).unwrap();
+    let mut record = json!({"status":"passed","context":{"source_commit":"a".repeat(40)},
+        "lineage":{"kind":"local","run_id":run,"attempt":"1","job":id}});
+    match reply["change"].as_str().unwrap() {
+        "source" => record["context"]["source_commit"] = json!("b".repeat(40)),
+        "extra" => record["lineage"]["other"] = json!(true),
+        "job" => record["lineage"]["job"] = json!("other"),
+        "none" | "exit" => {}
+        other => panic!("unexpected child result {other}"),
+    }
+    fs::write(out.join("receipt.json"), record.to_string()).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let replies: Value = serde_json::from_slice(&fs::read("mock.json").unwrap()).unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
@@ -234,7 +284,11 @@ fn main() -> ExitCode {
             use std::{os::unix::fs::PermissionsExt, time::Duration};
             let root = env::current_dir().unwrap();
             let program = std::path::Path::new(spec["program"].as_str().unwrap());
-            let name = program.strip_prefix(&root).unwrap().to_str().unwrap();
+            let name = if replies["checkout"] == true {
+                program.to_str().unwrap()
+            } else {
+                program.strip_prefix(&root).unwrap().to_str().unwrap()
+            };
             let args = serde_json::from_value::<Vec<String>>(spec["args"].clone()).unwrap();
             let reply = next_call(replies["units"].as_array().unwrap(), name, &args);
             assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
@@ -246,7 +300,17 @@ fn main() -> ExitCode {
                 timeout.as_secs() + u64::from(timeout.subsec_nanos() != 0)
             );
             assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
-            assert_eq!(spec["env"]["CHRONO_RELEASE_JOB"], replies["job"]);
+            if let Some(checkout) = reply.get("clone") {
+                let directory = std::path::Path::new(args.last().unwrap());
+                fs::create_dir(directory).unwrap();
+                fs::write(directory.join("mock.json"), checkout.to_string()).unwrap();
+                fs::write(directory.join("calls"), "0").unwrap();
+            }
+            if reply["child"].is_string() {
+                local_child(reply, &spec["env"]);
+            } else {
+                assert_eq!(spec["env"]["CHRONO_RELEASE_JOB"], replies["job"]);
+            }
             if let Some(target) = reply["build"].as_str() {
                 fs::create_dir_all("out").unwrap();
                 fs::write(target, target.as_bytes()).unwrap();
