@@ -5336,7 +5336,14 @@ fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries(
 fn release_document_observes_status_time_and_tag_on_the_cli() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    mock(root, "gh");
+    // Only the observer runs. Its gh input needs a distinct file identity,
+    // so keep that digest input small within the 100 ms request budget.
+    fs::copy(
+        env!("CARGO_BIN_EXE_chrono-release-query-mock"),
+        root.join("chrono-harness"),
+    )
+    .unwrap();
+    fs::write(root.join("gh"), b"gh fixture").unwrap();
     let reply = |exit: i32, stdout: &str, max_ms: u64| {
         json!({
             "program":"gh","args":["api","--include","--hostname","github.com","repos/example/host/releases/tags/r%2Fv1"],
@@ -5435,6 +5442,17 @@ fn release_document_observes_status_time_and_tag_on_the_cli() {
     assert_eq!(timeout.status.code(), Some(2));
     assert!(timeout.stdout.is_empty());
     assert_eq!(timeout.stderr, b"gh timed out\n");
+
+    let expired = scripted_cli(
+        root,
+        "release-document",
+        &["example/host", "r/v1", "0"],
+        b"",
+        &[],
+    );
+    assert_eq!(expired.status.code(), Some(2));
+    assert!(expired.stdout.is_empty());
+    assert_eq!(expired.stderr, b"release read budget exhausted\n");
 }
 
 #[cfg(not(verus_keep_ghost))]
