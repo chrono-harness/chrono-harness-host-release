@@ -369,6 +369,91 @@ pub fn process_receipt(no_failure: bool, no_signal: bool, same_exit: bool) -> (a
     ensures accepted == (no_failure && no_signal && same_exit),
 { no_failure && no_signal && same_exit }
 
+/// Only the requested release may adopt these two fixed host paths.
+pub(crate) fn adopted_host(version:&str, actual:Option<&str>, lock:Option<&str>,
+    bootstrap:Option<&str>) -> (ok:bool)
+    ensures ok == (policy::text_pair((actual,version))
+        && policy::text_pair((lock,".chrono-harness/distribution.json"))
+        && policy::text_pair((bootstrap,".chrono-harness/install.sh"))),
+{
+    policy::text_fields(&[(actual,version),(lock,".chrono-harness/distribution.json"),
+        (bootstrap,".chrono-harness/install.sh")])
+}
+
+pub(crate) open spec fn installation_entry(row:(&str,Option<&str>), platform:&str) -> bool {
+    row.1 is Some && row.1->Some_0@ == row.0@ + "-"@ + platform@
+}
+
+/// Check all declarations before opening even the first original.
+pub(crate) fn installation_files(platform:&str, entries:&[(&str,Option<&str>)])
+    -> (out:Option<Vec<String>>)
+    ensures
+        (out is Some) == (forall|i:int| 0 <= i < entries.len() ==>
+            #[trigger] installation_entry(entries@[i],platform)),
+        out matches Some(files) ==> files.len() == 2 + entries.len()
+            && files@[0]@ == "release.json"@ && files@[1]@ == "install.sh"@
+            && forall|i:int| 2 <= i < files.len() ==>
+                (#[trigger] files@[i])@ == entries@[i-2].0@ + "-"@ + platform@,
+{
+    let mut names = vec!["release.json".to_string(),"install.sh".to_string()];
+    let mut i = 0;
+    while i < entries.len()
+        invariant
+            i <= entries.len(), names.len() == 2 + i,
+            names@[0]@ == "release.json"@, names@[1]@ == "install.sh"@,
+            forall|j:int| 0 <= j < i ==> #[trigger] installation_entry(entries@[j],platform),
+            forall|j:int| 2 <= j < names.len() ==> (#[trigger] names@[j])@ == entries@[j-2].0@ + "-"@ + platform@,
+        decreases entries.len() - i,
+    {
+        let (name,file) = entries[i];
+        let expected = package_name(name,platform);
+        if !policy::text_fields(&[(file,expected.as_str())]) {
+            assert(!installation_entry(entries@[i as int],platform));
+            return None;
+        }
+        assert(installation_entry(entries@[i as int],platform));
+        names.push(expected);
+        i += 1;
+    }
+    Some(names)
+}
+
+/// The local distribution returns the adoption record separately. A public
+/// installer combines adoption and installation in its own output.
+pub(crate) fn install_launcher<C,A,E,B,V,D>(channel:&Channel, session:C,
+    adopt:B, validate:V, download:D) -> (out:Result<(C,&'static str),E>)
+    where B:FnOnce(C)->Result<(C,A),E>, V:FnOnce(A)->Result<(),E>, D:FnOnce(C)->Result<C,E>,
+    requires
+        channel is Build ==> adopt.requires((session,)),
+        forall|next:C,record:A| channel is Build && #[trigger] adopt.ensures((session,),Ok((next,record)))
+            ==> validate.requires((record,)),
+        !(channel is Build) ==> download.requires((session,)),
+    ensures
+        if channel is Build {
+            (out matches Err(e) && adopt.ensures((session,),Err(e)))
+            || exists|next:C,record:A| #[trigger] adopt.ensures((session,),Ok((next,record)))
+                && ((out matches Err(e) && validate.ensures((record,),Err(e)))
+                    || (validate.ensures((record,),Ok(())) && out == Ok((next,".chrono-harness/install.sh"))))
+        } else {
+            match out {
+                Err(e) => download.ensures((session,),Err(e)),
+                Ok((next,path)) => path@ == "install.sh"@ && download.ensures((session,),Ok(next)),
+            }
+        },
+{
+    match channel {
+        Channel::Build => {
+            let result = adopt(session);
+            assert(adopt.ensures((session,),result));
+            let (next,record) = result?;
+            assert(adopt.ensures((session,),Ok((next,record))));
+            validate(record)?;
+            Ok((next,".chrono-harness/install.sh"))
+        },
+        _ => Ok((download(session)?,"install.sh")),
+    }
+}
+
 /// JSON lines are projected by the caller. A bad JSON result takes priority
 /// over later surplus output, including on the two-line public launcher.
 #[verifier::prophetic]
@@ -1224,17 +1309,15 @@ pub(crate) fn verify_publication_processes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 21fdd39e26008236994daafebcdca86d2964e5fffaffcdf009c8c9c68ef18738 Read the serialized adoption result from disk.
+// verus-boundary f0000aa7d20d37e2effd6b6cc5a68449513ee87d0ad3e6a1b96f03242b1a38e3 Decode the adoption stdout and supply its version and host paths to adopted_host.
 fn adoption_result(bytes: &[u8], version: &str) -> Result<(), String> {
     let adopted = crate::codec::json(bytes)?;
-    if !crate::verified_recipe::delivery::text_fields(&[
-        (adopted["version"].as_str(), version),
-        (
-            adopted["lock"].as_str(),
-            ".chrono-harness/distribution.json",
-        ),
-        (adopted["bootstrap"].as_str(), ".chrono-harness/install.sh"),
-    ]) {
+    if !adopted_host(
+        version,
+        adopted["version"].as_str(),
+        adopted["lock"].as_str(),
+        adopted["bootstrap"].as_str(),
+    ) {
         return Err(error("actual adoption result differs"));
     }
     Ok(())
@@ -1242,7 +1325,7 @@ fn adoption_result(bytes: &[u8], version: &str) -> Result<(), String> {
 
 /// 安装使用原发布产物；命令边界在测试中模拟，安装结果由实际安装器产生。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 627a8d54a21477090f6772245316d6eaeb29fad7df5dad622580761b2e906f9f Read the publication and platform manifest for publication_receipt and manifest_matches and invoke the installer.
+// verus-boundary 9df67cdd92b7b8b013dba466259c34c71edd538107a9e29bf519e906c122f653 Project the receipt and manifest for publication_receipt, manifest_matches and installation_files. Supply original files and command results to check_rows and install_launcher.
 pub fn install_release(
     publication: &Path,
     host: &Path,
@@ -1285,80 +1368,84 @@ pub fn install_release(
     ) {
         return Err(error("installation manifest or membership mismatch"));
     }
-    let mut names = vec!["release.json".to_owned(), "install.sh".to_owned()];
-    for (name, asset) in tools {
-        let file = format!("{name}-{platform}");
-        if asset["file"] != file {
-            return Err(error("installation asset filename mismatch"));
-        }
-        names.push(file);
-    }
-    for name in &names {
+    let entries: Vec<_> = tools
+        .iter()
+        .map(|(name, asset)| (name.as_str(), asset["file"].as_str()))
+        .collect();
+    let names = installation_files(platform, &entries)
+        .ok_or_else(|| error("installation asset filename mismatch"))?;
+    recipe::check_rows(&names, |_, name| {
         let asset = &published["result"]["assets"][name];
         receipt::original(
             &directory,
             &json!({"path":name,"sha256":asset["sha256"],"size":asset["size"]}),
-        )?;
-    }
+        )
+        .map(|_| ())
+    })?;
     // create_dir 拒绝已有宿主及链接；不覆盖其它宿主的采用或安装。
     fs::create_dir(host).map_err(error)?;
-    if identity.channel == identity::Channel::Build {
-        let program = no_symlink_parents(&directory, &format!("chrono-distribution-{platform}"))?;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(error)?;
-        let mut args = vec![
-            "adopt".into(),
-            "--host-root".into(),
-            host.to_str().ok_or("invalid install host")?.into(),
-            "--manifest".into(),
-            directory
-                .join("release.json")
-                .to_str()
-                .ok_or("invalid manifest path")?
-                .into(),
-            "--source-dir".into(),
-            directory.to_str().ok_or("invalid release path")?.into(),
-        ];
-        for name in members {
-            args.extend(["--tool".into(), name.clone()]);
-        }
-        let adopted = checked(
-            commands,
-            program.to_str().ok_or("invalid installer path")?,
-            &args,
-        )?;
-        adoption_result(&adopted, &identity.version)?;
-    }
-    let launcher = if identity.channel == identity::Channel::Build {
-        host.join(".chrono-harness/install.sh")
-    } else {
-        let downloaded = host.join("install.sh");
-        checked(
-            commands,
-            curl,
-            &[
-                "--disable".into(),
-                "--proto".into(),
-                "=https".into(),
-                "--proto-redir".into(),
-                "=https".into(),
-                "--fail".into(),
-                "--show-error".into(),
-                "--location".into(),
-                "--output".into(),
-                downloaded
+    let (commands, path) = install_launcher(
+        &identity.channel,
+        commands,
+        |commands| {
+            let program =
+                no_symlink_parents(&directory, &package_name("chrono-distribution", platform))?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(error)?;
+            let mut args = vec![
+                "adopt".into(),
+                "--host-root".into(),
+                host.to_str().ok_or("invalid install host")?.into(),
+                "--manifest".into(),
+                directory
+                    .join("release.json")
                     .to_str()
-                    .ok_or("invalid launcher download")?
+                    .ok_or("invalid manifest path")?
                     .into(),
-                public_launcher.into(),
-            ],
-        )?;
-        let asset = &published["result"]["assets"]["install.sh"];
-        receipt::original(
-            host,
-            &json!({"path":"install.sh","sha256":asset["sha256"],"size":asset["size"]}),
-        )?;
-        downloaded
-    };
+                "--source-dir".into(),
+                directory.to_str().ok_or("invalid release path")?.into(),
+            ];
+            for name in members {
+                args.extend(["--tool".into(), name.clone()]);
+            }
+            let adopted = checked(
+                commands,
+                program.to_str().ok_or("invalid installer path")?,
+                &args,
+            )?;
+            Ok((commands, adopted))
+        },
+        |adopted| adoption_result(&adopted, &identity.version),
+        |commands| {
+            let downloaded = host.join("install.sh");
+            checked(
+                commands,
+                curl,
+                &[
+                    "--disable".into(),
+                    "--proto".into(),
+                    "=https".into(),
+                    "--proto-redir".into(),
+                    "=https".into(),
+                    "--fail".into(),
+                    "--show-error".into(),
+                    "--location".into(),
+                    "--output".into(),
+                    downloaded
+                        .to_str()
+                        .ok_or("invalid launcher download")?
+                        .into(),
+                    public_launcher.into(),
+                ],
+            )?;
+            let asset = &published["result"]["assets"]["install.sh"];
+            receipt::original(
+                host,
+                &json!({"path":"install.sh","sha256":asset["sha256"],"size":asset["size"]}),
+            )?;
+            Ok(commands)
+        },
+    )?;
+    let launcher = host.join(path);
     let stdout = checked(
         commands,
         shell,

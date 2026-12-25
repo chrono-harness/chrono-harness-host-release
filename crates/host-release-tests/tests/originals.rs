@@ -1684,6 +1684,15 @@ fn installation_is_bound_to_this_launchers_entire_stdout_and_the_installed_bytes
     assert_eq!(verify(Channel::Build, &one).unwrap(), report);
     assert_eq!(verify(Channel::Preview, &both).unwrap(), report);
     assert_eq!(verify(Channel::Stable, &both).unwrap(), report);
+    for (channel, input) in [
+        (Channel::Build, "!\nextra".to_owned()),
+        (Channel::Stable, format!("{adopted}\n!\nextra")),
+    ] {
+        assert_eq!(
+            verify(channel, &input).unwrap_err(),
+            "expected value at line 1 column 1"
+        );
+    }
     fs::create_dir_all(host.join(".chrono-harness/state")).unwrap();
     fs::write(host.join(".chrono-harness/state/distribution.json"), &one).unwrap();
     for (channel, input) in [
@@ -11178,15 +11187,24 @@ fn installation_requires_exact_members_and_both_sources_in_output_order() {
     let host = dir.path();
     let bin = host.join(".chrono-harness/bin");
     fs::create_dir_all(&bin).unwrap();
-    let hash = "7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d";
-    for (name, mode) in [("alpha", 0o100), ("beta", 0o001)] {
+    let member = |name: &str, mode: u32, bytes: &[u8], hash: &str| {
         let file = bin.join(name);
-        fs::write(&file, b"tool").unwrap();
+        fs::write(&file, bytes).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600 | mode)).unwrap();
-    }
-    let doc = |name: &str| json!({"name":name, "path":format!(".chrono-harness/bin/{name}"),"sha256":hash,"size":4});
-    let a = doc("alpha");
-    let b = doc("beta");
+        json!({"name":name, "path":format!(".chrono-harness/bin/{name}"),"sha256":hash,"size":bytes.len()})
+    };
+    let a = member(
+        "alpha",
+        0o100,
+        b"alpha-tool",
+        "64e9c6fc743d2dcc3b7c9fa89783f258efc3d89b94652851220f8ed34c5570f6",
+    );
+    let b = member(
+        "beta",
+        0o001,
+        b"tool",
+        "7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d",
+    );
     let identity = Identity {
         version: "v1.2.3".into(),
         channel: Channel::Build,
@@ -11235,4 +11253,237 @@ fn installation_requires_exact_members_and_both_sources_in_output_order() {
         verify(&report, &tools).unwrap_err(),
         "E_RELEASE_DELIVERY: installed member differs: beta"
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
+    use chrono_host_release::{
+        delivery::install_release,
+        identity::{Channel, Identity},
+        publication::{Commands, Reply},
+    };
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+
+    const TOOL: &str = "chrono-distribution";
+    const FILE: &str = "chrono-distribution-linux-x64";
+    const URL: &str = "https://example.org/install.sh";
+    const CHANGED: &str = "E_RELEASE_RECEIPT: original process/input bytes changed";
+    const ADOPTION: &str = "E_RELEASE_DELIVERY: actual adoption result differs";
+    fn original(dir: &Path, name: &str, bytes: &[u8]) -> Value {
+        fs::write(dir.join(name), bytes).unwrap();
+        let hash: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({"path":name, "sha256":hash, "size":bytes.len()})
+    }
+    struct Installer<'a> {
+        host: &'a Path,
+        release: &'a Path,
+        build: bool,
+        fault: &'a str,
+        installed: &'a Value,
+        calls: usize,
+    }
+    impl Commands for Installer<'_> {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("installation cannot publish")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            self.calls += 1;
+            let host = self.host.to_str().unwrap();
+            let release = self.release.to_str().unwrap();
+            let mut adopted = json!({"version":"v1.2.3","lock":".chrono-harness/distribution.json","bootstrap":".chrono-harness/install.sh"});
+            if self.fault == "bootstrap" {
+                adopted["bootstrap"] = json!("install.sh");
+            }
+            if self.fault == "lock" {
+                adopted["lock"] = Value::Null;
+            }
+            let stdout = match (self.calls, self.build) {
+                (1, true) => {
+                    assert_eq!(program, format!("{release}/{FILE}"));
+                    assert_eq!(
+                        args,
+                        [
+                            "adopt",
+                            "--host-root",
+                            host,
+                            "--manifest",
+                            &format!("{release}/release.json"),
+                            "--source-dir",
+                            release,
+                            "--tool",
+                            TOOL
+                        ]
+                    );
+                    if self.fault == "exit" {
+                        return Ok(Reply {
+                            exit: 17,
+                            stdout: b"invalid".to_vec(),
+                        });
+                    }
+                    adopted.to_string()
+                }
+                (1, false) => {
+                    assert_eq!(program, "curl");
+                    assert_eq!(
+                        args,
+                        [
+                            "--disable",
+                            "--proto",
+                            "=https",
+                            "--proto-redir",
+                            "=https",
+                            "--fail",
+                            "--show-error",
+                            "--location",
+                            "--output",
+                            &format!("{host}/install.sh"),
+                            URL
+                        ]
+                    );
+                    fs::write(
+                        self.host.join("install.sh"),
+                        if self.fault == "download" {
+                            b"fail"
+                        } else {
+                            b"init"
+                        },
+                    )
+                    .unwrap();
+                    String::new()
+                }
+                (2, build) => {
+                    assert_eq!(program, "shell");
+                    let launcher = if build {
+                        ".chrono-harness/install.sh"
+                    } else {
+                        "install.sh"
+                    };
+                    assert_eq!(
+                        args,
+                        [format!("{host}/{launcher}").as_str(), "--host-root", host]
+                    );
+                    if self.fault == "lock" {
+                        return Ok(Reply {
+                            exit: 0,
+                            stdout: format!("{adopted}\nbad").into_bytes(),
+                        });
+                    }
+                    let bin = self.host.join(".chrono-harness/bin");
+                    fs::create_dir_all(&bin).unwrap();
+                    let tool = bin.join(TOOL);
+                    fs::copy(self.release.join(FILE), &tool).unwrap();
+                    fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+                    if build {
+                        self.installed.to_string()
+                    } else {
+                        format!("{adopted}\n{}", self.installed)
+                    }
+                }
+                _ => panic!("unexpected {program}"),
+            };
+            Ok(Reply {
+                exit: 0,
+                stdout: stdout.into_bytes(),
+            })
+        }
+    }
+
+    for (channel, fault, calls, error) in [
+        (Channel::Build, "bootstrap", 1, Some(ADOPTION)),
+        (Channel::Build, "exit", 1, Some("exited 17")),
+        (Channel::Preview, "download", 1, Some(CHANGED)),
+        (Channel::Stable, "lock", 2, Some(ADOPTION)),
+        (Channel::Build, "stream", 0, Some(CHANGED)),
+        (
+            Channel::Stable,
+            "name",
+            0,
+            Some("E_RELEASE_DELIVERY: installation asset filename mismatch"),
+        ),
+        (Channel::Stable, "asset", 0, Some(CHANGED)),
+        (Channel::Build, "", 2, None),
+        (Channel::Preview, "", 2, None),
+        (Channel::Stable, "", 2, None),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let release = root.join("release");
+        fs::create_dir(&release).unwrap();
+        let host = root.join("host");
+        let identity = Identity {
+            channel,
+            version: "v1.2.3".into(),
+            source_commit: "a".repeat(40),
+            source_tree: "b".repeat(40),
+            verified_ci: None,
+        };
+        let build = identity.channel == Channel::Build;
+        let tool = original(&release, FILE, b"tool");
+        let file = if matches!(fault, "name" | "stream") {
+            "wrong"
+        } else {
+            FILE
+        };
+        let manifest = json!({"schema":"chrono-release/v1","version":identity.version,
+            "source_commit":identity.source_commit,"source_tree":identity.source_tree,
+            "platforms":{"linux-x64":{(TOOL):{"file":file,"size":4,"sha256":tool["sha256"]}}}});
+        let mut assets = json!({
+            "release.json": original(&release,"release.json",manifest.to_string().as_bytes()),
+            "install.sh":original(&release,"install.sh",b"init"),(FILE):tool});
+        if fault == "name" {
+            assets["release.json"]["sha256"] = json!("0".repeat(64));
+        }
+        if fault == "asset" {
+            fs::write(release.join(FILE), b"oops").unwrap();
+        }
+        let receipt = json!({"schema":"chrono-release-publication/v1","status":"passed","identity":identity,
+            "result":{"mode":if build {"build"} else {"publish"},"release":{"draft":false,"tag_name":identity.version},"assets":assets},
+            "processes":[{"stdout":original(root,"stdout",b"ok"),"stderr":original(root,"stderr",b""),"exit_code":0,
+                "observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]});
+        fs::write(root.join("receipt.json"), receipt.to_string()).unwrap();
+        if fault == "stream" {
+            fs::write(root.join("stdout"), b"no").unwrap();
+        }
+        let installed = json!({"schema":"chrono-install-result/v1","version":identity.version,
+            "source_commit":identity.source_commit,"source_tree":identity.source_tree,"platform":"linux-x64",
+            "installed":[{"name":TOOL,"path":".chrono-harness/bin/chrono-distribution","sha256":tool["sha256"],"size":4}]});
+        let mut commands = Installer {
+            host: &host,
+            release: &release,
+            build,
+            fault,
+            installed: &installed,
+            calls: 0,
+        };
+        let actual = install_release(
+            root,
+            &host,
+            &identity,
+            "linux-x64",
+            &BTreeSet::from([TOOL.to_string()]),
+            "shell",
+            "curl",
+            "org/product",
+            URL,
+            &mut commands,
+        );
+        match error {
+            Some("exited 17") => assert_eq!(
+                actual.unwrap_err(),
+                format!(
+                    "E_RELEASE_DELIVERY: original {}/{FILE} exited 17",
+                    release.display()
+                )
+            ),
+            Some(e) => assert_eq!(actual.unwrap_err(), e, "{fault}"),
+            None => assert_eq!(actual.unwrap(), installed),
+        }
+        assert_eq!(commands.calls, calls, "{fault}");
+        assert_eq!(host.exists(), calls != 0, "{fault}");
+    }
 }
