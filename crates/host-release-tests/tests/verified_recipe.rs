@@ -51,6 +51,80 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn delivery_inventory_and_output_bind_platform_names() {
+    use policy::native_delivery::{registered_delivery,assembled,package_name,publication_route,Route};
+    use policy::workflow_identity::Channel;
+    proof {
+        reveal_strlit("gh"); reveal_strlit("git"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("t"); reveal_strlit("v"); reveal_strlit("c");
+        reveal_strlit("chrono-release-delivery/v1");
+    }
+    let names:&[&str] = &["a","b"];
+    let schema = "chrono-release-delivery/v1";
+    expect_recipe(registered_delivery(schema,names,names,&["gh","git"]));
+    expect_recipe(!registered_delivery(schema,names,&["a","a"],&["gh","git"]));
+    expect_recipe(!registered_delivery(schema,names,names,&["gh","gh"]));
+    expect_recipe(!registered_delivery("a",names,names,&["gh","git"]));
+    let fields = [Some("v"),Some("c"),Some("t")];
+    expect_recipe(assembled(&fields,"v","c","t",names,names));
+    expect_recipe(!assembled(&fields,"v","t","c",names,names));
+    expect_recipe(!assembled(&fields,"v","c","t",names,&["a"]));
+    expect_recipe(!assembled(&[None,Some("c"),Some("t")],"","c","t",names,names));
+    let key = package_name("a","b");
+    assert(key@ == "a"@ + "-"@ + "b"@);
+    expect_recipe(matches!(publication_route(&Channel::Build,"c","t","c","t"),Route::AssembleOnly));
+    expect_recipe(matches!(publication_route(&Channel::Preview,"c","t","c","t"),Route::PublishPreview));
+    expect_recipe(matches!(publication_route(&Channel::Stable,"c","t","c","t"),Route::PromotePreview));
+    expect_recipe(matches!(publication_route(&Channel::Stable,"c","t","c","b"),Route::Reject));
+    expect_recipe(matches!(publication_route(&Channel::Preview,"c","t","a","t"),Route::Reject));
+}
+
+#[cfg(verus_keep_ghost)]
+fn delivery_keeps_the_selected_producer() {
+    use policy::native_delivery::{load_promotion,selected_package};
+    use policy::workflow_identity::Channel;
+    let never = || -> (o:Result<u8,u8>) requires false { Err(1u8) };
+    let current = load_promotion(&Channel::Preview,never);
+    assert(current == Ok(None));
+    let stable = load_promotion(&Channel::Stable,
+        || -> (o:Result<u8,u8>) ensures o == Ok(7u8) { Ok(7u8) });
+    assert(stable == Ok(Some(7u8)));
+    let prior = selected_package(stable.unwrap(),"job","9","2",
+        |_:&str,_:&str,_:&str| -> (o:Result<u8,u8>) requires false { Err(2u8) },
+        |s:u8| -> (o:Result<u8,u8>) requires s == 7u8 ensures o == Ok(s) { Ok(s) });
+    assert(prior == Ok(7u8));
+    let failed = selected_package(current.unwrap(),"job","9","2",
+        |job:&str,r:&str,a:&str| -> (o:Result<u8,u8>)
+            requires job@ == "job"@ && r@ == "9"@ && a@ == "2"@
+            ensures o == Err(4u8) { Err(4u8) },
+        |_:u8| -> (o:Result<u8,u8>) requires false { Ok(0u8) });
+    assert(failed == Err(4u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn assembly_arguments_preserve_paths_and_versions() {
+    use policy::native_delivery::{assemble_args,assemble_input};
+    let paths:&[&str] = &["first dir","last dir"];
+    let build = assemble_args(None,"v",paths,"out","x/y","curl");
+    assert(build.len() == 11 && build@[0]@ == "assemble"@);
+    assert(assemble_input(build@,1,paths@,0));
+    assert(assemble_input(build@,1,paths@,1));
+    assert(build@[1]@ == "--input"@ && build@[2]@ == "first dir"@);
+    assert(build@[3]@ == "--input"@ && build@[4]@ == "last dir"@);
+    let stable = assemble_args(Some("v-rc"),"v",paths,"out","x/y","my curl");
+    assert(stable.len() == 15 && stable@[1]@ == "--from-version"@ && stable@[2]@ == "v-rc"@);
+    assert(stable@[3]@ == "--version"@ && stable@[4]@ == "v"@);
+    assert(assemble_input(stable@,5,paths@,0));
+    assert(assemble_input(stable@,5,paths@,1));
+    assert(stable@[6]@ == "first dir"@ && stable@[8]@ == "last dir"@);
+    assert(stable@[9]@ == "--output"@ && stable@[10]@ == "out"@);
+    assert(stable@[11]@ == "--base-url"@ && stable@[12]@
+        == "https://github.com/"@ + "x/y"@ + "/releases/download/"@ + "v"@);
+    assert(stable@[13]@ == "--curl"@ && stable@[14]@ == "my curl"@);
+}
+
+
+#[cfg(verus_keep_ghost)]
 fn retained_platform_binds_system_and_architecture() {
     use policy::recipe::preview::retained_platform;
     proof {
