@@ -7,6 +7,109 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// A consumer must bind an existing asset once and declare valid destinations.
+pub(crate) enum AssetError { Unknown, DuplicateOrInvalid }
+
+pub(crate) fn bind_asset<T, F: FnOnce() -> bool, V: FnOnce() -> bool>(
+    source: Option<T>, claim: F, valid: V)
+    -> (out: Result<T, AssetError>)
+    requires source is Some ==> claim.requires(()),
+        source is Some && claim.ensures((),true) ==> valid.requires(()),
+    ensures match source {
+        None => out == Err(AssetError::Unknown),
+        Some(s) => (out == Ok(s) && claim.ensures((),true) && valid.ensures((),true))
+            || (out == Err(AssetError::DuplicateOrInvalid) && (claim.ensures((),false)
+                || (claim.ensures((),true) && valid.ensures((),false)))),
+    },
+{
+    let Some(s) = source else { return Err(AssetError::Unknown); };
+    if !claim() || !valid() { return Err(AssetError::DuplicateOrInvalid); }
+    Ok(s)
+}
+
+/// Validate all rows in order, or propagate the first failure. The index
+/// identifies the exact prefix available for cross-row checks.
+pub(crate) fn check_rows<'a,T,E,F>(rows: &'a [T], check: F) -> (out: Result<(),E>)
+    where F: Fn(usize, &'a T) -> Result<(),E>,
+    requires forall|i:usize| i < rows.len() ==> #[trigger] check.requires((i,&rows[i as int])),
+    ensures match out {
+        Ok(()) => forall|i:usize| i < rows.len() ==>
+            #[trigger] check.ensures((i,&rows[i as int]),Ok(())),
+        Err(e) => exists|i:usize| i < rows.len()
+            && #[trigger] check.ensures((i,&rows[i as int]),Err(e))
+            && forall|j:usize| j < i ==> #[trigger] check.ensures((j,&rows[j as int]),Ok(())),
+    },
+{
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            forall|j:usize| j < rows.len() ==> #[trigger] check.requires((j,&rows[j as int])),
+            forall|j:usize| j < i ==> #[trigger] check.ensures((j,&rows[j as int]),Ok(())),
+        decreases rows.len() - i,
+    {
+        let result = check(i, &rows[i]);
+        assert(check.ensures((i,&rows[i as int]),result));
+        result?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn clear_prefix<'a,F: Fn(&'a str,&'a str)->bool>(
+    target: &'a str, paths: &[&'a str], compare: F, end: int) -> bool {
+    0 <= end <= paths.len() && forall|i:int| 0 <= i < end ==>
+        #[trigger] compare.ensures((target,paths[i]),false)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn clear_groups<'a,F: Fn(&'a str,&'a str)->bool>(
+    target: &'a str, groups: &[&[&'a str]], compare: F, end: int) -> bool {
+    0 <= end <= groups.len() && forall|g:int| 0 <= g < end ==>
+        #[trigger] clear_prefix(target,groups[g],compare,groups[g].len() as int)
+}
+
+/// The native comparator uses OS path components. A conflict must have a
+/// witness in the supplied groups. No group or path may be silently skipped.
+pub(crate) fn path_conflict<'a,F: Fn(&'a str,&'a str)->bool>(
+    target: &'a str, groups: &[&[&'a str]], compare: F) -> (found: bool)
+    requires forall|g:int,i:int| 0 <= g < groups.len() && 0 <= i < groups[g].len() ==>
+        #[trigger] compare.requires((target,groups[g][i])),
+    ensures if !found { clear_groups(target,groups,compare,groups.len() as int) }
+        else { exists|g:int,i:int| 0 <= g < groups.len() && 0 <= i < groups[g].len()
+            && #[trigger] compare.ensures((target,groups[g][i]),true)
+            && clear_groups(target,groups,compare,g)
+            && clear_prefix(target,groups[g],compare,i) },
+{
+    let mut g = 0;
+    while g < groups.len()
+        invariant g <= groups.len(), clear_groups(target,groups,compare,g as int),
+            forall|k:int,j:int| 0 <= k < groups.len() && 0 <= j < groups[k].len() ==>
+                #[trigger] compare.requires((target,groups[k][j])),
+        decreases groups.len() - g,
+    {
+        let paths = groups[g];
+        let mut i = 0;
+        while i < paths.len()
+            invariant g < groups.len(), paths == groups[g as int], i <= paths.len(),
+                clear_groups(target,groups,compare,g as int),
+                clear_prefix(target,paths,compare,i as int),
+                forall|j:int| 0 <= j < paths.len() ==> #[trigger] compare.requires((target,paths[j])),
+            decreases paths.len() - i,
+        {
+            if compare(target,paths[i]) {
+                assert(compare.ensures((target,groups[g as int][i as int]),true));
+                return true;
+            }
+            assert(compare.ensures((target,paths[i as int]),false));
+            i += 1;
+        }
+        assert(clear_prefix(target,groups[g as int],compare,groups[g as int].len() as int));
+        g += 1;
+    }
+    false
+}
+
 pub open spec fn directory(p: Seq<u8>) -> bool {
     p.len() > 0 && p[p.len()-1] == 47
 }
@@ -573,7 +676,7 @@ impl Loaded {
         Self::load_from(root, |path| read_json(root, path))
     }
 
-    // verus-boundary f03597094f0254e105856d241be5677a89b3c14713884790259294a2fa366d2a Deserialize build, plan, host and registry files and supply filesystem and map observations to the unit, collector, owner, frontend and consumer predicates.
+    // verus-boundary 2b864dc2267bb157028b8dccda8f74577387ed76952c335825a23740d7f8fdfc Supply JSON, filesystem, ordered map and set observations to bind_asset, check_rows, path_conflict and the unit, collector, owner, frontend and consumer policies.
     pub(crate) fn load_from(
         root: &Path,
         read: impl Fn(&str) -> Result<Value, String>,
@@ -609,7 +712,7 @@ impl Loaded {
         ) {
             return Err(error("unsupported or empty consumer release plan"));
         }
-        let sources: Vec<_> = plan.assets.values().cloned().collect();
+        let sources: Vec<_> = plan.assets.values().map(String::as_str).collect();
         for source in &sources {
             no_symlink_parents(root, source)?;
         }
@@ -628,15 +731,19 @@ impl Loaded {
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
         let mut bound_assets = BTreeSet::new();
-        let mut destinations = Vec::<String>::new();
+        let mut destinations = Vec::<&str>::new();
         for binding in &staging.bindings {
-            let source = plan
-                .assets
-                .get(&binding.asset)
-                .ok_or_else(|| error("unknown consumer asset"))?;
-            if !bound_assets.insert(binding.asset.as_str()) || !names(&binding.destinations, true) {
-                return Err(error("duplicate consumer asset or invalid destinations"));
-            }
+            let source = bind_asset(
+                plan.assets.get(&binding.asset),
+                || bound_assets.insert(binding.asset.as_str()),
+                || names(&binding.destinations, true),
+            )
+            .map_err(|why| match why {
+                AssetError::Unknown => error("unknown consumer asset"),
+                AssetError::DuplicateOrInvalid => {
+                    error("duplicate consumer asset or invalid destinations")
+                }
+            })?;
             for destination in &binding.destinations {
                 no_symlink_parents(root, destination)?;
                 let owner = write_owner(&owners, destination.as_bytes(), false, false)
@@ -648,14 +755,10 @@ impl Loaded {
                         .unwrap()
                         .trim_end_matches('/'),
                 )?;
-                if destinations
-                    .iter()
-                    .chain(&sources)
-                    .any(|p| overlaps(destination, p))
-                {
+                if path_conflict(destination, &[&destinations, &sources], overlaps) {
                     return Err(error("overlapping consumer destination"));
                 }
-                destinations.push(destination.clone());
+                destinations.push(destination.as_str());
                 rows.push(StageRow {
                     asset: binding.asset.clone(),
                     source: source.clone(),
@@ -695,7 +798,7 @@ impl Loaded {
         let mut ids = BTreeSet::new();
         let mut builds = BTreeMap::new();
         let mut tests = BTreeMap::new();
-        let mut handoffs = Vec::<String>::new();
+        let mut handoffs = Vec::<&str>::new();
         for unit in &recipe.units {
             let (build, manifest, asset, operation) = match unit {
                 Unit::Build {
@@ -738,15 +841,14 @@ impl Loaded {
                 }
             }
             no_symlink_parents(root, unit.handoff())?;
-            if handoffs
-                .iter()
-                .chain(&sources)
-                .chain(&destinations)
-                .any(|p| overlaps(unit.handoff(), p))
-            {
+            if path_conflict(
+                unit.handoff(),
+                &[&handoffs, &sources, &destinations],
+                overlaps,
+            ) {
                 return Err(error("overlapping release handoff directory"));
             }
-            handoffs.push(unit.handoff().to_owned());
+            handoffs.push(unit.handoff());
         }
         if !unit_inventory(
             same_members(
@@ -806,16 +908,14 @@ impl Loaded {
             ));
         }
         no_symlink_parents(root, &collector.dependency_metadata)?;
-        if handoffs
-            .iter()
-            .any(|p| overlaps(&collector.dependency_metadata, p))
-        {
+        if path_conflict(&collector.dependency_metadata, &[&handoffs], overlaps) {
             return Err(error("collector metadata overlaps handoff"));
         }
         ids.insert(collector.id.clone());
+        let units = ids.iter().map(String::as_str).collect::<Vec<_>>();
         if !capacity(
             ordered_members(
-                &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                &units,
                 &recipe
                     .unit_costs
                     .keys()
@@ -832,10 +932,16 @@ impl Loaded {
                 "release units need exact costs and positive limits/workers",
             ));
         }
-        for bindings in recipe.native_jobs.values() {
+        let platforms = recipe
+            .native_jobs
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        check_rows(&platforms, |_, platform| {
+            let bindings = &recipe.native_jobs[*platform];
             if !registered_jobs(
                 ordered_members(
-                    &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &units,
                     &bindings.keys().map(String::as_str).collect::<Vec<_>>(),
                 ),
                 names(&bindings.values().cloned().collect::<Vec<_>>(), true),
@@ -844,18 +950,15 @@ impl Loaded {
                     "native jobs need explicit exact unique unit bindings",
                 ));
             }
-        }
+            Ok(())
+        })?;
         if !ordered_members(
             &recipe
                 .native_frontends
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            &recipe
-                .native_jobs
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
+            &platforms,
         ) {
             return Err(error("native frontends need exact platform membership"));
         }
@@ -875,11 +978,11 @@ impl Loaded {
                     .bootstrap_profile
                     .starts_with(".chrono-harness/ci/"),
                 overlaps(&frontend.executable, &frontend.bootstrap_report),
-                handoffs
-                    .iter()
-                    .chain(destinations.iter())
-                    .chain(sources.iter())
-                    .any(|p| overlaps(&frontend.directory, p)),
+                path_conflict(
+                    &frontend.directory,
+                    &[&handoffs, &destinations, &sources],
+                    overlaps,
+                ),
                 overlaps(&frontend.directory, &collector.dependency_metadata),
             ) {
                 return Err(error("invalid or overlapping native frontend binding"));
@@ -900,8 +1003,8 @@ impl Loaded {
             if !actions.contains_key(operation) || !names(directories, true) {
                 return Err(error("invalid failure evidence operation or directories"));
             }
-            let mut selected: Vec<&str> = Vec::new();
-            for directory in directories {
+            let paths = directories.iter().map(String::as_str).collect::<Vec<_>>();
+            check_rows(&paths, |index, directory| {
                 let relative = directory
                     .strip_suffix('/')
                     .ok_or_else(|| error("failure evidence needs directories ending in /"))?;
@@ -910,7 +1013,7 @@ impl Loaded {
                     &owners,
                     directory.as_bytes(),
                     true,
-                    selected.iter().any(|p| overlaps(relative, p)),
+                    path_conflict(relative, &[&paths[..index]], overlaps),
                 )
                 .is_none()
                 {
@@ -918,8 +1021,8 @@ impl Loaded {
                         "failure evidence needs nonoverlapping untracked artifact owners",
                     ));
                 }
-                selected.push(relative);
-            }
+                Ok(())
+            })?;
         }
         if !policy::delivery::text_fields(
             &recipe

@@ -51,6 +51,67 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn recipe_asset_lookup_precedes_admission() {
+    use policy::recipe::{AssetError,bind_asset};
+    let unknown = bind_asset(None::<u8>, || -> (b:bool) requires false { false },
+        || -> (b:bool) requires false { false });
+    assert(unknown == Err(AssetError::Unknown));
+    let duplicate = bind_asset(Some(2u8), || -> (b:bool) ensures !b { false },
+        || -> (b:bool) requires false { true });
+    assert(duplicate == Err(AssetError::DuplicateOrInvalid));
+    let invalid = bind_asset(Some(2u8), || -> (b:bool) ensures b { true },
+        || -> (b:bool) ensures !b { false });
+    assert(invalid == Err(AssetError::DuplicateOrInvalid));
+    let valid = bind_asset(Some(2u8), || -> (b:bool) ensures b { true },
+        || -> (b:bool) ensures b { true });
+    assert(valid == Ok(2u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_group_checks_reach_later_members() {
+    use policy::recipe::path_conflict;
+    let first: &[&str] = &[""];
+    let second: &[&str] = &["", "x"];
+    let groups: &[&[&str]] = &[first,second];
+    proof { reveal_strlit("x"); reveal_strlit(""); }
+    let same = |a:&str,b:&str| -> (hit:bool) ensures hit == (a@ == b@) { str::eq(a,b) };
+    let conflict = path_conflict("x",groups,same);
+    assert(conflict) by {
+        if !conflict {
+            assert(policy::recipe::clear_prefix("x",groups[1],same,groups[1].len() as int));
+            assert(same.ensures(("x",groups[1][1]),false));
+        }
+    }
+    let clear = path_conflict("x",groups,
+        |_:&str,_:&str| -> (hit:bool) ensures !hit { false });
+    assert(!clear);
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_row_order_preserves_the_first_error() {
+    use policy::recipe::check_rows;
+    let rows: &[u8] = &[0u8,2u8,3u8];
+    let check = |i:usize,v:&u8| -> (out:Result<(),u8>)
+        ensures out == if i == 0 { Ok(()) } else { Err(*v) }
+        { if i == 0 { Ok(()) } else { Err(*v) } };
+    let failure = check_rows(rows, check);
+    assert(failure == Err(2u8)) by {
+        if let Err(e) = failure {
+            let i = choose|i:usize| i < rows.len()
+                && #[trigger] check.ensures((i,&rows[i as int]),Err(e))
+                && forall|j:usize| j < i ==> #[trigger] check.ensures((j,&rows[j as int]),Ok(()));
+            if i > 1 { assert(check.ensures((1usize,&rows[1]),Ok(()))); }
+            assert(i == 1);
+        } else {
+            assert(check.ensures((1usize,&rows[1]),Ok(())));
+        }
+    }
+    let valid = check_rows(rows, |_:usize,_:&u8| -> (out:Result<(),u8>)
+        ensures out == Ok(()) { Ok(()) });
+    assert(valid is Ok);
+}
+
+#[cfg(verus_keep_ghost)]
 fn component_tag_mismatch_stops_before_plan_access() {
     use policy::component_pin::component_name;
     proof {

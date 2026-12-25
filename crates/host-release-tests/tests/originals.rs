@@ -68,6 +68,168 @@ fn recipe_checks_destination_owners_before_reading_projects() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recipe_checks_each_path_group_before_starting_the_collector() {
+    use chrono_host_release::recipe::CONFIG;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let command = "template-next-version-v1";
+    let host = root.join(command);
+    fs::create_dir(&host).unwrap();
+    let methods = recipe_files(&host, release_inputs());
+    mock(root, "chrono-judge-registration");
+    replies(
+        &host,
+        &[(
+            &["execution-methods"],
+            json!({"stdin":{},"exit":0,"stdout":methods.to_string(),"stderr":""}),
+        )],
+    );
+    let mut base: Value = serde_json::from_slice(&fs::read(host.join(CONFIG)).unwrap()).unwrap();
+    base["native_jobs"] = json!({"os":{"build":"compile","verify":"test","collect":"pack"}});
+    base["native_frontends"] = json!({"os":{"job":"prepare","directory":"tools",
+        "executable":"tool","bootstrap_report":"report","cost":"fixed",
+        "bootstrap_profile":".chrono-harness/ci/profile"}});
+    fs::write(
+        host.join("host"),
+        json!({"artifacts":[
+            {"path":"bin/","tracked":false},{"path":"out/","tracked":false},
+            {"path":"logs/","tracked":false},{"path":"src/","tracked":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let check = |recipe: &Value, expected: &str| {
+        fs::write(host.join(CONFIG), recipe.to_string()).unwrap();
+        let out = cli(root, command, &["out", "--collect"], b"");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty() && !root.join("out").exists());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("E_RELEASE_RECIPE: {expected}\n"),
+            "{recipe}"
+        );
+    };
+    // A valid recipe reaches subsequent tool resolution. No real tool runs.
+    let accepted = "missing tool binding: git";
+    check(&base, accepted);
+    let destination = "overlapping consumer destination";
+    let invalid = "duplicate consumer asset or invalid destinations";
+    for (paths, result) in [
+        (json!(["bin/tool", "bin/toolbox"]), accepted),
+        (json!(["bin/tool", "bin/tool/report"]), destination),
+        (json!(["bin/tool/report", "bin/tool"]), destination),
+        (
+            json!(["bin/one", "bin/tool", "bin/./tool//report"]),
+            destination,
+        ),
+        (json!(["bin/tool", "out/tool"]), destination),
+        (json!(["bin/tool", "bin/tool"]), invalid),
+        (json!([]), invalid),
+    ] {
+        let mut recipe = base.clone();
+        recipe["consumer_staging"]["bindings"][0]["destinations"] = paths;
+        check(&recipe, result);
+    }
+    let mut repeated = base.clone();
+    repeated["consumer_staging"]["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"asset":"tool","destinations":["bin/b"]}));
+    check(&repeated, invalid);
+    let handoff = "overlapping release handoff directory";
+    let frontend = "invalid or overlapping native frontend binding";
+    let jobs = "native jobs need explicit exact unique unit bindings";
+    let evidence = "failure evidence needs nonoverlapping untracked artifact owners";
+    let mut unknown = base.clone();
+    unknown["consumer_staging"]["bindings"][0] = json!({"asset":"unknown","destinations":[]});
+    check(&unknown, "unknown consumer asset");
+    let mut missing = base.clone();
+    missing["consumer_staging"]["bindings"] = json!([]);
+    check(&missing, "release staging must cover every asset");
+    let mut second = base.clone();
+    second["native_jobs"]["two"] = base["native_jobs"]["os"].clone();
+    second["native_frontends"]["two"] = base["native_frontends"]["os"].clone();
+    check(&second, frontend);
+    second["native_frontends"]["two"]["job"] = json!("second");
+    check(&second, accepted);
+    second["native_jobs"]["two"]["collect"] = json!("test");
+    check(&second, jobs);
+    let mut failed = base.clone();
+    failed["failure_evidence"] = json!({"check":["logs/ok/","src/bad/","missing-slash"]});
+    check(&failed, evidence);
+    for (pointer, value, expected) in [
+        ("/units/1/handoff", json!("build-out/unit"), handoff),
+        ("/units/1/handoff", json!("out/tool"), handoff),
+        ("/units/1/handoff", json!("bin"), handoff),
+        (
+            "/collector/dependency_metadata",
+            json!("verify-out/info"),
+            "collector metadata overlaps handoff",
+        ),
+        ("/native_jobs/os/collect", json!("compile"), jobs),
+        (
+            "/native_jobs/os",
+            json!({"build":"compile","verify":"test"}),
+            jobs,
+        ),
+        (
+            "/native_frontends",
+            json!({}),
+            "native frontends need exact platform membership",
+        ),
+        ("/native_frontends/os/job", json!("pack"), frontend),
+        (
+            "/native_frontends/os/directory",
+            json!("bin/tool"),
+            frontend,
+        ),
+        (
+            "/native_frontends/os/directory",
+            json!("metadata"),
+            frontend,
+        ),
+        ("/native_frontends/os/directory", json!("out"), frontend),
+        (
+            "/native_frontends/os/directory",
+            json!("build-out"),
+            frontend,
+        ),
+        (
+            "/native_frontends/os/bootstrap_report",
+            json!("tool/log"),
+            frontend,
+        ),
+        (
+            "/failure_evidence",
+            json!({"check":["logs/a/","logs/ab/"]}),
+            accepted,
+        ),
+        ("/failure_evidence", json!({"check":["src/a/"]}), evidence),
+        ("/failure_evidence", json!({"check":["absent/"]}), evidence),
+        (
+            "/failure_evidence",
+            json!({"check":["logs/a/","logs/a/b/"]}),
+            evidence,
+        ),
+        (
+            "/failure_evidence",
+            json!({"check":["logs/b"]}),
+            "failure evidence needs directories ending in /",
+        ),
+        (
+            "/failure_evidence",
+            json!({"other":["logs/"]}),
+            "invalid failure evidence operation or directories",
+        ),
+    ] {
+        let mut recipe = base.clone();
+        *recipe.pointer_mut(pointer).unwrap() = value;
+        check(&recipe, expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn dependency_selection_binds_local_and_native_producers_before_reading_rows() {
     use chrono_host_release::{
         receipt::{Kind, Lineage, select},
