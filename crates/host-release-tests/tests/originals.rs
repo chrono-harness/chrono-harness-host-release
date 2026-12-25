@@ -11165,3 +11165,74 @@ mod preview_native {
         rejected(&root, &request, "old test-owners failed", "2");
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installation_requires_exact_members_and_both_sources_in_output_order() {
+    use chrono_host_release::{
+        delivery::verify_installation_stdout,
+        identity::{Channel, Identity},
+    };
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path();
+    let bin = host.join(".chrono-harness/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let hash = "7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d";
+    for (name, mode) in [("alpha", 0o100), ("beta", 0o001)] {
+        let file = bin.join(name);
+        fs::write(&file, b"tool").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600 | mode)).unwrap();
+    }
+    let doc = |name: &str| json!({"name":name, "path":format!(".chrono-harness/bin/{name}"),"sha256":hash,"size":4});
+    let a = doc("alpha");
+    let b = doc("beta");
+    let identity = Identity {
+        version: "v1.2.3".into(),
+        channel: Channel::Build,
+        source_commit: "a".repeat(40),
+        source_tree: "b".repeat(40),
+        verified_ci: None,
+    };
+    let mut report = json!({"schema":"chrono-install-result/v1","version":identity.version,
+        "source_commit":identity.source_commit,"source_tree":identity.source_tree,
+        "platform":"macos-aarch64","installed":[b,a]});
+    let tools = json!({"alpha":a,"beta":b});
+    let names = BTreeSet::from(["alpha".to_string(), "beta".to_string()]);
+    let verify = |data: &Value, assets: &Value| {
+        verify_installation_stdout(
+            format!(" \t\n{data}\r\n\t\n").as_bytes(),
+            host,
+            &identity,
+            "macos-aarch64",
+            &names,
+            assets.as_object().unwrap(),
+        )
+    };
+    assert_eq!(verify(&report, &tools).unwrap(), report);
+    let invalid = "E_RELEASE_DELIVERY: actual installation receipt differs";
+    for rows in [json!([b, a, b]), json!([b, b]), json!([b, a, {}])] {
+        let mut wrong = report.clone();
+        wrong["installed"] = rows;
+        assert_eq!(verify(&wrong, &tools).unwrap_err(), invalid);
+    }
+    for (key, changed) in [("sha256", json!("0".repeat(64))), ("size", json!(5))] {
+        let mut manifest = tools.clone();
+        manifest["alpha"][key] = changed;
+        assert_eq!(
+            verify(&report, &manifest).unwrap_err(),
+            "E_RELEASE_DELIVERY: installed member differs: alpha"
+        );
+    }
+    fs::set_permissions(bin.join("alpha"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        verify(&report, &tools).unwrap_err(),
+        "E_RELEASE_DELIVERY: installed member differs: alpha"
+    );
+    fs::remove_file(bin.join("alpha")).unwrap();
+    report["installed"][0]["size"] = json!(3);
+    assert_eq!(
+        verify(&report, &tools).unwrap_err(),
+        "E_RELEASE_DELIVERY: installed member differs: beta"
+    );
+}
