@@ -3342,6 +3342,13 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
         ("missing-tool", mismatch, 0),
         ("other-tool", mismatch, 0),
         ("wrong-schema", mismatch, 0),
+        ("blocked", "E_RELEASE_DELIVERY: original git exited 37", 1),
+        ("preview", "E_RELEASE_DELIVERY: original git exited 37", 1),
+        (
+            "blocked-preview",
+            "E_RELEASE_DELIVERY: original git exited 37",
+            1,
+        ),
         (
             "failed-source",
             "E_RELEASE_DELIVERY: original git exited 37",
@@ -3379,12 +3386,29 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
             ),
         ];
         let mut script = json!({"job":"deliver","units":calls});
+        if dir.starts_with("blocked") {
+            script["units"][0]["block_receipt"] = json!(format!("{dir}/receipt.json"));
+        }
         script[json!(["execution-methods"]).to_string()] =
             json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
         fs::write(root.join("calls"), "0").unwrap();
-        let out = run_cli(&root, ".", &[dir, "--deliver", "config"], b"", &vars);
+        let out = if dir.ends_with("preview") {
+            run_cli(
+                &root,
+                ".",
+                &[dir, "--select-preview", "config", "collection"],
+                b"",
+                &vars,
+            )
+        } else {
+            run_cli(&root, ".", &[dir, "--deliver", "config"], b"", &vars)
+        };
         assert_eq!(out.status.code(), Some(2), "{dir}: {out:?}");
+        if dir.starts_with("blocked") {
+            check_blocked_receipt(&root, &format!("{dir}/receipt.json"), out, expected);
+            continue;
+        }
         let record: Value =
             serde_json::from_slice(&fs::read(root.join(dir).join("receipt.json")).unwrap())
                 .unwrap();
@@ -3400,6 +3424,18 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
             format!("{expected}\n")
         );
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_blocked_receipt(root: &Path, path: &str, out: std::process::Output, first: &str) {
+    let target = root.join(path);
+    assert!(target.is_dir());
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "1");
+    let io = fs::write(target, []).unwrap_err();
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("{first}\nreceipt.json: E_RELEASE_DELIVERY: {io}\n")
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -3422,6 +3458,7 @@ fn install_checks_the_selected_publication_before_the_frontend() {
     let rejected = "E_RELEASE_DELIVERY: current dependency cannot select publish";
     let invalid = "E_RELEASE_DELIVERY: invalid run, attempt or artifact identity";
     for (fault, count, expected) in [
+        ("blocked", 1, "E_RELEASE_DELIVERY: original git exited 37"),
         ("head", 1, "E_RELEASE_DELIVERY: original git exited 37"),
         ("tree", 2, "E_RELEASE_DELIVERY: original git exited 38"),
         ("status", 3, "E_RELEASE_DELIVERY: original git exited 39"),
@@ -3464,6 +3501,10 @@ fn install_checks_the_selected_publication_before_the_frontend() {
             ),
         ];
         let mut script = json!({"job":"install","units":calls});
+        if fault == "blocked" {
+            script["units"][0]["exit"] = json!(37);
+            script["units"][0]["block_receipt"] = json!("blocked/report/receipt.json");
+        }
         script[json!(["execution-methods"]).to_string()] =
             json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
@@ -3505,6 +3546,10 @@ fn install_checks_the_selected_publication_before_the_frontend() {
             ],
         );
         assert_eq!(out.status.code(), Some(2), "{fault}: {out:?}");
+        if fault == "blocked" {
+            check_blocked_receipt(&root, "blocked/report/receipt.json", out, expected);
+            continue;
+        }
         assert_eq!(
             String::from_utf8(out.stderr).unwrap(),
             format!("{expected}\n"),
@@ -11379,14 +11424,237 @@ fn installation_requires_exact_members_and_both_sources_in_output_order() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn installation_original(dir: &Path, name: &str, bytes: &[u8]) -> Value {
+    use sha2::{Digest, Sha256};
+    fs::write(dir.join(name), bytes).unwrap();
+    let hash: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    json!({"path":name, "sha256":hash, "size":bytes.len()})
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_cli_commits_only_a_verified_installation_of_the_same_source() {
+    use chrono_host_release::{recipe::Unit, transport};
+    use std::process::Command;
+    const TOOL: &str = "chrono-distribution";
+    const FILE: &str = "chrono-distribution-linux-x64";
+    const DEST: &str = ".chrono-harness/bin/chrono-distribution";
+    const PROFILE: &str = ".chrono-harness/ci/bootstrap.json";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut loaded = release_inputs();
+    loaded.plan.assets = [(TOOL.into(), "out/tool".into())].into();
+    loaded.recipe.consumer_staging.bindings[0].asset = TOOL.into();
+    loaded.recipe.collector.package_asset = TOOL.into();
+    let Unit::Build { asset, .. } = &mut loaded.recipe.units[0] else {
+        panic!()
+    };
+    *asset = TOOL.into();
+    loaded.recipe.native_jobs.insert(
+        "test".into(),
+        [
+            ("build".into(), "compile".into()),
+            ("verify".into(), "test_job".into()),
+            ("collect".into(), "pack".into()),
+        ]
+        .into(),
+    );
+    loaded.recipe.native_frontends.insert(
+        "test".into(),
+        serde_json::from_value(json!({"job":"producer",
+        "directory":"frontend","executable":"release","bootstrap_report":"original.json",
+        "bootstrap_profile":PROFILE,"cost":"registered"}))
+        .unwrap(),
+    );
+    let methods = recipe_files(&root, loaded);
+    for tool in [
+        "chrono-judge-registration",
+        "git",
+        "chrono-host-bootstrap",
+        "shell",
+        "curl",
+    ] {
+        mock(&root, tool);
+    }
+    let config = json!({"schema":"chrono-release-delivery/v1",
+        "publication":{"repository":"x/y","workflow_id":87,"workflow_path":".github/workflows/check.yml",
+            "branch":"dev","stable_branch":"main"},
+        "packages":{"test":{"platform":"linux-x64","directory":"package"}},"frontend":"cli",
+        "tools":{"git":"git"},"curl":"curl",
+        "installation":{"publisher":"publish","directory":"publication","shell":"shell"}});
+    fs::write(root.join("config"), config.to_string()).unwrap();
+    let commit = "a".repeat(40);
+    let tree = "b".repeat(40);
+    let source = json!({"commit":commit,"tree":tree,"dirty":false,"error":null});
+    let platform = json!({"system":"Linux","machine":"x86_64"});
+    let identity = json!({"channel":"build","version":"1.0.0","source_commit":commit,"source_tree":tree,"verified_ci":null});
+    let lineage = |job: &str| json!({"kind":"github","job":job,"run_id":"42","attempt":"1"});
+    let needs = json!({"publish":{"result":"success","outputs":{"run_id":"42","attempt":"1","artifact_id":"8"}},
+        "producer":{"result":"success","outputs":{"run_id":"42","attempt":"1","artifact_id":"9"}}});
+    let front = root.join("frontend");
+    fs::create_dir(&front).unwrap();
+    let exe = front.join("release");
+    fs::copy(
+        std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap(),
+        &exe,
+    )
+    .unwrap();
+    let packed = transport::pack(&front, "release", &front.join("executable.tar")).unwrap();
+    let frontend = json!({"schema":"chrono-release-frontend/v1","lineage":lineage("producer"),
+        "system":"Linux","machine":"x86_64","source":source,
+        "executable":packed.executable.receipt("release"),"archive":packed.archive.receipt(),
+        "bootstrap":installation_original(&front,"original.json",b"{}")});
+    fs::write(front.join("frontend.json"), frontend.to_string()).unwrap();
+    let path = ".chrono-harness/bin/chrono-host-release";
+    let summary = json!({"destinations":[path],"installed":[{"path":path,"sha256":packed.executable.sha256}],"streams":[]});
+    let publication = root.join("publication");
+    let release = publication.join("release");
+    fs::create_dir_all(&release).unwrap();
+    let tool = installation_original(&release, FILE, b"tool");
+    let manifest = json!({"schema":"chrono-release/v1","version":"1.0.0","source_commit":commit,"source_tree":tree,
+        "platforms":{"linux-x64":{(TOOL):{"file":FILE,"size":4,"sha256":tool["sha256"]}}}});
+    let receipt = json!({"schema":"chrono-release-publication/v1","status":"passed","lineage":lineage("publish"),
+        "identity":identity,"result":{"mode":"build","assets":{(FILE):tool,
+            "install.sh":installation_original(&release,"install.sh",b"init"),
+            "release.json":installation_original(&release,"release.json",manifest.to_string().as_bytes())}},
+        "processes":[{"stdout":installation_original(&publication,"stdout",b"ok"),
+            "stderr":installation_original(&publication,"stderr",b""),"exit_code":0,
+            "observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]});
+    fs::write(publication.join("receipt.json"), receipt.to_string()).unwrap();
+    let adopted = json!({"version":"1.0.0","lock":".chrono-harness/distribution.json","bootstrap":".chrono-harness/install.sh"});
+    let installed = json!({"schema":"chrono-install-result/v1","version":"1.0.0","source_commit":commit,
+        "source_tree":tree,"platform":"linux-x64","installed":[{"name":TOOL,"path":DEST,"sha256":tool["sha256"],"size":4}]});
+    let drift = "E_RELEASE_DELIVERY: source changed during installation";
+    let failed = format!(
+        "E_RELEASE_DELIVERY: original {} exited 17",
+        root.join("shell").display()
+    );
+    for (case, count, expected) in [
+        ("success", 8, None),
+        ("commit", 8, Some(drift)),
+        ("tree", 8, Some(drift)),
+        (
+            "dirty",
+            8,
+            Some("E_RELEASE_DELIVERY: delivery requires fixed clean source"),
+        ),
+        (
+            "read",
+            6,
+            Some("E_RELEASE_DELIVERY: original git exited 39"),
+        ),
+        ("install", 5, Some(failed.as_str())),
+        ("write", 8, None),
+    ] {
+        let host = root.join(case).join("host");
+        let git = |arg: &[&str], out: &str| json!({"program":"git","args":arg,"stdout":out,"stderr":"","exit":0});
+        let head = git(&["rev-parse", "HEAD"], &commit);
+        let tree_call = git(&["rev-parse", "HEAD^{tree}"], &tree);
+        let status = git(&["status", "--porcelain", "--untracked-files=normal"], "");
+        let bootstrap = |input: Value, out: &Value| {
+            json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
+            "stdin":input,"stdout":out.to_string(),"stderr":"","exit":0})
+        };
+        let mut calls = json!([head,tree_call,status,
+            bootstrap(json!({"operation":"platform"}),&platform),
+            bootstrap(json!({"operation":"retained","profile":PROFILE,"platform":platform,
+                "source":source,"report":"{}","directory":front,"revision":null}),&summary),
+            {"program":format!("publication/release/{FILE}"),"args":["adopt","--host-root",host,
+                "--manifest",release.join("release.json"),"--source-dir",release,"--tool",TOOL],
+                "stdout":adopted.to_string(),"stderr":"","exit":0},
+            {"program":"shell","args":[host.join(".chrono-harness/install.sh"),"--host-root",host],
+                "stdout":installed.to_string(),"stderr":"","exit":0,"installed_tool":host.join(DEST)},
+            head,tree_call,status]);
+        match case {
+            "commit" => calls[7]["stdout"] = json!("c".repeat(40)),
+            "tree" | "dirty" => calls[8]["stdout"] = json!("d".repeat(40)),
+            "read" => calls[7]["exit"] = json!(39),
+            "install" => calls[6]["exit"] = json!(17),
+            "write" => calls[9]["block_receipt"] = json!("write/report/receipt.json"),
+            _ => {}
+        }
+        if case == "dirty" {
+            calls[9]["stdout"] = json!(" M file\n");
+        }
+        let mut script = json!({"job":"install","units":calls});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = Command::new(&exe)
+            .env_clear()
+            .env("PATH", &root)
+            .current_dir(&root)
+            .env("CHRONO_RELEASE_JOB", "install")
+            .env("CHRONO_RELEASE_CHANNEL", "build")
+            .env("CHRONO_RELEASE_RUN", "42")
+            .env("CHRONO_RELEASE_ATTEMPT", "2")
+            .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string())
+            .args([".", case, "--install", "config", "test"])
+            .output()
+            .unwrap();
+        let calls_done = fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(
+            calls_done,
+            (count + 2).to_string(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = root.join(case).join("report");
+        let target = report.join("receipt.json");
+        if case == "write" {
+            assert_eq!(out.status.code(), Some(2));
+            assert!(target.is_dir());
+            let io = fs::write(target, []).unwrap_err();
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("E_RELEASE_DELIVERY: {io}\n")
+            );
+            continue;
+        }
+        let record: Value = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+        assert_eq!(record["schema"], "chrono-release-installation/v1");
+        assert_eq!(record["identity"], identity);
+        let processes = record["processes"].as_array().unwrap();
+        assert_eq!(processes.len(), count);
+        for (i, row) in processes.iter().enumerate() {
+            let call = &calls[if i < 3 { i } else { i + 2 }];
+            assert_eq!(row["exit_code"], call["exit"]);
+            for stream in ["stdout", "stderr"] {
+                assert_eq!(
+                    fs::read(report.join(row[stream]["path"].as_str().unwrap())).unwrap(),
+                    call[stream].as_str().unwrap().as_bytes()
+                );
+            }
+        }
+        if let Some(error) = expected {
+            assert_eq!(out.status.code(), Some(2));
+            assert_eq!(record["status"], "failed");
+            assert!(record.get("result").is_none());
+            assert_eq!(record["failure"], error);
+            assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{error}\n"));
+        } else {
+            assert_eq!(out.status.code(), Some(0));
+            assert!(out.stderr.is_empty());
+            assert_eq!(record["status"], "passed");
+            assert_eq!(record["result"], installed);
+            assert!(record.get("failure").is_none());
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
+    use self::installation_original as original;
     use chrono_host_release::{
         delivery::install_release,
         identity::{Channel, Identity},
         publication::{Commands, Reply},
     };
-    use sha2::{Digest, Sha256};
     use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
     const TOOL: &str = "chrono-distribution";
@@ -11394,14 +11662,6 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
     const URL: &str = "https://example.org/install.sh";
     const CHANGED: &str = "E_RELEASE_RECEIPT: original process/input bytes changed";
     const ADOPTION: &str = "E_RELEASE_DELIVERY: actual adoption result differs";
-    fn original(dir: &Path, name: &str, bytes: &[u8]) -> Value {
-        fs::write(dir.join(name), bytes).unwrap();
-        let hash: String = Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        json!({"path":name, "sha256":hash, "size":bytes.len()})
-    }
     struct Installer<'a> {
         host: &'a Path,
         release: &'a Path,

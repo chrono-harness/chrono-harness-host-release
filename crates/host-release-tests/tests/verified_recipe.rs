@@ -206,6 +206,43 @@ fn binding_final_check_strict() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn delivery_outcome_strict() {
+    use policy::native_delivery::finish_delivery;
+    let selection = finish_delivery(Ok(None::<u8>),
+        |status:&'static str,result:Option<u8>,failure:Option<String>| -> (w:Result<(),String>)
+            requires status@ == "passed"@, result is None, failure is None,
+            ensures w is Ok,
+        { Ok(()) });
+    assert(selection == Ok(0i32));
+    let success = finish_delivery(Ok(Some(7u8)),
+        |status:&'static str,result:Option<u8>,failure:Option<String>| -> (w:Result<(),String>)
+            requires status@ == "passed"@, result == Some(7u8), failure is None,
+            ensures w is Ok,
+        { Ok(()) });
+    assert(success == Ok(0i32));
+    let io = finish_delivery(Ok(Some(9u8)),
+        |status:&'static str,result:Option<u8>,failure:Option<String>| -> (w:Result<(),String>)
+            requires status@ == "passed"@, result == Some(9u8), failure is None,
+            ensures w is Err && (w->Err_0)@ == "write"@,
+        { Err("write".to_string()) });
+    assert(io is Err && (io->Err_0)@ == "write"@);
+    let failed = finish_delivery(Err::<Option<u8>,String>("git".to_string()),
+        |status:&'static str,result:Option<u8>,failure:Option<String>| -> (w:Result<(),String>)
+            requires status@ == "failed"@, result is None, failure is Some,
+                (failure->Some_0)@ == "git"@,
+            ensures w is Ok,
+        { Ok(()) });
+    assert(failed is Err && (failed->Err_0)@ == "git"@);
+    let both = finish_delivery(Err::<Option<u8>,String>("install".to_string()),
+        |status:&'static str,result:Option<u8>,failure:Option<String>| -> (w:Result<(),String>)
+            requires status@ == "failed"@, result is None, failure is Some,
+                (failure->Some_0)@ == "install"@,
+            ensures w is Err && (w->Err_0)@ == "disk"@,
+        { Err("disk".to_string()) });
+    assert(both is Err && (both->Err_0)@ == "install"@ + "\nreceipt.json: "@ + "disk"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn installation_adoption_strict() {
     use policy::native_delivery::adopted_host;
     let lock = Some(".chrono-harness/distribution.json");

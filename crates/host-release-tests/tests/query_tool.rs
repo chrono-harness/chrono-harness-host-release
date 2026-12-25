@@ -292,7 +292,18 @@ fn main() -> ExitCode {
             let args = serde_json::from_value::<Vec<String>>(spec["args"].clone()).unwrap();
             let reply = next_call(replies["units"].as_array().unwrap(), name, &args);
             assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
-            assert!(request[split + 1..].is_empty());
+            let bootstrap = name == "chrono-host-bootstrap" && args == ["original-report-v1"];
+            if bootstrap {
+                assert_eq!(header["timeout"], json!({"secs":10,"nanos":0}));
+                assert!(spec["env"].get("CHRONO_RELEASE_JOB").is_none());
+                assert_eq!(spec["env"]["PATH"], json!(root));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
+                    reply["stdin"]
+                );
+            } else {
+                assert!(request[split + 1..].is_empty());
+            }
             let timeout: Duration = serde_json::from_value(header["timeout"].clone()).unwrap();
             assert!(!timeout.is_zero() && timeout <= Duration::from_secs(10));
             assert_eq!(
@@ -308,7 +319,7 @@ fn main() -> ExitCode {
             }
             if reply["child"].is_string() {
                 local_child(reply, &spec["env"]);
-            } else {
+            } else if !bootstrap {
                 assert_eq!(spec["env"]["CHRONO_RELEASE_JOB"], replies["job"]);
             }
             if let Some(target) = reply["build"].as_str() {
@@ -348,6 +359,15 @@ fn main() -> ExitCode {
             }
             if reply["fault"] == "drift" {
                 fs::set_permissions("bin/tool", fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            if let Some(path) = reply["block_receipt"].as_str() {
+                fs::create_dir(path).unwrap();
+            }
+            if let Some(file) = reply["installed_tool"].as_str() {
+                let file = std::path::Path::new(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"tool").unwrap();
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
             }
             reply
         } else if replies["sequence"].is_array() && spec["args"][0] == "--no-replace-objects" {
