@@ -95,6 +95,83 @@ pub fn platform_status(available: bool, same_version: bool, same_release_bytes: 
     else if same_version && !same_release_bytes { PlatformStatus::Changed }
     else { PlatformStatus::Accept }
 }
+
+/// Never resolve the configured binary from an unverified tag target.
+pub(crate) fn component_name<'a, T, E, F>(source: &'a str, tagged: &str,
+    binary: Option<T>, mismatch: E, load: F) -> (out: Result<T, E>)
+    where F: FnOnce(&'a str) -> Result<T, E>,
+    requires source@ == tagged@ && binary is None ==> load.requires((source,)),
+    ensures if source@ != tagged@ { out == Err(mismatch) }
+        else { match binary {
+            Some(name) => out == Ok(name),
+            None => load.ensures((source,), out),
+        } },
+{
+    if !super::same_text(source, tagged) { return Err(mismatch); }
+    match binary { Some(name) => Ok(name), None => load(source) }
+}
+
+/// With no installation branch, publish the original recipe. Otherwise
+/// only a non-retained result may pass the chosen recipe to a writer.
+pub(crate) fn update_recipe<C, P, T, E, R, W>(session: C, parent: Option<P>, recipe: T,
+    previous: R, write: W) -> (out: Result<P, E>)
+    where R: FnOnce(C, &P, T) -> Result<(C, bool, T), E>,
+          W: FnOnce(C, Option<P>, T) -> Result<P, E>,
+    requires
+        parent is None ==> write.requires((session, None, recipe)),
+        parent is Some ==> previous.requires((session, &parent->Some_0, recipe)),
+        forall|c:C, t:T| parent is Some &&
+            previous.ensures((session, &parent->Some_0, recipe), Ok((c, false, t))) ==>
+                #[trigger] write.requires((c, parent, t)),
+    ensures match parent {
+        None => write.ensures((session, None, recipe), out),
+        Some(p) => (out matches Err(e) && previous.ensures((session, &p, recipe), Err(e))) ||
+            exists|c:C, keep:bool, t:T| #[trigger] previous.ensures((session, &p, recipe), Ok((c, keep, t)))
+                && if keep { out == Ok(p) } else { write.ensures((c, parent, t), out) },
+    },
+{
+    let Some(p) = parent else { return write(session, None, recipe); };
+    let selected = previous(session, &p, recipe);
+    assert(previous.ensures((session, &p, recipe), selected));
+    let (next, keep, chosen) = selected?;
+    assert(previous.ensures((session, &p, recipe), Ok((next, keep, chosen))));
+    if keep { return Ok(p); }
+    write(next, Some(p), chosen)
+}
+
+/// Do not advance a ref before creating its commit. The ref receives
+/// the new commit identity, never the old tip or the tree identity.
+pub(crate) fn install_commit<C, P, T, E, A, B>(tree: Result<(C, T), E>,
+    parent: Option<P>, commit: A, advance: B) -> (out: Result<P, E>)
+    where A: FnOnce(C, T, Option<P>) -> Result<(C, P), E>,
+          B: FnOnce(C, &P, bool, bool) -> Result<(), E>,
+    requires
+        tree is Ok ==> commit.requires((tree->Ok_0.0, tree->Ok_0.1, parent)),
+        forall|c:C, oid:P| tree is Ok &&
+            commit.ensures((tree->Ok_0.0, tree->Ok_0.1, parent), Ok((c, oid))) ==>
+                #[trigger] advance.requires((c, &oid, parent is Some, false)),
+    ensures match tree {
+        Err(e) => out == Err(e),
+        Ok((first, object)) =>
+            (out matches Err(e) && commit.ensures((first, object, parent), Err(e))) ||
+            exists|c:C, oid:P| #[trigger] commit.ensures((first, object, parent), Ok((c, oid)))
+                && match out {
+                    Err(e) => advance.ensures((c, &oid, parent is Some, false), Err(e)),
+                    Ok(id) => id == oid && advance.ensures((c, &oid, parent is Some, false), Ok(())),
+                },
+    },
+{
+    let (first, object) = tree?;
+    let update = parent.is_some();
+    let created = commit(first, object, parent);
+    assert(commit.ensures((first, object, parent), created));
+    let (next, oid) = created?;
+    assert(commit.ensures((first, object, parent), Ok((next, oid))));
+    let moved = advance(next, &oid, update, false);
+    assert(advance.ensures((next, &oid, update, false), moved));
+    moved?;
+    Ok(oid)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -415,7 +492,7 @@ pub mod host {
         publish_component(&mut NativeApi(commands), request).map_err(|error| error.native())
     }
 
-    // verus-boundary 0e642e0274dfeb697843f8042d3362d55e09521be82f8e2dea27e8f8f5c36175 Fetch GitHub refs, release rows and recipe bytes for source_commit, component_commands, component_release and select_update and submit the selected changes.
+    // verus-boundary 12de21cca3ddd2f86f75390e1ccab41fa1e6258a7807d7e6f9b1649fa893880e Bind parsed release rows, template bytes and GitHub requests to component_name, component_commands, component_release, update_recipe and install_commit.
     pub fn publish_component(
         commands: &mut impl ComponentApi,
         request: &Request,
@@ -443,20 +520,20 @@ pub mod host {
         let source = peel_tag(reference, |oid| {
             commands.required("GET", format!("{base}git/tags/{oid}"), None)
         })?;
-        if source != sha {
-            return Err("release tag does not point to the requested source".into());
-        }
-        let name = match &request.binary {
-            Some(name) => name.clone(),
-            None => {
-                let text = contents(commands, &base, ".chrono-harness/release.json", sha)?;
+        let name = super::component_name(
+            sha,
+            &source,
+            request.binary.clone(),
+            Failure::from("release tag does not point to the requested source"),
+            |fixed| {
+                let text = contents(commands, &base, ".chrono-harness/release.json", fixed)?;
                 let plan = json_input(&text)?;
                 if plan["kind"] != "binary" {
                     return Err("expected a binary release configuration".into());
                 }
-                field(&plan, "binary")?.to_owned()
-            }
-        };
+                Ok(field(&plan, "binary")?.to_owned())
+            },
+        )?;
         let mut names = vec![name.as_str()];
         if let Some(other) = request.companion.as_deref() {
             names.push(other);
@@ -497,7 +574,7 @@ pub mod host {
             rendered.push(render(cmd, &tool)?);
             target.insert(cmd, tool);
         }
-        let mut recipe = rendered.join("\n");
+        let recipe = rendered.join("\n");
         let action_bytes = std::fs::read(&request.action_template)
             .map_err(|e| Failure::io(e, &request.action_template))?;
         let action = utf8(&action_bytes)?
@@ -511,48 +588,65 @@ pub mod host {
             .filter(|c| c.as_object().is_none_or(|o| !o.is_empty()))
             .map(|c| field(item(c, "object")?, "sha"))
             .transpose()?;
-        if let Some(parent) = parent {
-            if previous_recipe(
-                commands,
-                request,
-                parent,
-                &base,
-                &names,
-                &target,
-                &action,
-                &mut recipe,
-            )? {
-                return Ok(parent.to_owned());
-            }
-        }
-        let tree = commands.required(
-            "POST",
-            format!("{base}git/trees"),
-            Some(json!({"tree":[
-            {"path":"mise.toml","mode":"100644","type":"blob","content":recipe},
-            {"path":"action.yml","mode":"100644","type":"blob","content":action}]})),
-        )?;
-        let parents: Vec<_> = parent.into_iter().collect();
-        let commit = commands.required(
-            "POST",
-            format!("{base}git/commits"),
-            Some(json!({"message":format!("Pin {name} {tag}"),"tree":field(&tree,"sha")?,"parents":parents})),
-        )?;
-        let oid = field(&commit, "sha")?;
-        if parent.is_some() {
-            commands.required(
-                "PATCH",
-                format!("{base}git/refs/heads/{BRANCH}"),
-                Some(json!({"sha":oid,"force":false})),
-            )?;
-        } else {
-            commands.required(
-                "POST",
-                format!("{base}git/refs"),
-                Some(json!({"sha":oid,"ref":format!("refs/heads/{BRANCH}")})),
-            )?;
-        }
-        Ok(oid.to_owned())
+        super::update_recipe(
+            commands,
+            parent.map(str::to_owned),
+            recipe,
+            |api, old, mut chosen| {
+                let keep = previous_recipe(
+                    api,
+                    request,
+                    old,
+                    &base,
+                    &names,
+                    &target,
+                    &action,
+                    &mut chosen,
+                )?;
+                Ok((api, keep, chosen))
+            },
+            |api, prior, chosen| {
+                let tree = api
+                    .required(
+                        "POST",
+                        format!("{base}git/trees"),
+                        Some(json!({"tree":[
+                            {"path":"mise.toml","mode":"100644","type":"blob","content":chosen},
+                            {"path":"action.yml","mode":"100644","type":"blob","content":action}
+                        ]})),
+                    )
+                    .map(|object| (api, object));
+                super::install_commit(
+                    tree,
+                    prior,
+                    |api, tree, parent| {
+                        let parents: Vec<_> = parent.into_iter().collect();
+                        let commit = api.required(
+                            "POST",
+                            format!("{base}git/commits"),
+                            Some(json!({"message":format!("Pin {name} {tag}"),"tree":field(&tree,"sha")?,"parents":parents})),
+                        )?;
+                        Ok((api, field(&commit, "sha")?.to_owned()))
+                    },
+                    |api, oid, update, force| {
+                        if update {
+                            api.required(
+                                "PATCH",
+                                format!("{base}git/refs/heads/{BRANCH}"),
+                                Some(json!({"sha":oid,"force":force})),
+                            )?;
+                        } else {
+                            api.required(
+                                "POST",
+                                format!("{base}git/refs"),
+                                Some(json!({"sha":oid,"ref":format!("refs/heads/{BRANCH}")})),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )
     }
 
     /// The reusable workflow resolves a stable ref and, for tag pushes, binds it to
