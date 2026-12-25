@@ -6105,6 +6105,8 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
     const REPO: &str = "owner/chrono-tool";
     const SHA: &str = "ffffffffff0000000000ffffffffff0000000000";
     const PARENT: &str = "aa00000000aa00000000aa00000000aa00000000";
+    const NEW: &str = "bb11111111bb11111111bb11111111bb11111111";
+    const TREE: &str = "cc22222222cc22222222cc22222222cc22222222";
     struct Github {
         body: Value,
         previous: Option<String>,
@@ -6112,6 +6114,7 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         commands: Vec<(String, String, Value)>,
         release: Value,
         conflict: bool,
+        fail: Option<&'static str>,
         annotated: bool,
     }
     impl Commands for Github {
@@ -6137,7 +6140,23 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
                     stdout: serde_json::to_vec(&data).unwrap(),
                 })
             };
+            if method == "GET" {
+                assert_eq!(args.len(), 4);
+            } else {
+                assert_eq!(&args[4..], ["--input", "request.json"]);
+            }
+            if self.fail == Some(path) {
+                return record(json!({"message":"failed at selected step"}), 23);
+            }
             match (method, path) {
+                ("GET", p) if p.starts_with("contents/.chrono-harness/release.json?ref=") => {
+                    assert_eq!(
+                        p,
+                        format!("contents/.chrono-harness/release.json?ref={SHA}")
+                    );
+                    let plan = br#"{"kind":"binary","binary":"chrono-tool"}"#;
+                    record(json!({"content":encode_content(plan)}), 0)
+                }
                 ("GET", "git/ref/tags/v1.2.1") if self.annotated => record(
                     json!({"object":{"type":"tag","sha":"bd059e5983867c7eec87a33f86804ca2c4100662"}}),
                     0,
@@ -6168,9 +6187,19 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
                     // GitHub content addresses are base64 and may include embedded newlines.
                     record(json!({"content":encode_content(data.as_bytes())}), 0)
                 }
-                ("POST", "git/trees") => record(json!({"sha":"tree"}), 0),
+                ("POST", "git/trees") => {
+                    let entries = body["tree"].as_array().unwrap();
+                    assert_eq!(entries.len(), 2);
+                    for (entry, path) in entries.iter().zip(["mise.toml", "action.yml"]) {
+                        assert_eq!(entry["path"], path);
+                        assert_eq!(entry["mode"], "100644");
+                        assert_eq!(entry["type"], "blob");
+                    }
+                    record(json!({"sha":TREE}), 0)
+                }
                 ("POST", "git/commits") => {
-                    assert_eq!(body["tree"], "tree");
+                    assert_eq!(body["tree"], TREE);
+                    assert_eq!(body["message"], "Pin chrono-tool v1.2.1");
                     assert_eq!(
                         body["parents"],
                         if self.previous.is_some() {
@@ -6179,17 +6208,17 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
                             json!([])
                         }
                     );
-                    record(json!({"sha":PARENT}), 0)
+                    record(json!({"sha":NEW}), 0)
                 }
                 ("POST", "git/refs") => {
                     assert_eq!(
                         body,
-                        json!({"ref":"refs/heads/component-actions/stable","sha":PARENT})
+                        json!({"ref":"refs/heads/component-actions/stable","sha":NEW})
                     );
                     record(json!({}), 0)
                 }
                 ("PATCH", "git/refs/heads/component-actions/stable") => {
-                    assert_eq!(body, json!({"force":false,"sha":PARENT}));
+                    assert_eq!(body, json!({"force":false,"sha":NEW}));
                     if self.conflict {
                         record(json!({"status":"422","message":"not a fast forward"}), 1)
                     } else {
@@ -6220,10 +6249,29 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         action: "install chrono-tool\n".into(),
         commands: vec![],
         conflict: false,
+        fail: None,
         annotated: true,
         release: json!({"tag_name":"v1.2.1","draft":false,"prerelease":false,"published_at":"2026-12-11T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/v1.2.1"),"assets":[asset("chrono-tool-linux-x86_64"),asset("chrono-tool-macos-aarch64")]}),
     };
-    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    for failure in ["git/trees", "git/commits", "git/refs"] {
+        github.fail = Some(failure);
+        github.commands.clear();
+        let error = publish(&mut github, &request).unwrap_err();
+        assert!(error.contains("exited 23"), "{error}");
+        let writes = github
+            .commands
+            .iter()
+            .filter(|(m, _, _)| m != "GET")
+            .map(|(_, p, _)| p.as_str())
+            .collect::<Vec<_>>();
+        let expected = ["git/trees", "git/commits", "git/refs"];
+        let count = expected.iter().position(|p| *p == failure).unwrap() + 1;
+        assert_eq!(writes, expected[..count]);
+        assert_eq!(github.commands.last().unwrap().1, failure);
+    }
+    github.fail = None;
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), NEW);
     github.annotated = false;
     let tree = github
         .commands
@@ -6240,6 +6288,17 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
     github.commands.clear();
     assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
     assert!(github.commands.iter().all(|(m, _, _)| m == "GET"));
+    request.binary = None;
+    github.commands.clear();
+    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    assert!(github.commands.iter().all(|(m, _, _)| m == "GET"));
+    assert!(
+        github
+            .commands
+            .iter()
+            .any(|(_, p, _)| p == &format!("contents/.chrono-harness/release.json?ref={SHA}"))
+    );
+    request.binary = Some("chrono-tool".into());
     request.refresh = true;
     github.commands.clear();
     assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
@@ -6273,7 +6332,7 @@ fn component_action_publishes_once_replays_and_refuses_to_overwrite_changed_asse
         .unwrap()
         .push(asset("chrono-tool-linux-aarch64"));
     github.commands.clear();
-    assert_eq!(publish(&mut github, &request).unwrap(), PARENT);
+    assert_eq!(publish(&mut github, &request).unwrap(), NEW);
     let tree = github
         .commands
         .iter()

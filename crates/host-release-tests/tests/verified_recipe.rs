@@ -51,6 +51,65 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn component_tag_mismatch_stops_before_plan_access() {
+    use policy::component_pin::component_name;
+    proof {
+        reveal_strlit("a"); reveal_strlit("b");
+        assert("a"@[0] != "b"@[0]);
+    }
+    let wrong = component_name("a","b",Some(2u8),9u8,
+        |_:&str| -> (r: Result<u8,u8>) requires false { Ok(0) });
+    assert(wrong==Err(9u8));
+    let explicit = component_name("a","a",Some(2u8),9u8,
+        |_:&str| -> (r: Result<u8,u8>) requires false { Ok(0) });
+    assert(explicit==Ok(2u8));
+    let fixed = component_name("a","a",None,9u8,
+        |sha:&str| -> (r: Result<u8,u8>) requires sha@=="a"@, ensures r==Ok(4u8) { Ok(4) });
+    assert(fixed==Ok(4u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_component_recipe_does_not_move_the_branch() {
+    use policy::component_pin::update_recipe;
+    let first = update_recipe(1u8, None, 2u8,
+        |_:u8,_:&u8,_:u8| -> (r:Result<(u8,bool,u8),u8>) requires false { Err(0) },
+        |s:u8,p:Option<u8>,t:u8| -> (r:Result<u8,u8>) requires s==1,p is None,t==2, ensures r==Ok(7u8) { Ok(7) });
+    assert(first==Ok(7u8));
+    let keep = update_recipe(1u8, Some(3u8), 2u8,
+        |s:u8,p:&u8,t:u8| -> (r:Result<(u8,bool,u8),u8>)
+            requires s==1,*p==3,t==2, ensures r==Ok((4u8,true,5u8)) { Ok((4,true,5)) },
+        |_:u8,_:Option<u8>,_:u8| -> (r:Result<u8,u8>) requires false { Err(0) });
+    assert(keep==Ok(3u8));
+    let refresh = update_recipe(1u8, Some(3u8), 2u8,
+        |s:u8,p:&u8,t:u8| -> (r:Result<(u8,bool,u8),u8>)
+            requires s==1,*p==3,t==2, ensures r==Ok((4u8,false,5u8)) { Ok((4,false,5)) },
+        |s:u8,p:Option<u8>,t:u8| -> (r:Result<u8,u8>)
+            requires s==4,p==Some(3u8),t==5, ensures r==Ok(7u8) { Ok(7) });
+    assert(refresh==Ok(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installation_ref_receives_the_new_commit_without_force() {
+    use policy::component_pin::install_commit;
+    let first = install_commit(Ok((1u8,2u8)),None,
+        |c:u8,t:u8,p:Option<u8>| -> (r:Result<(u8,u8),u8>)
+            requires c==1,t==2,p is None, ensures r==Ok((4u8,5u8)) { Ok((4,5)) },
+        |c:u8,id:&u8,update:bool,force:bool| -> (r:Result<(),u8>)
+            requires c==4,*id==5,!update,!force, ensures r==Ok(()) { Ok(()) });
+    assert(first==Ok(5u8));
+    let conflict = install_commit(Ok((1u8,2u8)),Some(3u8),
+        |c:u8,t:u8,p:Option<u8>| -> (r:Result<(u8,u8),u8>)
+            requires c==1,t==2,p==Some(3u8), ensures r==Ok((4u8,5u8)) { Ok((4,5)) },
+        |c:u8,id:&u8,update:bool,force:bool| -> (r:Result<(),u8>)
+            requires c==4,*id==5,update,!force, ensures r==Err(8u8) { Err(8) });
+    assert(conflict==Err(8u8));
+    let failed = install_commit(Ok((1u8,2u8)),Some(3u8),
+        |_:u8,_:u8,_:Option<u8>| -> (r:Result<(u8,u8),u8>) ensures r==Err(9u8) { Err(9) },
+        |_:u8,_:&u8,_:bool,_:bool| -> (r:Result<(),u8>) requires false { Ok(()) });
+    assert(failed==Err(9u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_asset_creation_cannot_transfer_ownership() {
     use policy::publication::asset_creation;
     let created = asset_creation(Ok(Some(7u8)), 10u8,
