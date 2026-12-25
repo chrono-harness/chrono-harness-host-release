@@ -51,6 +51,89 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn origin_requires_the_same_attempt_and_publication() {
+    use policy::native_delivery::{unavailable,preview_receipt,published_id};
+    let request = policy::native_delivery::attempt_endpoint("x/y","29","2");
+    proof {
+        reveal_strlit("repos/"); reveal_strlit("x/y"); reveal_strlit("/actions/runs/");
+        reveal_strlit("29"); reveal_strlit("/attempts/"); reveal_strlit("2");
+        reveal_strlit("repos/x/y/actions/runs/29/attempts/2");
+        assert(request@ =~= "repos/x/y/actions/runs/29/attempts/2"@);
+    }
+    let correct = [(Some(29u64),29u64), (Some(2u64),2u64), (Some(8u64),8u64)];
+    let other = [(Some(29u64),29u64), (Some(1u64),2u64), (Some(8u64),8u64)];
+    let unavailable_run = unavailable(&correct,Some("x/y"),"x/y",Some("completed"),None);
+    let foreign = unavailable(&other,Some("x/y"),"x/y",Some("completed"),None);
+    let ready = unavailable(&correct,Some("x/y"),"x/y",Some("completed"),Some("success"));
+    assert(unavailable_run && !foreign && !ready);
+    let pass = preview_receipt(true,true,true,Some(false),true,true,Some(true));
+    let stale = preview_receipt(true,true,true,Some(false),true,false,Some(true));
+    let no_flag = preview_receipt(true,true,true,Some(false),true,true,None);
+    assert(pass && !stale && !no_flag);
+    let same = published_id(Some(41),Some(41));
+    let different = published_id(Some(41),Some(42));
+    let absent = published_id(None,None);
+    assert(same && !different && !absent);
+}
+
+#[cfg(verus_keep_ghost)]
+fn origin_propagates_missing_input_and_the_original_error() {
+    use policy::native_delivery::load_origin;
+    let read = |_:u8,r:&str,a:&str| -> (o:Result<Option<u8>,u8>)
+        requires r@ == "29"@ && a@ == "2"@
+        ensures o == Ok(Some(5u8)) { Ok(Some(5u8)) };
+    let receipt = |n:u8,r:&str,a:&str| -> (o:Result<Option<u8>,u8>)
+        requires n == 5 && r@ == "29"@ && a@ == "2"@
+        ensures o == Ok(Some(8u8)) { Ok(Some(8u8)) };
+    let ok = load_origin(1u8,"29","2",read,receipt,
+        |n:u8,r:&str,a:&str| -> (o:Result<Option<u8>,u8>)
+            requires n == 8 && r@ == "29"@ && a@ == "2"@
+            ensures o == Ok(Some(52u8)) { Ok(Some(52u8)) });
+    assert(ok == Ok(Some(52u8)));
+    let missing = load_origin(1u8,"29","2",read,
+        |_:u8,_:&str,_:&str| -> (o:Result<Option<u8>,u8>) ensures o == Ok(None) { Ok(None) },
+        |_:u8,_:&str,_:&str| -> (o:Result<Option<u8>,u8>) requires false { Err(1u8) });
+    assert(missing == Ok(None));
+    let error = load_origin(1u8,"29","2",
+        |_:u8,_:&str,_:&str| -> (o:Result<Option<u8>,u8>) ensures o == Err(7u8) { Err(7u8) },
+        receipt, |_:u8,_:&str,_:&str| -> (o:Result<Option<u8>,u8>) requires false { Ok(None) });
+    assert(error == Err(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_inventory_is_exact_and_ordered() {
+    use policy::native_delivery::origin_assets;
+    let names: &[&str] = &["a", "b"];
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let read = |_:&str| -> (v:Result<u8,u8>) ensures v == Ok(9u8) { Ok(9u8) };
+    let exact = origin_assets(names,names,1u8,read);
+    assert(exact is Ok);
+    let rows = exact.unwrap();
+    assert(rows.len() == 2 && rows@[0].0@ == "a"@ && rows@[1].0@ == "b"@ && rows@[1].1 == 9);
+    let missing = origin_assets(names,&["a"],1u8,read);
+    let other = origin_assets(names,&["a","a"],1u8,
+        |_:&str| -> (v:Result<u8,u8>) ensures v == Err(3u8) { Err(3u8) });
+    assert(missing == Err(1u8) && other == Err(1u8));
+    let reject = |s:&str| -> (v:Result<u8,u8>)
+        ensures v == if s@ == "a"@ { Err(4u8) } else { Err(5u8) }
+        { if str::eq(s,"a") { Err(4u8) } else { Err(5u8) } };
+    let failed = origin_assets(names,names,1u8,reject);
+    assert(failed == Err(4u8)) by {
+        match failed {
+            Ok(rows) => { assert(reject.ensures((names[0],),Ok(rows@[0].1))); }
+            Err(e) => {
+                let i = choose|i:int| 0 <= i < names.len() && #[trigger] reject.ensures((names[i],),Err(e))
+                    && forall|j:int| 0 <= j < i ==> #[trigger] policy::native_delivery::asset_read(reject,names[j]);
+                if i > 0 {
+                    assert(policy::native_delivery::asset_read(reject,names[0]));
+                }
+                assert(i == 0);
+            }
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn recipe_asset_lookup_precedes_admission() {
     use policy::recipe::{AssetError,bind_asset};
     let unknown = bind_asset(None::<u8>, || -> (b:bool) requires false { false },

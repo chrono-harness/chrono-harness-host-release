@@ -35,6 +35,345 @@ fn release_inputs() -> chrono_host_release::recipe::Loaded {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
+    use chrono_host_release::{
+        delivery::{Config, promotion::prepare},
+        identity::{Channel, Identity},
+        publication::{Commands, Reply},
+    };
+    use sha2::{Digest, Sha256};
+    fn digest(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const WORKFLOW: &str = ".github/workflows/release.yml";
+
+    struct Archive<'a> {
+        root: &'a Path,
+        fault: &'a str,
+        step: usize,
+        public: Vec<Value>,
+    }
+    impl Commands for Archive<'_> {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("promotion of an existing preview must only read")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            self.step += 1;
+            let tag = format!("v1.0.0-dev.11.3.g{SOURCE}");
+            let get = |suffix: &str| {
+                assert_eq!(program, "gh");
+                assert_eq!(
+                    args,
+                    ["api", "--method", "GET", &format!("repos/x/y/{suffix}")]
+                );
+            };
+            let mut release = json!({"schema":"chrono-release/v1","version":tag,
+                "source_commit":SOURCE,"source_tree":TREE,"platforms":{"linux-x64":{"tool":"v"}}});
+            if self.fault == "version" {
+                release["version"] = json!("v1.0.1");
+            }
+            let published = json!({"id":41,"prerelease":true,"draft":false,"target_commitish":SOURCE,"tag_name":tag});
+            let row = match self.step {
+                1 => {
+                    get("actions/runs/29/attempts/2");
+                    let mut run = json!({"id":29,"run_attempt":2,"workflow_id":8,
+                        "repository":{"full_name":"x/y"},"event":"workflow_dispatch",
+                        "path":WORKFLOW,"head_sha":SOURCE,"status":"completed","conclusion":"success"});
+                    match self.fault {
+                        "unavailable" => run["conclusion"] = json!("failure"),
+                        "attempt" => run["run_attempt"] = json!(1),
+                        "other-failure" => {
+                            run["id"] = json!(28);
+                            run["conclusion"] = json!("failure");
+                        }
+                        "api" => return Err("preview transport".into()),
+                        _ => {}
+                    }
+                    run
+                }
+                2 => {
+                    assert_eq!(program, "git");
+                    assert_eq!(
+                        args,
+                        [
+                            "--no-replace-objects",
+                            "rev-parse",
+                            "--verify",
+                            "--end-of-options",
+                            &format!("{SOURCE}:{WORKFLOW}")
+                        ]
+                    );
+                    return Ok(Reply {
+                        exit: 0,
+                        stdout: format!("{TREE}\n").into_bytes(),
+                    });
+                }
+                3 | 5 | 6 | 8 => {
+                    let (name, id) = if self.step <= 5 {
+                        ("published-29-2", 51)
+                    } else {
+                        ("compiled-29-1", 52)
+                    };
+                    get(&format!(
+                        "actions/runs/29/artifacts?name={name}&per_page=100"
+                    ));
+                    if self.fault == "missing" && self.step == 6 {
+                        json!({"total_count":0,"artifacts":[]})
+                    } else {
+                        json!({"total_count":1,"artifacts":[{"name":name,"id":id,"expired":false,
+                            "size_in_bytes":255,"workflow_run":{"id":29,"head_sha":SOURCE}}]})
+                    }
+                }
+                4 | 7 => {
+                    assert_eq!(program, "gh");
+                    let (name, path) = if self.step == 4 {
+                        ("published-29-2", "publication")
+                    } else {
+                        ("compiled-29-1", "platforms/test")
+                    };
+                    let dest = self.root.join("out/origin").join(path);
+                    assert_eq!(
+                        args,
+                        [
+                            "run",
+                            "download",
+                            "29",
+                            "--repo",
+                            "x/y",
+                            "--name",
+                            name,
+                            "--dir",
+                            dest.to_str().unwrap()
+                        ]
+                    );
+                    fs::create_dir(&dest).unwrap();
+                    if self.step == 4 {
+                        let dir = dest.join("release");
+                        fs::create_dir(&dir).unwrap();
+                        let mut assets = json!({});
+                        for (file, contents) in [
+                            ("install.sh", "install".to_owned()),
+                            ("release.json", release.to_string()),
+                            ("tool-linux-x64", "bytes".to_owned()),
+                        ] {
+                            let hash = digest(contents.as_bytes());
+                            fs::write(dir.join(file), &contents).unwrap();
+                            assets[file] = json!({"sha256":hash,"size":contents.len()});
+                            self.public.push(json!({"name":file,"state":"uploaded","digest":format!("sha256:{hash}"),"size":contents.len()}));
+                        }
+                        if self.fault == "membership" {
+                            assets.as_object_mut().unwrap().remove("tool-linux-x64");
+                        }
+                        if self.fault == "names" {
+                            assets.as_object_mut().unwrap().remove("tool-linux-x64");
+                            assets["wrong"] = json!({});
+                        }
+                        if self.fault == "size" {
+                            assets["tool-linux-x64"]["size"] = json!(3);
+                        }
+                        if self.fault == "bytes" {
+                            fs::write(dir.join("tool-linux-x64"), "other").unwrap();
+                        }
+                        let stream = |name: &str| {
+                            fs::write(dest.join(name), b"ok").unwrap();
+                            json!({"path":name,"size":2,"sha256":digest(b"ok")})
+                        };
+                        let mut receipt = json!({
+                            "schema":"chrono-release-publication/v1","status":"passed",
+                            "identity":{"channel":"preview","version":tag,"source_commit":SOURCE,
+                                "source_tree":TREE,"verified_ci":{"run_id":11,"attempt":3}},
+                            "lineage":{"kind":"github","run_id":"29","attempt":"2","job":"publish"},
+                            "dependencies":{"package":{"result":"success","outputs":{
+                                "artifact_id":"52","run_id":"29","attempt":"1"}}},
+                            "result":{"release":published,"assets":assets},
+                            "processes":[{"stdout":stream("stdout"),"stderr":stream("stderr"),"exit_code":0,
+                                "observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]
+                        });
+                        match self.fault {
+                            "lineage" => receipt["lineage"]["attempt"] = json!("1"),
+                            "future" => {
+                                receipt["dependencies"]["package"]["outputs"]["attempt"] =
+                                    json!("3")
+                            }
+                            "draft" => receipt["result"]["release"]["draft"] = json!(true),
+                            "stream" => fs::write(dest.join("stderr"), "no").unwrap(),
+                            "stable" => receipt["result"]["release"]["prerelease"] = json!(false),
+                            _ => {}
+                        }
+                        fs::write(dest.join("receipt.json"), receipt.to_string()).unwrap();
+                    } else {
+                        let mut manifest = release;
+                        if self.fault == "platform" {
+                            manifest["platforms"]["linux-x64"] = json!({});
+                        }
+                        fs::write(dest.join("release.json"), manifest.to_string()).unwrap();
+                    }
+                    return Ok(Reply {
+                        exit: 0,
+                        stdout: vec![],
+                    });
+                }
+                9 => {
+                    get("actions/runs/11/attempts/3");
+                    json!({"id":11,"run_attempt":3,"workflow_id":1,"path":".github/workflows/check.yml",
+                        "repository":{"full_name":"x/y"},"head_branch":"dev","event":"push",
+                        "head_sha":SOURCE,"status":"completed","conclusion":"success"})
+                }
+                10 => {
+                    get(&format!("releases/tags/{tag}"));
+                    let mut current = published;
+                    if self.fault == "replaced" {
+                        current["id"] = json!(42);
+                    }
+                    current
+                }
+                11 => {
+                    get(&format!(
+                        "releases/{}/assets?per_page=100",
+                        if self.fault == "replaced" { 42 } else { 41 }
+                    ));
+                    if self.fault == "incomplete" {
+                        self.public.pop();
+                    }
+                    json!(self.public)
+                }
+                12 => {
+                    get(&format!("git/ref/tags/{tag}"));
+                    json!({"object":{"type":"commit","sha":SOURCE}})
+                }
+                step => panic!("unexpected step {step}: {args:?}"),
+            };
+            Ok(Reply {
+                exit: 0,
+                stdout: row.to_string().into_bytes(),
+            })
+        }
+    }
+    let mut loaded = release_inputs();
+    loaded.plan.version = "v1.0.0".into();
+    loaded
+        .recipe
+        .native_jobs
+        .insert("test".into(), [("collect".into(), "package".into())].into());
+    let config:Config=serde_json::from_value(json!({
+        "schema":"chrono-release-delivery/v1",
+        "publication":{"repository":"x/y","workflow_id":1,"workflow_path":".github/workflows/check.yml",
+            "branch":"dev","stable_branch":"main"},
+        "packages":{"test":{"directory":"package","platform":"linux-x64"}},
+        "frontend":"release","tools":{},"curl":"curl",
+        "installation":{"publisher":"publisher","directory":"bin","shell":"sh"},
+        "promotion":{"workflow_id":8,"workflow_config":"workflow.json"}
+    })).unwrap();
+    let stable = Identity {
+        channel: Channel::Stable,
+        source_commit: SOURCE.into(),
+        source_tree: TREE.into(),
+        version: "v1.0.0".into(),
+        verified_ci: None,
+    };
+    let environment: Environment = [
+        ("CHRONO_RELEASE_PREVIEW_RUN", "29"),
+        ("CHRONO_RELEASE_PREVIEW_ATTEMPT", "2"),
+        ("CHRONO_RELEASE_RUN", "30"),
+        ("CHRONO_RELEASE_SOURCE", SOURCE),
+        ("CHRONO_RELEASE_CI_RUN_ID", "11"),
+        ("CHRONO_RELEASE_CI_ATTEMPT", "3"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    let unavailable = "required original preview run or artifact is unavailable";
+    let wrong = "original preview workflow attempt is not successful or has another identity";
+    let bad = "original publication is not the matching successful preview";
+    for (fault, calls, error) in [
+        ("ok", 12, ""),
+        ("api", 1, "preview transport"),
+        ("attempt", 1, wrong),
+        ("unavailable", 1, unavailable),
+        ("other-failure", 1, wrong),
+        ("lineage", 5, bad),
+        ("stable", 5, bad),
+        ("missing", 6, unavailable),
+        ("future", 5, "current dependency cannot select package"),
+        (
+            "membership",
+            8,
+            "original publication asset membership differs",
+        ),
+        ("bytes", 8, "original publication asset bytes differ"),
+        (
+            "platform",
+            8,
+            "original package differs from the public preview binaries",
+        ),
+        ("draft", 5, bad),
+        ("stream", 5, "original process/input bytes changed"),
+        ("names", 8, "original publication asset membership differs"),
+        ("size", 8, "original publication asset bytes differ"),
+        (
+            "version",
+            8,
+            "original public manifest identity or platforms differ",
+        ),
+        (
+            "incomplete",
+            11,
+            "origin must remain a complete public release",
+        ),
+        ("replaced", 12, "original public release was replaced"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let output = root.join("out");
+        fs::create_dir(&output).unwrap();
+        fs::write(
+            root.join("workflow.json"),
+            json!({"workflow_path":WORKFLOW,
+            "delivery":{"publisher":"publish"},"jobs":[{"id":"publish","artifact_name":"published"},
+                {"id":"package","artifact_name":"compiled"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut mock = Archive {
+            root,
+            fault,
+            step: 0,
+            public: vec![],
+        };
+        let result = prepare(
+            root,
+            &output,
+            &config,
+            &loaded,
+            &stable,
+            &environment,
+            &mut mock,
+        );
+        match result {
+            Ok(prepared) => {
+                assert_eq!(fault, "ok");
+                assert_eq!(prepared.selections["test"].attempt, "1");
+                assert_eq!(prepared.observation["run"]["run_attempt"], 2);
+                assert_eq!(prepared.observation["publication_artifact"]["id"], 51);
+                assert_eq!(prepared.observation["package_artifacts"]["test"]["id"], 52);
+            }
+            Err(detail) => assert!(
+                !error.is_empty() && detail.ends_with(error),
+                "{fault}: {detail}"
+            ),
+        }
+        assert_eq!(mock.step, calls, "{fault}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recipe_checks_destination_owners_before_reading_projects() {
     use chrono_host_release::recipe::{CONFIG, Loaded};
     let temp = tempfile::tempdir().unwrap();

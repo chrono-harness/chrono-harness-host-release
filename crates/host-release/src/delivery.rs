@@ -5,11 +5,141 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::delivery as policy;
+#[cfg(verus_keep_ghost)]
+use super::recipe;
+#[cfg(verus_keep_ghost)]
 use super::workflow_identity::Channel;
 #[cfg(not(verus_keep_ghost))]
 use crate::identity::Channel;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::delivery as policy;
 
 verus! {
+/// Query the selected attempt even when a different attempt is the latest.
+pub(crate) fn attempt_endpoint(repository: &str, run: &str, attempt: &str) -> (path: String)
+    ensures path@ == "repos/"@ + repository@ + "/actions/runs/"@ + run@ + "/attempts/"@ + attempt@,
+{
+    let mut path = "repos/".to_string();
+    path.push_str(repository);
+    path.push_str("/actions/runs/");
+    path.push_str(run);
+    path.push_str("/attempts/");
+    path.push_str(attempt);
+    path
+}
+
+/// An unsuccessful attempt is unavailable only when it belongs to the
+/// requested release run. A mismatched identity must reach verification.
+pub(crate) fn unavailable(ids: &[(Option<u64>,u64);3], repository: Option<&str>, expected: &str,
+    status: Option<&str>, conclusion: Option<&str>) -> (skip: bool)
+    ensures skip == ((forall|i:int| 0 <= i < 3 ==> ids@[i].0 == Some(ids@[i].1))
+        && policy::text_pair((repository,expected))
+        && !(policy::text_pair((status,"completed")) && policy::text_pair((conclusion,"success")))),
+{
+    policy::number_fields(ids) && policy::text_fields(&[(repository,expected)])
+        && !policy::text_fields(&[(status,"completed"),(conclusion,"success")])
+}
+
+pub(crate) fn preview_receipt(schema: bool, passed: bool, identity: bool,
+    draft: Option<bool>, tag: bool, lineage: bool, preview: Option<bool>) -> (accepted: bool)
+    ensures accepted == (schema && passed && identity && draft == Some(false) && tag
+        && lineage && preview == Some(true)),
+{
+    publication_receipt(schema,passed,identity,false,false,draft,tag) && lineage && preview == Some(true)
+}
+
+/// One fixed attempt is used for the run, publication and package selection.
+/// A missing source cannot reach the next stage. Preserve the original error.
+pub(crate) fn load_origin<'a, C, R, P, T, E, F, G, H>(session:C, run:&'a str, attempt:&'a str,
+    read:F, publication:G, inventory:H) -> (out:Result<Option<T>,E>)
+    where F:FnOnce(C,&'a str,&'a str)->Result<Option<R>,E>,
+        G:FnOnce(R,&'a str,&'a str)->Result<Option<P>,E>,
+        H:FnOnce(P,&'a str,&'a str)->Result<Option<T>,E>,
+    requires
+        read.requires((session,run,attempt)),
+        forall|r:R| read.ensures((session,run,attempt),Ok(Some(r))) ==>
+            #[trigger] publication.requires((r,run,attempt)),
+        forall|r:R,p:P| read.ensures((session,run,attempt),Ok(Some(r))) &&
+            #[trigger] publication.ensures((r,run,attempt),Ok(Some(p))) ==>
+            inventory.requires((p,run,attempt)),
+    ensures
+        (out == Ok(None) && read.ensures((session,run,attempt),Ok(None)))
+        || (out matches Err(e) && read.ensures((session,run,attempt),Err(e)))
+        || exists|r:R| #[trigger] read.ensures((session,run,attempt),Ok(Some(r))) && (
+            (out == Ok(None) && publication.ensures((r,run,attempt),Ok(None)))
+            || (out matches Err(e) && publication.ensures((r,run,attempt),Err(e)))
+            || exists|p:P| #[trigger] publication.ensures((r,run,attempt),Ok(Some(p)))
+                && inventory.ensures((p,run,attempt),out)),
+{
+    let first = read(session,run,attempt);
+    assert(read.ensures((session,run,attempt),first));
+    let Some(r) = first? else { return Ok(None); };
+    assert(read.ensures((session,run,attempt),Ok(Some(r))));
+    let second = publication(r,run,attempt);
+    assert(publication.ensures((r,run,attempt),second));
+    let Some(p) = second? else { return Ok(None); };
+    assert(publication.ensures((r,run,attempt),Ok(Some(p))));
+    inventory(p,run,attempt)
+}
+
+/// Require the same public release after reading the exact manifest,
+/// every platform package and the upstream release record.
+pub(crate) fn published_id(expected: Option<u64>, current: Option<u64>) -> (same: bool)
+    ensures same == (expected is Some && expected == current && expected.unwrap() > 0),
+{
+    policy::positive(current) && expected == current
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn asset_read<'a,A,E,F:Fn(&'a str)->Result<A,E>>(read:F, name:&'a str) -> bool {
+    exists|value:A| #[trigger] read.ensures((name,),Ok(value))
+}
+
+/// The release inventory is sorted at the map boundary. Never open files
+/// for a mismatched declaration. Every returned row keeps its declared name.
+pub(crate) fn origin_assets<'a, A, E, F>(expected:&[&str], actual:&[&'a str], mismatch:E, read:F)
+    -> (out:Result<Vec<(&'a str,A)>,E>)
+    where F:Fn(&'a str)->Result<A,E>,
+    requires forall|i:int| 0 <= i < actual.len() ==> #[trigger] read.requires((actual[i],)),
+    ensures
+        (actual.len() != expected.len() || (exists|i:int| 0 <= i < actual.len()
+            && i < expected.len() && actual[i]@ != expected[i]@)) ==> out == Err(mismatch),
+        out matches Ok(rows) ==> rows.len() == actual.len() == expected.len()
+            && forall|i:int| 0 <= i < actual.len() ==> (#[trigger] rows@[i]).0 == actual[i]
+                && actual[i]@ == expected[i]@ && read.ensures((actual[i],),Ok(rows@[i].1)),
+        out matches Err(e) ==> (e == mismatch && (expected.len() != actual.len()
+            || exists|i:int| 0 <= i < actual.len() && i < expected.len() && actual[i]@ != expected[i]@))
+            || exists|i:int| 0 <= i < actual.len() && #[trigger] read.ensures((actual[i],),Err(e))
+                && forall|j:int| 0 <= j < i ==> #[trigger] asset_read(read,actual[j]),
+{
+    if !recipe::ordered_members(actual,expected) { return Err(mismatch); }
+    let mut rows:Vec<(&'a str,A)> = Vec::new();
+    let mut i = 0;
+    while i < actual.len()
+        invariant i <= actual.len(), rows.len() == i,
+            actual.len() == expected.len(),
+            forall|j:int| 0 <= j < actual.len() ==> actual[j]@ == expected[j]@,
+            forall|j:int| 0 <= j < actual.len() ==> #[trigger] read.requires((actual[j],)),
+            forall|j:int| 0 <= j < rows.len() ==> (#[trigger] rows@[j]).0 == actual[j]
+                && read.ensures((actual[j],),Ok(rows@[j].1)),
+        decreases actual.len() - i,
+    {
+        let name=actual[i];
+        let result=read(name);
+        assert(read.ensures((actual[i as int],),result));
+        let value = match result { Ok(asset) => asset, Err(e) => {
+            assert forall|j:int| 0 <= j < i implies #[trigger] asset_read(read,actual[j]) by {
+                assert(read.ensures((actual[j],),Ok(rows@[j].1)));
+            }
+            return Err(e);
+        }};
+        rows.push((name,value));
+        i += 1;
+    }
+    Ok(rows)
+}
+
 pub enum Route { AssembleOnly, PublishPreview, PromotePreview, Reject }
 
 pub fn route(channel: &Channel, unchanged: bool) -> (r: Route)
@@ -1441,7 +1571,7 @@ pub mod promotion {
     }
 
     /// 晋升和增量预发布均从同一公开测试版的原发布记录中选平台包。
-    // verus-boundary 0a7d6711305935036f3105d80d67478f7c3a2f99200cc7353425ed95e9447af0 Read the original workflow archive, publication and package bytes for publication_receipt, release_matches and verify_package.
+    // verus-boundary 72a052a1fe4a833ead245dc0cf8b067610b7ff7713dfd92bad7cdb91894abf37 Read workflow, publication and package facts and supply sorted inventory projections to attempt_endpoint, load_origin, preview_receipt, ordered_members and asset_bytes.
     pub(crate) fn read_preview_origin(
         root: &Path,
         output: &Path,
@@ -1464,187 +1594,228 @@ pub mod promotion {
         let publisher = workflow["delivery"]["publisher"]
             .as_str()
             .ok_or_else(|| error("missing publisher"))?;
-        let run = publication::read_api(
-            commands,
-            format!(
-                "repos/{}/actions/runs/{run_id}/attempts/{attempt}",
-                config.publication.repository
-            ),
-        )?;
-        if run["id"] == run_number
-            && run["run_attempt"] == attempt_number
-            && run["workflow_id"] == promotion.workflow_id
-            && run["repository"]["full_name"] == config.publication.repository
-            && (run["status"] != "completed" || run["conclusion"] != "success")
-        {
-            return Ok(None);
-        }
-        verify_run(
-            &run,
-            &config.publication.repository,
-            promotion.workflow_id,
-            path,
-            run_number,
-            attempt_number,
-        )?;
-        let workflow_identity = identity::verify_workflow_commits(
-            path,
-            &preview.source_commit,
-            run["head_sha"].as_str().unwrap(),
-            commands,
-        )?;
         let origin = output.join("origin");
-        fs::create_dir(&origin).map_err(error)?;
         let original_publication = origin.join("publication");
-        let name = artifact_name(&workflow, publisher, run_id, attempt)?;
-        let Some(publication_artifact) = download(
-            &config.publication.repository,
-            &run,
-            &name,
-            &original_publication,
-            None,
+        delivery::load_origin(
             commands,
-        )?
-        else {
-            return Ok(None);
-        };
-        let published = recipe::read_json(&original_publication, "receipt.json")?;
-        if !delivery::publication_receipt(
-            published["schema"] == "chrono-release-publication/v1",
-            published["status"] == "passed",
-            published["identity"] == serde_json::to_value(&preview).map_err(error)?,
-            false,
-            false,
-            published["result"]["release"]["draft"].as_bool(),
-            published["result"]["release"]["tag_name"] == preview.version,
-        ) || published["lineage"]
-            != json!({"kind":"github","run_id":run_id,"attempt":attempt,"job":publisher})
-            || published["result"]["release"]["prerelease"] != true
-        {
-            return Err(error(
-                "original publication is not the matching successful preview",
-            ));
-        }
-        delivery::verify_publication_processes(
-            &original_publication,
-            &published,
-            &preview,
-            &config.publication.repository,
-        )?;
-        let mut packages = BTreeMap::new();
-        let mut selections = BTreeMap::new();
-        let mut package_artifacts = BTreeMap::new();
-        fs::create_dir(origin.join("platforms")).map_err(error)?;
-        for (native, package) in &config.packages {
-            let job_id = &loaded.recipe.native_jobs[native][&loaded.recipe.collector.id];
-            let selection = delivery::select(job_id, &published["dependencies"], run_id, attempt)?;
-            let name = artifact_name(&workflow, job_id, run_id, &selection.attempt)?;
-            let destination = origin.join("platforms").join(native);
-            let Some(artifact) = download(
-                &config.publication.repository,
-                &run,
-                &name,
-                &destination,
-                Some(&selection.artifact_id),
-                commands,
-            )?
-            else {
-                return Ok(None);
-            };
-            packages.insert(
-                native.clone(),
-                Package {
-                    platform: package.platform.clone(),
-                    directory: destination
-                        .strip_prefix(root)
-                        .map_err(error)?
-                        .to_str()
-                        .ok_or_else(|| error("invalid origin path"))?
-                        .into(),
-                },
-            );
-            selections.insert(native.clone(), selection);
-            package_artifacts.insert(native.clone(), artifact);
-        }
-        // 公开版本、完整资产、标签和原 CI 均沿现有发布者的只读判法复核。
-        let asset_root = original_publication.join("release");
-        let declared = published["result"]["assets"]
-            .as_object()
-            .ok_or_else(|| error("missing original publication assets"))?;
-        let mut names = BTreeSet::from(["install.sh".to_owned(), "release.json".to_owned()]);
-        for package in config.packages.values() {
-            for asset in loaded.plan.assets.keys() {
-                names.insert(format!("{asset}-{}", package.platform));
-            }
-        }
-        if declared.keys().collect::<BTreeSet<_>>() != names.iter().collect() {
-            return Err(error("original publication asset membership differs"));
-        }
-        let mut assets = BTreeMap::new();
-        for (name, declaration) in declared {
-            let path = no_symlink_parents(&asset_root, name)?;
-            let (sha256, size) = file_identity(&path)?;
-            if declaration["sha256"] != sha256 || declaration["size"] != size {
-                return Err(error("original publication asset bytes differ"));
-            }
-            assets.insert(
-                name.clone(),
-                Asset {
-                    path: path
-                        .to_str()
-                        .ok_or_else(|| error("invalid original path"))?
-                        .into(),
-                    sha256,
-                    size,
-                },
-            );
-        }
-        let release = recipe::read_json(&asset_root, "release.json")?;
-        if release["schema"] != "chrono-release/v1"
-            || !delivery::release_matches(
-                release["version"] == preview.version,
-                release["source_commit"] == preview.source_commit,
-                release["source_tree"] == preview.source_tree,
-                release["platforms"].as_object().is_some_and(|p| {
-                    p.keys().collect::<BTreeSet<_>>()
-                        == config.packages.values().map(|p| &p.platform).collect()
-                }),
-            )
-        {
-            return Err(error(
-                "original public manifest identity or platforms differ",
-            ));
-        }
-        for package in packages.values() {
-            let package_release = recipe::read_json(
-                &no_symlink_parents(root, &package.directory)?,
-                "release.json",
-            )?;
-            if release["platforms"][&package.platform]
-                != package_release["platforms"][&package.platform]
-            {
-                return Err(error(
-                    "original package differs from the public preview binaries",
-                ));
-            }
-        }
-        let public =
-            publication::verify_published(&config.publication, &preview, &assets, commands)?;
-        if public["release"]["id"] != published["result"]["release"]["id"] {
-            return Err(error("original public release was replaced"));
-        }
-        let (receipt_sha256, receipt_size) =
-            file_identity(&original_publication.join("receipt.json"))?;
-        Ok(Some(Prepared {
-            identity: preview.clone(),
-            packages,
-            selections,
-            observation: json!({
-                "schema":"chrono-release-promotion/v1","identity":preview,"run":run,"workflow":workflow_identity,
-                "publication_artifact":publication_artifact,"package_artifacts":package_artifacts,
-                "publication_receipt":{"path":"origin/publication/receipt.json","sha256":receipt_sha256,"size":receipt_size},
-                "verified_publication":public,
-            }),
-        }))
+            run_id,
+            attempt,
+            |commands, run_id, attempt| {
+                let run = publication::read_api(
+                    commands,
+                    delivery::attempt_endpoint(&config.publication.repository, run_id, attempt),
+                )?;
+                if delivery::unavailable(
+                    &[
+                        (run["id"].as_u64(), run_number),
+                        (run["run_attempt"].as_u64(), attempt_number),
+                        (run["workflow_id"].as_u64(), promotion.workflow_id),
+                    ],
+                    run["repository"]["full_name"].as_str(),
+                    &config.publication.repository,
+                    run["status"].as_str(),
+                    run["conclusion"].as_str(),
+                ) {
+                    return Ok(None);
+                }
+                verify_run(
+                    &run,
+                    &config.publication.repository,
+                    promotion.workflow_id,
+                    path,
+                    run_number,
+                    attempt_number,
+                )?;
+                let workflow_identity = identity::verify_workflow_commits(
+                    path,
+                    &preview.source_commit,
+                    run["head_sha"].as_str().unwrap(),
+                    commands,
+                )?;
+                Ok(Some((commands, run, workflow_identity)))
+            },
+            |(commands, run, workflow_identity), run_id, attempt| {
+                fs::create_dir(&origin).map_err(error)?;
+                let name = artifact_name(&workflow, publisher, run_id, attempt)?;
+                let Some(publication_artifact) = download(
+                    &config.publication.repository,
+                    &run,
+                    &name,
+                    &original_publication,
+                    None,
+                    commands,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let published = recipe::read_json(&original_publication, "receipt.json")?;
+                if !delivery::preview_receipt(
+                    published["schema"] == "chrono-release-publication/v1",
+                    published["status"] == "passed",
+                    published["identity"] == serde_json::to_value(&preview).map_err(error)?,
+                    published["result"]["release"]["draft"].as_bool(),
+                    published["result"]["release"]["tag_name"] == preview.version,
+                    published["lineage"]
+                        == json!({"kind":"github","run_id":run_id,"attempt":attempt,"job":publisher}),
+                    published["result"]["release"]["prerelease"].as_bool(),
+                ) {
+                    return Err(error(
+                        "original publication is not the matching successful preview",
+                    ));
+                }
+                delivery::verify_publication_processes(
+                    &original_publication,
+                    &published,
+                    &preview,
+                    &config.publication.repository,
+                )?;
+                Ok(Some((
+                    commands,
+                    run,
+                    workflow_identity,
+                    published,
+                    publication_artifact,
+                )))
+            },
+            |(commands, run, workflow_identity, published, publication_artifact),
+             run_id,
+             attempt| {
+                let mut packages = BTreeMap::new();
+                let mut selections = BTreeMap::new();
+                let mut package_artifacts = BTreeMap::new();
+                fs::create_dir(origin.join("platforms")).map_err(error)?;
+                for (native, package) in &config.packages {
+                    let job_id = &loaded.recipe.native_jobs[native][&loaded.recipe.collector.id];
+                    let selection =
+                        delivery::select(job_id, &published["dependencies"], run_id, attempt)?;
+                    let name = artifact_name(&workflow, job_id, run_id, &selection.attempt)?;
+                    let destination = origin.join("platforms").join(native);
+                    let Some(artifact) = download(
+                        &config.publication.repository,
+                        &run,
+                        &name,
+                        &destination,
+                        Some(&selection.artifact_id),
+                        commands,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    packages.insert(
+                        native.clone(),
+                        Package {
+                            platform: package.platform.clone(),
+                            directory: destination
+                                .strip_prefix(root)
+                                .map_err(error)?
+                                .to_str()
+                                .ok_or_else(|| error("invalid origin path"))?
+                                .into(),
+                        },
+                    );
+                    selections.insert(native.clone(), selection);
+                    package_artifacts.insert(native.clone(), artifact);
+                }
+                // 公开版本、完整资产、标签和原 CI 均沿现有发布者的只读判法复核。
+                let asset_root = original_publication.join("release");
+                let declared = published["result"]["assets"]
+                    .as_object()
+                    .ok_or_else(|| error("missing original publication assets"))?;
+                let mut names =
+                    BTreeSet::from(["install.sh".to_owned(), "release.json".to_owned()]);
+                for package in config.packages.values() {
+                    for asset in loaded.plan.assets.keys() {
+                        names.insert(format!("{asset}-{}", package.platform));
+                    }
+                }
+                let mut actual = declared.keys().map(String::as_str).collect::<Vec<_>>();
+                actual.sort_unstable();
+                let assets = delivery::origin_assets(
+                    &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &actual,
+                    error("original publication asset membership differs"),
+                    |name| {
+                        let declaration = &declared[name];
+                        let path = no_symlink_parents(&asset_root, name)?;
+                        let (sha256, size) = file_identity(&path)?;
+                        if !declaration["sha256"]
+                            .as_str()
+                            .zip(declaration["size"].as_u64())
+                            .is_some_and(|(hash, length)| {
+                                publication::asset_bytes(&sha256, size, hash, length)
+                            })
+                        {
+                            return Err(error("original publication asset bytes differ"));
+                        }
+                        Ok(Asset {
+                            path: path
+                                .to_str()
+                                .ok_or_else(|| error("invalid original path"))?
+                                .into(),
+                            sha256,
+                            size,
+                        })
+                    },
+                )?
+                .into_iter()
+                .map(|(name, asset)| (name.to_owned(), asset))
+                .collect::<BTreeMap<_, _>>();
+                let release = recipe::read_json(&asset_root, "release.json")?;
+                if release["schema"] != "chrono-release/v1"
+                    || !delivery::release_matches(
+                        release["version"] == preview.version,
+                        release["source_commit"] == preview.source_commit,
+                        release["source_tree"] == preview.source_tree,
+                        release["platforms"].as_object().is_some_and(|p| {
+                            p.keys().collect::<BTreeSet<_>>()
+                                == config.packages.values().map(|p| &p.platform).collect()
+                        }),
+                    )
+                {
+                    return Err(error(
+                        "original public manifest identity or platforms differ",
+                    ));
+                }
+                recipe::check_rows(&packages.values().collect::<Vec<_>>(), |_, package| {
+                    let package_release = recipe::read_json(
+                        &no_symlink_parents(root, &package.directory)?,
+                        "release.json",
+                    )?;
+                    if release["platforms"][&package.platform]
+                        != package_release["platforms"][&package.platform]
+                    {
+                        return Err(error(
+                            "original package differs from the public preview binaries",
+                        ));
+                    }
+                    Ok(())
+                })?;
+                let public = publication::verify_published(
+                    &config.publication,
+                    &preview,
+                    &assets,
+                    commands,
+                )?;
+                if !delivery::published_id(
+                    published["result"]["release"]["id"].as_u64(),
+                    public["release"]["id"].as_u64(),
+                ) {
+                    return Err(error("original public release was replaced"));
+                }
+                let (receipt_sha256, receipt_size) =
+                    file_identity(&original_publication.join("receipt.json"))?;
+                Ok(Some(Prepared {
+                    identity: preview.clone(),
+                    packages,
+                    selections,
+                    observation: json!({
+                        "schema":"chrono-release-promotion/v1","identity":preview,"run":run,"workflow":workflow_identity,
+                        "publication_artifact":publication_artifact,"package_artifacts":package_artifacts,
+                        "publication_receipt":{"path":"origin/publication/receipt.json","sha256":receipt_sha256,"size":receipt_size},
+                        "verified_publication":public,
+                    }),
+                }))
+            },
+        )
     }
 }
