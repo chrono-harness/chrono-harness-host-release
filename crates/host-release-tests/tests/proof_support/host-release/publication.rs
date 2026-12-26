@@ -12,6 +12,36 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn release_headers_keep_the_original_positive_id(id: u64, draft: bool)
+    requires id > 0,
+{
+    use super::policy::workflow_identity::Channel;
+    use publication::{ReleaseHeader, release_header_id};
+    let preview = ReleaseHeader { tag:Some("v2-pre"), target:Some("sha"),
+        prerelease:Some(true), draft:Some(draft), id:Some(id) };
+    let preview_id = release_header_id(preview, "v2-pre", "sha", &Channel::Preview);
+    assert(preview_id == Ok(id));
+    let stable = ReleaseHeader { tag:Some("v2"), target:Some("sha"),
+        prerelease:Some(false), draft:Some(draft), id:Some(id) };
+    let stable_id = release_header_id(stable, "v2", "sha", &Channel::Stable);
+    assert(stable_id == Ok(id));
+}
+
+#[cfg(verus_keep_ghost)]
+fn header_conflicts_precede_an_unusable_id() {
+    use super::policy::workflow_identity::Channel;
+    use publication::{ReleaseHeader, release_header_id};
+    let conflict = ReleaseHeader { tag:Some("v2"), target:Some("other"),
+        prerelease:Some(false), draft:Some(true), id:None };
+    let missing = ReleaseHeader { tag:Some("v2"), target:Some("sha"),
+        prerelease:Some(false), draft:Some(true), id:Some(0u64) };
+    let rejected = release_header_id(conflict, "v2", "sha", &Channel::Stable);
+    let invalid = release_header_id(missing, "v2", "sha", &Channel::Stable);
+    assert(rejected == Err("existing release has another source, tag or channel"));
+    assert(invalid == Err("missing release ID"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn only_an_explicit_null_release_means_absence() {
     use publication::{ReleaseLookup, lookup_id};
     let absent = lookup_id(Some(ReleaseLookup { has_errors:false, selected:Some((true,None)) }));

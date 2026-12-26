@@ -228,6 +228,9 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                 10 => {
                     get(&format!("releases/tags/{tag}"));
                     let mut current = published;
+                    if self.fault == "public-source" {
+                        current["target_commitish"] = json!("f".repeat(40));
+                    }
                     if self.fault == "replaced" {
                         current["id"] = json!(42);
                     }
@@ -325,6 +328,11 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
             "incomplete",
             11,
             "origin must remain a complete public release",
+        ),
+        (
+            "public-source",
+            10,
+            "existing release has another source, tag or channel",
         ),
         ("replaced", 12, "original public release was replaced"),
     ] {
@@ -4679,6 +4687,59 @@ mod landing_publication {
                 self.expected.len()
             );
             result
+        }
+    }
+
+    #[test]
+    fn a_conflicting_release_header_stops_before_the_inventory_read() {
+        for (field, value) in [
+            ("target_commitish", json!("f".repeat(40))),
+            ("tag_name", json!("v1.2.4")),
+            ("prerelease", json!(false)),
+            ("prerelease", Value::Null),
+            ("draft", json!("false")),
+        ] {
+            let mut gh = Github::default();
+            gh.ci();
+            gh.lookup(json!({"databaseId":47}));
+            let mut existing = header(false, false);
+            existing[field] = value;
+            gh.get("repos/org/project/releases/47", existing);
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                "E_RELEASE_PUBLICATION: existing release has another source, tag or channel",
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_readback_checks_the_header_before_the_id() {
+        for (field, value, reason) in [
+            ("id", json!(0), "missing release ID"),
+            ("id", json!("47"), "missing release ID"),
+            ("id", Value::Null, "missing release ID"),
+            (
+                "draft",
+                Value::Null,
+                "existing release has another source, tag or channel",
+            ),
+            (
+                "prerelease",
+                json!(false),
+                "existing release has another source, tag or channel",
+            ),
+        ] {
+            let mut gh = Github::default();
+            gh.resume(false, json!([asset("a"), asset("b"), asset("c")]));
+            let mut observed = header(false, false);
+            observed.as_object_mut().unwrap().remove("id");
+            observed[field] = value;
+            gh.get(PUBLIC, observed);
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                format!("E_RELEASE_PUBLICATION: {reason}")
+            );
         }
     }
 
@@ -11929,6 +11990,87 @@ mod preview_native {
         let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         script["sequence"] = Value::Array(sequence);
         fs::write(path, script.to_string()).unwrap();
+    }
+
+    #[test]
+    fn previous_draft_needs_a_matching_source_before_skipping_reuse() {
+        for target in [OLD, CURRENT] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            inputs(&root, "file:notes", OLD, "file:notes");
+            landing(&root, "direct", 33, CURRENT, OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            mock(&root, "gh");
+            let read = |name: &str| -> Value {
+                serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
+            };
+            let mut config = read("config");
+            config["tools"] = json!({"git":"git","gh":"gh"});
+            fs::write(root.join("config"), config.to_string()).unwrap();
+
+            let mut script = read("mock.json");
+            let snapshots = script["sequence"].take();
+            let mut local = snapshots[3].clone();
+            local["stdin"] = json!({});
+            let git = |args: &[&str], stdout: &str| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0});
+            let tag = format!("v1.0.0-dev.11.1.g{OLD}");
+            let mut calls = vec![
+                local,
+                git(&["rev-parse", "HEAD"], CURRENT),
+                git(&["rev-parse", "HEAD^{tree}"], NEW_TREE),
+                git(&["status", "--porcelain", "--untracked-files=normal"], ""),
+                git(&["--no-replace-objects", "tag", "--points-at", OLD], &tag),
+                git(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        &format!("{OLD}^{{tree}}"),
+                    ],
+                    OLD_TREE,
+                ),
+                snapshots[0].clone(),
+            ];
+            calls.extend_from_slice(snapshots.as_array().unwrap());
+            let release = json!({"id":17,"tag_name":tag,"target_commitish":target,
+                "draft":true,"prerelease":true});
+            calls.push(json!({"program":"gh","args":["api","--method","GET",
+                format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
+                "stderr":"","exit":0}));
+            script["sequence"] = json!(calls);
+            script["units"] = json!(calls);
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+
+            let out = super::run_cli(
+                &root,
+                ".",
+                &["selection", "--select-preview", "config", "direct"],
+                b"",
+                &[
+                    ("CHRONO_RELEASE_CHANNEL", "preview"),
+                    ("CHRONO_RELEASE_SOURCE", CURRENT),
+                    ("CHRONO_RELEASE_CI_RUN_ID", "33"),
+                    ("CHRONO_RELEASE_CI_ATTEMPT", "1"),
+                ],
+            );
+            let receipt = read("selection/receipt.json");
+            assert_eq!(
+                fs::read_to_string(root.join("calls")).unwrap(),
+                calls.len().to_string(),
+                "{receipt}"
+            );
+            if target == OLD {
+                assert_eq!(out.status.code(), Some(0), "{receipt}");
+                assert_eq!(read("selection/skipped.json"), json!([]));
+            } else {
+                assert_eq!(out.status.code(), Some(2), "{receipt}");
+                assert_eq!(
+                    receipt["failure"],
+                    "E_RELEASE_PUBLICATION: existing release has another source, tag or channel"
+                );
+                assert!(!root.join("selection/skipped.json").exists());
+            }
+        }
     }
 
     fn invoke(root: &Path, request: &Value) -> std::process::Output {
