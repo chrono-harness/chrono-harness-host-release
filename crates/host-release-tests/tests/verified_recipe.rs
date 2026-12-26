@@ -606,6 +606,89 @@ fn retained_platform_binds_system_and_architecture() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn public_names_fail_in_source_order_even_without_a_package() {
+    use policy::recipe::preview::{PublicAsset, verify_assets};
+    let listed = PublicAsset { name:Some("x"), state:None, size:&ToolField(1), digest:None };
+    let repeat = PublicAsset { name:Some("x"), state:None, size:&ToolField(2), digest:None };
+    let unnamed = PublicAsset { name:None, state:None, size:&ToolField(0), digest:None };
+    let rows = [listed,repeat,unnamed];
+    let dup = verify_assets(Some(&rows),None);
+    assert(rows@[0].name == Some("x") && rows@[1].name == Some("x"));
+    assert(dup matches Err(e) && e@ == "duplicate public asset"@);
+
+    let bad = [
+        PublicAsset { name:None, state:None, size:&ToolField(1), digest:None },
+        PublicAsset { name:Some("x"), state:None, size:&ToolField(2), digest:None },
+        PublicAsset { name:Some("x"), state:None, size:&ToolField(3), digest:None },
+    ];
+    let absent = verify_assets(Some(&bad),None);
+    assert(bad@[0].name == None);
+    assert(absent matches Err(e) && e@ == "missing public asset name"@);
+    let empty = verify_assets::<ToolField>(Some(&[]),None);
+    assert(empty matches Err(e) && e@ == "missing previous package assets"@);
+    let missing = verify_assets::<ToolField>(None,None);
+    assert(missing matches Err(e) && e@ == "missing published assets"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn package_paths_bind_the_correct_row_and_the_first_failure() {
+    use policy::recipe::preview::{PackagedAsset, PublicAsset, verify_assets, indexed, asset_result,
+        package_result, first_bad_name, public_index, check_asset};
+    proof {
+        reveal_strlit("x"); reveal_strlit("y"); reveal_strlit("z");
+        reveal_strlit("sha256:"); reveal_strlit("sha256:a"); reveal_strlit("a");
+    }
+    assert("sha256:a"@ =~= "sha256:"@ + "a"@);
+    let rows:&[PublicAsset<ToolField>] = &[
+        PublicAsset { name:Some("x"), state:None, size:&ToolField(1), digest:None },
+        PublicAsset { name:Some("y"), state:Some("uploaded"), size:&ToolField(2), digest:Some("sha256:a") },
+    ];
+    assert(rows@[0].name == Some("x") && rows@[1].name == Some("y"));
+    proof {
+        assert forall|slots:Map<Seq<char>,usize>| #[trigger] indexed(rows@,2,slots) implies
+            slots.contains_key("x"@) && slots["x"@] == 0
+            && slots.contains_key("y"@) && slots["y"@] == 1 && !slots.contains_key("z"@) by {
+            assert(rows@[0].name == Some("x") && rows@[1].name == Some("y"));
+            if slots.contains_key("z"@) {
+                assert(slots["z"@] == 0 || slots["z"@] == 1);
+            }
+        }
+    }
+    let index = public_index(rows);
+    assert(index is Ok);
+    let slots = index.unwrap();
+    let ok = verify_assets(Some(rows),Some(&[
+        PackagedAsset { path:Some("y"), size:&ToolField(2), hash:Some("a") },
+    ]));
+    assert(ok is Ok);
+    let files:&[PackagedAsset<ToolField>] = &[
+        PackagedAsset { path:Some("y"), size:&ToolField(2), hash:Some("a") },
+        PackagedAsset { path:Some("z"), size:&ToolField(2), hash:None },
+        PackagedAsset { path:None, size:&ToolField(2), hash:None },
+    ];
+    let later = verify_assets(Some(rows),Some(files));
+    proof {
+        if later is Err { assert(!first_bad_name(rows@,(later->Err_0)@)); }
+        let slots = choose|s:Map<Seq<char>,usize>| indexed(rows@,2,s)
+            && package_result(rows@,s,Some(files),later);
+        assert(indexed(rows@,2,slots) && package_result(rows@,slots,Some(files),later));
+        if later is Ok {
+            assert(asset_result(rows@,slots,&files[1],Ok(())));
+        }
+        assert(!asset_result(rows@,slots,&files[1],Ok(())));
+        assert(policy::receipt::Field::equals(rows@[1].size,files@[0].size));
+        assert(asset_result(rows@,slots,&files[0],Ok(())));
+        assert(later is Err);
+        assert(asset_result(rows@,slots,&files[1],later));
+    }
+    assert(later matches Err(e) && e@ == "missing public asset: "@ + "z"@);
+    let missing = check_asset(rows,&slots,&PackagedAsset { path:Some("x"), size:&ToolField(1), hash:None });
+    assert(missing matches Err(e) && e@ == "missing packaged asset digest"@);
+    let wrong = check_asset(rows,&slots,&PackagedAsset { path:Some("y"), size:&ToolField(1), hash:Some("a") });
+    assert(wrong matches Err(e) && e@ == "public asset differs from previous collector: "@ + "y"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn public_size_and_receipt_identity_are_independent() {
     use policy::recipe::preview::{retained_public,retained_receipt,ReceiptError,retained_fields};
     proof {
