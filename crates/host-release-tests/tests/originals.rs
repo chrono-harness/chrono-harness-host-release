@@ -4609,10 +4609,13 @@ mod landing_publication {
                     "conclusion":"success","repository":{"full_name":"org/project"}}));
         }
         fn lookup(&mut self, release: Value) {
+            self.lookup_reply(0, json!({"data":{"repository":{"release":release}}}));
+        }
+        fn lookup_reply(&mut self, exit: i32, reply: Value) {
             self.api("POST","graphql",Some(json!({
                 "query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
                 "variables":{"owner":"org","repo":"project","tag":TAG}
-            })),0,json!({"data":{"repository":{"release":release}}}));
+            })),exit,reply);
         }
         fn resume(&mut self, draft: bool, rows: Value) {
             self.ci();
@@ -4676,6 +4679,82 @@ mod landing_publication {
                 self.expected.len()
             );
             result
+        }
+    }
+
+    #[test]
+    fn pending_tag_rejects_partial_answers_before_reading_or_creating_a_release() {
+        let errors = "GitHub reported errors looking up the release";
+        let invalid = "invalid release database ID";
+        for (exit, reply, reason) in [
+            (0, json!({"errors":null}), errors),
+            (
+                0,
+                json!({"errors":[],"data":{"repository":{"release":null}}}),
+                errors,
+            ),
+            (
+                0,
+                json!({"errors":[{}],"data":{"repository":{"release":{"databaseId":47}}}}),
+                errors,
+            ),
+            (
+                17,
+                json!({"errors":[{}]}),
+                "original GitHub API exited 17: graphql",
+            ),
+            (
+                0,
+                json!({"data":{"repository":{}}}),
+                "incomplete release lookup",
+            ),
+            (0, json!({"data":{"repository":{"release":{}}}}), invalid),
+            (
+                0,
+                json!({"data":{"repository":{"release":{"databaseId":0}}}}),
+                invalid,
+            ),
+            (
+                0,
+                json!({"data":{"repository":{"release":{"databaseId":"47"}}}}),
+                invalid,
+            ),
+        ] {
+            let mut gh = Github::default();
+            gh.ci();
+            gh.lookup_reply(exit, reply);
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                format!("E_RELEASE_PUBLICATION: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn pending_tag_binds_the_rest_record_to_the_graphql_id_before_tag_or_asset_reads() {
+        for (exit, record, reason) in [
+            (0, json!({"id":47}), "release ID differs from lookup"),
+            (0, json!({}), "release ID differs from lookup"),
+            (0, json!({"id":"81"}), "release ID differs from lookup"),
+            (
+                19,
+                json!({"id":47}),
+                "original GitHub API exited 19: repos/org/project/releases/81",
+            ),
+            (
+                0,
+                json!({"id":81}),
+                "existing release has another source, tag or channel",
+            ),
+        ] {
+            let mut gh = Github::default();
+            gh.ci();
+            gh.lookup(json!({"databaseId":81}));
+            gh.api("GET", "repos/org/project/releases/81", None, exit, record);
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                format!("E_RELEASE_PUBLICATION: {reason}")
+            );
         }
     }
 
@@ -4958,6 +5037,7 @@ mod content_assets {
         corrupt_download: bool,
         tag: Option<String>,
         replacement: bool,
+        mismatched_record: bool,
         lose_create_response: bool,
         recovery: Option<&'static str>,
         after_validation: Vec<&'static str>,
@@ -5393,6 +5473,7 @@ mod content_assets {
                     exit = 1;
                     json!({"status":"404","message":"Not Found"})
                 }
+                ("GET", "repos/org/repo/releases/7") if self.mismatched_record => json!({"id":8}),
                 ("GET", "repos/org/repo/releases/7") => self.record(),
                 ("GET", "repos/org/repo/releases/7/assets?per_page=100") => json!(self.rows()),
                 ("POST", "repos/org/repo/releases") => {
@@ -5757,6 +5838,34 @@ mod content_assets {
             assert_eq!(gh.ref_deletions, u32::from(resolved && !deny));
         }
     }
+    #[test]
+    fn a_changed_pending_id_cannot_authorize_recovery_or_cleanup() {
+        let (temp, args) = request();
+        let (publish, clean) = event_request(temp.path(), &args, "lost");
+        let mut lost = Github {
+            lose_create_response: true,
+            mismatched_record: true,
+            ..Default::default()
+        };
+        let expected = "E_RELEASE_PUBLICATION: release ID differs from lookup";
+        assert_eq!(publish_assets(&publish, &mut lost).unwrap_err(), expected);
+        assert_eq!(
+            (lost.create_count, lost.upload_count, lost.patches),
+            (1, 0, 0)
+        );
+        let journal = events(&clean);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0]["event"], "draft-create-requested");
+
+        let (publish, clean) = event_request(temp.path(), &args, "confirmed");
+        let mut owned = Github::default();
+        publish_assets(&publish, &mut owned).unwrap();
+        assert_eq!(events(&clean)[1]["release_id"], 7);
+        owned.mismatched_record = true;
+        assert_eq!(cleanup(&clean, &mut owned).unwrap_err(), expected);
+        assert_eq!((owned.deletions, owned.ref_deletions), (0, 0));
+    }
+
     #[test]
     fn confirms_owner_before_upload_and_never_claims_a_reused_or_uncertain_record() {
         for scenario in ["new", "observed", "existing", "public", "no-events-file"] {
