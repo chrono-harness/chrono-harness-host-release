@@ -21,6 +21,91 @@ fn line_break(character: char) -> (split: bool)
         | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
+pub(crate) type TagObject = (Option<String>, Option<String>);
+
+/// A tag read advances both the command session and the object being checked.
+/// The bound counts inspected objects. Even the last tag must be read first.
+#[verifier::prophetic]
+pub(crate) open spec fn tag_result<C,E,R,F>(session:C, object:TagObject, left:nat,
+    read:R, reject:F, out:Result<String,E>) -> bool
+    where R:Fn(C,String)->Result<(C,TagObject),E>, F:FnOnce(&'static str)->E,
+    decreases left,
+{
+    if left == 0 {
+        out matches Err(e) && reject.ensures(("release tag nesting exceeds supported bound",),e)
+    } else if !(object.0 matches Some(id) && (exists|s:&str| s@ == id@ && policy::release_oid(s.spec_bytes()))) {
+        out matches Err(e) && reject.ensures(("invalid tag object identity",),e)
+    } else if object.1 matches Some(kind) && kind@ == "commit"@ {
+        out == Ok(object.0.unwrap())
+    } else if object.1 matches Some(kind) && kind@ == "tag"@ {
+        let oid = object.0.unwrap();
+        (out matches Err(e) && read.ensures((session,oid),Err(e)))
+            || exists|next:C, target:TagObject| #[trigger] read.ensures((session,oid),Ok((next,target)))
+                && tag_result(next,target,(left-1) as nat,read,reject,out)
+    } else {
+        out matches Err(e) && reject.ensures(("release tag points at another source",),e)
+    }
+}
+
+fn follow_tag<C,E,R,F>(session:C, object:TagObject, left:usize, read:R, reject:F)
+    -> (out:Result<String,E>)
+    where R:Fn(C,String)->Result<(C,TagObject),E>, F:FnOnce(&'static str)->E,
+    requires forall|c:C, oid:String| read.requires((c,oid)),
+        forall|reason:&'static str| reject.requires((reason,)),
+    ensures tag_result(session,object,left as nat,read,reject,out),
+    decreases left,
+{
+    if left == 0 { return Err(reject("release tag nesting exceeds supported bound")); }
+    let oid = match object.0 {
+        Some(id) if policy::valid_release_oid(id.as_str().as_bytes()) => id,
+        _ => return Err(reject("invalid tag object identity")),
+    };
+    match object.1 {
+        Some(kind) if same_text(kind.as_str(),"commit") => Ok(oid),
+        Some(kind) if same_text(kind.as_str(),"tag") => {
+            let observed = read(session,oid);
+            assert(read.ensures((session,oid),observed));
+            let (next,target) = observed?;
+            assert(read.ensures((session,oid),Ok((next,target))));
+            follow_tag(next,target,left-1,read,reject)
+        },
+        _ => Err(reject("release tag points at another source")),
+    }
+}
+
+pub(crate) fn release_commit<C,E,R,F>(session:C, object:TagObject, read:R, reject:F)
+    -> (out:Result<String,E>)
+    where R:Fn(C,String)->Result<(C,TagObject),E>, F:FnOnce(&'static str)->E,
+    requires forall|c:C, oid:String| read.requires((c,oid)),
+        forall|reason:&'static str| reject.requires((reason,)),
+    ensures tag_result(session,object,4,read,reject,out),
+{
+    follow_tag(session,object,4,read,reject)
+}
+
+/// Only an absence already authorized by the API policy can skip resolution.
+pub(crate) fn check_reference<T,R>(reference:Result<Option<T>,String>, source:&str, resolve:R)
+    -> (out:Result<(),String>)
+    where R:FnOnce(T)->Result<String,String>,
+    requires forall|t:T| reference == Ok(Some(t)) ==> resolve.requires((t,)),
+    ensures match reference {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(()),
+        Ok(Some(t)) => (out matches Err(e) && resolve.ensures((t,),Err(e)))
+            || exists|commit:String| #[trigger] resolve.ensures((t,),Ok(commit))
+                && if commit@ == source@ { out == Ok(()) }
+                    else { out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: release tag points at another source"@ },
+    },
+{
+    let Some(record) = reference? else { return Ok(()); };
+    let observed = resolve(record);
+    assert(resolve.ensures((record,),observed));
+    let commit = observed?;
+    assert(resolve.ensures((record,),Ok(commit)));
+    if same_text(commit.as_str(),source) { Ok(()) }
+    else { Err("E_RELEASE_PUBLICATION: release tag points at another source".to_string()) }
+}
+
 /// Only a new annotated object for this tag and commit can back a new ref.
 fn annotation_oid<'a>(sha: Option<&'a str>, tag: Option<&str>, expected: &str,
     kind: Option<&str>, target: Option<&str>, commit: &str)
@@ -1389,7 +1474,7 @@ fn remote_assets(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8a7764a065e2ce52d3a9f0c39f6ceaa5356c99e1855e1fc657c20212ecdb2baa Read the GitHub reference and dereference an annotated tag to its commit.
+// verus-boundary 60dd404b0e9c235433d0976b0e4644ac1d89b5f5694d5afbea9c0a673cab17cb Read the GitHub reference and supply the tag object resolver.
 fn verify_tag(
     repository: &str,
     tag: &str,
@@ -1403,39 +1488,36 @@ fn verify_tag(
         format!("repos/{repository}/git/ref/tags/{tag}"),
         None,
         allow_absent,
-    )?;
-    let Some(reference) = reference else {
-        return Ok(());
-    };
-    let commit = peel_tag(&reference["object"], |oid| {
-        read_api(commands, format!("repos/{repository}/git/tags/{oid}"))
-    })?;
-    if commit != source {
-        return Err(error("release tag points at another source"));
-    }
-    Ok(())
+    );
+    check_reference(reference, source, |reference| {
+        peel_tag(&reference["object"], |oid| {
+            read_api(commands, format!("repos/{repository}/git/tags/{oid}"))
+        })
+    })
 }
 
 /// Resolve a lightweight or annotated release tag to its source commit.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7d7d72b868e302eae0b3bc800134e2e0923374676ce0ccb4598e7f9a8e0c9181 Read the GitHub reference and dereference an annotated tag to its commit.
+// verus-boundary 580690d425318f64f88629eb16677fa169fd669786c446cfeb8cabcfa5a9522c Project the API fields and supply the command reader and native error conversion.
 pub(crate) fn peel_tag<E: From<String>>(
     reference: &Value,
     mut read_tag: impl FnMut(&str) -> Result<Value, E>,
 ) -> Result<String, E> {
-    let mut object = reference.clone();
-    for _ in 0..4 {
-        let oid = object["sha"]
-            .as_str()
-            .filter(|s| crate::verified_recipe::delivery::valid_release_oid(s.as_bytes()))
-            .ok_or_else(|| error("invalid tag object identity"))?;
-        match object["type"].as_str() {
-            Some("commit") => return Ok(oid.to_owned()),
-            Some("tag") => object = read_tag(oid)?["object"].take(),
-            _ => return Err(error("release tag points at another source").into()),
-        }
-    }
-    Err(error("release tag nesting exceeds supported bound").into())
+    let fields = |object: &Value| {
+        (
+            object["sha"].as_str().map(str::to_owned),
+            object["type"].as_str().map(str::to_owned),
+        )
+    };
+    release_commit(
+        &mut read_tag,
+        fields(reference),
+        |read, oid| {
+            let object = fields(&read(&oid)?["object"]);
+            Ok((read, object))
+        },
+        |reason| error(reason).into(),
+    )
 }
 
 /// 对已公开版本只读复核；晋升不得续传或修补作为来源的测试版。
