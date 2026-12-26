@@ -390,6 +390,64 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
     }
 
     let unavailable = "required original preview run or artifact is unavailable";
+    // Reject the workflow before requesting a list for the affected job. An
+    // unusable second row still makes the first producer ambiguous.
+    let publish = json!({"id":"publish","artifact_name":"published"});
+    let package = json!({"id":"package","artifact_name":"compiled"});
+    let publisher_error = "E_RELEASE_PROMOTION: missing or ambiguous registered job publish";
+    let package_error = "E_RELEASE_PROMOTION: missing or ambiguous registered job package";
+    let bad_prefix = "E_RELEASE_PROMOTION: artifact prefix must be an explicit literal name";
+    for (jobs, calls, expected) in [
+        (
+            json!([publish,package,{"id":"publish"}]),
+            2,
+            publisher_error,
+        ),
+        (json!([package,publish,{"id":"package"}]), 5, package_error),
+        (json!([{"id":42},{"id":"Publish"}]), 2, publisher_error),
+        (json!({}), 2, "E_RELEASE_PROMOTION: missing workflow jobs"),
+        (
+            json!([publish,{"id":"package","artifact_name":3}]),
+            5,
+            "E_RELEASE_PROMOTION: missing artifact name",
+        ),
+        (json!([{"id":"publish","artifact_name":""}]), 2, bad_prefix),
+        (
+            json!([publish,{"id":"package","artifact_name":"compiled."}]),
+            5,
+            bad_prefix,
+        ),
+        (
+            json!([{"id":"publish","artifact_name":"pré"}]),
+            2,
+            bad_prefix,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let workflow =
+            json!({"workflow_path":WORKFLOW,"delivery":{"publisher":"publish"},"jobs":jobs});
+        fs::write(root.join("workflow.json"), workflow.to_string()).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        let mut mock = Archive {
+            root,
+            fault: "ok",
+            step: 0,
+            public: vec![],
+        };
+        let result = prepare(
+            root,
+            &root.join("out"),
+            &config,
+            &loaded,
+            &stable,
+            &environment,
+            &mut mock,
+        );
+        assert_eq!(result.err().as_deref(), Some(expected), "{jobs}");
+        assert_eq!(mock.step, calls, "{jobs}");
+    }
+
     let wrong = "original preview workflow attempt is not successful or has another identity";
     let bad = "original publication is not the matching successful preview";
     let mismatch = "original artifact identity, expiry or selected producer differs";
@@ -12665,13 +12723,14 @@ mod preview_native {
         let run = json!({"id":29,"run_attempt":2,"workflow_id":2,"path":WORKFLOW,
             "repository":{"full_name":"x/y"},"event":"workflow_run","head_sha":OLD,
             "head_branch":"dev","status":"completed","conclusion":"success"});
-        let artifact = json!({"id":42,"expired":false,"size_in_bytes":19,
+        let mut artifact = json!({"id":42,"expired":false,"size_in_bytes":19,
             "workflow_run":{"id":29,"head_sha":OLD},"name":"platform-29-1"});
         let mut public = json!({"draft":false,"prerelease":true,"tag_name":previous["version"],
             "target_commitish":OLD,"assets":[{"name":asset["path"],"state":"uploaded","size":4,
                 "digest":format!("sha256:{}",sha(b"tool"))}]});
         let mut job = "aggregate";
         match fault {
+            "latest-attempt" => artifact["name"] = json!("platform-29-2"),
             "collector" => job = "different",
             "machine" => receipt["context"]["machine"] = json!("aarch64"),
             "missing" => public["assets"][0]["name"] = json!("other"),
@@ -12725,6 +12784,10 @@ mod preview_native {
         let mismatch = "public asset differs from previous collector: tool-linux-x64";
         for (fault, first) in [
             (
+                "latest-attempt",
+                "previous platform artifact differs from the fixed selection",
+            ),
+            (
                 "collector",
                 "previous collector differs from the registered platform",
             ),
@@ -12761,6 +12824,40 @@ mod preview_native {
             previous_package(&root, &mut request, fault);
             rejected(&root, &request, first, "9");
         }
+    }
+
+    #[test]
+    fn duplicate_collector_in_the_previous_workflow_precedes_artifact_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        previous_package(&root, &mut request, "latest-attempt");
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let key = json!([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "cat-file",
+            "blob",
+            format!("{OLD_TREE}:workflow.json")
+        ])
+        .to_string();
+        let reply = &mut script[key]["stdout"];
+        let mut workflow: Value = serde_json::from_str(reply.as_str().unwrap()).unwrap();
+        workflow["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"aggregate"}));
+        *reply = json!(workflow.to_string());
+        fs::write(path, script.to_string()).unwrap();
+        rejected(
+            &root,
+            &request,
+            "E_RELEASE_PROMOTION: missing or ambiguous registered job aggregate",
+            "9",
+        );
     }
 
     fn rejected(root: &Path, request: &Value, first: &str, calls: &str) {
