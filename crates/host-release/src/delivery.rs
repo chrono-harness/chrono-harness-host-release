@@ -109,6 +109,89 @@ pub(crate) fn origin_request<'a>(workflow: Option<u64>, run_id: &'a str, attempt
     Ok(OriginRequest { workflow_id,run_id,attempt,run_number,attempt_number,path,publisher })
 }
 
+/// Unlike job IDs, literal artifact prefixes do not admit dots.
+pub(crate) open spec fn artifact_literal(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==>
+        super::template_build::asset_byte(#[trigger] bytes[i])
+}
+
+fn literal_prefix(bytes: &[u8]) -> (ok: bool)
+    ensures ok == artifact_literal(bytes@),
+{
+    if !policy::job_id(bytes) { return false; }
+    for i in 0..bytes.len()
+        invariant
+            bytes.len() > 0,
+            forall|j:int| 0 <= j < bytes.len() ==> policy::name_byte(#[trigger] bytes@[j]),
+            forall|j:int| 0 <= j < i ==> super::template_build::asset_byte(#[trigger] bytes@[j]),
+    {
+        if bytes[i] == 46 { return false; }
+    }
+    true
+}
+
+pub(crate) open spec fn artifact_label(prefix: Option<&str>, run: &str, attempt: &str,
+    result: Result<String,String>) -> bool {
+    match prefix {
+        None => result is Err && (result->Err_0)@ == "E_RELEASE_PROMOTION: missing artifact name"@,
+        Some(p) => if !artifact_literal(p.spec_bytes()) {
+            result is Err && (result->Err_0)@ ==
+                "E_RELEASE_PROMOTION: artifact prefix must be an explicit literal name"@
+        } else {
+            result is Ok && (result->Ok_0)@ == p@ + "-"@ + run@ + "-"@ + attempt@
+        },
+    }
+}
+
+/// Resolve the job before projecting its prefix. A second match is ambiguous
+/// even if only one of the two rows has a usable artifact name.
+pub(crate) fn registered_artifact<'a,F:FnOnce(usize)->Option<&'a str>>(
+    jobs: Option<&[Option<&str>]>, id: &str, run: &str, attempt: &str, prefix: F)
+    -> (out: Result<String,String>)
+    requires forall|i:usize| jobs matches Some(ids) && i < ids.len()
+        && policy::text_pair((ids@[i as int],id))
+        && (forall|j:int| 0 <= j < ids.len() && j != i ==> !policy::text_pair((#[trigger] ids@[j],id)))
+        ==> #[trigger] prefix.requires((i,)),
+    ensures match jobs {
+        None => out is Err && (out->Err_0)@ == "E_RELEASE_PROMOTION: missing workflow jobs"@,
+        Some(ids) => {
+            let missing = forall|i:int| 0 <= i < ids.len() ==> !policy::text_pair((#[trigger] ids@[i],id));
+            let duplicate = exists|i:int,j:int| 0 <= i < j < ids.len()
+                && policy::text_pair((ids@[i],id)) && policy::text_pair((ids@[j],id));
+            if missing || duplicate {
+                out is Err && (out->Err_0)@ == "E_RELEASE_PROMOTION: missing or ambiguous registered job "@ + id@
+            } else {
+                exists|i:usize,p:Option<&str>| i < ids.len() && policy::text_pair((ids@[i as int],id))
+                    && #[trigger] prefix.ensures((i,),p) && artifact_label(p,run,attempt,out)
+            }
+        },
+    },
+{
+    let Some(ids) = jobs else {
+        return Err("E_RELEASE_PROMOTION: missing workflow jobs".to_string());
+    };
+    let index = match policy::installation_asset(ids,id) {
+        policy::NamedAsset::Found(i) => i,
+        policy::NamedAsset::Missing | policy::NamedAsset::Duplicate => {
+            let mut error = "E_RELEASE_PROMOTION: missing or ambiguous registered job ".to_string();
+            error.push_str(id);
+            return Err(error);
+        },
+    };
+    let observed = prefix(index);
+    assert(prefix.ensures((index,),observed));
+    let Some(p) = observed else {
+        return Err("E_RELEASE_PROMOTION: missing artifact name".to_string());
+    };
+    if !literal_prefix(p.as_bytes()) {
+        return Err("E_RELEASE_PROMOTION: artifact prefix must be an explicit literal name".to_string());
+    }
+    let mut name = package_name(p,run);
+    name.push_str("-");
+    name.push_str(attempt);
+    Ok(name)
+}
+
 /// The array length is absent for missing or non-array JSON. The other
 /// observations describe its first row, never a search for a matching row.
 pub(crate) struct ArtifactList<'a> {
@@ -2280,38 +2363,22 @@ pub mod promotion {
         )
     }
 
-    // verus-boundary bc43990fc091245ec9d48baf5adda1db3d4394fe25c736818d64f032e718731f Resolve the configured native job key from the decoded workflow.
-    fn job<'a>(workflow: &'a Value, id: &str) -> Result<&'a Value, String> {
-        let rows = workflow["jobs"]
-            .as_array()
-            .ok_or_else(|| error("missing workflow jobs"))?;
-        let found = rows
-            .iter()
-            .filter(|row| row["id"] == id)
-            .collect::<Vec<_>>();
-        if found.len() != 1 {
-            return Err(error(format!("missing or ambiguous registered job {id}")));
-        }
-        Ok(found[0])
-    }
-    // verus-boundary 1a03146a8a136dccfd54bfcdb5aeb98b1e310083e3c249c17eb28dccbcbaf9dc Render the registered artifact name for the download request.
+    // verus-boundary 8ba26dfe2029a486d1c3bac96bb36153e85dbabe8429e67048705664e0b0c635 Project the workflow job IDs in order and the artifact name at the verified index.
     pub(crate) fn artifact_name(
         workflow: &Value,
         job_id: &str,
         run: &str,
         attempt: &str,
     ) -> Result<String, String> {
-        let prefix = job(workflow, job_id)?["artifact_name"]
-            .as_str()
-            .ok_or_else(|| error("missing artifact name"))?;
-        if !prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            || prefix.is_empty()
-        {
-            return Err(error("artifact prefix must be an explicit literal name"));
-        }
-        Ok(format!("{prefix}-{run}-{attempt}"))
+        let jobs = &workflow["jobs"];
+        let ids = jobs.as_array().map(|rows| {
+            rows.iter()
+                .map(|row| row["id"].as_str())
+                .collect::<Vec<_>>()
+        });
+        delivery::registered_artifact(ids.as_deref(), job_id, run, attempt, |i| {
+            jobs[i]["artifact_name"].as_str()
+        })
     }
 
     // verus-boundary 5586c40527b085e6a86bc3d10e2ef6ca3fb8b127dc67d467f92d951c6c770c93 Read the selected promotion configuration and workflow artifact.

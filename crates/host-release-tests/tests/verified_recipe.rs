@@ -591,6 +591,45 @@ proof fn retained_job_order<'a,F>(rows:Seq<(&'a str,&'a u8)>,required:Set<Seq<ch
 }
 
 #[cfg(verus_keep_ghost)]
+fn artifact_uses_the_unique_job_and_the_selected_attempt() {
+    use policy::native_delivery::{artifact_literal,registered_artifact};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("Pkg"); reveal_strlit("pkg"); reveal_strlit("A_0-x");
+        reveal_strlit("-"); reveal_strlit("29"); reveal_strlit("1"); reveal_strlit("A_0-x-29-1");
+        reveal_strlit("a.");
+        assert(vstd::string::is_ascii("A_0-x") && vstd::string::is_ascii("a."));
+    }
+    let ids = [None, Some("Pkg"), Some("pkg")];
+    let got = registered_artifact(Some(&ids),"pkg","29","1",
+        |i:usize| -> (p:Option<&'static str>)
+            requires i==2, ensures p==Some("A_0-x") { Some("A_0-x") });
+    assert(artifact_literal("A_0-x".spec_bytes())) by {
+        assert forall|i:int| 0 <= i < 5 implies
+            policy::template_build::asset_byte(#[trigger] "A_0-x".spec_bytes()[i]) by {
+            assert(i==0 || i==1 || i==2 || i==3 || i==4);
+        }
+    }
+    assert("A_0-x-29-1"@ =~= "A_0-x"@ + "-"@ + "29"@ + "-"@ + "1"@);
+    assert(got is Ok && (got->Ok_0)@ == "A_0-x-29-1"@);
+    let dotted = registered_artifact(Some(&ids),"pkg","29","1",
+        |i:usize| -> (p:Option<&'static str>)
+            requires i==2, ensures p==Some("a.") { Some("a.") });
+    assert("a.".spec_bytes()[1] == 46);
+    assert(dotted is Err && (dotted->Err_0)@ ==
+        "E_RELEASE_PROMOTION: artifact prefix must be an explicit literal name"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn duplicate_jobs_reject_before_reading_either_prefix() {
+    use policy::native_delivery::registered_artifact;
+    let ids = [Some("pkg"), None, Some("pkg")];
+    let got = registered_artifact(Some(&ids),"pkg","29","1",
+        |_:usize| -> (p:Option<&'static str>) requires false, { None });
+    assert(got is Err && (got->Err_0)@ == "E_RELEASE_PROMOTION: missing or ambiguous registered job "@ + "pkg"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn missing_and_expired_are_only_optional_on_the_first_read() {
     use policy::native_delivery::{ArtifactList,ArtifactPin,select_artifact,confirm_artifact};
     proof { reveal_strlit("pkg"); reveal_strlit("src"); reveal_strlit("alt"); }
