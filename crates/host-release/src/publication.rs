@@ -423,6 +423,94 @@ pub fn update_draft<T, E, F>(draft: Option<bool>, missing: usize, current: T, in
     }
 }
 
+/// Keep a missing JSON path distinct from an explicit null release.
+pub(crate) struct ReleaseLookup {
+    pub has_errors: bool,
+    pub selected: Option<(bool, Option<u64>)>, // is_null, databaseId
+}
+
+pub(crate) open spec fn lookup_result(reply: Option<ReleaseLookup>)
+    -> Result<Option<u64>, &'static str>
+{
+    match reply {
+        None => Err("E_RELEASE_PUBLICATION: missing release lookup"),
+        Some(row) if row.has_errors =>
+            Err("E_RELEASE_PUBLICATION: GitHub reported errors looking up the release"),
+        Some(row) => match row.selected {
+            None => Err("E_RELEASE_PUBLICATION: incomplete release lookup"),
+            Some((true, _)) => Ok(None),
+            Some((false, id)) => if policy::positive_spec(id) { Ok(id) }
+                else { Err("E_RELEASE_PUBLICATION: invalid release database ID") },
+        },
+    }
+}
+
+pub(crate) fn lookup_id(reply: Option<ReleaseLookup>) -> (out: Result<Option<u64>, &'static str>)
+    ensures out == lookup_result(reply),
+{
+    let Some(row) = reply else { return Err("E_RELEASE_PUBLICATION: missing release lookup"); };
+    if row.has_errors {
+        return Err("E_RELEASE_PUBLICATION: GitHub reported errors looking up the release");
+    }
+    match row.selected {
+        None => Err("E_RELEASE_PUBLICATION: incomplete release lookup"),
+        Some((true, _)) => Ok(None),
+        Some((false, id)) if policy::positive(id) => Ok(id),
+        _ => Err("E_RELEASE_PUBLICATION: invalid release database ID"),
+    }
+}
+
+/// A pending draft may be invisible to a public tag GET. Query the exact tag
+/// once, then return only the REST record for the selected database ID.
+pub(crate) fn pending_record<'a, C, T, Q, R>(
+    session: C, parts: Option<(&'a str, &'a str)>, tag: &'a str, query: Q, read: R,
+) -> (out: Result<Option<T>, String>)
+    where Q: FnOnce(C, &'a str, &'a str, &'a str) -> Result<(C, Option<ReleaseLookup>), String>,
+          R: FnOnce(C, u64) -> Result<(T, Option<u64>), String>,
+    requires
+        parts is Some ==> query.requires((session, parts.unwrap().0, parts.unwrap().1, tag)),
+        forall|next:C, reply:Option<ReleaseLookup>, id:u64| parts is Some
+            && #[trigger] query.ensures((session, parts.unwrap().0, parts.unwrap().1, tag), Ok((next, reply)))
+            && lookup_result(reply) == Ok(Some(id)) ==> #[trigger] read.requires((next, id)),
+    ensures match parts {
+        None => out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: invalid repository"@,
+        Some((owner, repo)) =>
+            (out matches Err(e) && query.ensures((session, owner, repo, tag), Err(e)))
+            || exists|next:C, reply:Option<ReleaseLookup>|
+                #[trigger] query.ensures((session, owner, repo, tag), Ok((next, reply)))
+                && match lookup_result(reply) {
+                    Err(reason) => out matches Err(e) && e@ == reason@,
+                    Ok(None) => out == Ok(None),
+                    Ok(Some(id)) => (out matches Err(e) && read.ensures((next, id), Err(e)))
+                        || exists|record:T, actual:Option<u64>|
+                            #[trigger] read.ensures((next, id), Ok((record, actual)))
+                            && if actual == Some(id) { out == Ok(Some(record)) }
+                                else { out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: release ID differs from lookup"@ },
+                },
+    },
+{
+    let Some((owner, repo)) = parts else {
+        return Err("E_RELEASE_PUBLICATION: invalid repository".to_string());
+    };
+    let answer = query(session, owner, repo, tag);
+    assert(query.ensures((session, owner, repo, tag), answer));
+    let (next, reply) = answer?;
+    assert(query.ensures((session, owner, repo, tag), Ok((next, reply))));
+    let id = match lookup_id(reply) {
+        Err(reason) => return Err(reason.to_string()),
+        Ok(None) => return Ok(None),
+        Ok(Some(id)) => id,
+    };
+    let observed = read(next, id);
+    assert(read.ensures((next, id), observed));
+    let (record, actual) = observed?;
+    assert(read.ensures((next, id), Ok((record, actual))));
+    if actual != Some(id) {
+        return Err("E_RELEASE_PUBLICATION: release ID differs from lookup".to_string());
+    }
+    Ok(Some(record))
+}
+
 /// Only stable publication requires a branch observation. A failed check
 /// must stop before even the pending-tag lookup.
 pub(crate) fn pending_release<C, B, T, V, L>(session: C, stable: bool, branch: V, lookup: L)
@@ -1553,37 +1641,36 @@ pub(crate) fn verify_published(
 
 /// REST 按标签只能可靠读取公开版本。先按待发布标签定位，再按 ID 读取同一 Release。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4abf8332c5323d414c2b3154278946447ea81d0e1b4153030b9c5db576d2fd81 Query the GraphQL release ID and fetch the corresponding REST record.
+// verus-boundary b3d78821ef468a8c6cafb9d6cf2880d919cbd69995673b2f8f94ea56d84099de Project the repository split and original GraphQL and REST fields for pending_record.
 fn release_by_pending_tag(
     repository: &str,
     tag: &str,
     commands: &mut impl Commands,
 ) -> Result<Option<Value>, String> {
-    let (owner, repo) = repository
-        .split_once('/')
-        .ok_or_else(|| error("invalid repository"))?;
-    let lookup = api(commands, "POST", "graphql".into(), Some(json!({
-        "query": "query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
-        "variables": {"owner":owner, "repo":repo, "tag":tag}
-    })), false)?.ok_or_else(|| error("missing release lookup"))?;
-    if lookup.get("errors").is_some() {
-        return Err(error("GitHub reported errors looking up the release"));
-    }
-    let selected = lookup
-        .pointer("/data/repository/release")
-        .ok_or_else(|| error("incomplete release lookup"))?;
-    if selected.is_null() {
-        return Ok(None);
-    }
-    let id = selected["databaseId"]
-        .as_u64()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| error("invalid release database ID"))?;
-    let release = read_api(commands, format!("repos/{repository}/releases/{id}"))?;
-    if release["id"].as_u64() != Some(id) {
-        return Err(error("release ID differs from lookup"));
-    }
-    Ok(Some(release))
+    pending_record(
+        commands,
+        repository.split_once('/'),
+        tag,
+        |session, owner, repo, tag| {
+            let body = json!({
+                "query": "query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+                "variables": {"owner":owner, "repo":repo, "tag":tag}
+            });
+            let reply = api(session, "POST", "graphql".into(), Some(body), false)?;
+            let fields = reply.map(|value| ReleaseLookup {
+                has_errors: value.get("errors").is_some(),
+                selected: value
+                    .pointer("/data/repository/release")
+                    .map(|row| (row.is_null(), row["databaseId"].as_u64())),
+            });
+            Ok((session, fields))
+        },
+        |session, id| {
+            let release = read_api(session, format!("repos/{repository}/releases/{id}"))?;
+            let actual = release["id"].as_u64();
+            Ok((release, actual))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -12,6 +12,44 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn only_an_explicit_null_release_means_absence() {
+    use publication::{ReleaseLookup, lookup_id};
+    let absent = lookup_id(Some(ReleaseLookup { has_errors:false, selected:Some((true,None)) }));
+    let partial = lookup_id(Some(ReleaseLookup { has_errors:true, selected:None }));
+    let missing = lookup_id(Some(ReleaseLookup { has_errors:false, selected:None }));
+    let zero = lookup_id(Some(ReleaseLookup { has_errors:false, selected:Some((false,Some(0u64))) }));
+    assert(absent == Ok(None));
+    assert(partial == Err("E_RELEASE_PUBLICATION: GitHub reported errors looking up the release"));
+    assert(missing == Err("E_RELEASE_PUBLICATION: incomplete release lookup"));
+    assert(zero == Err("E_RELEASE_PUBLICATION: invalid release database ID"));
+    let unavailable = lookup_id(None);
+    assert(unavailable == Err("E_RELEASE_PUBLICATION: missing release lookup"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn pending_lookup_preserves_the_exact_session_and_record() {
+    use publication::{ReleaseLookup, pending_record};
+    let query = |s:u8, owner:&str, repo:&str, tag:&str|
+        -> (r:Result<(u8,Option<ReleaseLookup>),String>)
+        requires s == 1 && owner@ == "org"@ && repo@ == "project"@ && tag@ == "v1"@
+        ensures r == Ok((2u8,Some(ReleaseLookup { has_errors:false, selected:Some((false,Some(81u64))) })))
+        { Ok((2u8,Some(ReleaseLookup { has_errors:false, selected:Some((false,Some(81u64))) }))) };
+    let ok = pending_record(1u8, Some(("org","project")), "v1", query,
+        |s:u8, id:u64| -> (r:Result<(u8,Option<u64>),String>)
+            requires s == 2 && id == 81 ensures r == Ok((3u8,Some(81u64))) { Ok((3u8,Some(id))) });
+    assert(ok == Ok(Some(3u8)));
+    let wrong = pending_record(1u8, Some(("org","project")), "v1", query,
+        |s:u8, id:u64| -> (r:Result<(u8,Option<u64>),String>)
+            requires s == 2 && id == 81 ensures r == Ok((3u8,Some(47u64))) { Ok((3u8,Some(47u64))) });
+    assert(wrong is Err && wrong->Err_0@ == "E_RELEASE_PUBLICATION: release ID differs from lookup"@);
+    let failed = pending_record(1u8, Some(("org","project")), "v1",
+        |_:u8, _:&str, _:&str, _:&str| -> (r:Result<(u8,Option<ReleaseLookup>),String>)
+            ensures r is Err && r->Err_0@ == "query"@ { Err("query".to_string()) },
+        |_:u8, _:u64| -> (r:Result<(u8,Option<u64>),String>) requires false { Ok((3u8,None)) });
+    assert(failed is Err && failed->Err_0@ == "query"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn tag_lookup_keeps_the_requested_object_and_the_first_failure(oid: &str) {
     use publication::{release_commit, TagObject};
     if !verified_fields::valid_release_oid(oid.as_bytes()) { return; }
