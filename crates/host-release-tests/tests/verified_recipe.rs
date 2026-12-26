@@ -716,6 +716,78 @@ fn public_size_and_receipt_identity_are_independent() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn unit_job_precedes_the_directory_and_direct_uses_the_package() {
+    use policy::recipe::preview::{OriginalContext,unit_source};
+    proof { reveal_strlit("compile"); reveal_strlit("verify"); }
+    let wrong = unit_source("compile","verify","29","aggregate",(1u8,2u8,3u8),None,
+        || -> (r:Result<u8,String>) requires false { Ok(0u8) },
+        |_:&u8,_:&u8| -> (r:Result<OriginalContext<u8>,String>) requires false { Err(String::new()) },
+        |_:&str,_:&str| -> (r:Result<u8,String>) requires false { Ok(0u8) });
+    assert(wrong matches Err(e) && e@ == "previous unit selected another job: "@ + "compile"@);
+    let direct = unit_source("compile","compile","29","aggregate",(1u8,2u8,3u8),None,
+        || -> (r:Result<u8,String>) ensures r == Ok(4u8) { Ok(4u8) },
+        |_:&u8,_:&u8| -> (r:Result<OriginalContext<u8>,String>) requires false { Err(String::new()) },
+        |_:&str,_:&str| -> (r:Result<u8,String>) requires false { Ok(0u8) });
+    assert(direct == Ok((4u8,1u8,2u8,3u8)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unit_collector_follows_the_path_and_precedes_context(blocked:bool) {
+    use policy::recipe::preview::{OriginalContext,OriginPin,unit_source};
+    use policy::workflow_identity::Channel;
+    proof { reveal_strlit("aggregate"); reveal_strlit("compile"); }
+    let pin = OriginPin { source:5u8, selected:true, channel:&Channel::Preview,
+        job:"compile", run:"18", commit:"old", tree:"tree" };
+    let result = unit_source("compile","compile","18","aggregate",(1u8,2u8,3u8),Some(pin),
+        || -> (r:Result<u8,String>)
+            ensures if blocked { r matches Err(e) && e@ == "path"@ } else { r == Ok(4u8) }
+            { if blocked { Err("path".to_string()) } else { Ok(4u8) } },
+        |_:&u8,_:&u8| -> (r:Result<OriginalContext<u8>,String>) requires false { Err(String::new()) },
+        |_:&str,_:&str| -> (r:Result<u8,String>) requires false { Ok(0u8) });
+    assert(blocked ==> (result matches Err(e) && e@ == "path"@));
+    assert(!blocked ==> (result matches Err(e) && e@ == "previous collector retained a different original"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unit_context_must_match_before_loading_the_recipe(unreadable:bool) {
+    use policy::recipe::preview::{OriginalContext,OriginPin,unit_source};
+    use policy::workflow_identity::Channel;
+    let pin = OriginPin { source:5u8, selected:true, channel:&Channel::Preview,
+        job:"aggregate", run:"18", commit:"old", tree:"tree" };
+    let result = unit_source("compile","compile","18","aggregate",(1u8,2u8,3u8),Some(pin),
+        || -> (r:Result<u8,String>) ensures r == Ok(4u8) { Ok(4u8) },
+        |d:&u8,s:&u8| -> (r:Result<OriginalContext<u8>,String>)
+            requires *d == 4, *s == 5,
+            ensures if unreadable { r matches Err(e) && e@ == "read"@ } else { r matches Ok(x) && !x.tree }
+            { if unreadable { Err("read".to_string()) } else {
+                Ok(OriginalContext {value:6u8,identity:true,commit:true,tree:false,system:true,machine:true})
+            } },
+        |_:&str,_:&str| -> (r:Result<u8,String>) requires false { Ok(0u8) });
+    assert(unreadable ==> (result matches Err(e) && e@ == "read"@));
+    assert(!unreadable ==> (result matches Err(e) && e@ == "retained producer source or platform differs"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unit_source_returns_the_original_context_and_exact_recipe(failed:bool) {
+    use policy::recipe::preview::{OriginalContext,OriginPin,unit_source};
+    use policy::workflow_identity::Channel;
+    let pin = OriginPin { source:5u8, selected:true, channel:&Channel::Preview,
+        job:"aggregate", run:"18", commit:"old", tree:"tree" };
+    let result = unit_source("compile","compile","18","aggregate",(1u8,2u8,3u8),Some(pin),
+        || -> (r:Result<u8,String>) ensures r == Ok(4u8) { Ok(4u8) },
+        |d:&u8,s:&u8| -> (r:Result<OriginalContext<u8>,String>)
+            requires *d == 4, *s == 5,
+            ensures r matches Ok(x) && x.value == 6 && x.identity && x.commit && x.tree && x.system && x.machine
+            { Ok(OriginalContext {value:6u8,identity:true,commit:true,tree:true,system:true,machine:true}) },
+        |commit:&str,tree:&str| -> (r:Result<u8,String>)
+            requires commit == "old", tree == "tree",
+            ensures if failed { r matches Err(e) && e@ == "recipe"@ } else { r == Ok(7u8) }
+            { if failed { Err("recipe".to_string()) } else { Ok(7u8) } });
+    assert(failed ==> (result matches Err(e) && e@ == "recipe"@));
+    assert(!failed ==> result == Ok((4u8,5u8,6u8,7u8)));
+}
+
+#[cfg(verus_keep_ghost)]
 proof fn retained_job_order<'a,F>(rows:Seq<(&'a str,&'a u8)>,required:Set<Seq<char>>,
     read:F, path:Seq<u8>, values:Seq<(&'a str,u8)>)
     where F: Fn(u8,&'a str,&'a u8) -> Result<(u8,u8),String>,
