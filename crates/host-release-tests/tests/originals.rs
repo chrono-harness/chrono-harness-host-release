@@ -123,6 +123,12 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                     get(&format!(
                         "actions/runs/29/artifacts?name={name}&per_page=100"
                     ));
+                    let id = match (self.fault, self.step) {
+                        ("changed-publication-id", 5)
+                        | ("wrong-package-id", 6)
+                        | ("changed-package-id", 8) => 53,
+                        _ => id,
+                    };
                     if self.fault == "missing" && self.step == 6 {
                         json!({"total_count":0,"artifacts":[]})
                     } else {
@@ -291,9 +297,61 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))
     .collect();
+    // Missing workflow fields must not mask a bad run or attempt. Even a
+    // syntactically valid pair cannot start a request without both fields.
+    let invalid = "E_RELEASE_PROMOTION: explicit positive preview run and attempt required";
+    let missing_path = "E_RELEASE_PROMOTION: missing workflow path";
+    let missing_publisher = "E_RELEASE_PROMOTION: missing publisher";
+    for (run, attempt, workflow, expected) in [
+        ("29", "0", json!({}), invalid),
+        ("0", "2", json!({}), invalid),
+        ("+29", "2", json!({}), invalid),
+        ("29", "02", json!({}), invalid),
+        ("29", "18446744073709551616", json!({}), invalid),
+        ("184467440737095516160", "2", json!({}), invalid),
+        ("29", "2", json!({}), missing_path),
+        (
+            "29",
+            "2",
+            json!({"workflow_path":WORKFLOW}),
+            missing_publisher,
+        ),
+        (
+            "30",
+            "0",
+            json!({}),
+            "E_RELEASE_PROMOTION: preview must be a completed earlier run",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("workflow.json"), workflow.to_string()).unwrap();
+        let mut env = environment.clone();
+        env.insert("CHRONO_RELEASE_PREVIEW_RUN".into(), run.into());
+        env.insert("CHRONO_RELEASE_PREVIEW_ATTEMPT".into(), attempt.into());
+        let mut mock = Archive {
+            root,
+            fault: "api",
+            step: 0,
+            public: vec![],
+        };
+        let result = prepare(
+            root,
+            &root.join("out"),
+            &config,
+            &loaded,
+            &stable,
+            &env,
+            &mut mock,
+        );
+        assert_eq!(result.err().as_deref(), Some(expected), "{run}/{attempt}");
+        assert_eq!(mock.step, 0);
+    }
+
     let unavailable = "required original preview run or artifact is unavailable";
     let wrong = "original preview workflow attempt is not successful or has another identity";
     let bad = "original publication is not the matching successful preview";
+    let mismatch = "original artifact identity, expiry or selected producer differs";
     for (fault, calls, error) in [
         ("ok", 12, ""),
         ("api", 1, "preview transport"),
@@ -303,6 +361,9 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
         ("lineage", 5, bad),
         ("stable", 5, bad),
         ("missing", 6, unavailable),
+        ("changed-publication-id", 5, mismatch),
+        ("wrong-package-id", 6, mismatch),
+        ("changed-package-id", 8, mismatch),
         ("future", 5, "current dependency cannot select package"),
         (
             "membership",
@@ -12095,6 +12156,46 @@ mod preview_native {
             Some(&[json!({"program":"gh","args":["api","--method","GET",
                 "repos/x/y/actions/runs/91/attempts/3"],"stdout":"{}","stderr":"","exit":2})]),
         );
+    }
+
+    #[test]
+    fn preview_numbers_bind_exactly_to_the_unavailable_attempt() {
+        let mut release = previous_record(OLD, false);
+        let body = |run: &str, attempt: &str| {
+            json!(format!(
+                "Release run: https://github.com/x/y/actions/runs/{run}/attempts/{attempt}"
+            ))
+        };
+        for (run, attempt) in [
+            ("91", "0"),
+            ("0", "3"),
+            ("18446744073709551616", "3"),
+            ("91", "+3"),
+        ] {
+            release["body"] = body(run, attempt);
+            select_with_origin(
+                release.clone(),
+                0,
+                Some("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"),
+                Some(&[]),
+            );
+        }
+        // Unavailability is nonfatal only if both numbers match the original response.
+        for (run, attempt) in [(u64::MAX, 3), (91, u64::MAX)] {
+            release["body"] = body(&run.to_string(), &attempt.to_string());
+            let response = json!({"id":run,"run_attempt":attempt,"workflow_id":2,
+                "repository":{"full_name":"x/y"},"status":"completed","conclusion":"failure"});
+            select_with_origin(
+                release.clone(),
+                0,
+                None,
+                Some(&[json!({
+                    "program":"gh","args":["api","--method","GET",
+                        format!("repos/x/y/actions/runs/{run}/attempts/{attempt}")],
+                    "stdout":response.to_string(),"stderr":"","exit":0
+                })]),
+            );
+        }
     }
 
     fn select_previous(release: Value, exit: i32, failure: Option<&str>) {

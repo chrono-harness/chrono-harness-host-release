@@ -556,6 +556,53 @@ proof fn retained_job_order<'a,F>(rows:Seq<(&'a str,&'a u8)>,required:Set<Seq<ch
 }
 
 #[cfg(verus_keep_ghost)]
+fn promotion_ids_reject_noncanonical_and_out_of_range_values() {
+    use policy::native_delivery::{parse_promotion_number,decimal_value};
+    let max = [49u8,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,53];
+    let over = [49u8,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,54];
+    proof {
+        reveal_with_fuel(decimal_value,21);
+        assert(decimal_value(max@,20) == 18446744073709551615);
+        assert(decimal_value(over@,20) == 18446744073709551616);
+        assert forall|i:int| 0 <= i < 20 implies 48 <= #[trigger] max@[i] <= 57 by {};
+    }
+    let maximum = parse_promotion_number(&max);
+    let overflow = parse_promotion_number(&over);
+    let zero = parse_promotion_number(&[48u8]);
+    let padded = parse_promotion_number(&[48u8,49]);
+    let signed = parse_promotion_number(&[43u8,49]);
+    assert(maximum == Some(u64::MAX) && overflow == None);
+    assert(zero == None && padded == None && signed == None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn preview_request_preserves_error_order_and_original_fields() {
+    use policy::native_delivery::{origin_request,decimal_value};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("0"); reveal_strlit("3"); reveal_strlit("91");
+        assert(vstd::string::is_ascii("0") && vstd::string::is_ascii("3") && vstd::string::is_ascii("91"));
+        assert("91".spec_bytes() =~= seq![57u8,49u8]);
+        assert(delivery::decimal("91".spec_bytes(),false));
+        assert(delivery::decimal("3".spec_bytes(),false));
+        assert(!delivery::decimal("0".spec_bytes(),false));
+        reveal_with_fuel(decimal_value,3);
+    }
+    let missing = origin_request(None,"0","0",None,None);
+    assert(missing == Err("missing original workflow registration"));
+    let bad = origin_request(Some(2),"91","0",None,None);
+    assert(bad == Err("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"));
+    let path = origin_request(Some(2),"91","3",None,None);
+    assert(path == Err("E_RELEASE_PROMOTION: missing workflow path"));
+    let publisher = origin_request(Some(2),"91","3",Some("flow"),None);
+    assert(publisher == Err("E_RELEASE_PROMOTION: missing publisher"));
+    let good = origin_request(Some(2),"91","3",Some("flow"),Some("publish"));
+    assert(good matches Ok(r) && r.run_id == "91" && r.attempt == "3"
+        && r.run_number == 91 && r.attempt_number == 3 && r.workflow_id == 2
+        && r.path == "flow" && r.publisher == "publish");
+}
+
+#[cfg(verus_keep_ghost)]
 fn origin_requires_the_same_attempt_and_publication() {
     use policy::native_delivery::{unavailable,preview_receipt,published_id};
     let request = policy::native_delivery::attempt_endpoint("x/y","29","2");

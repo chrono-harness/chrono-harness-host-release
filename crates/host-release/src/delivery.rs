@@ -3,6 +3,8 @@
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use super::delivery as policy;
@@ -16,6 +18,97 @@ use crate::identity::Channel;
 use crate::verified_recipe::delivery as policy;
 
 verus! {
+/// The mathematical value of a decimal prefix, independent of machine width.
+pub(crate) open spec fn decimal_value(bytes: Seq<u8>, end: nat) -> nat
+    decreases end,
+{
+    if end == 0 { 0 } else {
+        decimal_value(bytes, (end-1) as nat) * 10 + (bytes[end-1] - 48) as nat
+    }
+}
+
+proof fn overflow_persists(bytes: Seq<u8>, start: nat, end: nat)
+    requires start <= end <= bytes.len(), decimal_value(bytes,start) > u64::MAX,
+    ensures decimal_value(bytes,end) > u64::MAX,
+    decreases end-start,
+{
+    if end > start { overflow_persists(bytes,start,(end-1) as nat); }
+}
+
+pub(crate) open spec fn promotion_number(bytes: Seq<u8>) -> Option<u64> {
+    let n = decimal_value(bytes,bytes.len());
+    if policy::decimal(bytes,false) && n <= u64::MAX { Some(n as u64) } else { None }
+}
+
+/// Preview IDs use the canonical positive decimal spelling. Widen before
+/// multiplying so neither a long run nor a long attempt can wrap into range.
+pub(crate) fn parse_promotion_number(bytes: &[u8]) -> (out: Option<u64>)
+    ensures out == promotion_number(bytes@),
+{
+    if !policy::decimal_text(bytes,false) { return None; }
+    let mut n = 0u64;
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), policy::decimal(bytes@,false),
+            n == decimal_value(bytes@,i as nat),
+        decreases bytes.len()-i,
+    {
+        let wide = n as u128 * 10 + (bytes[i] - 48) as u128;
+        i += 1;
+        assert(wide == decimal_value(bytes@,i as nat));
+        if wide > u64::MAX as u128 {
+            proof { overflow_persists(bytes@,i as nat,bytes@.len()); }
+            return None;
+        }
+        n = wide as u64;
+    }
+    Some(n)
+}
+
+/// Run, attempt and pinned artifact IDs share the original diagnostic.
+pub(crate) fn promotion_positive(value: &str) -> (out: Result<u64, &'static str>)
+    ensures out == match promotion_number(value.spec_bytes()) {
+        Some(n) => Ok(n),
+        None => Err("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"),
+    },
+{
+    parse_promotion_number(value.as_bytes())
+        .ok_or("E_RELEASE_PROMOTION: explicit positive preview run and attempt required")
+}
+
+pub(crate) struct OriginRequest<'a> {
+    pub workflow_id: u64,
+    pub run_id: &'a str,
+    pub attempt: &'a str,
+    pub run_number: u64,
+    pub attempt_number: u64,
+    pub path: &'a str,
+    pub publisher: &'a str,
+}
+
+/// The GET uses the original strings. The reply must match their numeric
+/// values. An invalid identity takes precedence over missing workflow fields.
+pub(crate) fn origin_request<'a>(workflow: Option<u64>, run_id: &'a str, attempt: &'a str,
+    path: Option<&'a str>, publisher: Option<&'a str>) -> (out: Result<OriginRequest<'a>, &'static str>)
+    ensures out == match (workflow,promotion_number(run_id.spec_bytes()),
+        promotion_number(attempt.spec_bytes()),path,publisher) {
+        (None,_,_,_,_) => Err("missing original workflow registration"),
+        (_,None,_,_,_) | (_,_,None,_,_) =>
+            Err("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"),
+        (_,_,_,None,_) => Err("E_RELEASE_PROMOTION: missing workflow path"),
+        (_,_,_,_,None) => Err("E_RELEASE_PROMOTION: missing publisher"),
+        (Some(workflow_id),Some(run_number),Some(attempt_number),Some(path),Some(publisher)) =>
+            Ok(OriginRequest {workflow_id,run_id,attempt,run_number,attempt_number,path,publisher}),
+    },
+{
+    let workflow_id = workflow.ok_or("missing original workflow registration")?;
+    let run_number = promotion_positive(run_id)?;
+    let attempt_number = promotion_positive(attempt)?;
+    let path = path.ok_or("E_RELEASE_PROMOTION: missing workflow path")?;
+    let publisher = publisher.ok_or("E_RELEASE_PROMOTION: missing publisher")?;
+    Ok(OriginRequest { workflow_id,run_id,attempt,run_number,attempt_number,path,publisher })
+}
+
 /// Query the selected attempt even when a different attempt is the latest.
 pub(crate) fn attempt_endpoint(repository: &str, run: &str, attempt: &str) -> (path: String)
     ensures path@ == "repos/"@ + repository@ + "/actions/runs/"@ + run@ + "/attempts/"@ + attempt@,
@@ -1882,14 +1975,6 @@ pub mod promotion {
     fn error(message: impl std::fmt::Display) -> String {
         format!("E_RELEASE_PROMOTION: {message}")
     }
-    // verus-boundary 8e455b74d02d8548421fd89ea5b003d3a21f1fdc9bb13cd56ebc7ca875d97bb2 Parse the API identity and apply canonical_positive.
-    fn positive(value: &str) -> Result<u64, String> {
-        value
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0 && n.to_string() == value)
-            .ok_or_else(|| error("explicit positive preview run and attempt required"))
-    }
     // verus-boundary 348e2a798c827c963c0ab688e413f0943bce1120212f3dd5925ecf3fae320f55 Read required JSON or environment text.
     fn env<'a>(environment: &'a Environment, key: &str) -> Result<&'a str, String> {
         environment
@@ -1931,7 +2016,7 @@ pub mod promotion {
     }
 
     /// API 精确名称查询必须只有一个未过期、不可变的工件，再按其同一 run/name 下载。
-    // verus-boundary bf7175643f1ae1319c570e589d21f2b78fffe3348e52e09430edc59266436f3c Extract the artifact response fields for single_original and promotion_artifact.
+    // verus-boundary 0c8cb9d59bbb28a7ecbb80ca6b700e5d197f3a966111805bc8bd94ba00ff1c0d Supply artifact observations to single_original and promotion_artifact, mapping a pinned ID through promotion_positive.
     fn select_artifact(
         list: &Value,
         name: &str,
@@ -1946,7 +2031,7 @@ pub mod promotion {
             return Err(error("original artifact is missing or ambiguous"));
         }
         let artifact = &rows[0];
-        let selected = expected.map(positive).transpose()?;
+        let selected = expected.map(delivery::promotion_positive).transpose()?;
         if !policy::promotion_artifact(
             artifact["id"].as_u64(),
             selected,
@@ -2125,7 +2210,7 @@ pub mod promotion {
     }
 
     /// 晋升和增量预发布均从同一公开测试版的原发布记录中选平台包。
-    // verus-boundary abcdcbf1fe69455788ffcdb9d82f8e613133b9ce862a40ae72e4292c5e1b56ce Read workflow, publication and package facts and supply sorted inventory projections to attempt_endpoint, load_origin, preview_receipt, package_name, ordered_members and asset_bytes.
+    // verus-boundary 077ca33efdadc15330f89ed13c3b3e0b31f3602c4d9dc47d0b84c3b3f4f41688 Project workflow fields into origin_request, read publication and package facts and supply inventory observations to attempt_endpoint, load_origin, preview_receipt, package_name, ordered_members and asset_bytes.
     pub(crate) fn read_preview_origin(
         root: &Path,
         output: &Path,
@@ -2137,17 +2222,21 @@ pub mod promotion {
         attempt: &str,
         commands: &mut impl Commands,
     ) -> Result<Option<Prepared>, String> {
-        let promotion = config
-            .promotion
-            .as_ref()
-            .ok_or("missing original workflow registration")?;
-        let (run_number, attempt_number) = (positive(run_id)?, positive(attempt)?);
-        let path = workflow["workflow_path"]
-            .as_str()
-            .ok_or_else(|| error("missing workflow path"))?;
-        let publisher = workflow["delivery"]["publisher"]
-            .as_str()
-            .ok_or_else(|| error("missing publisher"))?;
+        let delivery::OriginRequest {
+            workflow_id,
+            run_id,
+            attempt,
+            run_number,
+            attempt_number,
+            path,
+            publisher,
+        } = delivery::origin_request(
+            config.promotion.as_ref().map(|p| p.workflow_id),
+            run_id,
+            attempt,
+            workflow["workflow_path"].as_str(),
+            workflow["delivery"]["publisher"].as_str(),
+        )?;
         let origin = output.join("origin");
         let original_publication = origin.join("publication");
         delivery::load_origin(
@@ -2163,7 +2252,7 @@ pub mod promotion {
                     &[
                         (run["id"].as_u64(), run_number),
                         (run["run_attempt"].as_u64(), attempt_number),
-                        (run["workflow_id"].as_u64(), promotion.workflow_id),
+                        (run["workflow_id"].as_u64(), workflow_id),
                     ],
                     run["repository"]["full_name"].as_str(),
                     &config.publication.repository,
@@ -2175,7 +2264,7 @@ pub mod promotion {
                 verify_run(
                     &run,
                     &config.publication.repository,
-                    promotion.workflow_id,
+                    workflow_id,
                     path,
                     run_number,
                     attempt_number,
