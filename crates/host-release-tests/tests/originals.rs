@@ -11992,84 +11992,115 @@ mod preview_native {
         fs::write(path, script.to_string()).unwrap();
     }
 
+    fn previous_record(target: &str, draft: bool) -> Value {
+        json!({"id":17,"tag_name":format!("v1.0.0-dev.11.1.g{OLD}"),"target_commitish":target,
+            "draft":draft,"prerelease":true})
+    }
+
     #[test]
     fn previous_draft_needs_a_matching_source_before_skipping_reuse() {
-        for target in [OLD, CURRENT] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
-            inputs(&root, "file:notes", OLD, "file:notes");
-            landing(&root, "direct", 33, CURRENT, OLD, "file:notes");
-            snapshots(&root, "test", "ubuntu-latest", false);
-            mock(&root, "gh");
-            let read = |name: &str| -> Value {
-                serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
-            };
-            let mut config = read("config");
-            config["tools"] = json!({"git":"git","gh":"gh"});
-            fs::write(root.join("config"), config.to_string()).unwrap();
+        select_previous(previous_record(OLD, true), 0, None);
+        select_previous(
+            previous_record(CURRENT, true),
+            0,
+            Some("E_RELEASE_PUBLICATION: existing release has another source, tag or channel"),
+        );
+    }
 
-            let mut script = read("mock.json");
-            let snapshots = script["sequence"].take();
-            let mut local = snapshots[3].clone();
-            local["stdin"] = json!({});
-            let git = |args: &[&str], stdout: &str| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0});
-            let tag = format!("v1.0.0-dev.11.1.g{OLD}");
-            let mut calls = vec![
-                local,
-                git(&["rev-parse", "HEAD"], CURRENT),
-                git(&["rev-parse", "HEAD^{tree}"], NEW_TREE),
-                git(&["status", "--porcelain", "--untracked-files=normal"], ""),
-                git(&["--no-replace-objects", "tag", "--points-at", OLD], &tag),
-                git(
-                    &[
-                        "--no-replace-objects",
-                        "rev-parse",
-                        "--verify",
-                        &format!("{OLD}^{{tree}}"),
-                    ],
-                    OLD_TREE,
-                ),
-                snapshots[0].clone(),
-            ];
-            calls.extend_from_slice(snapshots.as_array().unwrap());
-            let release = json!({"id":17,"tag_name":tag,"target_commitish":target,
-                "draft":true,"prerelease":true});
-            calls.push(json!({"program":"gh","args":["api","--method","GET",
-                format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
-                "stderr":"","exit":0}));
-            script["sequence"] = json!(calls);
-            script["units"] = json!(calls);
-            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+    #[test]
+    fn only_the_public_record_reaches_the_producer_link_reader() {
+        let mut release = previous_record(OLD, true);
+        release["body"] = json!("Release run: invalid");
+        select_previous(release.clone(), 0, None);
+        release["draft"] = json!(false);
+        select_previous(release, 0, Some("invalid preview producer link"));
+    }
 
-            let out = super::run_cli(
-                &root,
-                ".",
-                &["selection", "--select-preview", "config", "direct"],
-                b"",
+    #[test]
+    fn previous_preview_distinguishes_absence_from_a_failed_lookup() {
+        let missing = json!({"status":"404","message":"Not Found"});
+        select_previous(missing.clone(), 1, None);
+        select_previous(
+            missing,
+            2,
+            Some(&format!(
+                "E_RELEASE_PUBLICATION: original GitHub API exited 2: repos/x/y/releases/tags/v1.0.0-dev.11.1.g{OLD}"
+            )),
+        );
+    }
+
+    fn select_previous(release: Value, exit: i32, failure: Option<&str>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        inputs(&root, "file:notes", OLD, "file:notes");
+        landing(&root, "direct", 33, CURRENT, OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        mock(&root, "gh");
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
+        };
+        let mut config = read("config");
+        config["tools"] = json!({"git":"git","gh":"gh"});
+        fs::write(root.join("config"), config.to_string()).unwrap();
+
+        let mut script = read("mock.json");
+        let snapshots = script["sequence"].take();
+        let mut local = snapshots[3].clone();
+        local["stdin"] = json!({});
+        let git = |args: &[&str], stdout: &str| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0});
+        let tag = format!("v1.0.0-dev.11.1.g{OLD}");
+        let mut calls = vec![
+            local,
+            git(&["rev-parse", "HEAD"], CURRENT),
+            git(&["rev-parse", "HEAD^{tree}"], NEW_TREE),
+            git(&["status", "--porcelain", "--untracked-files=normal"], ""),
+            git(&["--no-replace-objects", "tag", "--points-at", OLD], &tag),
+            git(
                 &[
-                    ("CHRONO_RELEASE_CHANNEL", "preview"),
-                    ("CHRONO_RELEASE_SOURCE", CURRENT),
-                    ("CHRONO_RELEASE_CI_RUN_ID", "33"),
-                    ("CHRONO_RELEASE_CI_ATTEMPT", "1"),
+                    "--no-replace-objects",
+                    "rev-parse",
+                    "--verify",
+                    &format!("{OLD}^{{tree}}"),
                 ],
-            );
-            let receipt = read("selection/receipt.json");
-            assert_eq!(
-                fs::read_to_string(root.join("calls")).unwrap(),
-                calls.len().to_string(),
-                "{receipt}"
-            );
-            if target == OLD {
-                assert_eq!(out.status.code(), Some(0), "{receipt}");
-                assert_eq!(read("selection/skipped.json"), json!([]));
-            } else {
-                assert_eq!(out.status.code(), Some(2), "{receipt}");
-                assert_eq!(
-                    receipt["failure"],
-                    "E_RELEASE_PUBLICATION: existing release has another source, tag or channel"
-                );
-                assert!(!root.join("selection/skipped.json").exists());
-            }
+                OLD_TREE,
+            ),
+            snapshots[0].clone(),
+        ];
+        calls.extend_from_slice(snapshots.as_array().unwrap());
+        calls.push(json!({"program":"gh","args":["api","--method","GET",
+            format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
+            "stderr":"","exit":exit}));
+        script["sequence"] = json!(calls);
+        script["units"] = json!(calls);
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+
+        let out = super::run_cli(
+            &root,
+            ".",
+            &["selection", "--select-preview", "config", "direct"],
+            b"",
+            &[
+                ("CHRONO_RELEASE_CHANNEL", "preview"),
+                ("CHRONO_RELEASE_SOURCE", CURRENT),
+                ("CHRONO_RELEASE_CI_RUN_ID", "33"),
+                ("CHRONO_RELEASE_CI_ATTEMPT", "1"),
+            ],
+        );
+        let receipt = read("selection/receipt.json");
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{receipt}"
+        );
+        if let Some(reason) = failure {
+            assert_eq!(out.status.code(), Some(2), "{receipt}");
+            assert_eq!(receipt["status"], "failed");
+            assert_eq!(receipt["failure"], reason);
+            assert!(!root.join("selection/skipped.json").exists());
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{receipt}");
+            assert_eq!(receipt["status"], "passed");
+            assert_eq!(read("selection/skipped.json"), json!([]));
         }
     }
 
