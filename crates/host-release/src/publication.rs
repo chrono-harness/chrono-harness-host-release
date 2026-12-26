@@ -423,6 +423,40 @@ pub fn update_draft<T, E, F>(draft: Option<bool>, missing: usize, current: T, in
     }
 }
 
+pub(crate) struct ReleaseHeader<'a> {
+    pub tag: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub prerelease: Option<bool>,
+    pub draft: Option<bool>,
+    pub id: Option<u64>,
+}
+
+/// Both drafts and public records need a matching identity before their ID can be used.
+pub(crate) fn release_header_id(row: ReleaseHeader<'_>, version: &str, source: &str,
+    channel: &identity::Channel) -> (out: Result<u64, &'static str>)
+    ensures
+        out == if !policy::text_pair((row.tag, version)) || !policy::text_pair((row.target, source))
+            || row.prerelease != Some(channel is Preview) || row.draft is None {
+            Err("existing release has another source, tag or channel")
+        } else if policy::positive_spec(row.id) {
+            Ok(row.id.unwrap())
+        } else {
+            Err("missing release ID")
+        },
+{
+    let preview = matches!(channel, identity::Channel::Preview);
+    if !policy::text_fields(&[(row.tag, version), (row.target, source)])
+        || !policy::boolean_fields(&[(row.prerelease, preview)])
+        || policy::draft_state(row.draft, 0) == 2
+    {
+        return Err("existing release has another source, tag or channel");
+    }
+    match row.id {
+        Some(id) if policy::positive(row.id) => Ok(id),
+        _ => Err("missing release ID"),
+    }
+}
+
 /// Keep a missing JSON path distinct from an explicit null release.
 pub(crate) struct ReleaseLookup {
     pub has_errors: bool,
@@ -1397,24 +1431,21 @@ fn verify_stable_branch(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 85d2eca4e8f4cb6357a2d13ce9b17645c177b61de9170e9ac0a61d82541c723b Decode release header fields for the verified identity comparisons.
+// verus-boundary 1ec4f7d6bf26640d4bdfc0ce2b422f94a1a41ffd4be922aa6292c925cd1caac3 Project GitHub release fields and the requested identity into release_header_id.
 fn release_header(release: &Value, identity: &Identity) -> Result<u64, String> {
-    let preview = identity.channel == Channel::Preview;
-    if !policy::text_fields(&[
-        (release["tag_name"].as_str(), &identity.version),
-        (
-            release["target_commitish"].as_str(),
-            &identity.source_commit,
-        ),
-    ]) || !policy::boolean_fields(&[(release["prerelease"].as_bool(), preview)])
-        || policy::draft_state(release["draft"].as_bool(), 0) == 2
-    {
-        return Err(error("existing release has another source, tag or channel"));
-    }
-    release["id"]
-        .as_u64()
-        .filter(|v| policy::positive(Some(*v)))
-        .ok_or_else(|| error("missing release ID"))
+    release_header_id(
+        ReleaseHeader {
+            tag: release["tag_name"].as_str(),
+            target: release["target_commitish"].as_str(),
+            prerelease: release["prerelease"].as_bool(),
+            draft: release["draft"].as_bool(),
+            id: release["id"].as_u64(),
+        },
+        &identity.version,
+        &identity.source_commit,
+        &identity.channel,
+    )
+    .map_err(error)
 }
 
 #[cfg(not(verus_keep_ghost))]

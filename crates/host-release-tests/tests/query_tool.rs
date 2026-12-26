@@ -255,6 +255,8 @@ fn main() -> ExitCode {
         let split = request.iter().position(|b| *b == b'\n').unwrap();
         let header: Value = serde_json::from_slice(&request[..split]).unwrap();
         let spec = &header["command"];
+        let registration =
+            spec["args"] == json!(["execution-methods"]) || spec["args"] == json!(["test-owners"]);
         let reply = if let Some(calls) = replies.as_array() {
             use std::{path::Path, time::Duration};
             let gh = env::current_dir().unwrap().join("gh");
@@ -280,7 +282,7 @@ fn main() -> ExitCode {
             assert!(!timeout.is_zero());
             assert!(timeout <= Duration::from_millis(reply["max_ms"].as_u64().unwrap()));
             reply
-        } else if replies["units"].is_array() && spec["args"] != json!(["execution-methods"]) {
+        } else if replies["units"].is_array() && !registration {
             use std::{os::unix::fs::PermissionsExt, time::Duration};
             let root = env::current_dir().unwrap();
             let program = std::path::Path::new(spec["program"].as_str().unwrap());
@@ -395,8 +397,6 @@ fn main() -> ExitCode {
             reply
         } else {
             let scripted = replies["sequence"].as_array();
-            let registration = spec["args"] == json!(["execution-methods"])
-                || spec["args"] == json!(["test-owners"]);
             let (program, seconds) = if registration {
                 assert_eq!(
                     std::path::Path::new(spec["program"].as_str().unwrap())
