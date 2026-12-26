@@ -4760,6 +4760,78 @@ mod landing_publication {
     }
 
     #[test]
+    fn draft_tag_chain_keeps_the_fourth_read_error_and_stops_before_patch() {
+        let objects = [
+            "1".repeat(40),
+            "2".repeat(64),
+            "3".repeat(40),
+            "4".repeat(40),
+        ];
+        let annotated = |i: usize| json!({"object":{"type":"tag","sha":objects[i]}});
+        let endpoint = |i: usize| format!("repos/org/project/git/tags/{}", objects[i]);
+        let rows = json!([asset("a"), asset("b"), asset("c")]);
+        let draft = || {
+            let mut gh = Github::default();
+            gh.resume(true, rows.clone());
+            gh.get(INVENTORY, rows.clone());
+            gh
+        };
+        let mut gh = draft();
+        gh.get(REFERENCE, annotated(0));
+        gh.get(&endpoint(0), annotated(1));
+        gh.get(&endpoint(1), annotated(2));
+        gh.get(&endpoint(2), tag(SOURCE));
+        gh.patch(false, 0);
+        gh.public(false);
+        assert_eq!(gh.run(false).unwrap()["release"], header(false, false));
+
+        for exit in [17, 0] {
+            let mut gh = draft();
+            gh.get(REFERENCE, annotated(0));
+            for i in 0..3 {
+                gh.get(&endpoint(i), annotated(i + 1));
+            }
+            gh.api("GET", &endpoint(3), None, exit, tag(SOURCE));
+            let reason = if exit == 17 {
+                format!("original GitHub API exited 17: {}", endpoint(3))
+            } else {
+                "release tag nesting exceeds supported bound".to_string()
+            };
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                format!("E_RELEASE_PUBLICATION: {reason}")
+            );
+        }
+
+        for (object, reason) in [
+            (
+                json!({"sha": "0".repeat(40), "type": "tree"}),
+                "invalid tag object identity",
+            ),
+            (
+                json!({"sha": null, "type": "tag"}),
+                "invalid tag object identity",
+            ),
+            (
+                json!({"sha": SOURCE, "type": "tree"}),
+                "release tag points at another source",
+            ),
+            (
+                json!({"sha": objects[0], "type": "commit"}),
+                "release tag points at another source",
+            ),
+        ] {
+            let mut gh = draft();
+            gh.get(REFERENCE, annotated(0));
+            gh.get(&endpoint(0), json!({"object":object}));
+            assert_eq!(
+                gh.run(false).unwrap_err(),
+                format!("E_RELEASE_PUBLICATION: {reason}")
+            );
+        }
+    }
+
+    #[test]
     fn partial_preview_rechecks_before_patch_and_reads_back_after_success() {
         for exit in [0, 17] {
             let mut gh = Github::default();

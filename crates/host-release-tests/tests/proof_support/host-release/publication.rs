@@ -12,6 +12,45 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn tag_lookup_keeps_the_requested_object_and_the_first_failure(oid: &str) {
+    use publication::{release_commit, TagObject};
+    if !verified_fields::valid_release_oid(oid.as_bytes()) { return; }
+    let commit = release_commit(3u8, (Some(oid.to_string()), Some("commit".to_string())),
+        |_:u8, _:String| -> (r:Result<(u8,TagObject), &'static str>)
+            ensures r == Err("unexpected") { Err("unexpected") },
+        |why:&'static str| -> (r:&'static str) ensures r == why { why });
+    assert(commit is Ok && commit->Ok_0@ == oid@);
+    let failed = release_commit(3u8, (Some(oid.to_string()), Some("tag".to_string())),
+        |session:u8, id:String| -> (r:Result<(u8,TagObject), &'static str>)
+            ensures session == 3 && id@ == oid@ ==> r == Err("lookup") { Err("lookup") },
+        |why:&'static str| -> (r:&'static str) ensures r == why { why });
+    assert(failed == Err("lookup"));
+    let invalid = release_commit(3u8, (None, Some("tree".to_string())),
+        |_:u8, _:String| -> (r:Result<(u8,TagObject), &'static str>)
+            ensures r == Err("unexpected") { Err("unexpected") },
+        |why:&'static str| -> (r:&'static str) ensures r == why { why });
+    assert(invalid == Err("invalid tag object identity"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn tag_readback_needs_the_exact_source() {
+    use publication::check_reference;
+    let absent = check_reference(Ok(None), "wanted",
+        |_:u8| -> (r:Result<String,String>) requires false { Err("unexpected".to_string()) });
+    let failed = check_reference(Err("missing".to_string()), "wanted",
+        |_:u8| -> (r:Result<String,String>) requires false { Err("unexpected".to_string()) });
+    assert(absent == Ok(()) && failed is Err && failed->Err_0@ == "missing"@);
+    let wrong = check_reference(Ok(Some(7u8)), "wanted",
+        |id:u8| -> (r:Result<String,String>) requires id == 7
+            ensures r is Ok && r->Ok_0@ == "other"@ { Ok("other".to_string()) });
+    assert(wrong is Err && wrong->Err_0@ == "E_RELEASE_PUBLICATION: release tag points at another source"@);
+    let correct = check_reference(Ok(Some(8u8)), "wanted",
+        |id:u8| -> (r:Result<String,String>) requires id == 8
+            ensures r is Ok && r->Ok_0@ == "wanted"@ { Ok("wanted".to_string()) });
+    assert(correct == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn cleanup_preserves_foreign_records_and_uses_readback() {
     use publication::{Removal, cleanup_candidate, remove_release, remove_tag};
     let replaced = cleanup_candidate(7, Some((8, true)));
