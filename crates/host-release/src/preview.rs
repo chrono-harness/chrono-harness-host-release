@@ -118,6 +118,79 @@ pub(crate) fn producer_link<'a>(body: &'a [u8], repo: &[u8]) -> (out: Producer<'
     producer_fields(line,repo)
 }
 
+/// Compare the actual workflow files, including length and trailing bytes.
+/// A failed read must not be reported as a content mismatch.
+#[verifier::prophetic]
+pub(crate) open spec fn workflow_reads<'a,H:FnOnce(&'a str,&'a str)->Result<Vec<u8>,String>,
+    S:FnOnce(&'a str)->Result<Vec<u8>,String>>(at:H, fixed:S, head:&'a str, path:&'a str,
+    out:Result<&'a str,String>) -> bool {
+    (out matches Err(e) && at.ensures((head,path),Err(e))) ||
+    exists|a:Vec<u8>| #[trigger] at.ensures((head,path),Ok(a)) && (
+        (out matches Err(e) && fixed.ensures((path,),Err(e))) ||
+        exists|b:Vec<u8>| #[trigger] fixed.ensures((path,),Ok(b)) &&
+            if a@ == b@ { out == Ok(head) }
+            else { out is Err && (out->Err_0)@ == "previous workflow differs from the released source"@ })
+}
+
+/// An earlier collector can supply a later successful publication. Only
+/// compare files after verifying the publishing run and its branch.
+pub(crate) fn retained_workflow<'a,V,H,S>(selected:u64, published:Option<u64>, head:Option<&'a str>,
+    branch:Option<&str>, expected:&str, source:&str, path:&'a str, verify:V, at:H, fixed:S)
+    -> (out:Result<&'a str,String>)
+    where V:FnOnce(u64)->Result<(),String>, H:FnOnce(&'a str,&'a str)->Result<Vec<u8>,String>,
+        S:FnOnce(&'a str)->Result<Vec<u8>,String>,
+    requires
+        published is Some && published.unwrap() >= selected ==> verify.requires((published.unwrap(),)),
+        published is Some && published.unwrap() >= selected && verify.ensures((published.unwrap(),),Ok(()))
+            && head is Some && delivery::text_pair((branch,expected)) && head.unwrap()@ != source@
+            ==> at.requires((head.unwrap(),path)),
+        forall|a:Vec<u8>| published is Some && published.unwrap() >= selected
+            && verify.ensures((published.unwrap(),),Ok(())) && head is Some
+            && delivery::text_pair((branch,expected)) && head.unwrap()@ != source@
+            && #[trigger] at.ensures((head.unwrap(),path),Ok(a)) ==> fixed.requires((path,)),
+    ensures
+        if published is None || published.unwrap() < selected {
+            out is Err && (out->Err_0)@ == "previous package attempt exceeds published run"@
+        } else {
+            (out matches Err(e) && verify.ensures((published.unwrap(),),Err(e))) ||
+            (verify.ensures((published.unwrap(),),Ok(())) && match head {
+                None => out is Err && (out->Err_0)@ == "missing workflow head"@,
+                Some(h) => if !delivery::text_pair((branch,expected)) {
+                    out is Err && (out->Err_0)@ == "previous workflow differs from the released source"@
+                } else if h@ == source@ { out == Ok(h) }
+                else { workflow_reads(at,fixed,h,path,out) },
+            })
+        },
+{
+    let n = match published {
+        Some(n) if n >= selected => n,
+        _ => return Err("previous package attempt exceeds published run".to_string()),
+    };
+    let checked = verify(n);
+    assert(verify.ensures((n,),checked));
+    checked?;
+    let Some(h) = head else { return Err("missing workflow head".to_string()); };
+    let mismatch = "previous workflow differs from the released source";
+    if !delivery::text_fields(&[(branch,expected)]) {
+        return Err(mismatch.to_string());
+    }
+    if !same_text(h,source) {
+        let first = at(h,path);
+        assert(at.ensures((h,path),first));
+        let a = first?;
+        assert(at.ensures((h,path),Ok(a)));
+        let second = fixed(path);
+        assert(fixed.ensures((path,),second));
+        let b = second?;
+        assert(fixed.ensures((path,),Ok(b)));
+        if a.len() != b.len() || !identity::matches_at(&a,0,&b) {
+            return Err(mismatch.to_string());
+        }
+        assert(a@ =~= b@);
+    }
+    Ok(h)
+}
+
 /// Map the collector's architecture to the native frontend only after the
 /// package suffix matches. Darwin names aarch64 as arm64 on the host.
 pub(crate) fn retained_platform<'a>(system: Option<&'a str>, arch: Option<&'a str>, platform: &str)
@@ -1185,7 +1258,7 @@ mod native {
     }
 
     /// 发布工作流提交和产品源码可以不同。只读固定运行及其实际生成的工作流。
-    // verus-boundary 40fcf06a5ed6776d678dcecb4b84f4b8ee85b4b41e997b8126dd47630775f02e Extract workflow, artifact and release fields for promotion_artifact and public_preview.
+    // verus-boundary d408b73ef082d6bb6a0e280e2b9757dd9a375703c36a950d1601e31bc687fb2e Read JSON and supply the fixed Git reads for retained_workflow, promotion_artifact and public_preview.
     fn public_members(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1215,23 +1288,27 @@ mod native {
             .as_str()
             .ok_or("missing previous workflow path")?;
         let run = recipe::read_json(root, &original.run)?;
-        crate::delivery::promotion::verify_run(
-            &run,
-            &config.publication.repository,
-            promotion.workflow_id,
+        let head = super::retained_workflow(
+            attempt,
+            run["run_attempt"].as_u64(),
+            run["head_sha"].as_str(),
+            run["head_branch"].as_str(),
+            &config.publication.branch,
+            &previous.source_commit,
             path,
-            run_id,
-            run["run_attempt"]
-                .as_u64()
-                .filter(|n| *n >= attempt)
-                .ok_or("previous package attempt exceeds published run")?,
+            |published| {
+                crate::delivery::promotion::verify_run(
+                    &run,
+                    &config.publication.repository,
+                    promotion.workflow_id,
+                    path,
+                    run_id,
+                    published,
+                )
+            },
+            |head, path| fixed.read_at(head, path),
+            |path| fixed.read(path),
         )?;
-        let head = run["head_sha"].as_str().ok_or("missing workflow head")?;
-        if run["head_branch"] != config.publication.branch
-            || (head != previous.source_commit && fixed.read_at(head, path)? != fixed.read(path)?)
-        {
-            return Err("previous workflow differs from the released source".into());
-        }
         let name = crate::delivery::promotion::artifact_name(
             &workflow,
             &selection.job,

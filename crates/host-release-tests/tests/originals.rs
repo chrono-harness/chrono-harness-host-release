@@ -12827,6 +12827,104 @@ mod preview_native {
     }
 
     #[test]
+    fn previous_run_bounds_the_selected_attempt_before_checking_the_artifact() {
+        let limit = "previous package attempt exceeds published run";
+        let identity = "E_RELEASE_PROMOTION: original preview workflow attempt is not successful or has another identity";
+        let branch = "previous workflow differs from the released source";
+        let artifact = "previous platform artifact differs from the fixed selection";
+        for (attempt, status, head_branch, first) in [
+            (json!(0), "failed", json!("other"), limit),
+            (Value::Null, "completed", json!("dev"), limit),
+            (json!(2), "failed", json!("other"), identity),
+            (json!(2), "completed", json!("other"), branch),
+            (json!(1), "completed", Value::Null, branch),
+            (json!(1), "completed", json!("dev"), artifact),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "latest-attempt");
+            let path = root.join("run");
+            let mut run: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            run["run_attempt"] = attempt;
+            run["status"] = json!(status);
+            run["head_branch"] = head_branch;
+            fs::write(path, run.to_string()).unwrap();
+            rejected(&root, &request, first, "9");
+        }
+    }
+
+    #[test]
+    fn previous_workflow_on_another_commit_must_match_the_fixed_bytes() {
+        let mismatch = "previous workflow differs from the released source";
+        for (branch, fault, first) in [
+            ("other", "read", mismatch),
+            (
+                "dev",
+                "read",
+                "release source Git failed (exit status: 7): workflow unavailable",
+            ),
+            ("dev", "changed", mismatch),
+            ("dev", "longer", mismatch),
+            (
+                "dev",
+                "same",
+                "platform collector selection differs from its original needs",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "selection");
+            let read = |name: &str| -> Value {
+                serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
+            };
+            let mut run = read("run");
+            run["head_sha"] = json!(MIDDLE);
+            run["head_branch"] = json!(branch);
+            fs::write(root.join("run"), run.to_string()).unwrap();
+            let mut artifact = read("artifact");
+            artifact["workflow_run"]["head_sha"] = json!(MIDDLE);
+            fs::write(root.join("artifact"), artifact.to_string()).unwrap();
+
+            let mut script = read("mock.json");
+            let key = |rev: &str, mode: bool| {
+                let mut args = vec![
+                    "--no-optional-locks",
+                    "--no-replace-objects",
+                    "--literal-pathspecs",
+                ];
+                let object = format!("{rev}:{WORKFLOW}");
+                if mode {
+                    args.extend(["ls-tree", "--format=%(objectmode)", rev, "--", WORKFLOW]);
+                } else {
+                    args.extend(["cat-file", "blob", &object]);
+                }
+                json!(args).to_string()
+            };
+            script[key(MIDDLE, true)] = script[key(OLD_TREE, true)].clone();
+            let mut blob = script[key(OLD_TREE, false)].clone();
+            let mut bytes = blob["stdout"].as_str().unwrap().to_owned();
+            match fault {
+                "read" => {
+                    blob["exit"] = json!(7);
+                    blob["stderr"] = json!("workflow unavailable");
+                }
+                "changed" => bytes.replace_range(1..2, " "),
+                "longer" => bytes.push('\n'),
+                "same" => (),
+                _ => unreachable!(),
+            }
+            blob["stdout"] = json!(bytes);
+            script[key(MIDDLE, false)] = blob;
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+            rejected(&root, &request, first, "9");
+        }
+    }
+
+    #[test]
     fn duplicate_collector_in_the_previous_workflow_precedes_artifact_validation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
