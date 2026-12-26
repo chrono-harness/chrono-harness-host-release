@@ -12826,6 +12826,107 @@ mod preview_native {
         }
     }
 
+    fn replace_original(root: &Path, report: &mut Value, bytes: &[u8]) {
+        fs::write(root.join("package/originals/build/receipt.json"), bytes).unwrap();
+        report["originals"]["build"]["receipt.json"] =
+            json!({"path":"receipt.json","size":bytes.len(),"sha256":sha(bytes)});
+        fs::write(root.join("package/receipt.json"), report.to_string()).unwrap();
+    }
+
+    #[test]
+    fn previous_unit_checks_the_path_then_collector_before_reading_context() {
+        let different = "previous collector retained a different original";
+        for (fault, first) in [
+            ("collector", different),
+            ("channel", different),
+            (
+                "directory",
+                "symlink path is not allowed: ./package/originals/build",
+            ),
+            ("decode", "EOF while parsing an object at line 1 column 1"),
+            (
+                "binding",
+                "platform collector selection differs from its original needs",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "other-tree");
+            let path = root.join("package/receipt.json");
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let origin = &mut receipt["retained_origins"]["compile"];
+            match fault {
+                "collector" | "directory" => origin["collector"]["job"] = json!("compile"),
+                "channel" => origin["release"]["channel"] = json!("stable"),
+                "binding" => receipt["selected"]["build"]["job"] = json!("another"),
+                "decode" => (),
+                _ => unreachable!(),
+            }
+            replace_original(&root, &mut receipt, b"{");
+            let build = root.join("package/originals/build");
+            if fault == "directory" {
+                fs::rename(&build, build.with_file_name("saved")).unwrap();
+                std::os::unix::fs::symlink("saved", &build).unwrap();
+            }
+            rejected(&root, &request, first, "9");
+        }
+    }
+
+    #[test]
+    fn previous_unit_loads_only_the_inherited_commit_and_tree_after_binding() {
+        let mismatch = "retained producer source or platform differs";
+        for (fault, first) in [
+            ("identity", mismatch),
+            ("commit", mismatch),
+            ("system", mismatch),
+            ("pinned-tree", "immutable producer tree differs"),
+            (
+                "passed-context",
+                "E_RELEASE_RECEIPT: incompatible or failed selected receipt",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "other-tree");
+            let path = root.join("package/receipt.json");
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut context = receipt["context"].clone();
+            match fault {
+                "identity" => context["release_identity"]["version"] = json!("other"),
+                "commit" => context["source_commit"] = json!(CURRENT),
+                "system" => context["system"] = json!("Darwin"),
+                "pinned-tree" => {
+                    let release = &mut receipt["retained_origins"]["compile"]["release"];
+                    release["source_tree"] = json!(NEW_TREE);
+                    context["release_identity"] = release.clone();
+                    context["source_tree"] = json!(NEW_TREE);
+                }
+                "passed-context" => {
+                    // Loading the original recipe issues one registration query.
+                    let script = root.join("mock.json");
+                    let mut mock: Value =
+                        serde_json::from_slice(&fs::read(&script).unwrap()).unwrap();
+                    let calls = mock["sequence"].as_array_mut().unwrap();
+                    calls.extend_from_within(..1);
+                    fs::write(script, mock.to_string()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let original = json!({"context":context,"status":"failed"});
+            replace_original(&root, &mut receipt, original.to_string().as_bytes());
+            rejected(
+                &root,
+                &request,
+                first,
+                if fault == "passed-context" { "10" } else { "9" },
+            );
+        }
+    }
+
     #[test]
     fn previous_public_names_are_indexed_in_order_before_package_lookup() {
         let missing = "missing public asset name";
