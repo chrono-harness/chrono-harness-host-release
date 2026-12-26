@@ -457,6 +457,37 @@ pub(crate) fn release_header_id(row: ReleaseHeader<'_>, version: &str, source: &
     }
 }
 
+/// Ask for the exact prior tag. Only a matching public record may supply
+/// the producer link, and even a draft must pass the header check first.
+pub(crate) fn previous_record<'a, T, R, H>(repository: &'a str, tag: &'a str, read: R, inspect: H)
+    -> (out: Result<Option<T>, String>)
+    where R: FnOnce(&'static str, &'a str, &'a str, Option<T>, bool) -> Result<Option<T>, String>,
+          H: FnOnce(&T) -> (Result<u64, String>, Option<bool>),
+    requires
+        read.requires(("GET", repository, tag, None, true)),
+        forall|record: T| #[trigger] read.ensures(("GET", repository, tag, None, true), Ok(Some(record)))
+            ==> inspect.requires((&record,)),
+    ensures
+        (out matches Err(e) && read.ensures(("GET", repository, tag, None, true), Err(e)))
+        || (out == Ok(None) && read.ensures(("GET", repository, tag, None, true), Ok(None)))
+        || exists|record: T, header: Result<u64, String>, draft: Option<bool>|
+            #[trigger] read.ensures(("GET", repository, tag, None, true), Ok(Some(record)))
+            && #[trigger] inspect.ensures((&record,), (header, draft))
+            && match header {
+                Err(e) => out == Err(e),
+                Ok(_) => out == if draft == Some(false) { Ok(Some(record)) } else { Ok(None) },
+            },
+{
+    let answer = read("GET", repository, tag, None, true);
+    assert(read.ensures(("GET", repository, tag, None, true), answer));
+    let Some(record) = answer? else { return Ok(None); };
+    let observation = inspect(&record);
+    assert(inspect.ensures((&record,), observation));
+    let (header, draft) = observation;
+    header?;
+    if draft == Some(false) { Ok(Some(record)) } else { Ok(None) }
+}
+
 /// Keep a missing JSON path distinct from an explicit null release.
 pub(crate) struct ReleaseLookup {
     pub has_errors: bool,
@@ -1276,29 +1307,26 @@ pub(crate) fn read_api(commands: &mut impl Commands, endpoint: String) -> Result
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e70b030f82c05e7bcda0c8b9902e905198751541c23e39451e1faec2a09b612a Query the existing preview release and decode the tag record.
+// verus-boundary 23500629b8163de1fda8a85b0869f92eea1c1b1245dc4a7c869e786ad0933a97 Format the tag endpoint, call GitHub and project the checked header and draft flag into previous_record.
 pub(crate) fn existing_preview(
     commands: &mut impl Commands,
     config: &Config,
     identity: &Identity,
 ) -> Result<Option<Value>, String> {
-    let release = api(
-        commands,
-        "GET",
-        format!(
-            "repos/{}/releases/tags/{}",
-            config.repository, identity.version
-        ),
-        None,
-        true,
-    )?;
-    if let Some(value) = &release {
-        release_header(value, identity)?;
-        if value["draft"] == true {
-            return Ok(None);
-        }
-    }
-    Ok(release)
+    previous_record(
+        &config.repository,
+        &identity.version,
+        |method, repo, tag, body, absent| {
+            api(
+                commands,
+                method,
+                format!("repos/{repo}/releases/tags/{tag}"),
+                body,
+                absent,
+            )
+        },
+        |value| (release_header(value, identity), value["draft"].as_bool()),
+    )
 }
 
 /// 安装消费者沿用发布 API 的缺失判法，只接受当前仓库、版本的两个 GET 查询。

@@ -12,6 +12,43 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn previous_preview_keeps_the_exact_public_record(record: u64) {
+    use publication::previous_record;
+    let read = |method:&str, repo:&str, tag:&str, body:Option<u64>, absent:bool|
+        -> (r:Result<Option<u64>,String>)
+        requires method@ == "GET"@ && repo@ == "org/repo"@ && tag@ == "v1-pre"@ && body is None && absent
+        ensures r == Ok(Some(record)) { Ok(Some(record)) };
+    let public = previous_record("org/repo", "v1-pre", read,
+        |seen:&u64| -> (r:(Result<u64,String>,Option<bool>))
+            requires *seen == record ensures r == (Ok(17u64),Some(false)) { (Ok(17u64),Some(false)) });
+    assert(public == Ok(Some(record)));
+    let draft = previous_record("org/repo", "v1-pre", read,
+        |seen:&u64| -> (r:(Result<u64,String>,Option<bool>))
+            requires *seen == record ensures r == (Ok(17u64),Some(true)) { (Ok(17u64),Some(true)) });
+    assert(draft == Ok(None));
+    let conflict = previous_record("org/repo", "v1-pre", read,
+        |seen:&u64| -> (r:(Result<u64,String>,Option<bool>))
+            requires *seen == record ensures r.0 is Err && r.0->Err_0@ == "conflict"@ && r.1 == Some(true)
+            { (Err("conflict".to_string()),Some(true)) });
+    assert(conflict is Err && conflict->Err_0@ == "conflict"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn previous_preview_does_not_inspect_missing_or_failed_reads() {
+    use publication::previous_record;
+    let inspect = |_:&u64| -> (r:(Result<u64,String>,Option<bool>))
+        requires false { (Ok(17u64), Some(false)) };
+    let missing = previous_record("org/repo", "v1-pre",
+        |_:&str, _:&str, _:&str, _:Option<u64>, _:bool| -> (r:Result<Option<u64>,String>)
+            ensures r == Ok(None) { Ok(None) }, inspect);
+    assert(missing == Ok(None));
+    let failed = previous_record("org/repo", "v1-pre",
+        |_:&str, _:&str, _:&str, _:Option<u64>, _:bool| -> (r:Result<Option<u64>,String>)
+            ensures r is Err && r->Err_0@ == "read"@ { Err("read".to_string()) }, inspect);
+    assert(failed is Err && failed->Err_0@ == "read"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn release_headers_keep_the_original_positive_id(id: u64, draft: bool)
     requires id > 0,
 {
