@@ -40,7 +40,7 @@ pub(crate) open spec fn promotion_number(bytes: Seq<u8>) -> Option<u64> {
     if policy::decimal(bytes,false) && n <= u64::MAX { Some(n as u64) } else { None }
 }
 
-/// Preview IDs use the canonical positive decimal spelling. Widen before
+/// Delivery and promotion IDs use the same positive decimal spelling. Widen before
 /// multiplying so neither a long run nor a long attempt can wrap into range.
 pub(crate) fn parse_promotion_number(bytes: &[u8]) -> (out: Option<u64>)
     ensures out == promotion_number(bytes@),
@@ -515,6 +515,26 @@ pub(crate) fn command_output<T,E,F:FnOnce(i32)->E>(reply:Result<(i32,T),E>, fail
     Ok(bytes)
 }
 
+/// The decimal grammar is shared with promotion, but the CLI diagnostic is not.
+pub(crate) fn positive(value:&str) -> (out:Result<u64,&'static str>)
+    ensures out == match promotion_number(value.spec_bytes()) {
+        Some(n) => Ok(n),
+        None => Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity"),
+    },
+{
+    parse_promotion_number(value.as_bytes())
+        .ok_or("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity")
+}
+
+pub(crate) fn delivery_numbers(run:&str, attempt:&str) -> (out:Result<(u64,u64),&'static str>)
+    ensures out == match (promotion_number(run.spec_bytes()), promotion_number(attempt.spec_bytes())) {
+        (Some(r),Some(a)) => Ok((r,a)),
+        _ => Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity"),
+    },
+{
+    Ok((positive(run)?, positive(attempt)?))
+}
+
 /// Keep the current job and run checks ahead of attempt parsing. A prior
 /// successful attempt is eligible. The artifact is parsed only afterwards.
 pub(crate) fn selected_delivery<E,A,I>(result:Option<&str>, run:&str, selected:&str,
@@ -542,6 +562,45 @@ pub(crate) fn selected_delivery<E,A,I>(result:Option<&str>, run:&str, selected:&
     assert(attempt.ensures((),Ok(n)));
     artifact()?;
     Ok(true)
+}
+
+/// Missing output fields precede job eligibility. A complete but ineligible
+/// row returns None so the caller can name the rejected job.
+pub(crate) fn delivery_outputs<'a>(run:&str, attempt:&str, result:Option<&str>,
+    artifact:Option<&'a str>, producer:Option<&'a str>, selected:Option<&'a str>)
+    -> (out:Result<Option<(&'a str,&'a str,&'a str)>,&'static str>)
+    ensures out == match (promotion_number(run.spec_bytes()), promotion_number(attempt.spec_bytes()),
+        artifact,producer,selected) {
+        (None,_,_,_,_) | (_,None,_,_,_) =>
+            Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity"),
+        (_,_,None,_,_) => Err("E_RELEASE_DELIVERY: missing artifact_id"),
+        (_,_,_,None,_) => Err("E_RELEASE_DELIVERY: missing run_id"),
+        (_,_,_,_,None) => Err("E_RELEASE_DELIVERY: missing attempt"),
+        (_,Some(limit),Some(id),Some(source),Some(which)) =>
+            if !policy::text_pair((result,"success")) || source@ != run@ { Ok(None) }
+            else { match promotion_number(which.spec_bytes()) {
+                Some(n) if n > limit => Ok(None),
+                Some(_) if promotion_number(id.spec_bytes()) is Some => Ok(Some((id,source,which))),
+                _ => Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity"),
+            }},
+    },
+{
+    let (_,limit) = delivery_numbers(run,attempt)?;
+    let id = artifact.ok_or("E_RELEASE_DELIVERY: missing artifact_id")?;
+    let source = producer.ok_or("E_RELEASE_DELIVERY: missing run_id")?;
+    let which = selected.ok_or("E_RELEASE_DELIVERY: missing attempt")?;
+    let eligible = selected_delivery(result,run,source,limit,
+        || -> (r:Result<u64,&'static str>)
+            ensures r == match promotion_number(which.spec_bytes()) {
+                Some(n) => Ok(n),
+                None => Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity"),
+            }
+        { positive(which) },
+        || -> (r:Result<(),&'static str>)
+            ensures r == if promotion_number(id.spec_bytes()) is Some { Ok(()) }
+                else { Err("E_RELEASE_DELIVERY: invalid run, attempt or artifact identity") }
+        { positive(id)?; Ok(()) })?;
+    if eligible { Ok(Some((id,source,which))) } else { Ok(None) }
 }
 
 /// The decoder trims only the two revision strings. Any bytes from status
@@ -918,44 +977,32 @@ fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> 
         .filter(|v| !v.is_empty())
         .ok_or_else(|| error(format!("missing {name}")))
 }
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary dfe4ddb219bab6df217a27bb726dab59662e35cda5f50a714b58062ce28021a8 Parse the API identity and apply canonical_positive.
-fn positive(s: &str) -> Result<u64, String> {
-    s.parse::<u64>()
-        .ok()
-        .filter(|v| canonical_positive(*v, v.to_string() == s))
-        .ok_or_else(|| error("invalid run, attempt or artifact identity"))
-}
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5876bf7336bf036f00630493d001ff8664d34b7d8f0c13e9f8fef08d41f08b47 Project the current GitHub needs row and parse canonical IDs for selected_delivery.
+// verus-boundary 20c8043435249858334cc1bcf906c43acfa59848408c8efe244faf8cbd365002 Project the GitHub needs row into delivery_outputs and format the rejected job name.
 pub fn select(
     job: &str,
     needs: &Value,
     run: &str,
     attempt: &str,
 ) -> Result<receipt::Selection, String> {
-    positive(run)?;
-    let limit = positive(attempt)?;
     let row = &needs[job];
     let outputs = &row["outputs"];
-    let selected = receipt::Selection {
-        job: job.into(),
-        artifact_id: text(outputs, "artifact_id")?.into(),
-        run_id: text(outputs, "run_id")?.into(),
-        attempt: text(outputs, "attempt")?.into(),
-    };
-    if !selected_delivery(
-        row["result"].as_str(),
+    let (artifact_id, run_id, attempt) = delivery_outputs(
         run,
-        &selected.run_id,
-        limit,
-        || positive(&selected.attempt),
-        || positive(&selected.artifact_id).map(|_| ()),
-    )? {
-        return Err(error(format!("current dependency cannot select {job}")));
-    }
-    Ok(selected)
+        attempt,
+        row["result"].as_str(),
+        outputs["artifact_id"].as_str(),
+        outputs["run_id"].as_str(),
+        outputs["attempt"].as_str(),
+    )?
+    .ok_or_else(|| error(format!("current dependency cannot select {job}")))?;
+    Ok(receipt::Selection {
+        job: job.into(),
+        artifact_id: artifact_id.into(),
+        run_id: run_id.into(),
+        attempt: attempt.into(),
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1242,7 +1289,7 @@ fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5aff890d5e58d9b866fe600cfc9c9f2f4eb75dbcd8a871796f784beaf475b0df Project ordered package and job bindings for registered_delivery, load_promotion, read_inventory and selected_package. Supply paths, external fields and Git observations for assemble_args, assembled and publication_route.
+// verus-boundary 870b3c7e3ab0fd9af7831273cb35e3fac3e969ffd450005c243c1064e62650fe Project ordered package and job bindings for registered_delivery, load_promotion, read_inventory and selected_package. Supply paths, external fields and Git observations for assemble_args, assembled, publication_route and delivery_numbers.
 fn perform(
     root: &Path,
     output: &Path,
@@ -1421,14 +1468,17 @@ fn perform(
     match publication_route(&identity.channel, &commit, &tree, &current, &current_tree) {
         Route::Reject => Err(error("source changed before publication")),
         Route::AssembleOnly => Ok(json!({"mode":"build","identity":identity,"assets":assets})),
-        Route::PublishPreview | Route::PromotePreview => publication::publish(
-            &config.publication,
-            &identity,
-            &assets,
-            positive(run)?,
-            positive(attempt)?,
-            executor,
-        ),
+        Route::PublishPreview | Route::PromotePreview => {
+            let (run, attempt) = delivery_numbers(run, attempt)?;
+            publication::publish(
+                &config.publication,
+                &identity,
+                &assets,
+                run,
+                attempt,
+                executor,
+            )
+        }
     }
 }
 
