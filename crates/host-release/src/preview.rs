@@ -5,11 +5,119 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::super::{delivery, receipt::Field, same_text};
+use super::super::{delivery, receipt::Field, roadmap, same_text, workflow_identity as identity};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{delivery, receipt::Field, same_text};
+use crate::identity;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_recipe::{delivery, receipt::Field, roadmap, same_text};
+use vstd::slice::slice_subrange;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) open spec fn producer_at(body: Seq<u8>, i: int) -> bool {
+    0 <= i < body.len() && (i == 0 || body[i-1] == 10)
+        && identity::segment(body, i, "Release run: ".spec_bytes())
+}
+
+/// Match str::lines: only an LF terminates a line, and only a CR before
+/// that LF is stripped. A final bare CR is part of the field.
+pub(crate) open spec fn producer_text(body: Seq<u8>, start: int, end: int) -> Seq<u8> {
+    body.subrange(start, if end < body.len() && end > start && body[end-1] == 13 {
+        end-1
+    } else { end })
+}
+
+pub(crate) type Producer<'a> = Result<Option<(&'a [u8], &'a [u8])>, &'static str>;
+
+pub(crate) open spec fn parsed_producer(line: Seq<u8>, repo: Seq<u8>, out: Producer) -> bool {
+    let host = "Release run: https://github.com/".spec_bytes();
+    let path = "/actions/runs/".spec_bytes();
+    let sep = "/attempts/".spec_bytes();
+    let prefix = identity::segment(line,0,host) && identity::segment(line,host.len() as int,repo)
+        && identity::segment(line,(host.len()+repo.len()) as int,path);
+    let tail = line.skip((host.len()+repo.len()+path.len()) as int);
+    match out {
+        Err(e) => e@ == "invalid preview producer link"@
+            && (!prefix || forall|i:int| !roadmap::marker_at(tail,sep,i)),
+        Ok(None) => false,
+        Ok(Some((run,attempt))) => prefix && roadmap::first_at(tail,sep,run.len() as int)
+            && run@ == tail.take(run.len() as int)
+            && attempt@ == tail.skip((run.len()+sep.len()) as int),
+    }
+}
+
+/// Keep both fields verbatim. Canonical positive numbers are checked later
+/// by the shared promotion reader, after it loads the fixed snapshot.
+fn producer_fields<'a>(line: &'a [u8], repo: &[u8]) -> (out: Producer<'a>)
+    ensures parsed_producer(line@,repo@,out),
+{
+    let host = "Release run: https://github.com/".as_bytes();
+    let path = "/actions/runs/".as_bytes();
+    let sep = "/attempts/".as_bytes();
+    let invalid = "invalid preview producer link";
+    let length = line.len();
+    if !identity::matches_at(line,0,host)
+        || !identity::matches_at(line,host.len(),repo)
+        || !identity::matches_at(line,host.len()+repo.len(),path) {
+        return Err(invalid);
+    }
+    let start = host.len()+repo.len()+path.len();
+    let tail = slice_subrange(line,start,length);
+    proof { reveal_strlit("/attempts/"); }
+    let Some(i) = roadmap::first_marker(tail,sep) else { return Err(invalid); };
+    assert(roadmap::first_at(tail@,sep@,i as int));
+    let run = slice_subrange(tail,0,i);
+    let attempt = slice_subrange(tail,i+sep.len(),tail.len());
+    Ok(Some((run,attempt)))
+}
+
+/// Count markers before parsing. Even a malformed first link cannot mask
+/// a second marker. No line table or copy of the release body is needed.
+pub(crate) fn producer_link<'a>(body: &'a [u8], repo: &[u8]) -> (out: Producer<'a>)
+    ensures
+        (out == Ok(None) && forall|i:int| !producer_at(body@,i))
+        || (out == Err("ambiguous preview producer link") && exists|i:int,j:int|
+            i < j && producer_at(body@,i) && producer_at(body@,j))
+        || (exists|i:int,end:int| producer_at(body@,i)
+            && (forall|j:int| producer_at(body@,j) ==> j == i)
+            && i <= end <= body.len() && (end == body.len() || body@[end] == 10)
+            && (forall|j:int| i <= j < end ==> body@[j] != 10)
+            && parsed_producer(#[trigger] producer_text(body@,i,end),repo@,out)),
+{
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < body.len()
+        invariant i <= body.len(),
+            found matches Some(k) ==> k < i,
+            forall|j:int| 0 <= j < i ==> (#[trigger] producer_at(body@,j) <==> found == Some(j as usize)),
+        decreases body.len()-i,
+    {
+        if (i == 0 || body[i-1] == 10) && identity::matches_at(body,i,"Release run: ".as_bytes()) {
+            assert(producer_at(body@,i as int));
+            if let Some(k) = found {
+                assert(producer_at(body@,k as int));
+                return Err("ambiguous preview producer link");
+            }
+            found = Some(i);
+        }
+        i += 1;
+    }
+    let Some(start) = found else { return Ok(None); };
+    assert(producer_at(body@,start as int));
+    assert forall|j:int| #[trigger] producer_at(body@,j) implies j == start by {};
+    let mut end = start;
+    while end < body.len() && body[end] != 10
+        invariant start <= end <= body.len(),
+            forall|j:int| start <= j < end ==> body@[j] != 10,
+        decreases body.len()-end,
+    { end += 1; }
+    let stop = if end < body.len() && end > start && body[end-1] == 13 { end-1 } else { end };
+    let line = slice_subrange(body,start,stop);
+    assert(line@ == producer_text(body@,start as int,end as int));
+    producer_fields(line,repo)
+}
+
 /// Map the collector's architecture to the native frontend only after the
 /// package suffix matches. Darwin names aarch64 as arm64 on the host.
 pub(crate) fn retained_platform<'a>(system: Option<&'a str>, arch: Option<&'a str>, platform: &str)
@@ -1442,7 +1550,7 @@ mod native {
     }
 
     /// 从已发布的固定标签读取生产运行，并由原晋升读取器核对发布者及两个平台包。
-    // verus-boundary 6a3928ac7d662ab309ff9a269f675294f946098bf69a17643b55d0bb3a65601e Read the prior package origin link and retained filesystem records.
+    // verus-boundary 9af9c90956b57b50a3448c9e61bed4921677e1205541bfc98501b5de7112af13 Project the public JSON body into producer_link and pass its UTF-8 fields to the fixed snapshot and origin readers.
     fn prepare_previous(
         root: &Path,
         output: &Path,
@@ -1467,21 +1575,13 @@ mod native {
         else {
             return Ok(None);
         };
-        let mut links = release["body"]
-            .as_str()
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.strip_prefix("Release run: "));
-        let Some(link) = links.next() else {
+        let body = release["body"].as_str().unwrap_or_default();
+        let Some((run, attempt)) = super::producer_link(body.as_bytes(), repository.as_bytes())?
+        else {
             return Ok(None);
         };
-        if links.next().is_some() {
-            return Err("ambiguous preview producer link".into());
-        }
-        let (run, attempt) = link
-            .strip_prefix(&format!("https://github.com/{repository}/actions/runs/"))
-            .and_then(|link| link.split_once("/attempts/"))
-            .ok_or("invalid preview producer link")?;
+        let run = std::str::from_utf8(run).map_err(|_| "invalid preview producer link")?;
+        let attempt = std::str::from_utf8(attempt).map_err(|_| "invalid preview producer link")?;
         let fixed = Committed::new(
             root,
             environment,
