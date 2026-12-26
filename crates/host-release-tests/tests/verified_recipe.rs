@@ -525,6 +525,66 @@ fn producer_keeps_the_suffix_after_the_first_separator(body: &[u8], repo: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn prior_run_rejects_before_later_observations() {
+    use policy::recipe::preview::retained_workflow;
+    let high = retained_workflow(3, Some(2), Some("head"), None, "dev", "old", "wf",
+        |_:u64| -> (v:Result<(),String>) requires false { Ok(()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) });
+    assert(high matches Err(e) && e@ == "previous package attempt exceeds published run"@);
+    let invalid = retained_workflow(1, Some(2), Some("head"), None, "dev", "old", "wf",
+        |n:u64| -> (v:Result<(),String>) requires n == 2,
+            ensures v matches Err(e) && e@ == "bad run"@ { Err("bad run".to_string()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) });
+    assert(invalid matches Err(e) && e@ == "bad run"@);
+    let wrong_branch = retained_workflow(1, Some(1), Some("head"), None, "dev", "old", "wf",
+        |n:u64| -> (v:Result<(),String>) requires n == 1, ensures v == Ok(()) { Ok(()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) });
+    assert(wrong_branch matches Err(e) && e@ == "previous workflow differs from the released source"@);
+    let pinned = retained_workflow(1, Some(1), Some("head"), Some("dev"), "dev", "head", "wf",
+        |n:u64| -> (v:Result<(),String>) requires n == 1, ensures v == Ok(()) { Ok(()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) });
+    assert(pinned == Ok("head"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn prior_workflow_uses_both_pinned_files(producer:Vec<u8>, source:Vec<u8>) {
+    use policy::recipe::preview::retained_workflow;
+    proof { reveal_strlit("head"); reveal_strlit("source"); }
+    let ghost a = producer@;
+    let ghost b = source@;
+    let result = retained_workflow(1,Some(2),Some("head"),Some("dev"),"dev","source","wf",
+        |n:u64| -> (v:Result<(),String>) requires n == 2, ensures v == Ok(()) { Ok(()) },
+        |h:&str,p:&str| -> (v:Result<Vec<u8>,String>)
+            requires h == "head", p == "wf", ensures v matches Ok(x) && x@ == a { Ok(producer) },
+        |p:&str| -> (v:Result<Vec<u8>,String>)
+            requires p == "wf", ensures v matches Ok(x) && x@ == b { Ok(source) });
+    assert(a == b ==> result == Ok("head"));
+    assert(a != b ==> (result matches Err(e) && e@ == "previous workflow differs from the released source"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn prior_workflow_returns_the_first_read_error() {
+    use policy::recipe::preview::retained_workflow;
+    proof { reveal_strlit("head"); reveal_strlit("source"); }
+    let first = retained_workflow(1,Some(2),Some("head"),Some("dev"),"dev","source","wf",
+        |_:u64| -> (v:Result<(),String>) ensures v == Ok(()) { Ok(()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>)
+            ensures v matches Err(e) && e@ == "producer"@ { Err("producer".to_string()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) });
+    assert(first matches Err(e) && e@ == "producer"@);
+    let second = retained_workflow(1,Some(2),Some("head"),Some("dev"),"dev","source","wf",
+        |_:u64| -> (v:Result<(),String>) ensures v == Ok(()) { Ok(()) },
+        |_:&str,_:&str| -> (v:Result<Vec<u8>,String>) ensures v is Ok { Ok(Vec::new()) },
+        |_:&str| -> (v:Result<Vec<u8>,String>)
+            ensures v matches Err(e) && e@ == "fixed"@ { Err("fixed".to_string()) });
+    assert(second matches Err(e) && e@ == "fixed"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retained_platform_binds_system_and_architecture() {
     use policy::recipe::preview::retained_platform;
     proof {
