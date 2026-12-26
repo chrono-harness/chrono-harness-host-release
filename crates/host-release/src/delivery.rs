@@ -109,6 +109,147 @@ pub(crate) fn origin_request<'a>(workflow: Option<u64>, run_id: &'a str, attempt
     Ok(OriginRequest { workflow_id,run_id,attempt,run_number,attempt_number,path,publisher })
 }
 
+/// The array length is absent for missing or non-array JSON. The other
+/// observations describe its first row, never a search for a matching row.
+pub(crate) struct ArtifactList<'a> {
+    pub total: Option<u64>,
+    pub rows: Option<usize>,
+    pub id: Option<u64>,
+    pub size: Option<u64>,
+    pub expired: Option<bool>,
+    pub name: Option<&'a str>,
+    pub run: Option<u64>,
+    pub head: Option<&'a str>,
+}
+
+pub(crate) struct ArtifactPin<'a> {
+    pub name: &'a str,
+    pub run: u64,
+    pub head: &'a str,
+    pub id: u64,
+}
+
+pub(crate) open spec fn live_artifact(a: &ArtifactList, name: &str, run: u64, head: &str,
+    pin: Option<u64>) -> bool {
+    policy::positive_spec(a.id) && policy::positive_spec(a.size) && a.expired == Some(false)
+        && (pin is None || a.id == pin) && a.run == Some(run)
+        && policy::text_pair((a.name,name)) && policy::text_pair((a.head,head))
+}
+
+/// The observed ID, not the optional request, fixes the second lookup.
+fn artifact_id(a: &ArtifactList, name: &str, run: u64, head: &str, pin: Option<u64>)
+    -> (out: Result<u64,&'static str>)
+    ensures out == if live_artifact(a,name,run,head,pin) { Ok(a.id.unwrap()) }
+        else { Err("E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs") },
+{
+    if !policy::promotion_artifact(a.id,pin,a.expired,a.size,&[(a.run,run)],
+        &[(a.name,name),(a.head,head)]) {
+        return Err("E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs");
+    }
+    Ok(a.id.unwrap())
+}
+
+/// Only the first lookup can report unavailability. Even an expired row
+/// must belong to this name, run and head. Preserve JSON equality for a
+/// non-string run head, before the original missing-head diagnostic.
+pub(crate) fn select_artifact<'a>(a: &ArtifactList, name: &'a str, run: u64,
+    head: Option<&'a str>, same_raw_head: bool, expected: Option<&str>)
+    -> (out: Result<Option<ArtifactPin<'a>>,&'static str>)
+    ensures out == if a.rows is None { Err("E_RELEASE_PROMOTION: missing artifacts") }
+        else if (a.total == Some(0) && a.rows == Some(0)) ||
+            (a.total == Some(1) && a.rows == Some(1) && a.expired == Some(true)
+                && policy::text_pair((a.name,name)) && a.run == Some(run)
+                && match head { Some(h) => policy::text_pair((a.head,h)), None => same_raw_head }) {
+            Ok(None)
+        } else if head is None { Err("E_RELEASE_PROMOTION: missing workflow head") }
+        else if a.total != Some(1) || a.rows != Some(1) {
+            Err("E_RELEASE_PROMOTION: original artifact is missing or ambiguous")
+        } else {
+            let pin = match expected { Some(s) => promotion_number(s.spec_bytes()), None => None };
+            if expected is Some && pin is None {
+                Err("E_RELEASE_PROMOTION: explicit positive preview run and attempt required")
+            } else if live_artifact(a,name,run,head.unwrap(),pin) {
+                Ok(Some(ArtifactPin {name,run,head:head.unwrap(),id:a.id.unwrap()}))
+            } else { Err("E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs") }
+        },
+{
+    let rows = a.rows.ok_or("E_RELEASE_PROMOTION: missing artifacts")?;
+    let unique = policy::single_original(a.total,rows);
+    if (a.total == Some(0) && rows == 0) ||
+        (unique && a.expired == Some(true) && policy::text_fields(&[(a.name,name)])
+            && a.run == Some(run)
+            && match head { Some(h) => policy::text_fields(&[(a.head,h)]), None => same_raw_head }) {
+        return Ok(None);
+    }
+    let head = head.ok_or("E_RELEASE_PROMOTION: missing workflow head")?;
+    if !unique { return Err("E_RELEASE_PROMOTION: original artifact is missing or ambiguous"); }
+    let pin = match expected { Some(s) => Some(promotion_positive(s)?), None => None };
+    let id = artifact_id(a,name,run,head,pin)?;
+    Ok(Some(ArtifactPin {name,run,head,id}))
+}
+
+/// After a download, absence is an error. Identity errors precede changes
+/// in other metadata. Only the original record is returned on success.
+pub(crate) fn confirm_artifact<T>(first: ArtifactPin, a: &ArtifactList, same_record: bool, original: T)
+    -> (out: Result<T,&'static str>)
+    ensures out == if a.rows is None { Err("E_RELEASE_PROMOTION: missing artifacts") }
+        else if a.total != Some(1) || a.rows != Some(1) {
+            Err("E_RELEASE_PROMOTION: original artifact is missing or ambiguous")
+        } else if !live_artifact(a,first.name,first.run,first.head,Some(first.id)) {
+            Err("E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs")
+        } else if !same_record {
+            Err("E_RELEASE_PROMOTION: original artifact metadata changed during download")
+        } else { Ok(original) },
+{
+    let rows = a.rows.ok_or("E_RELEASE_PROMOTION: missing artifacts")?;
+    if !policy::single_original(a.total,rows) {
+        return Err("E_RELEASE_PROMOTION: original artifact is missing or ambiguous");
+    }
+    artifact_id(a,first.name,first.run,first.head,Some(first.id))?;
+    if !same_record { return Err("E_RELEASE_PROMOTION: original artifact metadata changed during download"); }
+    Ok(original)
+}
+
+pub(crate) fn artifact_run(occupied: bool, run: Option<u64>) -> (out: Result<u64,&'static str>)
+    ensures out == if occupied { Err("E_RELEASE_PROMOTION: original download destination already exists") }
+        else { match run { Some(id) => Ok(id), None => Err("E_RELEASE_PROMOTION: missing run ID") } },
+{
+    if occupied { return Err("E_RELEASE_PROMOTION: original download destination already exists"); }
+    run.ok_or("E_RELEASE_PROMOTION: missing run ID")
+}
+
+/// Download by the selected run and name. A successful exit still needs
+/// an output directory and a second lookup pinned to the first response.
+pub(crate) fn transfer_artifact<'a,C,T,F,R>(first: Option<ArtifactPin<'a>>, session: C, fetch: F, read: R)
+    -> (out: Result<Option<T>,String>)
+    where F: FnOnce(C,u64,&'a str) -> Result<(C,bool),String>,
+        R: FnOnce(C,ArtifactPin<'a>) -> Result<T,String>,
+    requires
+        first matches Some(p) ==> fetch.requires((session,p.run,p.name)),
+        forall|p:ArtifactPin<'a>,c:C| first == Some(p) &&
+            #[trigger] fetch.ensures((session,p.run,p.name),Ok((c,true))) ==> read.requires((c,p)),
+    ensures match first {
+        None => out == Ok(None),
+        Some(p) =>
+            (out matches Err(e) && fetch.ensures((session,p.run,p.name),Err(e))) ||
+            exists|c:C,dir:bool| #[trigger] fetch.ensures((session,p.run,p.name),Ok((c,dir))) &&
+                if !dir { out is Err && (out->Err_0)@ ==
+                    "E_RELEASE_PROMOTION: original artifact download produced no directory"@ }
+                else { (out matches Err(e) && read.ensures((c,p),Err(e))) ||
+                    (out matches Ok(Some(value)) && read.ensures((c,p),Ok(value))) },
+    },
+{
+    let Some(p) = first else { return Ok(None); };
+    let result = fetch(session,p.run,p.name);
+    assert(fetch.ensures((session,p.run,p.name),result));
+    let (c,dir) = result?;
+    assert(fetch.ensures((session,p.run,p.name),Ok((c,dir))));
+    if !dir { return Err("E_RELEASE_PROMOTION: original artifact download produced no directory".to_string()); }
+    let confirmed = read(c,p);
+    assert(read.ensures((c,p),confirmed));
+    Ok(Some(confirmed?))
+}
+
 /// Query the selected attempt even when a different attempt is the latest.
 pub(crate) fn attempt_endpoint(repository: &str, run: &str, attempt: &str) -> (path: String)
     ensures path@ == "repos/"@ + repository@ + "/actions/runs/"@ + run@ + "/attempts/"@ + attempt@,
@@ -2065,42 +2206,23 @@ pub mod promotion {
         Ok(())
     }
 
-    /// API 精确名称查询必须只有一个未过期、不可变的工件，再按其同一 run/name 下载。
-    // verus-boundary 0c8cb9d59bbb28a7ecbb80ca6b700e5d197f3a966111805bc8bd94ba00ff1c0d Supply artifact observations to single_original and promotion_artifact, mapping a pinned ID through promotion_positive.
-    fn select_artifact(
-        list: &Value,
-        name: &str,
-        run: u64,
-        head: &str,
-        expected: Option<&str>,
-    ) -> Result<Value, String> {
-        let rows = list["artifacts"]
-            .as_array()
-            .ok_or_else(|| error("missing artifacts"))?;
-        if !policy::single_original(list["total_count"].as_u64(), rows.len()) {
-            return Err(error("original artifact is missing or ambiguous"));
+    // verus-boundary 4c1c6aede473758386f98d9ddbb6782601d55c109df78f934849ebf3df114612 Project the JSON count, array length and first row for both artifact reads.
+    fn artifact_list(list: &Value) -> delivery::ArtifactList<'_> {
+        let rows = &list["artifacts"];
+        let row = &rows[0];
+        delivery::ArtifactList {
+            total: list["total_count"].as_u64(),
+            rows: rows.as_array().map(Vec::len),
+            id: row["id"].as_u64(),
+            size: row["size_in_bytes"].as_u64(),
+            expired: row["expired"].as_bool(),
+            name: row["name"].as_str(),
+            run: row["workflow_run"]["id"].as_u64(),
+            head: row["workflow_run"]["head_sha"].as_str(),
         }
-        let artifact = &rows[0];
-        let selected = expected.map(delivery::promotion_positive).transpose()?;
-        if !policy::promotion_artifact(
-            artifact["id"].as_u64(),
-            selected,
-            artifact["expired"].as_bool(),
-            artifact["size_in_bytes"].as_u64(),
-            &[(artifact["workflow_run"]["id"].as_u64(), run)],
-            &[
-                (artifact["name"].as_str(), name),
-                (artifact["workflow_run"]["head_sha"].as_str(), head),
-            ],
-        ) {
-            return Err(error(
-                "original artifact identity, expiry or selected producer differs",
-            ));
-        }
-        Ok(artifact.clone())
     }
 
-    // verus-boundary f609af9992dbfe0a9df1d9b4e2e9370d64542cf70c718adc6600ec768eba25c3 Download the selected workflow artifact to its registered path.
+    // verus-boundary 1df9ad20596da9033283271b9812826a663aed16999144f272a775ce9558cd9b Read the API and directory, run gh and supply raw JSON equality to select_artifact and confirm_artifact.
     pub(crate) fn download(
         repository: &str,
         run: &Value,
@@ -2109,79 +2231,53 @@ pub mod promotion {
         expected: Option<&str>,
         commands: &mut impl Commands,
     ) -> Result<Option<Value>, String> {
-        if destination.exists() {
-            return Err(error("original download destination already exists"));
-        }
-        let id = run["id"].as_u64().ok_or_else(|| error("missing run ID"))?;
-        let list = publication::read_api(
-            commands,
-            format!("repos/{repository}/actions/runs/{id}/artifacts?name={name}&per_page=100"),
-        )?;
-        let rows = list["artifacts"]
-            .as_array()
-            .ok_or_else(|| error("missing artifacts"))?;
-        if (list["total_count"] == 0 && rows.is_empty())
-            || (list["total_count"] == 1
-                && rows.len() == 1
-                && rows[0]["expired"] == true
-                && rows[0]["name"] == name
-                && rows[0]["workflow_run"]["id"] == id
-                && rows[0]["workflow_run"]["head_sha"] == run["head_sha"])
-        {
-            return Ok(None);
-        }
-        let artifact = select_artifact(
-            &list,
+        let id = delivery::artifact_run(destination.exists(), run["id"].as_u64())?;
+        let endpoint =
+            format!("repos/{repository}/actions/runs/{id}/artifacts?name={name}&per_page=100");
+        let list = publication::read_api(commands, endpoint.clone())?;
+        let artifact = &list["artifacts"][0];
+        let first = delivery::select_artifact(
+            &artifact_list(&list),
             name,
             id,
-            run["head_sha"]
-                .as_str()
-                .ok_or_else(|| error("missing workflow head"))?,
+            run["head_sha"].as_str(),
+            artifact["workflow_run"]["head_sha"] == run["head_sha"],
             expected,
         )?;
-        let reply = commands.execute(
-            "gh",
-            &[
-                "run".into(),
-                "download".into(),
-                id.to_string(),
-                "--repo".into(),
-                repository.into(),
-                "--name".into(),
-                name.into(),
-                "--dir".into(),
-                destination
-                    .to_str()
-                    .ok_or_else(|| error("invalid download path"))?
-                    .into(),
-            ],
-        )?;
-        if reply.exit != 0 {
-            return Err(error(format!(
-                "original artifact download exited {}",
-                reply.exit
-            )));
-        }
-        // CLI 的退出不能代替下载结果；后续逐个核原回执、原流及包字节。
-        if !destination.is_dir() {
-            return Err(error("original artifact download produced no directory"));
-        }
-        let confirmed = publication::read_api(
+        delivery::transfer_artifact(
+            first,
             commands,
-            format!("repos/{repository}/actions/runs/{id}/artifacts?name={name}&per_page=100"),
-        )?;
-        let fixed_id = artifact["id"].to_string();
-        let confirmed = select_artifact(
-            &confirmed,
-            name,
-            id,
-            run["head_sha"].as_str().unwrap(),
-            Some(&fixed_id),
-        )?;
-        if confirmed != artifact {
-            return Err(error("original artifact metadata changed during download"));
-        }
-        Ok(Some(artifact))
+            |commands, run_id, artifact_name| {
+                let reply = commands.execute(
+                    "gh",
+                    &[
+                        "run".into(),
+                        "download".into(),
+                        run_id.to_string(),
+                        "--repo".into(),
+                        repository.into(),
+                        "--name".into(),
+                        artifact_name.into(),
+                        "--dir".into(),
+                        destination
+                            .to_str()
+                            .ok_or_else(|| error("invalid download path"))?
+                            .into(),
+                    ],
+                );
+                delivery::command_output(reply.map(|r| (r.exit, ())), |code| {
+                    error(format!("original artifact download exited {code}"))
+                })?;
+                Ok((commands, destination.is_dir()))
+            },
+            |commands, pin| {
+                let confirmed = publication::read_api(commands, endpoint)?;
+                let same = &confirmed["artifacts"][0] == artifact;
+                let original =
+                    delivery::confirm_artifact(pin, &artifact_list(&confirmed), same, artifact)?;
+                Ok(original.clone())
+            },
+        )
     }
 
     // verus-boundary bc43990fc091245ec9d48baf5adda1db3d4394fe25c736818d64f032e718731f Resolve the configured native job key from the decoded workflow.

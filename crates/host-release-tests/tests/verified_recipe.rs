@@ -591,6 +591,53 @@ proof fn retained_job_order<'a,F>(rows:Seq<(&'a str,&'a u8)>,required:Set<Seq<ch
 }
 
 #[cfg(verus_keep_ghost)]
+fn missing_and_expired_are_only_optional_on_the_first_read() {
+    use policy::native_delivery::{ArtifactList,ArtifactPin,select_artifact,confirm_artifact};
+    proof { reveal_strlit("pkg"); reveal_strlit("src"); reveal_strlit("alt"); }
+    let mut a = ArtifactList {
+        total:Some(0),rows:Some(0),id:None,size:None,expired:None,
+        name:None,run:None,head:None,
+    };
+    let first = select_artifact(&a,"pkg",29,Some("src"),false,None);
+    assert(first == Ok(None));
+    let gone = confirm_artifact(ArtifactPin {name:"pkg",run:29,head:"src",id:52},
+        &a,false,7u8);
+    assert(gone == Err("E_RELEASE_PROMOTION: original artifact is missing or ambiguous"));
+    a.total = Some(1);
+    a.rows = Some(1);
+    a.expired = Some(true);
+    a.run = Some(29);
+    a.name = Some("pkg");
+    a.head = Some("src");
+    let expired = select_artifact(&a,"pkg",29,Some("src"),false,None);
+    let other = select_artifact(&a,"pkg",29,Some("alt"),true,None);
+    let again = confirm_artifact(ArtifactPin {name:"pkg",run:29,head:"src",id:52},
+        &a,false,7u8);
+    let wrong = "E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs";
+    assert(expired == Ok(None) && other == Err(wrong) && again == Err(wrong));
+}
+
+#[cfg(verus_keep_ghost)]
+fn reread_requires_the_initial_id_and_the_entire_record() {
+    use policy::native_delivery::{ArtifactList,ArtifactPin,select_artifact,confirm_artifact};
+    let mut a = ArtifactList {
+        total:Some(1),rows:Some(1),id:Some(52),size:Some(255),expired:Some(false),
+        name:Some("pkg"),run:Some(29),head:Some("src"),
+    };
+    let first = select_artifact(&a,"pkg",29,Some("src"),true,None);
+    assert(first == Ok(Some(ArtifactPin {name:"pkg",run:29,head:"src",id:52})));
+    let same = confirm_artifact(first.unwrap().unwrap(),&a,true,7u8);
+    assert(same == Ok(7u8));
+    let changed = confirm_artifact(ArtifactPin {name:"pkg",run:29,head:"src",id:52},
+        &a,false,7u8);
+    assert(changed == Err("E_RELEASE_PROMOTION: original artifact metadata changed during download"));
+    a.id = Some(53);
+    let replaced = confirm_artifact(ArtifactPin {name:"pkg",run:29,head:"src",id:52},
+        &a,false,7u8);
+    assert(replaced == Err("E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn promotion_ids_reject_noncanonical_and_out_of_range_values() {
     use policy::native_delivery::{parse_promotion_number,decimal_value};
     let max = [49u8,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,53];
