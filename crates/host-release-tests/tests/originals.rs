@@ -3509,6 +3509,65 @@ fn check_blocked_receipt(root: &Path, path: &str, out: std::process::Output, fir
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn delivery_select_binds_canonical_ids_and_the_first_error() {
+    use chrono_host_release::delivery::select;
+    let invalid = "E_RELEASE_DELIVERY: invalid run, attempt or artifact identity";
+    let rejected = "E_RELEASE_DELIVERY: current dependency cannot select package";
+    let max = "18446744073709551615";
+    let overflow = "18446744073709551616";
+    let absent = json!({});
+    for (run, limit) in [("+42", "2"), ("42", "02"), (overflow, "1"), ("1", "0")] {
+        assert_eq!(
+            select("package", &absent, run, limit).err().as_deref(),
+            Some(invalid)
+        );
+    }
+    let selected = |status: &str, outputs: Value| {
+        select(
+            "package",
+            &json!({"package":{"result":status,"outputs":outputs}}),
+            max,
+            "2",
+        )
+    };
+    for (fields, missing) in [
+        (json!({}), "artifact_id"),
+        (json!({"artifact_id":"bad"}), "run_id"),
+        (json!({"artifact_id":"bad","run_id":"other"}), "attempt"),
+    ] {
+        assert_eq!(
+            selected("failure", fields).err(),
+            Some(format!("E_RELEASE_DELIVERY: missing {missing}"))
+        );
+    }
+    for (run, attempt, artifact, expected) in [
+        (max, "1", "+8", invalid),
+        (max, "1", overflow, invalid),
+        (max, "+1", "8", invalid),
+        (max, overflow, "8", invalid),
+        (max, "3", "+8", rejected),
+        ("01", "+1", "+8", rejected),
+    ] {
+        let fields = json!({"artifact_id":artifact,"run_id":run,"attempt":attempt});
+        assert_eq!(
+            selected("success", fields.clone()).err().as_deref(),
+            Some(expected),
+            "{run}/{attempt}/{artifact}"
+        );
+        assert_eq!(selected("failure", fields).err().as_deref(), Some(rejected));
+    }
+    for attempt in ["1", "2"] {
+        let fields = json!({"artifact_id":max,"run_id":max,"attempt":attempt});
+        let row = selected("success", fields).unwrap();
+        assert_eq!(row.job, "package");
+        assert_eq!(row.run_id, max);
+        assert_eq!(row.attempt, attempt);
+        assert_eq!(row.artifact_id, max);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn install_checks_the_selected_publication_before_the_frontend() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -3541,6 +3600,8 @@ fn install_checks_the_selected_publication_before_the_frontend() {
         ("future", 3, rejected),
         ("attempt", 3, invalid),
         ("artifact", 3, invalid),
+        ("plus-artifact", 3, invalid),
+        ("overflow-before-row", 3, invalid),
         ("wrong-kind", 3, lineage),
         ("wrong-job", 3, lineage),
         ("wrong-run", 3, lineage),
@@ -3593,6 +3654,8 @@ fn install_checks_the_selected_publication_before_the_frontend() {
             "future" => needs["publish"]["outputs"]["attempt"] = json!("3"),
             "attempt" => needs["publish"]["outputs"]["attempt"] = json!("01"),
             "artifact" => needs["publish"]["outputs"]["artifact_id"] = json!("0"),
+            "plus-artifact" => needs["publish"]["outputs"]["artifact_id"] = json!("+8"),
+            "overflow-before-row" => needs = json!({}),
             "wrong-kind" => receipt["lineage"]["kind"] = json!("local"),
             "wrong-job" => receipt["lineage"]["job"] = json!("install"),
             "wrong-run" => receipt["lineage"]["run_id"] = json!("43"),
@@ -3608,7 +3671,14 @@ fn install_checks_the_selected_publication_before_the_frontend() {
             b"",
             &[
                 ("CHRONO_RELEASE_RUN", "42"),
-                ("CHRONO_RELEASE_ATTEMPT", "2"),
+                (
+                    "CHRONO_RELEASE_ATTEMPT",
+                    if fault == "overflow-before-row" {
+                        "18446744073709551616"
+                    } else {
+                        "2"
+                    },
+                ),
                 ("CHRONO_RELEASE_JOB", "install"),
                 ("CHRONO_RELEASE_CHANNEL", "build"),
                 ("CHRONO_RELEASE_DEPENDENCIES", &needs.to_string()),

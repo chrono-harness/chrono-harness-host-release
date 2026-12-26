@@ -149,6 +149,41 @@ fn binding_issuer_strict() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn delivery_ids_bind_the_publisher_and_dependency_row() {
+    use policy::native_delivery::{decimal_value,delivery_numbers,delivery_outputs,positive};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("42"); reveal_strlit("2"); reveal_strlit("1");
+        reveal_strlit("3"); reveal_strlit("8"); reveal_strlit("+8");
+        reveal_strlit("success"); reveal_strlit("failure");
+        assert(vstd::string::is_ascii("42") && vstd::string::is_ascii("2") &&
+            vstd::string::is_ascii("1") && vstd::string::is_ascii("3") &&
+            vstd::string::is_ascii("8") && vstd::string::is_ascii("+8"));
+        assert(delivery::decimal("42".spec_bytes(),false));
+        assert(delivery::decimal("2".spec_bytes(),false));
+        assert(delivery::decimal("1".spec_bytes(),false));
+        assert(delivery::decimal("3".spec_bytes(),false));
+        assert(delivery::decimal("8".spec_bytes(),false));
+        assert("+8".spec_bytes()[0] == 43);
+        assert(!delivery::decimal("+8".spec_bytes(),false));
+        reveal_with_fuel(decimal_value,3);
+    }
+    let invalid = "E_RELEASE_DELIVERY: invalid run, attempt or artifact identity";
+    let signed = positive("+8");
+    let pair = delivery_numbers("42","2");
+    assert(signed == Err(invalid) && pair == Ok((42u64,2u64)));
+    let bad_run = delivery_outputs("+8","2",None,None,None,None);
+    let missing = delivery_outputs("42","2",None,None,None,None);
+    assert(bad_run == Err(invalid) && missing == Err("E_RELEASE_DELIVERY: missing artifact_id"));
+    let failed = delivery_outputs("42","2",Some("failure"),Some("+8"),Some("42"),Some("+8"));
+    let future = delivery_outputs("42","2",Some("success"),Some("+8"),Some("42"),Some("3"));
+    let bad = delivery_outputs("42","2",Some("success"),Some("+8"),Some("42"),Some("1"));
+    assert(failed == Ok(None) && future == Ok(None) && bad == Err(invalid));
+    let earlier = delivery_outputs("42","2",Some("success"),Some("8"),Some("42"),Some("1"));
+    assert(earlier == Ok(Some(("8","42","1"))));
+}
+
+#[cfg(verus_keep_ghost)]
 fn binding_command_strict() {
     use policy::native_delivery::command_output;
     let error = command_output(Err::<(i32,u8),i32>(32i32),
