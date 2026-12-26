@@ -11963,7 +11963,7 @@ mod preview_native {
                 ("registry", projects.to_string()),
                 (
                     "workflow.json",
-                    json!({"workflow_path":WORKFLOW,"jobs":[{"id":"aggregate","artifact_name":"platform"}]}).to_string(),
+                    json!({"workflow_path":WORKFLOW,"delivery":{"publisher":"producer"},"jobs":[{"id":"aggregate","artifact_name":"platform"}]}).to_string(),
                 ),
                 (WORKFLOW, workflow.to_string()),
                 (PROFILE, profile.to_string()),
@@ -12029,7 +12029,84 @@ mod preview_native {
         );
     }
 
+    #[test]
+    fn duplicate_producer_markers_precede_link_validation() {
+        let mut release = previous_record(OLD, false);
+        let url = "https://github.com/x/y/actions/runs/91/attempts/3";
+        for first in ["invalid", url] {
+            release["body"] = json!(format!("Release run: {first}\r\nnotes\nRelease run: {url}"));
+            select_previous(release.clone(), 0, Some("ambiguous preview producer link"));
+        }
+    }
+
+    #[test]
+    fn producer_marker_and_repository_must_be_exact() {
+        let mut release = previous_record(OLD, false);
+        release["body"] = json!(17);
+        select_previous(release.clone(), 0, None);
+        release["body"] = json!(" Release run: bad\nRelease run:bad\nrelease run: bad");
+        select_previous(release.clone(), 0, None);
+        for link in [
+            "https://github.com/x/yz/actions/runs/91/attempts/3",
+            "https://github.com/x/y/actions/runs/91",
+        ] {
+            release["body"] = json!(format!("Release run: {link}"));
+            select_previous(release.clone(), 0, Some("invalid preview producer link"));
+        }
+    }
+
+    #[test]
+    fn producer_link_passes_original_fields_to_the_fixed_attempt_reader() {
+        let mut release = previous_record(OLD, false);
+        let body = |tail: &str| {
+            json!(format!(
+                "notes\nRelease run: https://github.com/x/y/actions/runs/{tail}\r\n"
+            ))
+        };
+        for tail in [
+            "/attempts/3",
+            "091/attempts/3",
+            "91/attempts/",
+            "91/attempts/3/attempts/4",
+        ] {
+            release["body"] = body(tail);
+            select_with_origin(
+                release.clone(),
+                0,
+                Some("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"),
+                Some(&[]),
+            );
+        }
+        // A bare CR at EOF is part of the attempt, unlike a CRLF terminator.
+        release["body"] = json!("Release run: https://github.com/x/y/actions/runs/91/attempts/3\r");
+        select_with_origin(
+            release.clone(),
+            0,
+            Some("E_RELEASE_PROMOTION: explicit positive preview run and attempt required"),
+            Some(&[]),
+        );
+        release["body"] = body("91/attempts/3");
+        select_with_origin(
+            release,
+            0,
+            Some(
+                "E_RELEASE_PUBLICATION: original GitHub API exited 2: repos/x/y/actions/runs/91/attempts/3",
+            ),
+            Some(&[json!({"program":"gh","args":["api","--method","GET",
+                "repos/x/y/actions/runs/91/attempts/3"],"stdout":"{}","stderr":"","exit":2})]),
+        );
+    }
+
     fn select_previous(release: Value, exit: i32, failure: Option<&str>) {
+        select_with_origin(release, exit, failure, None);
+    }
+
+    fn select_with_origin(
+        release: Value,
+        exit: i32,
+        failure: Option<&str>,
+        origin: Option<&[Value]>,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         inputs(&root, "file:notes", OLD, "file:notes");
@@ -12070,6 +12147,10 @@ mod preview_native {
         calls.push(json!({"program":"gh","args":["api","--method","GET",
             format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
             "stderr":"","exit":exit}));
+        if let Some(requests) = origin {
+            calls.push(snapshots[0].clone());
+            calls.extend_from_slice(requests);
+        }
         script["sequence"] = json!(calls);
         script["units"] = json!(calls);
         fs::write(root.join("mock.json"), script.to_string()).unwrap();

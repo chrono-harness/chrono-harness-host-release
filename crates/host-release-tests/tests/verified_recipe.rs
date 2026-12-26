@@ -442,6 +442,54 @@ fn assembly_arguments_preserve_paths_and_versions() {
 
 
 #[cfg(verus_keep_ghost)]
+fn producer_ambiguity_precedes_syntax() {
+    use policy::recipe::preview::{producer_at,producer_link};
+    proof { reveal_strlit("Release run: "); }
+    let empty = producer_link(&[],"x/y".as_bytes());
+    assert(empty == Ok(None));
+    let marker = "Release run: ".as_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(marker);
+    body.push(10u8);
+    let second = body.len();
+    body.extend_from_slice(marker);
+    assert(producer_at(body@,0) && producer_at(body@,second as int));
+    let duplicate = producer_link(body.as_slice(),"x/y".as_bytes());
+    assert(duplicate == Err("ambiguous preview producer link"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn producer_keeps_the_suffix_after_the_first_separator(body: &[u8], repo: &[u8])
+    requires body@ == "Release run: https://github.com/".spec_bytes()
+        + repo@ + "/actions/runs/".spec_bytes()
+        + "/attempts/".spec_bytes() + seq![51u8] + "/attempts/".spec_bytes() + seq![52u8],
+        policy::workflow_identity::segment(body@,0,"Release run: ".spec_bytes()),
+        forall|i:int| 0 <= i < body.len() ==> body@[i] != 10,
+{
+    use policy::recipe::preview::{producer_at,producer_link,producer_text};
+    let ghost host = "Release run: https://github.com/".spec_bytes();
+    let ghost path = "/actions/runs/".spec_bytes();
+    let ghost sep = "/attempts/".spec_bytes();
+    let ghost tail = sep + seq![51u8] + sep + seq![52u8];
+    assert(producer_at(body@,0));
+    assert forall|i:int| producer_at(body@,i) implies i == 0 by {
+        if i > 0 { assert(body@[i-1] != 10); }
+    }
+    let out = producer_link(body,repo);
+    assert(producer_text(body@,0,body.len() as int) =~= body@);
+    assert(policy::recipe::preview::parsed_producer(body@,repo@,out));
+    assert(policy::workflow_identity::segment(body@,0,host));
+    assert(policy::workflow_identity::segment(body@,host.len() as int,repo@));
+    assert(policy::workflow_identity::segment(body@,(host.len()+repo.len()) as int,path));
+    assert(body@.skip((host.len()+repo.len()+path.len()) as int) =~= tail);
+    assert(tail.take(sep.len() as int) =~= sep);
+    assert(policy::roadmap::marker_at(tail,sep,0));
+    assert(tail.skip(sep.len() as int) =~= seq![51u8] + sep + seq![52u8]);
+    assert(out matches Ok(Some((run,attempt))) && run@.len() == 0
+        && attempt@ == seq![51u8] + sep + seq![52u8]);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retained_platform_binds_system_and_architecture() {
     use policy::recipe::preview::retained_platform;
     proof {
