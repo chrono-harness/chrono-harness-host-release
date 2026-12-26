@@ -129,11 +129,46 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                         | ("changed-package-id", 8) => 53,
                         _ => id,
                     };
-                    if self.fault == "missing" && self.step == 6 {
-                        json!({"total_count":0,"artifacts":[]})
-                    } else {
-                        json!({"total_count":1,"artifacts":[{"name":name,"id":id,"expired":false,
-                            "size_in_bytes":255,"workflow_run":{"id":29,"head_sha":SOURCE}}]})
+                    let mut row = json!({"name":name,"id":id,"expired":false,
+                        "size_in_bytes":255,"workflow_run":{"id":29,"head_sha":SOURCE}});
+                    match (self.fault, self.step) {
+                        ("missing", 6) | ("gone", 5) => json!({"total_count":0,"artifacts":[]}),
+                        ("no-list", 3) => json!({"total_count":0}),
+                        ("extra", 3) => json!({"total_count":1,"artifacts":[row,row]}),
+                        ("ambiguous", 8) => json!({"total_count":2,"artifacts":[row]}),
+                        ("reread-api", 5) => return Err("second request failed".into()),
+                        (fault, step) => {
+                            match (fault, step) {
+                                ("changed-publication", 5) | ("changed-package", 8) => {
+                                    row["digest"] = json!("different");
+                                }
+                                ("expired", 3)
+                                | ("expired-again", 5)
+                                | ("expired-package", 6)
+                                | ("other-name", 3)
+                                | ("other-head", 3)
+                                | ("other-run", 3)
+                                | ("bad-count", 3) => {
+                                    row["expired"] = json!(true);
+                                    match fault {
+                                        "other-name" => row["name"] = json!("other"),
+                                        "other-head" => {
+                                            row["workflow_run"]["head_sha"] = json!(TREE)
+                                        }
+                                        "other-run" => row["workflow_run"]["id"] = json!(30),
+                                        "expired-package" => row["id"] = json!(53),
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let count = if fault == "bad-count" && step == 3 {
+                                0
+                            } else {
+                                1
+                            };
+                            json!({"total_count":count,"artifacts":[row]})
+                        }
                     }
                 }
                 4 | 7 => {
@@ -158,6 +193,12 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                             dest.to_str().unwrap()
                         ]
                     );
+                    if self.step == 4 && matches!(self.fault, "download-exit" | "no-directory") {
+                        return Ok(Reply {
+                            exit: if self.fault == "download-exit" { 7 } else { 0 },
+                            stdout: vec![],
+                        });
+                    }
                     fs::create_dir(&dest).unwrap();
                     if self.step == 4 {
                         let dir = dest.join("release");
@@ -352,6 +393,8 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
     let wrong = "original preview workflow attempt is not successful or has another identity";
     let bad = "original publication is not the matching successful preview";
     let mismatch = "original artifact identity, expiry or selected producer differs";
+    let changed = "original artifact metadata changed during download";
+    let ambiguous = "original artifact is missing or ambiguous";
     for (fault, calls, error) in [
         ("ok", 12, ""),
         ("api", 1, "preview transport"),
@@ -361,6 +404,26 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
         ("lineage", 5, bad),
         ("stable", 5, bad),
         ("missing", 6, unavailable),
+        ("changed-publication", 5, changed),
+        ("changed-package", 8, changed),
+        ("expired", 3, unavailable),
+        ("expired-package", 6, unavailable),
+        ("other-name", 3, mismatch),
+        ("other-run", 3, mismatch),
+        ("other-head", 3, mismatch),
+        ("no-list", 3, "missing artifacts"),
+        ("extra", 3, ambiguous),
+        ("bad-count", 3, ambiguous),
+        ("gone", 5, ambiguous),
+        ("expired-again", 5, mismatch),
+        ("ambiguous", 8, ambiguous),
+        ("download-exit", 4, "original artifact download exited 7"),
+        (
+            "no-directory",
+            4,
+            "original artifact download produced no directory",
+        ),
+        ("reread-api", 5, "second request failed"),
         ("changed-publication-id", 5, mismatch),
         ("wrong-package-id", 6, mismatch),
         ("changed-package-id", 8, mismatch),
@@ -12094,7 +12157,10 @@ mod preview_native {
                 ("registry", projects.to_string()),
                 (
                     "workflow.json",
-                    json!({"workflow_path":WORKFLOW,"delivery":{"publisher":"producer"},"jobs":[{"id":"aggregate","artifact_name":"platform"}]}).to_string(),
+                    json!({"workflow_path":WORKFLOW,"delivery":{"publisher":"producer"},"jobs":[
+                        {"id":"aggregate","artifact_name":"platform"},
+                        {"id":"producer","artifact_name":"published"}]})
+                    .to_string(),
                 ),
                 (WORKFLOW, workflow.to_string()),
                 (PROFILE, profile.to_string()),
@@ -12268,8 +12334,89 @@ mod preview_native {
         }
     }
 
+    #[test]
+    fn previous_preview_skips_only_an_absent_or_matching_expired_publication() {
+        let mut release = previous_record(OLD, false);
+        release["body"] = json!("Release run: https://github.com/x/y/actions/runs/91/attempts/3");
+        let run = json!({"id":91,"run_attempt":3,"workflow_id":2,"path":WORKFLOW,
+            "repository":{"full_name":"x/y"},"event":"workflow_run","head_sha":OLD,
+            "status":"completed","conclusion":"success"});
+        let get = |suffix: &str, body: Value| {
+            json!({"program":"gh","args":["api","--method",
+            "GET",format!("repos/x/y/actions/runs/91/{suffix}")],
+            "stdout":body.to_string(),"stderr":"","exit":0})
+        };
+        let expired = |head: &str| {
+            json!({"total_count":1,"artifacts":[{
+            "name":"published-91-3","expired":true,"workflow_run":{"id":91,"head_sha":head}}]})
+        };
+        for (list, failure) in [
+            (json!({"total_count":0,"artifacts":[]}), None),
+            (expired(OLD), None),
+            (
+                expired(CURRENT),
+                Some(
+                    "E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs",
+                ),
+            ),
+        ] {
+            let requests = [
+                get("attempts/3", run.clone()),
+                json!({"program":"git","args":["--no-replace-objects","rev-parse","--verify",
+                    "--end-of-options",format!("{OLD}:{WORKFLOW}")],
+                    "stdout":format!("{OLD_TREE}\n"),"stderr":"","exit":0}),
+                get("artifacts?name=published-91-3&per_page=100", list),
+            ];
+            select_with_origin(release.clone(), 0, failure, Some(&requests));
+        }
+    }
+
     fn select_previous(release: Value, exit: i32, failure: Option<&str>) {
         select_with_origin(release, exit, failure, None);
+    }
+
+    #[test]
+    fn an_expired_landing_stops_reuse_only_for_its_own_workflow_run() {
+        let run = json!({"id":22,"run_attempt":1,"workflow_id":1,"path":".github/workflows/check.yml",
+            "repository":{"full_name":"x/y"},"event":"push","head_sha":OLD,
+            "head_branch":"dev","status":"completed","conclusion":"success"});
+        let get = |endpoint: String, body: Value| {
+            json!({"program":"gh","args":["api","--method",
+            "GET",endpoint],"stdout":body.to_string(),"stderr":"","exit":0})
+        };
+        for (producer, failure) in [
+            (22, None),
+            (
+                23,
+                Some(
+                    "E_RELEASE_PROMOTION: original artifact identity, expiry or selected producer differs",
+                ),
+            ),
+        ] {
+            select_with_history(failure, |calls, snapshots| {
+                calls.push(git_reply(
+                    &["--no-replace-objects", "tag", "--points-at", OLD],
+                    "",
+                ));
+                calls.push(get(
+                    format!(
+                        "repos/x/y/actions/workflows/1/runs?event=push&head_sha={OLD}&per_page=2"
+                    ),
+                    json!({"total_count":1,"workflow_runs":[run]}),
+                ));
+                calls.push(get("repos/x/y/actions/runs/22/artifacts?name=chrono-collection-22-1&per_page=100".into(),
+                    json!({"total_count":1,"artifacts":[{"expired":true,"name":"chrono-collection-22-1",
+                        "workflow_run":{"id":producer,"head_sha":OLD}}]})));
+                if producer == 22 {
+                    // No usable bridge. Plan just the current snapshot.
+                    calls.extend_from_slice(&snapshots[3..]);
+                }
+            });
+        }
+    }
+
+    fn git_reply(args: &[&str], stdout: &str) -> Value {
+        json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0})
     }
 
     fn select_with_origin(
@@ -12278,6 +12425,34 @@ mod preview_native {
         failure: Option<&str>,
         origin: Option<&[Value]>,
     ) {
+        select_with_history(failure, |calls, snapshots| {
+            let tag = format!("v1.0.0-dev.11.1.g{OLD}");
+            calls.push(git_reply(
+                &["--no-replace-objects", "tag", "--points-at", OLD],
+                &tag,
+            ));
+            calls.push(git_reply(
+                &[
+                    "--no-replace-objects",
+                    "rev-parse",
+                    "--verify",
+                    &format!("{OLD}^{{tree}}"),
+                ],
+                OLD_TREE,
+            ));
+            calls.push(snapshots[0].clone());
+            calls.extend_from_slice(snapshots);
+            calls.push(json!({"program":"gh","args":["api","--method","GET",
+                format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
+                "stderr":"","exit":exit}));
+            if let Some(requests) = origin {
+                calls.push(snapshots[0].clone());
+                calls.extend_from_slice(requests);
+            }
+        });
+    }
+
+    fn select_with_history(failure: Option<&str>, history: impl FnOnce(&mut Vec<Value>, &[Value])) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         inputs(&root, "file:notes", OLD, "file:notes");
@@ -12295,33 +12470,13 @@ mod preview_native {
         let snapshots = script["sequence"].take();
         let mut local = snapshots[3].clone();
         local["stdin"] = json!({});
-        let git = |args: &[&str], stdout: &str| json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0});
-        let tag = format!("v1.0.0-dev.11.1.g{OLD}");
         let mut calls = vec![
             local,
-            git(&["rev-parse", "HEAD"], CURRENT),
-            git(&["rev-parse", "HEAD^{tree}"], NEW_TREE),
-            git(&["status", "--porcelain", "--untracked-files=normal"], ""),
-            git(&["--no-replace-objects", "tag", "--points-at", OLD], &tag),
-            git(
-                &[
-                    "--no-replace-objects",
-                    "rev-parse",
-                    "--verify",
-                    &format!("{OLD}^{{tree}}"),
-                ],
-                OLD_TREE,
-            ),
-            snapshots[0].clone(),
+            git_reply(&["rev-parse", "HEAD"], CURRENT),
+            git_reply(&["rev-parse", "HEAD^{tree}"], NEW_TREE),
+            git_reply(&["status", "--porcelain", "--untracked-files=normal"], ""),
         ];
-        calls.extend_from_slice(snapshots.as_array().unwrap());
-        calls.push(json!({"program":"gh","args":["api","--method","GET",
-            format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
-            "stderr":"","exit":exit}));
-        if let Some(requests) = origin {
-            calls.push(snapshots[0].clone());
-            calls.extend_from_slice(requests);
-        }
+        history(&mut calls, snapshots.as_array().unwrap());
         script["sequence"] = json!(calls);
         script["units"] = json!(calls);
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
