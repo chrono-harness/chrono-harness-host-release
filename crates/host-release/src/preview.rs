@@ -10,6 +10,7 @@ use super::super::{delivery, receipt::Field, roadmap, same_text, workflow_identi
 use crate::identity;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{delivery, receipt::Field, roadmap, same_text};
+use vstd::hash_map::StringHashMap;
 use vstd::slice::slice_subrange;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -226,6 +227,169 @@ pub(crate) fn retained_public<T: Field>(state: Option<&str>, size: &T, expected:
     let mut qualified = "sha256:".to_string();
     qualified.push_str(hash);
     delivery::text_fields(&[(digest,qualified.as_str())])
+}
+
+/// Both lists preserve the decoder's order. Only the public name is indexed;
+/// the package key is a logical tool ID, not the name of a published file.
+pub(crate) struct PublicAsset<'a,T> {
+    pub name: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub size: &'a T,
+    pub digest: Option<&'a str>,
+}
+
+pub(crate) struct PackagedAsset<'a,T> {
+    pub path: Option<&'a str>,
+    pub size: &'a T,
+    pub hash: Option<&'a str>,
+}
+
+/// Every prior row owns its slot. Every slot names exactly that row.
+pub(crate) open spec fn indexed<T>(rows: Seq<PublicAsset<T>>, n:int,
+    slots:Map<Seq<char>,usize>) -> bool
+{
+    &&& 0 <= n <= rows.len()
+    &&& forall|j:int| 0 <= j < n ==> (#[trigger] rows[j].name matches Some(name)
+        && slots.contains_key(name@) && slots[name@] == j)
+    &&& forall|k:Seq<char>| #[trigger] slots.contains_key(k) ==> slots[k] < n
+        && (rows[slots[k] as int].name matches Some(name) && name@ == k)
+}
+
+pub(crate) open spec fn first_bad_name<T>(rows:Seq<PublicAsset<T>>, error:Seq<char>) -> bool {
+    exists|i:int,slots:Map<Seq<char>,usize>| i < rows.len() && #[trigger] indexed(rows,i,slots)
+        && match rows[i].name {
+            None => error == "missing public asset name"@,
+            Some(name) => slots.contains_key(name@) && error == "duplicate public asset"@,
+        }
+}
+
+pub(crate) fn public_index<T>(rows:&[PublicAsset<T>])
+    -> (out:Result<StringHashMap<usize>, &'static str>)
+    ensures match out {
+        Ok(slots) => slots.well_formed() && indexed(rows@,rows.len() as int,slots@),
+        Err(e) => first_bad_name(rows@,e@),
+    },
+{
+    let mut slots = StringHashMap::new();
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant slots.well_formed(), indexed(rows@,i as int,slots@),
+        decreases rows.len() - i,
+    {
+        let Some(name) = rows[i].name else { return Err("missing public asset name"); };
+        let ghost prior = slots@;
+        if slots.insert(name.to_string(),i).is_some() {
+            assert(indexed(rows@,i as int,prior));
+            return Err("duplicate public asset");
+        }
+        assert(!prior.contains_key(name@));
+        assert(indexed(rows@,i+1,slots@));
+        i += 1;
+    }
+    Ok(slots)
+}
+
+pub(crate) open spec fn matches_asset<T:Field>(a:&PublicAsset<T>, b:&PackagedAsset<T>,
+    hash:&str) -> bool
+{
+    delivery::text_pair((a.state,"uploaded")) && a.size.equals(b.size)
+        && (a.digest matches Some(d) && d@ == "sha256:"@ + hash@)
+}
+
+pub(crate) open spec fn asset_result<T:Field>(rows:Seq<PublicAsset<T>>, slots:Map<Seq<char>,usize>,
+    file:&PackagedAsset<T>, out:Result<(),String>) -> bool
+{
+    match file.path {
+        None => out matches Err(e) && e@ == "missing released file name"@,
+        Some(name) => if !slots.contains_key(name@) {
+            out matches Err(e) && e@ == "missing public asset: "@ + name@
+        } else {
+            match file.hash {
+                None => out matches Err(e) && e@ == "missing packaged asset digest"@,
+                Some(hash) => if matches_asset(&rows[slots[name@] as int],file,hash) {
+                    out == Ok(())
+                } else {
+                    out matches Err(e) && e@ == "public asset differs from previous collector: "@ + name@
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn check_asset<T:Field>(rows:&[PublicAsset<T>], slots:&StringHashMap<usize>,
+    file:&PackagedAsset<T>) -> (out:Result<(),String>)
+    requires slots.well_formed(), indexed(rows@,rows.len() as int,slots@),
+    ensures asset_result(rows@,slots@,file,out),
+{
+    let Some(name) = file.path else { return Err("missing released file name".to_string()); };
+    let Some(i) = slots.get(name) else {
+        let mut msg = "missing public asset: ".to_string();
+        msg.push_str(name);
+        return Err(msg);
+    };
+    let Some(hash) = file.hash else { return Err("missing packaged asset digest".to_string()); };
+    let public = &rows[*i];
+    if !retained_public(public.state,public.size,file.size,public.digest,hash) {
+        let mut msg = "public asset differs from previous collector: ".to_string();
+        msg.push_str(name);
+        return Err(msg);
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn package_result<T:Field>(rows:Seq<PublicAsset<T>>,
+    slots:Map<Seq<char>,usize>, package:Option<&[PackagedAsset<T>]>, out:Result<(),String>) -> bool
+{
+    match package {
+        None => out matches Err(e) && e@ == "missing previous package assets"@,
+        Some(files) => match out {
+            Ok(()) => forall|i:usize| i < files.len()
+                ==> #[trigger] asset_result(rows,slots,&files[i as int],Ok(())),
+            Err(e) => exists|i:usize| i < files.len()
+                && #[trigger] asset_result(rows,slots,&files[i as int],Err(e))
+                && forall|j:usize| j < i ==> #[trigger] asset_result(rows,slots,&files[j as int],Ok(())),
+        },
+    }
+}
+
+/// The entire public index must be valid before the first package lookup.
+pub(crate) fn verify_assets<T:Field>(release:Option<&[PublicAsset<T>]>, package:Option<&[PackagedAsset<T>]>)
+    -> (out:Result<(),String>)
+    ensures match release {
+        None => out matches Err(e) && e@ == "missing published assets"@,
+        Some(rows) => (out matches Err(e) && first_bad_name(rows@,e@))
+            || exists|slots:Map<Seq<char>,usize>| #[trigger] indexed(rows@,rows.len() as int,slots)
+                && package_result(rows@,slots,package,out),
+    },
+{
+    let Some(rows) = release else { return Err("missing published assets".to_string()); };
+    let slots = match public_index(rows) {
+        Err(e) => return Err(e.to_string()),
+        Ok(map) => map,
+    };
+    let Some(files) = package else { return Err("missing previous package assets".to_string()); };
+    let check = |_:usize, file:&PackagedAsset<T>| -> (result:Result<(),String>)
+        ensures asset_result(rows@,slots@,file,result),
+        { check_asset(rows,&slots,file) };
+    let result = super::check_rows(files,check);
+    proof {
+        if result is Err {
+            let e = result->Err_0;
+            let i = choose|i:usize| i < files.len()
+                && #[trigger] check.ensures((i,&files[i as int]),Err(e))
+                && forall|j:usize| j < i ==> #[trigger] check.ensures((j,&files[j as int]),Ok(()));
+            assert(asset_result(rows@,slots@,&files[i as int],Err(e)));
+            assert forall|j:usize| j < i implies #[trigger] asset_result(rows@,slots@,&files[j as int],Ok(())) by {
+                assert(check.ensures((j,&files[j as int]),Ok(())));
+            }
+        } else {
+            assert forall|j:usize| j < files.len() implies #[trigger] asset_result(rows@,slots@,&files[j as int],Ok(())) by {
+                assert(check.ensures((j,&files[j as int]),Ok(())));
+            }
+        }
+        assert(package_result(rows@,slots@,package,result));
+    }
+    result
 }
 
 /// Compare the original field values, keeping absent or ill-typed values
@@ -1258,14 +1422,14 @@ mod native {
     }
 
     /// 发布工作流提交和产品源码可以不同。只读固定运行及其实际生成的工作流。
-    // verus-boundary d408b73ef082d6bb6a0e280e2b9757dd9a375703c36a950d1601e31bc687fb2e Read JSON and supply the fixed Git reads for retained_workflow, promotion_artifact and public_preview.
-    fn public_members(
+    // verus-boundary b1bdcb934d02ee8f34541b7d878e5f13a78df409a515d36b9a610786f5dea00b Read JSON and supply the fixed Git reads for retained_workflow, promotion_artifact and public_preview.
+    fn public_release(
         root: &Path,
         config: &crate::delivery::Config,
         previous: &Identity,
         original: &PreviousPackage,
         fixed: &Committed<'_>,
-    ) -> Result<BTreeMap<String, Value>, String> {
+    ) -> Result<Value, String> {
         let selection = &original.selection;
         let run_id = selection.run_id.parse::<u64>().map_err(|e| e.to_string())?;
         let attempt = selection
@@ -1338,20 +1502,10 @@ mod native {
         ) {
             return Err("previous public Release identity differs".into());
         }
-        let mut members = BTreeMap::new();
-        for member in release["assets"]
-            .as_array()
-            .ok_or("missing published assets")?
-        {
-            let name = member["name"].as_str().ok_or("missing public asset name")?;
-            if members.insert(name.to_owned(), member.clone()).is_some() {
-                return Err("duplicate public asset".into());
-            }
-        }
-        Ok(members)
+        Ok(release)
     }
 
-    // verus-boundary d0bbd445f28a54b04c5af488dc6904341a44a78d6cefedf901c1f813326cc4bf Read prior files, project ordered job and asset fields for check_rows, retained_platform, retained_public, read_origins, retained_fields and retained_receipt, and store verified origins by job.
+    // verus-boundary 92181383f7b5e8687c11913049cb5906fcc45b3ab2533301d281f16ac8846166 Read prior files, project ordered job and asset fields for verify_assets, retained_platform, read_origins, retained_fields and retained_receipt, and store verified origins by job.
     fn retained_origins(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1406,31 +1560,29 @@ mod native {
             &previous.source_tree,
         )?;
         let frontend = &loaded.recipe.native_frontends[platform];
-        let members = public_members(root, config, previous, original, &fixed)?;
-        let packaged = report["package"]["assets"]
-            .as_object()
-            .ok_or("missing previous package assets")?;
-        recipe::check_rows(&packaged.values().collect::<Vec<_>>(), |_, asset| {
-            let name = asset["path"].as_str().ok_or("missing released file name")?;
-            let public = members
-                .get(name)
-                .ok_or_else(|| format!("missing public asset: {name}"))?;
-            let hash = asset["sha256"]
-                .as_str()
-                .ok_or("missing packaged asset digest")?;
-            if !super::retained_public(
-                public["state"].as_str(),
-                &public["size"],
-                &asset["size"],
-                public["digest"].as_str(),
-                hash,
-            ) {
-                return Err(format!(
-                    "public asset differs from previous collector: {name}"
-                ));
-            }
-            Ok(())
-        })?;
+        let release = public_release(root, config, previous, original, &fixed)?;
+        let rows = release["assets"].as_array().map(|assets| {
+            assets
+                .iter()
+                .map(|a| super::PublicAsset {
+                    name: a["name"].as_str(),
+                    state: a["state"].as_str(),
+                    size: &a["size"],
+                    digest: a["digest"].as_str(),
+                })
+                .collect::<Vec<_>>()
+        });
+        let files = report["package"]["assets"].as_object().map(|assets| {
+            assets
+                .values()
+                .map(|a| super::PackagedAsset {
+                    path: a["path"].as_str(),
+                    size: &a["size"],
+                    hash: a["sha256"].as_str(),
+                })
+                .collect::<Vec<_>>()
+        });
+        super::verify_assets(rows.as_deref(), files.as_deref())?;
         let parent = Lineage {
             kind: Kind::Github,
             job: package_selection.job.clone(),

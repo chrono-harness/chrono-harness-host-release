@@ -12827,6 +12827,67 @@ mod preview_native {
     }
 
     #[test]
+    fn previous_public_names_are_indexed_in_order_before_package_lookup() {
+        let missing = "missing public asset name";
+        let duplicate = "duplicate public asset";
+        let later = "platform collector selection differs from its original needs";
+        let actual = json!({"name":"tool-linux-x64","state":"uploaded","size":4,
+                            "digest":format!("sha256:{}",sha(b"tool"))});
+        let other = json!({"name":"tool","state":"new"});
+        for (assets, first) in [
+            (Value::Null, "missing published assets"),
+            (json!([]), "missing public asset: tool-linux-x64"),
+            (json!([actual, actual]), duplicate),
+            (json!([other, actual, other, {}]), duplicate),
+            (json!([actual, {"name":42}, actual]), missing),
+            (json!([other, actual, {"name":""}]), later),
+            (json!([actual, other]), later),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "selection");
+            let path = root.join("public");
+            let mut public: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            public["assets"] = assets;
+            fs::write(path, public.to_string()).unwrap();
+            rejected(&root, &request, first, "9");
+        }
+    }
+
+    #[test]
+    fn previous_package_uses_each_path_and_stops_at_the_first_bad_row() {
+        // The declared tool passes verify_package. Additional receipt rows
+        // must still be checked, including rows after the declared tool.
+        for (extra, first) in [
+            (json!({}), "missing released file name"),
+            (json!({"path":"unlisted"}), "missing public asset: unlisted"),
+            (
+                json!({"path":"tool-linux-x64"}),
+                "missing packaged asset digest",
+            ),
+            (
+                json!({"path":"tool-linux-x64","sha256":sha(b"tool"),"size":"4"}),
+                "public asset differs from previous collector: tool-linux-x64",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "selection");
+            let path = root.join("package/receipt.json");
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let assets = &mut receipt["package"]["assets"];
+            assets["x"] = extra;
+            assets["y"] = json!({"path":"last"});
+            fs::write(path, receipt.to_string()).unwrap();
+            rejected(&root, &request, first, "9");
+        }
+    }
+
+    #[test]
     fn previous_run_bounds_the_selected_attempt_before_checking_the_artifact() {
         let limit = "previous package attempt exceeds published run";
         let identity = "E_RELEASE_PROMOTION: original preview workflow attempt is not successful or has another identity";
