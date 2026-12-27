@@ -440,6 +440,9 @@ fn main() -> ExitCode {
             if reply["fault"] == "drift" {
                 fs::set_permissions("bin/tool", fs::Permissions::from_mode(0o700)).unwrap();
             }
+            if reply["fault"] == "stage-mode" {
+                fs::set_permissions("out/tool", fs::Permissions::from_mode(0o700)).unwrap();
+            }
             if let Some(path) = reply["block_receipt"].as_str() {
                 fs::create_dir(path).unwrap();
             }

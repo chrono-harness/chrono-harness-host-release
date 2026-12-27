@@ -5000,6 +5000,109 @@ fn final_git_errors_keep_the_observed_prefix<S:policy::execution::SourceRead>(io
 }
 
 #[cfg(verus_keep_ghost)]
+fn literal_tracking_keeps_path_order_and_duplicates() {
+    let targets = ["b b",":(glob)*","b b"];
+    let args = policy::execution::literal_args(&targets);
+    assert(policy::execution::arguments(args@).len() == 7);
+    let ghost expected = seq!["--literal-pathspecs","ls-files","-z","--","b b",":(glob)*","b b"];
+    assert(args.len() == 7);
+    assert forall|i:int| 0 <= i < 7 implies #[trigger] args@[i]@ == expected[i]@ by {
+        assert(policy::execution::arguments(args@)[i] == args@[i]@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn empty_and_failed_tracking_stop_at_the_right_event<F,T,P:policy::execution::Pipeline<F,T,policy::staging::Staging>>(
+    io:&mut P,s:&policy::staging::Staging)
+{
+    use policy::execution::{Event,check_targets};
+    let ghost before = io.log();
+    let result = check_targets(io,s);
+    proof {
+        if s.targets().len() == 0 {
+            assert(io.log() == before && result == Ok(()));
+        } else {
+            assert(io.log().len() == before.len()+1);
+            let last = io.log().last();
+            assert(last matches Event::Track(phase,args,reply) &&
+                phase == "consumer-tracking"@ && args.len() == s.targets().len()+4 &&
+                match reply {
+                    Err(e) => result == Err(e),
+                    Ok(bytes) => if bytes.len() > 0 { result matches Err(e) &&
+                        e@ == "E_RELEASE_EXECUTION: release consumer destination is tracked by Git"@ }
+                    else { result == Ok(()) },
+                });
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn copy_failure_keeps_the_new_snapshot_and_wins<F,T,P:policy::execution::Pipeline<F,T,u8>>(io:&mut P) {
+    use policy::execution::{copy_and_record,Event};
+    let ghost n = io.log().len() as int;
+    let result = copy_and_record(io,7);
+    let ghost events = io.log();
+    assert(events.len() == n+3);
+    assert(events[n+1] matches Event::Observe(s,phase,op,ok,saved) && s == 7 &&
+        phase == "staged"@ && op == None && events[n+2] == Event::Save(saved) &&
+        (events[n] matches Event::Copy(initial,copied) && initial == 7 &&
+            match copied {
+                Err(e) => result == Err(e),
+                Ok(()) => if !ok { result matches Err(e) &&
+                    e@ == "E_RELEASE_EXECUTION: release staging identity mismatch"@ }
+                    else { result == Ok(saved) },
+            }));
+}
+
+#[cfg(verus_keep_ghost)]
+fn changed_mode_or_failed_read_forbids_copy(b:&policy::staging::Binding)
+    requires b.expected.sha256@ == "sha"@, b.expected.size == 9, b.expected.mode == 493,
+{
+    use policy::staging::copy_binding;
+    use policy::transport::ExecutableIdentity;
+    let never = |_:&String,_:&String,_:&ExecutableIdentity| -> (r:Result<(),String>) requires false { Ok(()) };
+    let missing = copy_binding(b,|_:&String| -> (r:Result<ExecutableIdentity,String>)
+        ensures r matches Err(e) && e@ == "unreadable"@ { Err("unreadable".to_string()) },never);
+    assert(missing matches Err(e) && e@ == "unreadable"@);
+    let changed = copy_binding(b,|_:&String| -> (r:Result<ExecutableIdentity,String>)
+        ensures r matches Ok(id) && id.sha256@ == "sha"@ && id.size == 9 && id.mode == 448
+        { Ok(ExecutableIdentity{sha256:"sha".to_string(),size:9,mode:448}) },never);
+    assert(changed matches Err(e) && e@ == "E_RELEASE_STAGING: selected source changed before staging"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn matching_source_copies_to_the_bound_destination(b:&policy::staging::Binding)
+    requires b.source@ == "out/tool"@, b.destination@ == "bin/x"@,
+        b.expected.sha256@ == "sha"@, b.expected.size == 9, b.expected.mode == 493,
+{
+    use policy::transport::ExecutableIdentity;
+    let copied = policy::staging::copy_binding(b,
+        |s:&String| -> (r:Result<ExecutableIdentity,String>)
+            requires s@ == "out/tool"@,
+            ensures r matches Ok(id) && id.sha256@ == "sha"@ && id.size == 9 && id.mode == 493
+            { Ok(ExecutableIdentity{sha256:"sha".to_string(),size:9,mode:493}) },
+        |s:&String,d:&String,id:&ExecutableIdentity| -> (r:Result<(),String>)
+            requires s@ == "out/tool"@, d@ == "bin/x"@, id.sha256@ == "sha"@, id.size == 9, id.mode == 493,
+            ensures r matches Err(e) && e@ == "blocked"@ { Err("blocked".to_string()) });
+    assert(copied matches Err(e) && e@ == "blocked"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn first_mismatch_still_observes_both_paths_of_next_binding<'a,M:policy::staging::Snapshot<'a>>(
+    io:&mut M,rows:&'a [policy::staging::Binding])
+    requires rows.len() == 2,
+{
+    let ghost n = io.reads().len() as int;
+    let ok = policy::staging::snapshot(rows,io);
+    let ghost after = io.reads();
+    assert(after.len() == n+4);
+    assert(after[n+2*0].0 == rows[0].source@ && after[n+1].0 == rows[0].destination@);
+    assert(after[n+2*1].0 == rows[1].source@ && after[n+3].0 == rows[1].destination@);
+    assert(!after[n].4 || after[n+1].3 != Some(rows[0].expected.mode as u64)
+        || after[n+2].1 != Some(rows[1].expected.sha256@) || after[n+3].2 != Some(rows[1].expected.size) ==> !ok);
+}
+
+#[cfg(verus_keep_ghost)]
 fn package_eligibility_precedes_the_manifest_read() {
     use policy::native_delivery::package_manifest;
     let never = || -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };

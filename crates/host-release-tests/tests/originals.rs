@@ -1019,8 +1019,33 @@ fn selected_assets_keep_all_destinations_in_plan_order_and_the_first_error() {
     loaded.staging.push(alias);
     let valid = json!({"path":"out/tool","error":null,"sha256":"a".repeat(64),"size":9,"mode":493});
     let mut assets = json!({"tool":{"identity":valid}});
-    let chosen = Staging::selected(&loaded, &assets).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut empty = Staging::selected(&loaded, &json!({})).unwrap();
+    assert!(empty.destinations().is_empty());
+    empty.copy(tmp.path()).unwrap();
+    assert!(empty.observe(tmp.path(), "staged", None));
+    assert_eq!(
+        empty.receipt()["observations"],
+        json!([{"phase":"staged","operation":null,"matches":true,"files":[]}])
+    );
+    let mut chosen = Staging::selected(&loaded, &assets).unwrap();
     assert_eq!(chosen.destinations(), ["bin/tool", "bin/alias"]);
+    // The shared missing source is recorded once, both destinations still appear.
+    assert!(!chosen.observe(tmp.path(), "staged", None));
+    let failed = chosen.receipt();
+    let files = failed["observations"][0]["files"].as_array().unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["bin/alias", "bin/tool", "out/tool"]
+    );
+    assert!(
+        files
+            .iter()
+            .all(|f| f["error"].is_string() && f["mode"].is_null())
+    );
     assets["other"] = assets["tool"].clone();
     assets["other"]["identity"]["path"] = json!("out/other");
     let both = Staging::selected(&loaded, &assets).unwrap();
@@ -2917,7 +2942,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             build["build"] = json!(target);
             calls.push(build);
         } else if dir != "mixed" && dir != "verifier" {
-            calls.push(call(
+            let mut tracking = call(
                 "git",
                 &[
                     "--literal-pathspecs",
@@ -2928,7 +2953,19 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                     "bin/other",
                 ],
                 "",
-            ));
+            );
+            match dir {
+                "stage-tracked" | "stage-git" => {
+                    tracking["stdout"] = json!("bin/other\0");
+                    if dir == "stage-git" {
+                        tracking["exit"] = json!(17);
+                        tracking["stderr"] = json!("index unavailable");
+                    }
+                }
+                "stage-mode" => tracking["fault"] = json!(dir),
+                _ => {}
+            }
+            calls.push(tracking);
             let mut child = if job == "collect" {
                 let output = root.join(dir);
                 call(
@@ -2960,7 +2997,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             if matches!(dir, "transport" | "child-transport") {
                 child["failure"] = json!("lost stream");
             }
-            if dir != "replaced" && !dir.starts_with("changed-") {
+            if dir != "replaced" && !dir.starts_with("changed-") && !dir.starts_with("stage-") {
                 calls.push(child);
             }
         }
@@ -3009,10 +3046,18 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         }
         let out = run_cli(&root, ".", &args, b"", &vars);
         let err = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.status.code(), Some(expected), "{dir}: {err}");
         let bytes = fs::read(root.join(dir).join("receipt.json"))
             .unwrap_or_else(|_| panic!("{dir}: {err}"));
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{dir}: {err} started_ns={} finished_ns={} platform_started_ns={} platform_span_ns={}",
+            receipt["started_ns"],
+            receipt["finished_ns"],
+            receipt["platform_started_ns"],
+            receipt["platform_span_ns"]
+        );
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap(),
             calls.len().to_string(),
@@ -3065,6 +3110,74 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         "E_RELEASE_EXECUTION: verification toolchain differs from selected producers"
     );
     assert!(verifier.get("consumer_staging").is_none() && !root.join("bin").exists());
+    // A Git failure wins even with a tracked path in the original stdout.
+    for (dir, code) in [("stage-git", 17), ("stage-tracked", 2)] {
+        let (r, _) = run("verify", dir, &selected, "0", code, false);
+        assert_eq!(r["failure"]["phase"], "consumer-tracking");
+        let git = r["processes"].as_array().unwrap().last().unwrap();
+        let argv = [
+            root.join("git").to_str().unwrap().to_owned(),
+            "--literal-pathspecs".into(),
+            "ls-files".into(),
+            "-z".into(),
+            "--".into(),
+            "bin/tool".into(),
+            "bin/other".into(),
+        ];
+        assert_eq!(git["argv"], json!(argv));
+        if code == 17 {
+            assert_eq!(git["exit_code"], 17);
+            assert_eq!(
+                r["failure"]["message"],
+                format!(
+                    "E_RELEASE_EXECUTION: original consumer-tracking process exited 17: {argv:?}"
+                )
+            );
+        } else {
+            assert_eq!(git["exit_code"], 0);
+            assert_eq!(
+                r["failure"]["message"],
+                "E_RELEASE_EXECUTION: release consumer destination is tracked by Git"
+            );
+        }
+        assert!(r.get("consumer_staging").is_none() && !root.join("bin").exists());
+    }
+    // A source mode change precedes copying. A blocked second target keeps
+    // the completed first copy. Both errors must retain a complete snapshot.
+    for dir in ["stage-mode", "stage-blocked"] {
+        let blocked = root.join("bin/other");
+        if dir == "stage-blocked" {
+            fs::create_dir_all(&blocked).unwrap();
+        }
+        let (r, _) = run("verify", dir, &selected, "0", 2, false);
+        let expected = if dir == "stage-mode" {
+            "E_RELEASE_STAGING: selected source changed before staging".to_owned()
+        } else {
+            format!("publication target is not a file: {}", blocked.display())
+        };
+        assert_eq!(r["failure"]["message"], expected);
+        let rows = r["consumer_staging"]["observations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["phase"], "staged");
+        assert_eq!(rows[0]["operation"], Value::Null);
+        assert_eq!(rows[0]["matches"], false);
+        let files = rows[0]["files"].as_array().unwrap();
+        let paths: Vec<_> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["bin/other", "bin/tool", "out/other", "out/tool"]);
+        assert!(files[0]["error"].is_string() && files[0]["sha256"].is_null());
+        assert_eq!(files[2], r["assets"]["other"]["identity"]);
+        if dir == "stage-mode" {
+            assert_eq!(files[3]["mode"], 0o700);
+            assert_eq!(files[3]["sha256"], digest(b"out/tool"));
+            assert!(files[1]["error"].is_string() && !root.join("bin").exists());
+        } else {
+            assert_eq!(files[3], r["assets"]["tool"]["identity"]);
+            assert_eq!(files[1]["sha256"], digest(b"out/tool"));
+            assert_eq!(fs::read(root.join("bin/tool")).unwrap(), b"out/tool");
+            assert!(blocked.is_dir());
+            fs::remove_dir(blocked).unwrap();
+        }
+    }
     let snapshots = |r: &Value, phase: &str, intact: bool| {
         let rows = r["consumer_staging"]["observations"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
@@ -3098,6 +3211,22 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
     snapshots(&ok, "verification", true);
     selected["verify"] = verify;
+    // Finish the selected run after both package failures. Independent
+    // fault cases reuse its originals but have their own output directories.
+    let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
+    snapshots(&failed, "package", false);
+    assert_eq!(failed["failure"]["phase"], "package");
+    assert!(failed.get("package").is_none());
+    assert!(root.join("failed/originals/verify/receipt.json").is_file());
+    let (postpack, _) = run("collect", "postpack", &selected, "0", 2, true);
+    snapshots(&postpack, "package", false);
+    assert_eq!(
+        postpack["failure"]["message"],
+        "E_RELEASE_EXECUTION: changed consumer after package"
+    );
+    assert!(root.join("postpack/package/release.json").is_file());
+    assert!(!root.join("postpack/release.json").exists());
+    let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     for (dir, code) in [("transport", 2), ("child-transport", 23)] {
         let (receipt, _) = run("collect", dir, &selected, "0", code, false);
         snapshots(&receipt, "package", true);
@@ -3164,19 +3293,6 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             );
         }
     }
-    let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
-    snapshots(&failed, "package", false);
-    assert_eq!(failed["failure"]["phase"], "package");
-    assert!(failed.get("package").is_none());
-    assert!(root.join("failed/originals/verify/receipt.json").is_file());
-    let (postpack, _) = run("collect", "postpack", &selected, "0", 2, true);
-    snapshots(&postpack, "package", false);
-    assert_eq!(
-        postpack["failure"]["message"],
-        "E_RELEASE_EXECUTION: changed consumer after package"
-    );
-    assert!(root.join("postpack/package/release.json").is_file());
-    assert!(!root.join("postpack/release.json").exists());
     for (dir, reason) in [
         (
             "pack-source",
@@ -3243,7 +3359,6 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             assert!(!staging.join("release.json").exists());
         }
     }
-    let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     assert!(!root.join("complete/package").exists());
     snapshots(&published, "package", true);
     let first_start = first_receipt["started_ns"].as_u64().unwrap();

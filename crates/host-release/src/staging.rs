@@ -1,8 +1,15 @@
 //! 在登记消费路径暂存已验资产；观察记录真实身份与失败，不代填成功。
 #[cfg(verus_keep_ghost)]
-use super::same_text;
+use super::{
+    receipt::{StagedFile, staged_identity},
+    same_executable, same_text,
+    transport::ExecutableIdentity,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::same_text;
+use crate::{
+    receipt::{StagedFile, staged_identity},
+    verified_recipe::{same_executable, same_text},
+};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -112,20 +119,196 @@ fn error(message: impl std::fmt::Display) -> String {
     format!("E_RELEASE_STAGING: {message}")
 }
 
-#[cfg(not(verus_keep_ghost))]
-struct Binding {
-    asset: String,
-    source: String,
-    destination: String,
-    expected: ExecutableIdentity,
+pub(crate) struct Binding {
+    pub(crate) asset: String,
+    pub(crate) source: String,
+    pub(crate) destination: String,
+    pub(crate) expected: ExecutableIdentity,
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub struct Staging {
     release_plan: String,
     host_config: String,
     bindings: Vec<Binding>,
+    #[cfg(not(verus_keep_ghost))]
     observations: Vec<Value>,
+}
+
+verus! {
+impl Staging {
+    pub closed spec fn targets(&self) -> Seq<Seq<char>> {
+        Seq::new(self.bindings@.len(),|i:int| self.bindings@[i].destination@)
+    }
+    /// Keep every registered target, in order, including repeated sources.
+    pub fn destinations(&self) -> (paths:Vec<&str>)
+        ensures paths.len() == self.targets().len(),
+            forall|i:int| 0 <= i < paths.len() ==> #[trigger] paths@[i]@ == self.targets()[i],
+    {
+        let mut paths = Vec::with_capacity(self.bindings.len());
+        let mut i = 0;
+        while i < self.bindings.len()
+            invariant i <= self.bindings.len(), paths.len() == i,
+                forall|j:int| 0 <= j < i ==> #[trigger] paths@[j]@ == self.bindings@[j].destination@,
+            decreases self.bindings.len()-i,
+        {
+            paths.push(self.bindings[i].destination.as_str());
+            i += 1;
+        }
+        paths
+    }
+}
+
+pub(crate) open spec fn source_matches(actual:ExecutableIdentity, expected:ExecutableIdentity) -> bool {
+    actual.sha256@ == expected.sha256@ && actual.size == expected.size && actual.mode == expected.mode
+}
+
+/// The copy callback may run only for this binding and a matching source.
+pub(crate) fn copy_binding<'a,R,W>(b:&'a Binding, read:R, write:W)
+    -> (out:Result<(),String>)
+    where R:FnOnce(&'a String)->Result<ExecutableIdentity,String>,
+          W:FnOnce(&'a String,&'a String,&'a ExecutableIdentity)->Result<(),String>,
+    requires read.requires((&b.source,)),
+        forall|id:ExecutableIdentity| #[trigger] read.ensures((&b.source,),Ok(id)) && source_matches(id,b.expected)
+            ==> write.requires((&b.source,&b.destination,&b.expected)),
+    ensures exists|observed:Result<ExecutableIdentity,String>| #[trigger] read.ensures((&b.source,),observed)
+        && match observed {
+            Err(e) => out == Err(e),
+            Ok(id) => if source_matches(id,b.expected) {
+                write.ensures((&b.source,&b.destination,&b.expected),out)
+            } else { out matches Err(e) && e@ == "E_RELEASE_STAGING: selected source changed before staging"@ },
+        },
+{
+    let observed = read(&b.source);
+    assert(read.ensures((&b.source,),observed));
+    let actual = observed?;
+    let expected = &b.expected;
+    if !same_executable(&actual.sha256,actual.size,actual.mode,&expected.sha256,expected.size,expected.mode) {
+        return Err("E_RELEASE_STAGING: selected source changed before staging".to_string());
+    }
+    write(&b.source,&b.destination,expected)
+}
+
+#[cfg(verus_keep_ghost)]
+pub(crate) type Reading = (Seq<char>,Option<Seq<char>>,Option<u64>,Option<u64>,bool);
+
+pub(crate) open spec fn reading(file:StagedFile) -> Reading {
+    (file.path@,match file.digest { Some(d) => Some(d@), None => None },file.size,file.mode,file.clear)
+}
+
+pub(crate) open spec fn expected(path:Seq<char>,id:ExecutableIdentity) -> Reading {
+    (path,Some(id.sha256@),Some(id.size),Some(id.mode as u64),true)
+}
+
+/// One logical read per path occurrence. The adapter keeps the first JSON
+/// observation of a repeated path and emits a single sorted file vector.
+pub(crate) trait Snapshot<'a> {
+    spec fn reads(&self) -> Seq<Reading>;
+    fn file<'b>(&'b mut self,path:&'a str) -> (f:StagedFile<'b>)
+        where 'a:'b,
+        ensures f.path@ == path@, final(self).reads() == old(self).reads().push(reading(f));
+}
+
+fn inspect<'a,M:Snapshot<'a>>(io:&mut M,path:&'a str,id:&ExecutableIdentity) -> (ok:bool)
+    ensures final(io).reads().len() == old(io).reads().len()+1,
+        final(io).reads().drop_last() == old(io).reads(),
+        final(io).reads().last().0 == path@,
+        ok == (final(io).reads().last() == expected(path@,*id)),
+{
+    let file = io.file(path);
+    let wanted = StagedFile {path,digest:Some(id.sha256.as_str()),size:Some(id.size),
+        mode:Some(id.mode as u64),clear:true};
+    let ok = staged_identity(&file,&wanted);
+    assert(ok == (reading(file) == expected(path@,*id)));
+    assert(io.reads().drop_last() =~= old(io).reads());
+    ok
+}
+
+pub(crate) open spec fn paths_seen(rows:Seq<Binding>,n:int,start:Seq<Reading>,end:Seq<Reading>) -> bool {
+    end.len() == start.len()+2*n && end.take(start.len() as int) == start &&
+    forall|j:int| #![trigger end[start.len()+2*j]] 0 <= j < n ==> {
+        let k = start.len()+2*j;
+        end[k].0 == rows[j].source@ && end[k+1].0 == rows[j].destination@
+    }
+}
+
+pub(crate) open spec fn intact(rows:Seq<Binding>,n:int,offset:int,end:Seq<Reading>) -> bool {
+    forall|j:int| #![trigger end[offset+2*j]] 0 <= j < n ==> {
+        let k = offset+2*j;
+        end[k] == expected(rows[j].source@,rows[j].expected)
+            && end[k+1] == expected(rows[j].destination@,rows[j].expected)
+    }
+}
+
+pub(crate) fn snapshot<'a,M:Snapshot<'a>>(rows:&'a [Binding],io:&mut M) -> (ok:bool)
+    ensures paths_seen(rows@,rows.len() as int,old(io).reads(),final(io).reads()),
+        ok == intact(rows@,rows.len() as int,old(io).reads().len() as int,final(io).reads()),
+{
+    let ghost start = io.reads();
+    let ghost offset = start.len() as int;
+    let mut i = 0;
+    let mut all_match = true;
+    assert(start.take(offset) =~= start);
+    while i < rows.len()
+        invariant offset == start.len(), i <= rows.len(), paths_seen(rows@,i as int,start,io.reads()),
+            all_match == intact(rows@,i as int,offset,io.reads()),
+        decreases rows.len()-i,
+    {
+        let ghost before = io.reads();
+        let b = &rows[i];
+        let source = inspect(io,b.source.as_str(),&b.expected);
+        let ghost mid = io.reads();
+        let destination = inspect(io,b.destination.as_str(),&b.expected);
+        let ghost after = io.reads();
+        proof {
+            assert(after.take(offset) =~= start) by {
+                assert forall|j:int| 0 <= j < offset implies #[trigger] after.take(offset)[j] == start[j] by {
+                    assert(before.take(offset)[j] == before[j]);
+                }
+            }
+            assert(after[offset+2*i] == mid.last());
+            assert(after[offset+2*i+1] == after.last());
+            assert forall|j:int| 0 <= j < i implies
+                #[trigger] after[offset+2*j] == before[offset+2*j]
+                && after[offset+2*j+1] == before[offset+2*j+1] by {}
+            assert(paths_seen(rows@,i+1,start,after));
+            assert(intact(rows@,i as int,offset,before) == intact(rows@,i as int,offset,after));
+            assert(intact(rows@,i+1,offset,after) == (all_match && source && destination)) by {
+                if intact(rows@,i+1,offset,after) {
+                    assert(after[offset+2*i] == expected(b.source@,b.expected));
+                }
+            }
+        }
+        all_match = all_match && source && destination;
+        i += 1;
+    }
+    all_match
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Files<'a, 'r> {
+    root: &'r Path,
+    files: BTreeMap<&'a str, Value>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a> Snapshot<'a> for Files<'a, '_> {
+    // verus-boundary bf32265b2a14212f8e9cf2192143ecedc20d3a7c1bc70c3b607d632532ad4926 Cache the first filesystem observation or read error for each literal path and project its original fields.
+    fn file<'b>(&'b mut self, path: &'a str) -> StagedFile<'b>
+    where
+        'a: 'b,
+    {
+        let observed =
+            self.files
+                .entry(path)
+                .or_insert_with(|| match transport::observe(self.root, path) {
+                    Ok(identity) => identity.receipt(path),
+                    Err(failure) => {
+                        json!({"path":path,"sha256":null,"size":null,"mode":null,"error":failure})
+                    }
+                });
+        crate::receipt::staged_file(path, observed)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -178,52 +361,29 @@ impl Staging {
         })
     }
 
-    /// 调用方用原 git 过程核这些字面路径未被跟踪，再暂存。
-    // verus-boundary 49833709e41f5a9a5d1e8c3329fbaf27296e00f9f1bf89bd8d3a24874a820e52 Project the registered destination paths for native staging.
-    pub fn destinations(&self) -> Vec<&str> {
-        self.bindings
-            .iter()
-            .map(|b| b.destination.as_str())
-            .collect()
-    }
-
-    // verus-boundary 4c7b3271982cf78b28b23c407911f8470ffedbbb04ae364dd334efcaf1c4e305 Copy files to registered paths and record filesystem results.
+    // verus-boundary 848b71ed971881a425cacaceb08a18ccad0301224097c501afdf81f7109b0a05 Supply source observations and guarded filesystem copies to check_rows and copy_binding.
     pub fn copy(&self, root: &Path) -> Result<(), String> {
-        for binding in &self.bindings {
-            if transport::observe(root, &binding.source)? != binding.expected {
-                return Err(error("selected source changed before staging"));
-            }
-            let source = crate::files::no_symlink_parents(root, &binding.source)?;
-            copy_member(root, &source, &binding.destination, &binding.expected)?;
-        }
-        Ok(())
+        crate::recipe::check_rows(&self.bindings, |_, binding| {
+            copy_binding(
+                binding,
+                |source| transport::observe(root, source),
+                |source, destination, expected| {
+                    let path = crate::files::no_symlink_parents(root, source)?;
+                    copy_member(root, &path, destination, expected)
+                },
+            )
+        })
     }
 
     /// 即使某个路径读取失败，也保留全部可取得的观察；调用方保留原 child 结果。
-    // verus-boundary b894e35de0482b70f5be166901cae175d06d3d8e8fd4191b0b0205ff53afbc2d Observe the actual staged executable metadata.
+    // verus-boundary 5eae802e6009dd20af955a4c0b3451a8f242bce58b9c563515be5a881bc89633 Serialize the phase and complete snapshot in path order.
     pub fn observe(&mut self, root: &Path, phase: &str, operation: Option<&str>) -> bool {
-        let mut files = BTreeMap::new();
-        let mut matches = true;
-        for binding in &self.bindings {
-            for path in [&binding.source, &binding.destination] {
-                let observed=files.entry(path.as_str()).or_insert_with(|| match transport::observe(root,path) {
-                    Ok(identity)=>identity.receipt(path),
-                    Err(failure)=>json!({"path":path,"sha256":null,"size":null,"mode":null,"error":failure}),
-                });
-                let expected = crate::receipt::StagedFile {
-                    path,
-                    digest: Some(&binding.expected.sha256),
-                    size: Some(binding.expected.size),
-                    mode: Some(u64::from(binding.expected.mode)),
-                    clear: true,
-                };
-                matches &= crate::receipt::staged_identity(
-                    &crate::receipt::staged_file(path, observed),
-                    &expected,
-                );
-            }
-        }
-        self.observations.push(json!({"phase":phase,"operation":operation,"matches":matches,"files":files.values().collect::<Vec<_>>()}));
+        let mut view = Files {
+            root,
+            files: BTreeMap::new(),
+        };
+        let matches = snapshot(&self.bindings, &mut view);
+        self.observations.push(json!({"phase":phase,"operation":operation,"matches":matches,"files":view.files.values().collect::<Vec<_>>()}));
         matches
     }
 
