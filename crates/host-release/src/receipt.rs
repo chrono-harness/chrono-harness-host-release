@@ -11,11 +11,12 @@ use vstd::string::StringSliceAdditionalSpecFns;
 use super::{
     DependencyResult, delivery, execution, producer_lineage,
     recipe::{StageRow, Unit},
-    same_text, selected_producer, staging, transport,
+    same_text, selected_producer, staging, template_plan, transport,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{
     DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
+    template_plan,
 };
 
 verus! {
@@ -282,6 +283,226 @@ pub(crate) fn check_record<'a,T,E,R,D,A>(actual: &Producer, selected: &Producer,
     check_originals(rows,exit,read)?;
     dependencies()?;
     invocation()
+}
+
+/// Each source and unit phase must identify one original row. The shared
+/// unique-index scan stops at a duplicate. Both failures name this phase.
+pub(crate) fn phase<'a,T,F>(rows:&'a [T], name:&str, label:F) -> (out:Result<&'a T,String>)
+    where F: Copy + Fn(&'a T) -> Option<&'a str>,
+    requires forall|i:int| 0 <= i < rows.len() ==> #[trigger] label.requires((&rows[i],)),
+    ensures match out {
+        Ok(row) => exists|k:usize| k < rows.len() && row == &rows[k as int]
+            && #[trigger] field_match(&rows[k as int],name@,label,true)
+            && forall|i:usize| i < rows.len() && i != k ==> #[trigger] field_match(&rows[i as int],name@,label,false),
+        Err(e) => e@ == "E_RELEASE_RECEIPT: missing or repeated original "@ + name@ + " invocation"@
+            && ((forall|i:usize| i < rows.len() ==> #[trigger] field_match(&rows[i as int],name@,label,false))
+                || exists|a:usize,b:usize| a < b < rows.len()
+                    && #[trigger] field_match(&rows[a as int],name@,label,true) && #[trigger] field_match(&rows[b as int],name@,label,true)),
+    },
+{
+    let eligible = |i:usize| -> (yes:bool)
+        requires i < rows.len(),
+        ensures field_match(&rows[i as int],name@,label,yes),
+    {
+        let field = label(&rows[i]);
+        assert(label.ensures((&rows[i as int],),field));
+        delivery::text_fields(&[(field,name)])
+    };
+    // Only the index is shared with landing lookup. Keep the receipt diagnostic here.
+    let selected = template_plan::unique_landing(rows.len(),eligible);
+    proof {
+        match selected {
+            Ok(Some(k)) => {
+                assert(eligible.ensures((k,),true));
+                assert(field_match(&rows[k as int],name@,label,true));
+                assert forall|i:usize| i < rows.len() && i != k implies
+                    #[trigger] field_match(&rows[i as int],name@,label,false) by {
+                    assert(eligible.ensures((i,),false));
+                }
+            },
+            Ok(None) => {
+                assert forall|i:usize| i < rows.len() implies
+                    #[trigger] field_match(&rows[i as int],name@,label,false) by {
+                    assert(eligible.ensures((i,),false));
+                }
+            },
+            Err(_) => {
+                let (a,b) = choose|a:usize,b:usize| a < b < rows.len()
+                    && eligible.ensures((a,),true) && eligible.ensures((b,),true);
+                assert(field_match(&rows[a as int],name@,label,true));
+                assert(field_match(&rows[b as int],name@,label,true));
+            },
+        }
+    }
+    match selected {
+        Ok(Some(i)) => Ok(&rows[i]),
+        _ => {
+            let mut msg = "E_RELEASE_RECEIPT: missing or repeated original ".to_string();
+            msg.push_str(name);
+            msg.push_str(" invocation");
+            Err(msg)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn field_match<'a,T,F>(row:&'a T, name:Seq<char>, label:F, hit:bool) -> bool
+    where F: Fn(&'a T) -> Option<&'a str>,
+{
+    exists|field:Option<&'a str>| #[trigger] label.ensures((row,),field)
+        && hit == (execution::operation(field) == Some(name))
+}
+
+/// Compare the exact argument vector without serializing the expected values.
+/// A non-string never matches, even when the registered argument is empty.
+pub(crate) fn arguments<'a,T,F>(actual:Option<&'a [T]>, expected:&[String], text:F)
+    -> (out:Result<(),String>)
+    where F: Fn(&'a T) -> Option<&'a str>,
+    requires forall|i:int| actual is Some && actual.unwrap().len() == expected.len()
+        && 0 <= i < expected.len() ==> #[trigger] text.requires((&actual.unwrap()[i],)),
+    ensures
+        out.is_ok() ==> actual is Some && actual.unwrap().len() == expected.len()
+            && forall|i:int| 0 <= i < expected.len() ==>
+                field_match(&actual.unwrap()[i],expected[i]@,text,true),
+        out matches Err(e) ==> e@ == "E_RELEASE_RECEIPT: original registered invocation differs"@
+            && (actual is None || actual.unwrap().len() != expected.len()
+                || exists|i:int| 0 <= i < expected.len()
+                    && #[trigger] field_match(&actual.unwrap()[i],expected[i]@,text,false)),
+{
+    let reason = "E_RELEASE_RECEIPT: original registered invocation differs";
+    let Some(args) = actual else { return Err(reason.to_string()); };
+    if args.len() != expected.len() { return Err(reason.to_string()); }
+    let mut i = 0;
+    while i < args.len()
+        invariant i <= args.len(), args.len() == expected.len(),
+            actual == Some(args), reason@ == "E_RELEASE_RECEIPT: original registered invocation differs"@,
+            forall|j:int| 0 <= j < args.len() ==> #[trigger] text.requires((&args[j],)),
+            forall|j:int| 0 <= j < i ==> field_match(&args[j],expected[j]@,text,true),
+        decreases args.len() - i,
+    {
+        let field = text(&args[i]);
+        assert(text.ensures((&args[i as int],),field));
+        if !delivery::text_fields(&[(field,expected[i].as_str())]) {
+            assert(field_match(&args[i as int],expected[i as int]@,text,false));
+            return Err(reason.to_string());
+        }
+        assert(field_match(&args[i as int],expected[i as int]@,text,true));
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn source_command(args:Vec<String>,git:&str,expected:Option<(&str,&str)>) -> bool {
+    args@[0]@ == git@ && match expected {
+        Some((object,_)) => args.len() == 3 && args@[1]@ == "rev-parse"@ && args@[2]@ == object@,
+        None => args.len() == 4 && args@[1]@ == "status"@ && args@[2]@ == "--porcelain"@
+            && args@[3]@ == "--untracked-files=normal"@,
+    }
+}
+
+/// Validate argv before opening stdout again. Only an identity is decoded
+/// as trimmed UTF-8. Even one newline on the status stream means dirty.
+pub(crate) fn source_call<A,I,S>(git:&str,expected:Option<(&str,&str)>,check:A,identity:I,status:S)
+    -> (out:Result<(),String>)
+    where A:FnOnce(Vec<String>)->Result<(),String>, I:FnOnce()->Result<String,String>,
+          S:FnOnce()->Result<Vec<u8>,String>,
+    requires
+        forall|args:Vec<String>| #[trigger] source_command(args,git,expected) ==> check.requires((args,)),
+        forall|args:Vec<String>| source_command(args,git,expected) && #[trigger] check.ensures((args,),Ok(()))
+            ==> if expected is Some { identity.requires(()) } else { status.requires(()) },
+    ensures exists|args:Vec<String>| #[trigger] source_command(args,git,expected)
+        && ((out.is_err() && check.ensures((args,),out)) || (check.ensures((args,),Ok(()))
+            && match expected {
+                Some((_,wanted)) => (out matches Err(e) && identity.ensures((),Err(e)))
+                    || exists|s:String| #[trigger] identity.ensures((),Ok(s)) &&
+                        (if s@ == wanted@ { out == Ok(()) }
+                         else { out matches Err(e) && e@ == "E_RELEASE_RECEIPT: original source observation differs"@ }),
+                None => (out matches Err(e) && status.ensures((),Err(e)))
+                    || exists|v:Vec<u8>| #[trigger] status.ensures((),Ok(v)) &&
+                        (if v.len() == 0 { out == Ok(()) }
+                         else { out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected source has no original clean observation"@ }),
+            })),
+{
+    if let Some((object,wanted)) = expected {
+        let args = vec![git.to_string(),"rev-parse".to_string(),object.to_string()];
+        assert(source_command(args,git,expected));
+        check(args)?;
+        let observed = identity()?;
+        if !same_text(observed.as_str(),wanted) {
+            return Err("E_RELEASE_RECEIPT: original source observation differs".to_string());
+        }
+    } else {
+        let args = vec![git.to_string(),"status".to_string(),"--porcelain".to_string(),
+            "--untracked-files=normal".to_string()];
+        assert(source_command(args,git,expected));
+        check(args)?;
+        let bytes = status()?;
+        if !bytes.is_empty() {
+            return Err("E_RELEASE_RECEIPT: selected source has no original clean observation".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the original row before the tool. A verification action must
+/// match the recorded operation before its path or options can be used.
+pub(crate) fn unit_call<'a,'b,T,P,B,V>(unit:&'a Unit,select:P,cargo:B,action:V)
+    -> (out:Result<(T,Vec<String>),String>)
+    where P:FnOnce(&'static str)->Result<(T,Option<&'b str>),String>,
+          B:FnOnce()->Result<String,String>,
+          V:FnOnce(&'a str)->Result<(String,&'b [String]),String>,
+    requires
+        unit is Build ==> select.requires(("build",)),
+        unit is Verify ==> select.requires(("verification",)),
+        forall|row:(T,Option<&'b str>)| unit is Build && #[trigger] select.ensures(("build",),Ok(row))
+            ==> cargo.requires(()),
+        forall|row:(T,Option<&'b str>),op:&'a str| (unit matches Unit::Verify {operation,..} && op@ == operation@)
+            && #[trigger] select.ensures(("verification",),Ok(row))
+            && delivery::text_pair((row.1,op)) ==> #[trigger] action.requires((op,)),
+    ensures match unit {
+        Unit::Build {manifest,..} =>
+            (out matches Err(e) && select.ensures(("build",),Err(e)))
+            || exists|row:(T,Option<&'b str>)| #[trigger] select.ensures(("build",),Ok(row))
+                && ((out matches Err(e) && cargo.ensures((),Err(e)))
+                    || exists|tool:String| #[trigger] cargo.ensures((),Ok(tool))
+                        && (out matches Ok((p,args)) && p == row.0 && args.len() == 6
+                            && args@[0]@ == tool@ && args@[1]@ == "build"@ && args@[2]@ == "--release"@
+                            && args@[3]@ == "--locked"@ && args@[4]@ == "--manifest-path"@
+                            && args@[5]@ == manifest@)),
+        Unit::Verify {operation,..} =>
+            (out matches Err(e) && select.ensures(("verification",),Err(e)))
+            || exists|row:(T,Option<&'b str>)| #[trigger] select.ensures(("verification",),Ok(row))
+                && if execution::operation(row.1) != Some(operation@) {
+                    out matches Err(e) && e@ == "E_RELEASE_RECEIPT: original verification operation differs"@
+                } else {
+                    exists|op:&'a str,plan:Result<(String,&'b [String]),String>| op@ == operation@
+                        && #[trigger] action.ensures((op,),plan)
+                        && match plan {
+                            Err(e) => out == Err(e),
+                            Ok((path,options)) => out matches Ok((p,args)) && p == row.0
+                                && execution::verification_call(args,path,options),
+                        }
+                },
+    },
+{
+    match unit {
+        Unit::Build {manifest,..} => {
+            let row = select("build")?;
+            let tool = cargo()?;
+            Ok((row.0,execution::build_args(tool,manifest.as_str())))
+        },
+        Unit::Verify {operation,..} => {
+            let row = select("verification")?;
+            if !delivery::text_fields(&[(row.1,operation.as_str())]) {
+                return Err("E_RELEASE_RECEIPT: original verification operation differs".to_string());
+            }
+            let op = operation.as_str();
+            let plan = action(op);
+            assert(action.ensures((op,),plan));
+            let (tool,options) = plan?;
+            Ok((row.0,execution::verification_args(tool,options)))
+        },
+    }
 }
 
 /// Source observations come from exactly one invocation per named phase.
@@ -1478,37 +1699,13 @@ fn executable(value: &Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9806934eb08b934404db98b02a815768f8a25b9fa890f301d8d29a4ba42d474f Extract recorded process rows, phase and argv from receipt JSON.
-fn process_list(receipt: &Value) -> Result<&[Value], String> {
-    receipt["processes"]
-        .as_array()
-        .filter(|p| !p.is_empty())
-        .map(Vec::as_slice)
-        .ok_or_else(|| error("missing original processes"))
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary c846e1f9ae061f15bf97878c0f470f5d93e5a5ceafddc351326ab85b4a37c5ca Extract recorded process rows, phase and argv from receipt JSON.
-fn phase<'a>(receipt: &'a Value, name: &str, count: usize) -> Result<Vec<&'a Value>, String> {
-    let rows: Vec<_> = process_list(receipt)?
-        .iter()
-        .filter(|p| p["phase"] == name)
-        .collect();
-    if rows.len() != count {
-        return Err(error(format!(
-            "missing or repeated original {name} invocation"
-        )));
-    }
-    Ok(rows)
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 346bd385920bdab5a562801664bc71f634f0627d9f900f737cf643214292c80f Extract recorded process rows, phase and argv from receipt JSON.
+// verus-boundary 1fcf044b965b51c277c38c07ca015595d6c5e00825145adc4447c20a8023e472 Project the recorded argv array and its text fields for arguments.
 fn argv(process: &Value, expected: &[String]) -> Result<(), String> {
-    if process["argv"] != json!(expected) {
-        return Err(error("original registered invocation differs"));
-    }
-    Ok(())
+    arguments(
+        process["argv"].as_array().map(Vec::as_slice),
+        expected,
+        Value::as_str,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1519,8 +1716,13 @@ fn observed_text(directory: &Path, process: &Value) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1eb80ce13cdb51ecb1c2807bb88ac62b37775c78189979e2825ba3a504002aab Read original tool entries and match them against the configured executable paths.
-fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Value, String> {
+// verus-boundary df89279239ae5e07515421a62605e5df9da201a0c7e514981f5364c4297d202d Read original tool entries and match them against the configured executable paths.
+fn tools<'a>(
+    loaded: &Loaded,
+    unit: &Unit,
+    receipt: &'a Value,
+    rows: &[Value],
+) -> Result<&'a Value, String> {
     let mut required = BTreeSet::from(["git"]);
     if let Some(operation) = unit.operation() {
         let action = &loaded.actions[operation];
@@ -1535,7 +1737,7 @@ fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Val
         &receipt["toolchain"]["tools"]
     } else {
         if receipt.get("toolchain").is_some()
-            || process_list(receipt)?.iter().any(|p| {
+            || rows.iter().any(|p| {
                 matches!(
                     p["phase"].as_str(),
                     Some("toolchain-install" | "compiler-version" | "compiler-executable")
@@ -1562,12 +1764,13 @@ fn tools<'a>(loaded: &Loaded, unit: &Unit, receipt: &'a Value) -> Result<&'a Val
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cf9abba3964259b416b232d251d163e8d13f16ad188c95bbb16d2b83fdc7c0b0 Project the registered Rust invocation, environment, ordered process rows and JSON identities for check_toolchain. Compare argv and decode original streams with compiler_observations.
+// verus-boundary feb91d0f17cf5e8c3696f41b99850d17b7ce99690f63c3846faf1dfa1f2dfae1 Project the registered Rust invocation, environment, ordered process rows and JSON identities for check_toolchain. Compare argv and decode original streams with compiler_observations.
 fn verify_toolchain(
     loaded: &Loaded,
     unit: &Unit,
     directory: &Path,
     receipt: &Value,
+    rows: &[Value],
     identities: &Value,
 ) -> Result<(), String> {
     if !policy::requires_rust(&unit.invocation()) {
@@ -1582,7 +1785,7 @@ fn verify_toolchain(
     let mut installs = Vec::new();
     let mut versions = Vec::new();
     let mut selectors = Vec::new();
-    for row in process_list(receipt)? {
+    for row in rows {
         match row["phase"].as_str() {
             Some("toolchain-install") => installs.push(row),
             Some("compiler-version") => versions.push(row),
@@ -1855,7 +2058,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 993c5a8c59c67be1f3c1d882013b8f30bb8f12a6330b8f8cde08993a6eccc589 Decode receipt fields and read files for compatible, original_digest, passed_unit, check_record, selection_matches, same_executable, check_source and verify_toolchain.
+// verus-boundary 196b926b7336f5f82e8cc234389eb2575134b9528d8f654d1b693c61350109dc Supply process fields, trimmed UTF-8 or raw streams and recipe lookups to check_record, phase, check_source, source_call, verify_toolchain and unit_call.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -1906,6 +2109,9 @@ pub(crate) fn read_at(
     }
     let lineage: Lineage = serde_json::from_value(receipt["lineage"].clone()).map_err(error)?;
     lineage.validate()?;
+    let rows = receipt["processes"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     check_record(
         &Producer {
             job: &lineage.job,
@@ -1922,9 +2128,7 @@ pub(crate) fn read_at(
         receipt["started_ns"].as_u64(),
         receipt["finished_ns"].as_u64(),
         loaded.recipe.limits.unit_seconds,
-        receipt["processes"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice),
+        rows,
         |row| row["exit_code"].as_i64(),
         |row, stream| original(&directory, &row[stream]).map(|_| ()),
         || {
@@ -1983,61 +2187,40 @@ pub(crate) fn read_at(
             Ok(())
         },
         || {
-            let identities = tools(loaded, unit, &receipt)?;
+            let identities = tools(loaded, unit, &receipt, rows)?;
             let git = text(&identities["git"], "path")?;
+            let select = |name: &str| phase(rows, name, |p| p["phase"].as_str());
             check_source(
                 text(context, "source_commit")?,
                 text(context, "source_tree")?,
                 |name, expected| {
-                    let process = phase(&receipt, name, 1)?[0];
-                    if let Some((object, wanted)) = expected {
-                        argv(process, &[git.into(), "rev-parse".into(), object.into()])?;
-                        if observed_text(&directory, process)?.trim() != wanted {
-                            return Err(error("original source observation differs"));
-                        }
-                    } else {
-                        argv(
-                            process,
-                            &[
-                                git.into(),
-                                "status".into(),
-                                "--porcelain".into(),
-                                "--untracked-files=normal".into(),
-                            ],
-                        )?;
-                        if !fs::read(original(&directory, &process["stdout"])?)
-                            .map_err(error)?
-                            .is_empty()
-                        {
-                            return Err(error("selected source has no original clean observation"));
-                        }
-                    }
-                    Ok(())
+                    let process = select(name)?;
+                    source_call(
+                        git,
+                        expected,
+                        |args| argv(process, &args),
+                        || observed_text(&directory, process).map(|s| s.trim().to_owned()),
+                        || fs::read(original(&directory, &process["stdout"])?).map_err(error),
+                    )
                 },
             )?;
-            verify_toolchain(loaded, unit, &directory, &receipt, identities)?;
-            match unit {
-                Unit::Build { manifest, .. } => argv(
-                    phase(&receipt, "build", 1)?[0],
-                    &execution::build_args(text(&identities["cargo"], "path")?.into(), manifest),
-                )?,
-                Unit::Verify { operation, .. } => {
-                    let process = phase(&receipt, "verification", 1)?[0];
+            verify_toolchain(loaded, unit, &directory, &receipt, rows, identities)?;
+            let (process, expected) = unit_call(
+                unit,
+                |name| {
+                    let row = select(name)?;
+                    Ok((row, row["operation"].as_str()))
+                },
+                || Ok(text(&identities["cargo"], "path")?.into()),
+                |operation| {
                     let action = &loaded.actions[operation];
-                    if !delivery::text_fields(&[(
-                        process["operation"].as_str(),
-                        operation.as_str(),
-                    )]) {
-                        return Err(error("original verification operation differs"));
-                    }
-                    let expected = execution::verification_args(
+                    Ok((
                         text(&identities[&action.tool], "path")?.into(),
-                        &action.argv,
-                    );
-                    argv(process, &expected)?;
-                }
-            }
-            Ok(())
+                        action.argv.as_slice(),
+                    ))
+                },
+            )?;
+            argv(process, &expected)
         },
     )?;
     Ok(Verified {
