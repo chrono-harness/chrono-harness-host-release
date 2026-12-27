@@ -13231,6 +13231,301 @@ mod preview_native {
         assert_eq!(plan["validated_originals"], wanted);
     }
 
+    // Deliver the selected plan through native needs. The production CLI
+    // runs from its selected frontend, with Rust doubles for all commands.
+    fn recover_unit(fault: &str, collection: bool, error: Option<&str>) {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (request, report) = prior_receipts(&root, "ok");
+        fs::copy(
+            root.join("config"),
+            root.join(".chrono-harness/release/delivery.json"),
+        )
+        .unwrap();
+        let mut recipe: Value =
+            serde_json::from_slice(&fs::read(root.join(CONFIG)).unwrap()).unwrap();
+        recipe["tools"]["git"] = json!("git");
+        recipe["verification_consumers"]["verify"] =
+            json!({"need":"check selected tool","release_assets":["tool"]});
+        fs::write(root.join(CONFIG), recipe.to_string()).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        fs::write(root.join("unused"), "check").unwrap();
+        fs::set_permissions(root.join("unused"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let front = root.join("frontend");
+        fs::create_dir_all(&front).unwrap();
+        let exe = front.join("release");
+        fs::copy(
+            std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap(),
+            &exe,
+        )
+        .unwrap();
+        let packed =
+            chrono_host_release::transport::pack(&front, "release", &front.join("executable.tar"))
+                .unwrap();
+        let source = json!({"commit":CURRENT,"tree":NEW_TREE,"dirty":false,"error":null});
+        let platform = json!({"system":"Linux","machine":"x64"});
+        let manifest = json!({"schema":"chrono-release-frontend/v1",
+            "lineage":{"kind":"github","job":"producer","run_id":"42","attempt":"1"},
+            "system":"Linux","machine":"x64","source":source,
+            "executable":packed.executable.receipt("release"),"archive":packed.archive.receipt(),
+            "bootstrap":super::installation_original(&front,"original.json",b"{}")});
+        fs::write(front.join("frontend.json"), manifest.to_string()).unwrap();
+        let path = ".chrono-harness/bin/chrono-host-release";
+        let summary = json!({"destinations":[path],"installed":[{"path":path,"sha256":packed.executable.sha256}],"streams":[]});
+        let bootstrap = |input: Value, output: Value| {
+            json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
+            "stdin":input,"stdout":output.to_string(),"stderr":"","exit":0})
+        };
+        fs::copy(
+            root.join("chrono-host-bootstrap"),
+            front.join("chrono-host-bootstrap"),
+        )
+        .unwrap();
+        fs::write(
+            front.join("mock.json"),
+            json!({"sequence":[bootstrap(json!({"operation":"streams","report":"{}"}),json!([]))]})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(front.join("calls"), "0").unwrap();
+        let job = if collection {
+            "aggregate"
+        } else {
+            "verify_job"
+        };
+        let git = |args: &[&str], out: &str| json!({"program":"git","args":args,"stdout":out,"stderr":"","exit":0});
+        let head = git(&["rev-parse", "HEAD"], CURRENT);
+        let tree = git(&["rev-parse", "HEAD^{tree}"], NEW_TREE);
+        let clean = git(&["status", "--porcelain", "--untracked-files=normal"], "");
+        let mut calls = vec![
+            head.clone(),
+            tree.clone(),
+            clean.clone(),
+            bootstrap(json!({"operation":"platform"}), platform.clone()),
+            bootstrap(
+                json!({"operation":"retained","profile":PROFILE,"platform":platform,"source":source,
+                "report":"{}","directory":front,"revision":null}),
+                summary,
+            ),
+        ];
+        if collection || error.is_none() {
+            calls.push(git(
+                &["--literal-pathspecs", "ls-files", "-z", "--", "bin/tool"],
+                "",
+            ));
+        }
+        if error.is_none() {
+            calls.extend([
+                json!({"program":"unused","args":[],"stdout":"verified","stderr":"","exit":0}),
+                clean,
+                head,
+                tree,
+            ]);
+        }
+        let mut script = json!({"job":job,"units":calls});
+        let methods =
+            json!({"check":[{"owner":"owner","operation":"check","tool":"check","argv":[]}]});
+        script[json!(["execution-methods"]).to_string()] =
+            json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
+        fs::write(root.join("mock.json"), script.to_string()).unwrap();
+
+        let package = root.join("package");
+        let member = package.join("tool-linux-x64");
+        if matches!(fault, "link" | "identity") {
+            fs::rename(&member, package.join("same-bytes")).unwrap();
+            std::os::unix::fs::symlink("same-bytes", &member).unwrap();
+        } else if fault == "bytes" {
+            fs::write(&member, b"Tool").unwrap();
+        }
+        let mut origins = json!({});
+        let mut needs = json!({"producer":{"result":"success","outputs":{"artifact_id":"41","run_id":"42","attempt":"1"}}});
+        let mut expected = Value::Null;
+        let mut verifier = Value::Null;
+        for (id, name) in [("build", "compile"), ("verify", "verify_job")] {
+            if id == "verify" && !collection {
+                continue;
+            }
+            let file = package.join("originals").join(id).join("receipt.json");
+            let mut row: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            if id == "build" {
+                row["transport"] = json!({"path":"original.tar"});
+                match fault {
+                    "path" => {
+                        row["assets"]["tool"]["path"] = json!("out/other");
+                        row["assets"]["tool"]["sha256"] = Value::Null;
+                    }
+                    "identity" => row["assets"]["tool"]["sha256"] = Value::Null,
+                    "unit" => row["unit"]["id"] = json!("other"),
+                    "kind" => row["lineage"]["kind"] = json!("local"),
+                    "job" => row["lineage"]["job"] = json!("verify_job"),
+                    "run" => row["lineage"]["run_id"] = json!(29),
+                    "extra" => row["lineage"]["unexpected"] = json!("other"),
+                    "retain" => row["dependency_input"] = Value::Null,
+                    "release" => {
+                        row["context"]["release_identity"]["source_tree"] = json!(NEW_TREE)
+                    }
+                    _ => (),
+                }
+            } else if fault == "attempt" {
+                row["lineage"]["attempt"] = json!("2");
+            } else if fault == "retain" {
+                row["assets"]["tool"] = expected.clone();
+            }
+            let bytes = if fault == "decode" {
+                "{".to_string()
+            } else {
+                row.to_string()
+            };
+            fs::write(file, &bytes).unwrap();
+            let digest = if matches!(fault, "digest" | "decode") {
+                "0".repeat(64)
+            } else {
+                sha(bytes.as_bytes())
+            };
+            let selected = &report["selected"][id];
+            origins[name] = json!({"selection":selected,"receipt_sha256":digest,
+                "release":request["previous"],"collector":request["previous_package"]["selection"]});
+            needs[name] = json!({"result":"skipped","outputs":{}});
+            if id == "build" {
+                expected = json!({"selection":selected,"receipt_sha256":digest,"transport":{"path":"original.tar"},
+                    "identity":{"path":"out/tool","mode":493,"sha256":sha(b"tool"),"size":4,"error":null}});
+            } else if fault == "retain" {
+                verifier = json!({"selection":selected,"receipt_sha256":digest});
+            }
+        }
+        let plan=json!({"schema":"chrono-release-preview-plan/v1","platform":"test","current":request["current"],
+            "recovery_started_ns":1,"validated_originals":origins}).to_string();
+        fs::write(package.join("preview.json"), &plan).unwrap();
+        needs["producer"]["outputs"]["preview_sha256"] = json!(sha(plan.as_bytes()));
+        let mut cli = Command::new(exe);
+        cli.env_clear()
+            .current_dir(&root)
+            .env("PATH", &root)
+            .env("CHRONO_RELEASE_CHANNEL", "preview")
+            .env("CHRONO_RELEASE_SOURCE", CURRENT)
+            .env("CHRONO_RELEASE_CI_RUN_ID", "33")
+            .env("CHRONO_RELEASE_CI_ATTEMPT", "1")
+            .env("CHRONO_RELEASE_RUN", "42")
+            .env("CHRONO_RELEASE_ATTEMPT", "1")
+            .env("CHRONO_RELEASE_JOB", job)
+            .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string())
+            .args([".", "result"]);
+        if collection {
+            fs::write(root.join("metadata"), needs.to_string()).unwrap();
+            cli.arg("--collect");
+        } else {
+            cli.args(["--unit", "verify"]);
+        }
+        let out = cli.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let bytes = fs::read(root.join("result/receipt.json"))
+            .unwrap_or_else(|_| panic!("{fault}: {out:?}"));
+        let got: Value = serde_json::from_slice(&bytes).unwrap();
+        // The CLI streams the original Git observations and, on success,
+        // the verification command followed by the final source readings.
+        let source_output = format!("{CURRENT}{NEW_TREE}");
+        let stdout = if error.is_none() {
+            format!("{source_output}verified{source_output}")
+        } else {
+            source_output
+        };
+        assert_eq!(out.stdout, stdout.as_bytes(), "{fault}: {out:?}");
+        assert_eq!(
+            got["verifications"]["verify"], verifier,
+            "{fault}: {stderr}"
+        );
+        if let Some(reason) = error {
+            let message = reason.replace("{member}", member.to_str().unwrap());
+            let reason = message.as_str();
+            assert_eq!(got["failure"]["message"], reason, "{fault}: {stderr}");
+            assert_eq!(out.status.code(), Some(2));
+            assert_eq!(got["status"], "failed");
+            assert_eq!(stderr, format!("{reason}\n"));
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{fault}: {stderr}");
+            assert!(stderr.is_empty(), "{stderr}");
+            assert_eq!(got["status"], "passed");
+            assert_eq!(fs::read(root.join("bin/tool")).unwrap(), b"tool");
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{fault}: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(front.join("calls")).unwrap(), "1");
+        let dest = root.join("out/tool");
+        if error.is_none() || collection {
+            assert_eq!(got["assets"]["tool"], expected);
+            assert_eq!(fs::read(&dest).unwrap(), b"tool");
+            assert_eq!(
+                fs::metadata(dest).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        } else {
+            assert!(!dest.exists() && !root.join("bin/tool").exists());
+            assert!(got["assets"]["tool"].is_null());
+        }
+    }
+
+    #[test]
+    fn restored_verifier_requires_its_original_attempt_after_import() {
+        // The matched verifier must be recorded before retention tries to
+        // read the missing dependency declaration of the recovered build.
+        recover_unit(
+            "retain",
+            true,
+            Some("E_RELEASE_EXECUTION: missing original dependency path"),
+        );
+        // The verifier used the prior build transport. An altered attempt must
+        // fail during the reread, before that later consumption error.
+        recover_unit(
+            "consumption",
+            true,
+            Some(
+                "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification",
+            ),
+        );
+        recover_unit(
+            "attempt",
+            true,
+            Some("restored original differs from the validated preview decision"),
+        );
+    }
+
+    #[test]
+    fn restored_executable_retains_the_selected_identity_and_transport() {
+        recover_unit("ok", false, None);
+    }
+
+    #[test]
+    fn restored_build_checks_receipt_then_path_then_executable_before_copy() {
+        let stale = "restored original differs from the validated preview decision";
+        for (fault, reason) in [
+            ("decode", "EOF while parsing an object at line 1 column 1"),
+            ("digest", stale),
+            ("unit", stale),
+            ("release", stale),
+            ("kind", stale),
+            ("job", stale),
+            ("run", stale),
+            ("extra", stale),
+            (
+                "path",
+                "restored member path differs from current release plan",
+            ),
+            ("identity", "E_RELEASE_TRANSPORT: invalid executable digest"),
+            ("link", "symlink path is not allowed: {member}"),
+            (
+                "bytes",
+                "E_RELEASE_STAGING: source bytes changed during staging",
+            ),
+        ] {
+            recover_unit(fault, false, Some(reason));
+        }
+    }
+
     #[test]
     fn previous_public_names_are_indexed_in_order_before_package_lookup() {
         let missing = "missing public asset name";

@@ -727,6 +727,102 @@ pub(crate) fn unit_source<'a,S,C,R,D,P,H,L>(
     Ok((d,p.source,x.value,r))
 }
 
+/// A recovered receipt is pinned by its bytes AND its decoded identity.
+/// Require exactly the four GitHub lineage keys, just as whole-object
+/// equality did. The artifact ID belongs to the selection, not the lineage.
+pub(crate) struct RestoredLineage<'a> {
+    pub fields: Option<usize>,
+    pub kind: Option<&'a str>,
+    pub job: Option<&'a str>,
+    pub run: Option<&'a str>,
+    pub attempt: Option<&'a str>,
+}
+
+pub(crate) fn restored_receipt<T:Field>(actual:&str, pin:&str,
+    unit:(&T,&T), release:(&T,&T), row:RestoredLineage, job:&str, run:&str, attempt:&str)
+    -> (out:Result<(),String>)
+    ensures if actual@ == pin@ && unit.0.equals(unit.1) && release.0.equals(release.1)
+        && row.fields == Some(4) && delivery::text_pair((row.kind,"github"))
+        && delivery::text_pair((row.job,job)) && delivery::text_pair((row.run,run))
+        && delivery::text_pair((row.attempt,attempt)) {
+        out == Ok(())
+    } else { out matches Err(e) && e@ == "restored original differs from the validated preview decision"@ },
+{
+    if same_text(actual,pin) && unit.0.agrees(unit.1) && release.0.agrees(release.1)
+        && row.fields == Some(4) && delivery::text_fields(&[
+            (row.kind,"github"), (row.job,job), (row.run,run), (row.attempt,attempt),
+        ]) {
+        Ok(())
+    } else { Err("restored original differs from the validated preview decision".to_string()) }
+}
+
+pub(crate) struct RestoredMember<'a,T> {
+    pub identity: &'a T,
+    pub path: Option<&'a str>,
+    pub destination: &'a str,
+}
+
+/// Import only a build member at the current plan's destination. Decoding
+/// precedes resolving the packaged file, and only a completed copy yields
+/// the selected name and the original identity for the consumption record.
+pub(crate) fn restore_member<'a,T:'a,E,P,I,D,L,C>(
+    asset:Option<&'a str>, suffix:&str, inspect:I, decode:D, locate:L, copy:C,
+) -> (out:Result<(&'a str,&'a T),String>)
+    where I:FnOnce(&'a str)->RestoredMember<'a,T>, D:FnOnce(&'a T)->Result<E,String>,
+        L:FnOnce(String)->Result<P,String>, C:FnOnce(P,&'a str,E)->Result<(),String>,
+    requires
+        asset matches Some(a) ==> inspect.requires((a,)),
+        forall|a:&'a str,m:RestoredMember<'a,T>| asset == Some(a)
+            && #[trigger] inspect.ensures((a,),m) && delivery::text_pair((m.path,m.destination))
+            ==> decode.requires((m.identity,)),
+        forall|a:&'a str,m:RestoredMember<'a,T>,e:E,file:String| asset == Some(a)
+            && #[trigger] inspect.ensures((a,),m) && delivery::text_pair((m.path,m.destination))
+            && #[trigger] decode.ensures((m.identity,),Ok(e)) && file@ == a@ + "-"@ + suffix@
+            ==> #[trigger] locate.requires((file,)),
+        forall|a:&'a str,m:RestoredMember<'a,T>,e:E,file:String,p:P| asset == Some(a)
+            && #[trigger] inspect.ensures((a,),m) && delivery::text_pair((m.path,m.destination))
+            && #[trigger] decode.ensures((m.identity,),Ok(e)) && file@ == a@ + "-"@ + suffix@
+            && #[trigger] locate.ensures((file,),Ok(p)) ==> copy.requires((p,m.destination,e)),
+    ensures match asset {
+        None => out matches Err(e) && e@ == "expected a restored executable"@,
+        Some(a) => exists|m:RestoredMember<'a,T>| #[trigger] inspect.ensures((a,),m) && (
+            if !delivery::text_pair((m.path,m.destination)) {
+                out matches Err(e) && e@ == "restored member path differs from current release plan"@
+            } else {
+                (out matches Err(e) && decode.ensures((m.identity,),Err(e))) ||
+                exists|e:E,file:String| #[trigger] decode.ensures((m.identity,),Ok(e))
+                    && #[trigger] file@ == a@ + "-"@ + suffix@ && (
+                        (out matches Err(err) && locate.ensures((file,),Err(err))) ||
+                        exists|p:P| #[trigger] locate.ensures((file,),Ok(p)) && match out {
+                            Err(err) => copy.ensures((p,m.destination,e),Err(err)),
+                            Ok(pair) => copy.ensures((p,m.destination,e),Ok(()))
+                                && pair == (a,m.identity),
+                        })
+            }),
+    },
+{
+    let Some(name) = asset else { return Err("expected a restored executable".to_string()); };
+    let m = inspect(name);
+    assert(inspect.ensures((name,),m));
+    if !delivery::text_fields(&[(m.path,m.destination)]) {
+        return Err("restored member path differs from current release plan".to_string());
+    }
+    let parsed = decode(m.identity);
+    assert(decode.ensures((m.identity,),parsed));
+    let expected = parsed?;
+    let mut file = name.to_string();
+    file.push_str("-");
+    file.push_str(suffix);
+    let ghost key = file;
+    let found = locate(file);
+    assert(locate.ensures((key,),found));
+    let path = found?;
+    let copied = copy(path,m.destination,expected);
+    assert(copy.ensures((path,m.destination,expected),copied));
+    copied?;
+    Ok((name,m.identity))
+}
+
 pub fn needs_recovery(github: bool, skipped: bool) -> (needed: bool)
     ensures needed == (github && skipped),
 { github && skipped }
@@ -1194,7 +1290,7 @@ mod native {
             }))
         }
 
-        // verus-boundary 19e58dfcc9d8850443478a039c3b84cccbb60e10ac38263592a1b48dd3c063aa Read or import retained preview files and their metadata.
+        // verus-boundary 94fdcae89171fdc8a9f02f5f2eff7f1bbadfeff9a9e3ce257c72ff2bc447a06e Read the original bytes and project the decoded receipt and selected producer into restored_receipt.
         pub(crate) fn verified(
             &self,
             unit: &Unit,
@@ -1211,14 +1307,26 @@ mod native {
             .map_err(|e| e.to_string())?;
             let sha256 = crate::files::sha256(&bytes);
             let receipt = crate::codec::json(&bytes)?;
-            if sha256 != origin.receipt_sha256
-                || receipt["unit"] != unit.value()
-                || receipt["context"]["release_identity"] != serde_json::json!(origin.release)
-                || receipt["lineage"]
-                    != serde_json::json!({"kind":"github","job":origin.selection.job,"attempt":origin.selection.attempt,"run_id":origin.selection.run_id})
-            {
-                return Err("restored original differs from the validated preview decision".into());
-            }
+            let lineage = &receipt["lineage"];
+            super::restored_receipt(
+                &sha256,
+                &origin.receipt_sha256,
+                (&receipt["unit"], &unit.value()),
+                (
+                    &receipt["context"]["release_identity"],
+                    &serde_json::json!(origin.release),
+                ),
+                super::RestoredLineage {
+                    fields: lineage.as_object().map(|fields| fields.len()),
+                    kind: lineage["kind"].as_str(),
+                    job: lineage["job"].as_str(),
+                    run: lineage["run_id"].as_str(),
+                    attempt: lineage["attempt"].as_str(),
+                },
+                &origin.selection.job,
+                &origin.selection.run_id,
+                &origin.selection.attempt,
+            )?;
             Ok(receipt::Verified {
                 directory,
                 receipt,
@@ -1226,7 +1334,7 @@ mod native {
             })
         }
 
-        // verus-boundary e1b28e88244680e1fd91cf6d863e5f73cc1b0876ede56997f6c9a452083a1d03 Read or import retained preview files and their metadata.
+        // verus-boundary a44c362e5451d981442d4bcc3c07faa2c80b01d12b66f4975f1084391ef16825 Supply the plan, native identity decoder, filesystem and staging operations to restore_member and serialize its accepted lineage.
         pub(crate) fn import(
             &self,
             root: &Path,
@@ -1235,23 +1343,28 @@ mod native {
             origin: &Origin,
         ) -> Result<receipt::Imported, String> {
             let original = self.verified(unit, origin)?;
-            let asset = unit.asset().ok_or("expected a restored executable")?;
-            let identity = &original.receipt["assets"][asset];
-            let destination = &loaded.plan.assets[asset];
-            if identity["path"] != *destination {
-                return Err("restored member path differs from current release plan".into());
-            }
-            let expected = crate::transport::ExecutableIdentity::from_receipt(identity)?;
-            let path = crate::files::no_symlink_parents(
-                &self.directory,
-                &format!("{asset}-{}", self.suffix),
+            let (asset, identity) = super::restore_member(
+                unit.asset(),
+                &self.suffix,
+                |name| {
+                    let identity = &original.receipt["assets"][name];
+                    super::RestoredMember {
+                        identity,
+                        path: identity["path"].as_str(),
+                        destination: &loaded.plan.assets[name],
+                    }
+                },
+                crate::transport::ExecutableIdentity::from_receipt,
+                |file| crate::files::no_symlink_parents(&self.directory, &file),
+                |path, destination, expected| {
+                    crate::staging::copy_member(root, &path, destination, &expected)
+                },
             )?;
-            crate::staging::copy_member(root, &path, destination, &expected)?;
             let lineage = serde_json::json!({"selection":origin.selection,"receipt_sha256":original.sha256,
                 "transport":original.receipt["transport"],"identity":identity});
             Ok(receipt::Imported {
-                original,
                 asset: asset.into(),
+                original,
                 lineage,
             })
         }
