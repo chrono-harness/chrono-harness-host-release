@@ -2911,6 +2911,127 @@ fn unknown_asset_stops_before_decoding_its_staging_rows(rows: &[u8]) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn archive_gates_stop_before_the_first_forbidden_read(id:&policy::transport::ExecutableIdentity,
+    link:bool, corrupt:bool)
+{
+    use policy::transport::{check_archive,ArchiveIdentity,ExecutableIdentity};
+    proof { reveal_strlit("original"); reveal_strlit("changed"); }
+    let declared = ArchiveIdentity { sha256:"original".to_string(),size:2048 };
+    let result = check_archive(7u8,Ok(!link),&declared,id,
+        |p:u8| -> (r:Result<(String,u64),String>)
+            requires !link, p == 7,
+            ensures r matches Ok(a) && if corrupt { a.0@ == "changed"@ && a.1 == 2048 }
+                    else { a.0@ == "original"@ && a.1 == 2047 }
+            { if corrupt { Ok(("changed".to_string(),2048)) } else { Ok(("original".to_string(),2047)) } },
+        |_:u8,_:&ExecutableIdentity| -> (r:Result<(String,u64,u32),String>) requires false
+            { Err(String::new()) });
+    if link {
+        assert(result matches Err(e) && e@ == "E_RELEASE_TRANSPORT: archive is not a regular file"@);
+    } else {
+        assert(result matches Err(e) && e@ == "E_RELEASE_TRANSPORT: selected executable archive mismatch"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn accepted_archive_binds_the_reader_and_its_result(id:&policy::transport::ExecutableIdentity,
+    unreadable:bool, bad_member:bool)
+{
+    use policy::transport::{check_archive,ArchiveIdentity,ExecutableIdentity};
+    let declared = ArchiveIdentity { sha256:"tar".to_string(),size:2048 };
+    let result = check_archive(7u8,Ok(true),&declared,id,
+        |p:u8| -> (r:Result<(String,u64),String>)
+            requires p == 7,
+            ensures if unreadable { r matches Err(e) && e@ == "read"@ }
+                else { r matches Ok(a) && a.0@ == "tar"@ && a.1 == 2048 }
+            { if unreadable { Err("read".to_string()) } else { Ok(("tar".to_string(),2048)) } },
+        |p:u8,expected:&ExecutableIdentity| -> (r:Result<(String,u64,u32),String>)
+            requires !unreadable, p == 7, expected == id,
+            ensures if bad_member { r matches Err(e) && e@ == "member"@ }
+                else { r matches Ok(b) && b.0@ == "bytes"@ && b.1 == 7 && b.2 == 489 }
+            { if bad_member { Err("member".to_string()) } else { Ok(("bytes".to_string(),7,489)) } });
+    if unreadable {
+        assert(result matches Err(e) && e@ == "read"@);
+    } else if bad_member {
+        assert(result matches Err(e) && e@ == "member"@);
+    } else {
+        assert(result matches Ok(b) && b.sha256@ == "bytes"@ && b.size == 7 && b.mode == 489);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn member_copy_keeps_the_header_mode_and_stream_failure(invalid:bool, failed:bool, mode:u32) {
+    use policy::transport::copy_admitted;
+    let result = copy_admitted(5u8,if invalid { Err("header".to_string()) } else { Ok(()) },mode,
+        |entry:u8| -> (r:Result<(String,u64),String>)
+            requires !invalid, entry == 5,
+            ensures if failed { r matches Err(e) && e@ == "stream"@ }
+                else { r matches Ok(b) && b.0@ == "sha"@ && b.1 == 9 }
+            { if failed { Err("stream".to_string()) } else { Ok(("sha".to_string(),9)) } });
+    if invalid {
+        assert(result matches Err(e) && e@ == "header"@);
+    } else if failed {
+        assert(result matches Err(e) && e@ == "stream"@);
+    } else {
+        assert(result matches Ok(b) && b.0@ == "sha"@ && b.1 == 9 && b.2 == mode);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn temporary_failures_do_not_reach_the_target(fault:u8)
+    requires fault <= 4,
+{
+    use policy::transport::{finish_import,ExecutableIdentity};
+    assert(493u32 & 4095u32 != 489u32) by(bit_vector);
+    let id = ExecutableIdentity {sha256:"file".to_string(),size:7,mode:489};
+    let expected = ExecutableIdentity {sha256:"file".to_string(),size:7,mode:489};
+    let result = finish_import(if fault == 0 { Err("tar".to_string()) } else { Ok(id) },
+        &expected,3u8,4u8,"out/tool",
+        |t:&u8| -> (r:Result<(),String>) requires fault > 0, *t == 3,
+            ensures if fault == 1 { r matches Err(e) && e@ == "flush"@ } else { r == Ok(()) }
+            { if fault == 1 { Err("flush".to_string()) } else { Ok(()) } },
+        |t:&u8,m:u32| -> (r:Result<(),String>) requires fault > 1, *t == 3, m == 489,
+            ensures if fault == 2 { r matches Err(e) && e@ == "set"@ } else { r == Ok(()) }
+            { if fault == 2 { Err("set".to_string()) } else { Ok(()) } },
+        |t:&u8| -> (r:Result<u32,String>) requires fault > 2, *t == 3,
+            ensures if fault == 3 { r matches Err(e) && e@ == "stat"@ } else { r == Ok(493u32) }
+            { if fault == 3 { Err("stat".to_string()) } else { Ok(493u32) } },
+        |_:&str| -> (r:Result<(),String>) requires false { Ok(()) },
+        |_:u8,_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "tar"@),
+        1 => assert(result matches Err(e) && e@ == "flush"@),
+        2 => assert(result matches Err(e) && e@ == "set"@),
+        3 => assert(result matches Err(e) && e@ == "stat"@),
+        _ => assert(result matches Err(e) && e@ == "E_RELEASE_TRANSPORT: transported executable identity mismatch"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn install_requires_readback_then_the_registered_path(changed:bool, persist_error:bool) {
+    use policy::transport::{finish_import,ExecutableIdentity};
+    assert(0o100751u32 & 4095u32 == 489u32) by(bit_vector);
+    let id = ExecutableIdentity {sha256:"file".to_string(),size:7,mode:489};
+    let expected = ExecutableIdentity {sha256:"file".to_string(),size:7,mode:489};
+    let result = finish_import(Ok(id),&expected,3u8,4u8,"out/tool",
+        |t:&u8| -> (r:Result<(),String>) requires *t == 3, ensures r == Ok(()) { Ok(()) },
+        |t:&u8,m:u32| -> (r:Result<(),String>) requires *t == 3, m == 489, ensures r == Ok(()) { Ok(()) },
+        |t:&u8| -> (r:Result<u32,String>) requires *t == 3, ensures r == Ok(0o100751u32) { Ok(0o100751u32) },
+        |p:&str| -> (r:Result<(),String>) requires p == "out/tool",
+            ensures if changed { r matches Err(e) && e@ == "path"@ } else { r == Ok(()) }
+            { if changed { Err("path".to_string()) } else { Ok(()) } },
+        |file:u8,dest:u8| -> (r:Result<(),String>) requires !changed, file == 3, dest == 4,
+            ensures if persist_error { r matches Err(e) && e@ == "persist"@ } else { r == Ok(()) }
+            { if persist_error { Err("persist".to_string()) } else { Ok(()) } });
+    if changed {
+        assert(result matches Err(e) && e@ == "path"@);
+    } else if persist_error {
+        assert(result matches Err(e) && e@ == "persist"@);
+    } else {
+        assert(result == Ok(id));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn failed_member_preserves_the_first_error() {
     use policy::transport::single_member;
     let absent = single_member(None,
