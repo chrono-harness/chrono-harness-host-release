@@ -22,6 +22,8 @@ Run `mise run harness-maintain-checks` for check results and `mise exec -- chron
 
 Install the host-selected `chrono-judge-registration` on PATH. Release recipes read registered methods from `execution-methods`. Preview reads registration bytes at the pinned commit and obtains test ownership from `test-owners`. Both subprocesses use the host-selected `chrono-harness` directory as PATH to invoke the same runner.
 
+The two queries negotiate private files through the pinned `chrono-bulk` library. Use Registration with matching support before sending large payloads. Each direction stays inline below 64 MiB. A request of exactly 64 MiB uses a file. Larger projects documents exceed the Registration input limit. Replies can use a verified file up to 256 MiB. A process failure or an invalid receipt stops the query without replay.
+
 The native release frontend uses `chrono-host-bootstrap` on PATH with `original-report-v1` to accept build originals. [Setup](.chrono-harness/USAGE.md) records the selected version and both platform digests. Export reads registered build reports and operation streams at the host root. Historical verification supplies the producer with the original commit and tree. Release reads recipes and workflows directly from the host’s fixed Git tree.
 
 Cargo needs only this repository’s source and locked third-party dependencies. At runtime the registered `chrono-harness` supplies live output, execution identity, timeouts and terminal state through `observed-command-v1`. Each release unit retains both streams and receipts in its own output directory.

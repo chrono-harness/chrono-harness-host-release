@@ -30,10 +30,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chrono-bulk"
+version = "0.1.0"
+source = "git+https://github.com/chrono-harness/chrono-harness-runner?rev=6987f8bd72036b7e46fa0acec9380b03c667067d#6987f8bd72036b7e46fa0acec9380b03c667067d"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "verus_builtin_macros",
+]
+
+[[package]]
 name = "chrono-host-release"
 version = "0.2.3"
 dependencies = [
  "base64",
+ "chrono-bulk",
  "httpdate",
  "litrs",
  "semver",
@@ -55,6 +69,7 @@ name = "chrono-host-release-tests"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono-bulk",
  "chrono-host-release",
  "serde",
  "serde_json",

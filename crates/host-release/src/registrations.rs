@@ -7,6 +7,9 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Registration bounds the projects document separately from its generated views.
+pub const PROJECTS_BYTES: u64 = 67_108_864;
+
 pub enum Reply {
     Decode(Vec<u8>),
     Exit(i32),
@@ -56,7 +59,7 @@ pub struct Method {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16c758e6baf1d53e7a8dc5ceccc63d2c949d1630371e55becf4521d914e391be Serialize the registry request and decode the query process response.
+// verus-boundary 3784b647ed0d2e27d66e99d5687975ac17a400e559511a339c3a138f46218c35 Bind the registry JSON and observed process to one chrono-bulk exchange. Decode after registration_reply selects success.
 pub(crate) fn query<T: DeserializeOwned>(
     view: &str,
     projects: &Value,
@@ -72,10 +75,25 @@ pub(crate) fn query<T: DeserializeOwned>(
     let path = runner_directory
         .to_str()
         .ok_or("invalid runner directory")?;
-    let env = BTreeMap::from([("PATH".into(), path.into())]);
-    let (code, stdout, stderr) = run("chrono-judge-registration", view, env, &bytes)?;
+    let mut env = BTreeMap::from([("PATH".into(), path.into())]);
+    let exchange = chrono_bulk::Exchange::new(
+        view,
+        &bytes,
+        PROJECTS_BYTES,
+        PROJECTS_BYTES,
+        PROJECTS_BYTES,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    exchange.configure(&mut env);
+    let (code, stdout, stderr) = run(
+        "chrono-judge-registration",
+        view,
+        env,
+        exchange.input(&bytes),
+    )?;
+    drop(bytes);
     match registration_reply(code, stdout, stderr) {
-        Reply::Decode(bytes) => serde_json::from_slice(&bytes)
+        Reply::Decode(output) => serde_json::from_slice(&exchange.finish(output)?)
             .map_err(|error| format!("invalid {view} response: {error}")),
         Reply::Exit(status) => Err(format!("chrono-judge-registration {view} exited {status}")),
         Reply::Diagnostic(bytes) => {

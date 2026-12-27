@@ -484,7 +484,7 @@ pub fn run_process_observed_forwarded_for(
 #[cfg(not(verus_keep_ghost))]
 /// A caller with an explicit host tool environment can select the installed owner independently
 /// of PATH supplied to the business child.
-// verus-boundary 52b001b02f46f713cfb46658dba221ea53bec1b916e2078547557549d4f73ada Supply native program lookup, stream forwarding and process observation.
+// verus-boundary d056fbb58ed75c0498125deebecc6ff5c3fd20748a2b16135125895f0a5a5680 Supply native program lookup, stream forwarding and process observation.
 pub(crate) fn observe_with_search(
     root: &Path,
     spec: &CommandSpec,
@@ -502,6 +502,7 @@ pub(crate) fn observe_with_search(
     header.push(b'\n');
     let mut child = Command::new(runner)
         .arg("observed-command-v1")
+        .env_remove(chrono_bulk::ENV)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
