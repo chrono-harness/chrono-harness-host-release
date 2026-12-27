@@ -12927,6 +12927,310 @@ mod preview_native {
         }
     }
 
+    // A valid original reaches the checks after read_at. Keep the process
+    // observations and frontend query independent of the production reader.
+    fn passed_original(
+        root: &Path,
+        report: &mut Value,
+        calls: &mut Vec<Value>,
+        build: bool,
+        fault: &str,
+    ) -> Value {
+        use super::installation_original as store;
+        let id = if build { "build" } else { "verify" };
+        let dir = root.join("package/originals").join(id);
+        let front = dir.join("frontend");
+        fs::create_dir_all(&front).unwrap();
+        let selected = &report["selected"][id];
+        let run = selected["run_id"].as_str().unwrap();
+        let producer = if fault == "frontend" {
+            "another"
+        } else {
+            "producer"
+        };
+        let job = |name: &str| json!({"kind":"github","job":name,"run_id":run,"attempt":"1"});
+        let mut context = report["context"].clone();
+        if run == "18" {
+            let release = &report["retained_origins"]["compile"]["release"];
+            context["release_identity"] = release.clone();
+            context["source_commit"] = release["source_commit"].clone();
+            context["source_tree"] = release["source_tree"].clone();
+        }
+        let commit = context["source_commit"].as_str().unwrap();
+        let tree = context["source_tree"].as_str().unwrap();
+        let source = json!({"commit":commit,"tree":tree,"dirty":false,"error":null});
+        let executable = &context["producer"];
+        let manifest = json!({"schema":"chrono-release-frontend/v1","lineage":job(producer),
+            "system":"Linux","machine":"x64","source":source,"executable":executable,
+            "archive":{"path":"executable.tar"},"bootstrap":store(&front,"original.json",b"{}")});
+        let path = ".chrono-harness/bin/chrono-host-release";
+        let summary = json!({"destinations":[path],"installed":[{"path":path,"sha256":executable["sha256"]}],"streams":[]});
+        if fault != "frontend" {
+            calls.push(json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
+                "stdin":{"operation":"retained","profile":PROFILE,"platform":{"system":"Linux","machine":"x64"},
+                "source":source,"report":"{}","directory":front,"revision":{"commit":commit,"tree":tree}},
+                "stdout":summary.to_string(),"stderr":"failed query\n","exit":if fault=="query" {7} else {0}}));
+        }
+        let mut needs = json!({(producer):{"result":"success","outputs":{"artifact_id":"33","run_id":run,"attempt":"1"}}});
+        let mut record = json!({"schema":"chrono-release-unit/v1","status":"passed","failure":null,
+            "context":context,"lineage":job(selected["job"].as_str().unwrap()),
+            "unit":release_inputs().recipe.units[if build {0} else {1}].value(),
+            "started_ns":1,"finished_ns":2,"selected":{},
+            "frontend_selection":{"job":producer,"artifact_id":"33","run_id":run,"attempt":"1"},
+            "frontend_input":store(&dir,"frontend/frontend.json",manifest.to_string().as_bytes())});
+        let mut tools = json!({});
+        for name in if build {
+            &["git", "rustup", "cargo", "rustc"][..]
+        } else {
+            &["git", "check"][..]
+        } {
+            tools[name] = json!({"path":format!("/{name}"),"sha256":sha(name.as_bytes()),"mode":493,"size":4});
+        }
+        record["execution_tools"] = tools.clone();
+        let mut processes = Vec::new();
+        let empty = store(&dir, "empty", b"");
+        let mut observe = |phase: &str, args: &[&str], text: &str| {
+            let out = store(
+                &dir,
+                &format!("stream-{}", processes.len()),
+                text.as_bytes(),
+            );
+            processes
+                .push(json!({"phase":phase,"argv":args,"exit_code":0,"stdout":out,"stderr":empty}));
+        };
+        for phase in ["source-identity", "source-final"] {
+            observe(phase, &["/git", "rev-parse", "HEAD"], commit);
+        }
+        for phase in ["source-tree", "tree-final"] {
+            observe(phase, &["/git", "rev-parse", "HEAD^{tree}"], tree);
+        }
+        for phase in ["source-clean", "source-clean-final"] {
+            observe(
+                phase,
+                &["/git", "status", "--porcelain", "--untracked-files=normal"],
+                "",
+            );
+        }
+        if build {
+            let asset =
+                json!({"path":"out/tool","size":4,"sha256":sha(b"tool"),"mode":493,"error":null});
+            record["assets"] = json!({"tool":asset});
+            observe(
+                "toolchain-install",
+                &[
+                    "/rustup",
+                    "toolchain",
+                    "install",
+                    "1.100.1",
+                    "--profile",
+                    "minimal",
+                ],
+                "",
+            );
+            let mut versions = json!({});
+            for name in ["cargo", "rustc"] {
+                let version = format!("{name} 1.100.1 (fixture)");
+                let exe = format!("/{name}");
+                observe(
+                    "compiler-executable",
+                    &["/rustup", "which", "--toolchain", "1.100.1", name],
+                    &exe,
+                );
+                observe("compiler-version", &[&exe, "--version"], &version);
+                versions[name] = json!(version);
+            }
+            record["toolchain"] = json!({"tools":tools,"versions":versions,
+                "active_compilers":{"cargo":tools["cargo"],"rustc":tools["rustc"]}});
+            observe(
+                "build",
+                &[
+                    "/cargo",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--manifest-path",
+                    "Cargo.toml",
+                ],
+                "",
+            );
+        } else {
+            needs["compile"] = json!({"result":"success","outputs":{"artifact_id":"31","run_id":"29","attempt":"1"}});
+            record["selected"]["build"] = report["selected"]["build"].clone();
+            record["assets"] = report["assets"].clone();
+            record["action_tool"] = json!("check");
+            let source = &report["assets"]["tool"]["identity"];
+            let mut destination = source.clone();
+            destination["path"] = json!("bin/tool");
+            let rows = ["staged","before-verification","after-verification"].map(|phase|
+                json!({"phase":phase,"matches":true,"operation":if phase=="staged" {None} else {Some("check")},
+                    "files":[source,destination]}));
+            record["consumer_staging"]["observations"] = json!(rows);
+            if fault == "consumer" {
+                record["consumer_staging"]["observations"][2]["matches"] = json!(false);
+            }
+            observe("verification", &["/check"], "");
+            processes.last_mut().unwrap()["operation"] = json!("check");
+        }
+        record["processes"] = json!(processes);
+        record["dependency_input"] = store(&dir, "dependencies", needs.to_string().as_bytes());
+        let declared = store(&dir, "receipt.json", record.to_string().as_bytes());
+        let lineage = json!({"identity":record["assets"]["tool"],"selection":selected,
+            "receipt_sha256":declared["sha256"]});
+        report["originals"][id]["receipt.json"] = declared;
+        lineage
+    }
+
+    fn prior_receipts(root: &Path, fault: &str) -> (Value, Value) {
+        let mut request = inputs(root, "file:notes", OLD, "file:notes");
+        mock(root, "chrono-host-bootstrap");
+        let inherited = matches!(fault, "frontend" | "pin");
+        snapshots(
+            root,
+            "test",
+            if inherited {
+                "macos-latest"
+            } else {
+                "ubuntu-latest"
+            },
+            false,
+        );
+        previous_package(
+            root,
+            &mut request,
+            if inherited { "other-tree" } else { "producer" },
+        );
+        let path = root.join("package/receipt.json");
+        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        report["context"]["producer"] =
+            json!({"path":"release","size":4,"mode":493,"sha256":sha(b"exec")});
+        let mock_path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&mock_path).unwrap()).unwrap();
+        if fault == "frontend" {
+            // The older producer was built with a different registered frontend.
+            let tree = "f".repeat(40);
+            let release = &mut report["retained_origins"]["compile"]["release"];
+            release["source_commit"] = json!(MIDDLE);
+            release["source_tree"] = json!(tree);
+            for (key, mut reply) in script.as_object().unwrap().clone() {
+                if key.contains(OLD_TREE) {
+                    if key.contains(&format!("{OLD_TREE}:{CONFIG}")) {
+                        let mut recipe: Value =
+                            serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+                        recipe["native_frontends"]["test"]["job"] = json!("another");
+                        reply["stdout"] = json!(recipe.to_string());
+                    }
+                    script[key.replace(OLD_TREE, &tree)] = reply;
+                } else if key.contains(&format!("{OLD}^{{tree}}")) {
+                    reply["stdout"] = json!(format!("{tree}\n"));
+                    script[key.replace(OLD, MIDDLE)] = reply;
+                }
+            }
+        }
+        let calls = script["sequence"].as_array_mut().unwrap();
+        if inherited {
+            calls.extend_from_within(..1);
+        }
+        let lineage = passed_original(root, &mut report, calls, true, fault);
+        report["assets"]["tool"] = lineage;
+        // Compound failures distinguish the frontend, receipt and member priorities.
+        report["package"]["assets"]["tool"]["mode"] = json!(if matches!(
+            fault,
+            "mode" | "frontend" | "query" | "pin" | "declared"
+        ) {
+            420
+        } else {
+            493
+        });
+        if !inherited {
+            passed_original(root, &mut report, calls, false, fault);
+        }
+        match fault {
+            "frontend" | "query" | "pin" | "declared" => report["originals"]["build"] = json!({}),
+            "identity" => report["assets"]["tool"]["identity"]["path"] = json!("other"),
+            "digest" => report["assets"]["tool"]["receipt_sha256"] = json!(null),
+            "selection" => report["assets"]["tool"]["selection"]["artifact_id"] = json!("99"),
+            _ => (),
+        }
+        fs::write(mock_path, script.to_string()).unwrap();
+        fs::write(path, report.to_string()).unwrap();
+        (request, report)
+    }
+
+    #[test]
+    fn previous_build_checks_each_member_before_consumption() {
+        for fault in ["selection", "identity", "digest", "mode"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (request, _) = prior_receipts(&root, fault);
+            rejected(
+                &root,
+                &request,
+                "previous platform member differs from its producer: tool",
+                "10",
+            );
+        }
+    }
+
+    #[test]
+    fn previous_frontend_and_receipt_fail_before_asset_checks() {
+        for (fault, first, calls) in [
+            (
+                "frontend",
+                "previous unit consumed another platform frontend",
+                "10",
+            ),
+            (
+                "query",
+                "bootstrap original report exited 7: failed query",
+                "10",
+            ),
+            (
+                "pin",
+                "retained receipt differs from its original collector",
+                "11",
+            ),
+            (
+                "declared",
+                "original receipt disagrees with previous collector: compile",
+                "10",
+            ),
+            (
+                "consumer",
+                "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs",
+                "11",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (request, _) = prior_receipts(&root, fault);
+            rejected(&root, &request, first, calls);
+        }
+    }
+
+    #[test]
+    fn previous_verified_units_deliver_both_original_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (request, report) = prior_receipts(&root, "ok");
+        let out = invoke(&root, &request);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "11");
+        let plan: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
+        let mut wanted = json!({});
+        for (unit, job) in [("build", "compile"), ("verify", "verify_job")] {
+            let bytes = fs::read(
+                root.join("package/originals")
+                    .join(unit)
+                    .join("receipt.json"),
+            )
+            .unwrap();
+            wanted[job] = json!({"selection":report["selected"][unit],"receipt_sha256":sha(&bytes),
+                "release":request["previous"],"collector":request["previous_package"]["selection"]});
+        }
+        assert_eq!(plan["validated_originals"], wanted);
+    }
+
     #[test]
     fn previous_public_names_are_indexed_in_order_before_package_lookup() {
         let missing = "missing public asset name";

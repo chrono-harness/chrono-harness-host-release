@@ -7,7 +7,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::super::{
     delivery,
-    receipt::{Field, bound_source},
+    receipt::{Content, Field, bound_source},
     roadmap, same_text, workflow_identity as identity,
 };
 #[cfg(not(verus_keep_ghost))]
@@ -15,7 +15,7 @@ use crate::identity;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{
     delivery,
-    receipt::{Field, bound_source},
+    receipt::{Content, Field, bound_source},
     roadmap, same_text,
 };
 use vstd::hash_map::StringHashMap;
@@ -525,6 +525,105 @@ pub fn requires_build(platform: bool, current_changed: bool, previous_changed: b
 pub fn retained_asset(receipt: bool, selection: bool, identity: bool, bytes: bool) -> (ok: bool)
     ensures ok == (receipt && selection && identity && bytes),
 { receipt && selection && identity && bytes }
+
+/// Only query metadata for the platform frontend, at the producer's revision.
+pub(crate) fn original_frontend<'a,T,F>(declared:&str, platform:&str,
+    commit:&'a str, tree:&'a str, seconds:u64, validate:F) -> (out:Result<T,String>)
+    where F:FnOnce(Option<(&'a str,&'a str)>,u64)->Result<T,String>,
+    requires declared@ == platform@ ==> validate.requires((Some((commit,tree)),seconds)),
+    ensures if declared@ != platform@ {
+        out matches Err(e) && e@ == "previous unit consumed another platform frontend"@
+    } else { validate.ensures((Some((commit,tree)),seconds),out) },
+{
+    if !same_text(declared,platform) {
+        return Err("previous unit consumed another platform frontend".to_string());
+    }
+    validate(Some((commit,tree)),seconds)
+}
+
+/// Keep the collector's usage, the producer's identity and the packaged
+/// content separate. Content is (sha256, size, mode), without the path.
+pub(crate) struct OriginalMember<'a,T> {
+    pub receipt: Option<&'a str>,
+    pub selection: &'a T,
+    pub selected: T,
+    pub identity: &'a T,
+    pub expected: &'a T,
+    pub original: Content<'a,T>,
+    pub packaged: Content<'a,T>,
+}
+
+pub(crate) open spec fn matches_member<T:Field>(m:OriginalMember<T>, actual:&str) -> bool {
+    delivery::text_pair((m.receipt,actual)) && m.selection.equals(&m.selected)
+        && m.identity.equals(m.expected) && m.original.0.equals(m.packaged.0)
+        && m.original.1.equals(m.packaged.1) && m.original.2.equals(m.packaged.2)
+}
+
+/// After read_at, check both pins before inspecting a named member or
+/// checking consumption. Only deliver the receipt digest for this unit.
+pub(crate) fn accept_original<'a,T:Field+'a,V,A,C>(job:&str, inherited:Option<&str>,
+    path:Option<&str>, digest:Option<&str>, actual:&'a str, verified:&'a V,
+    asset:Option<&'a str>, inspect:A, consume:C) -> (out:Result<&'a str,String>)
+    where A:FnOnce(&'a V,&'a str)->OriginalMember<'a,T>, C:FnOnce(&'a V)->Result<(),String>,
+    requires
+        (inherited matches Some(pin) ==> pin@ == actual@)
+            && delivery::text_pair((path,"receipt.json")) && delivery::text_pair((digest,actual))
+            ==> match asset {
+                Some(name) => inspect.requires((verified,name)),
+                None => consume.requires((verified,)),
+            },
+    ensures
+        if inherited matches Some(pin) && pin@ != actual@ {
+            out matches Err(e) && e@ == "retained receipt differs from its original collector"@
+        } else if !delivery::text_pair((path,"receipt.json")) || !delivery::text_pair((digest,actual)) {
+            out matches Err(e) && e@ == "original receipt disagrees with previous collector: "@ + job@
+        } else {
+            match asset {
+                Some(name) => exists|m:OriginalMember<'a,T>| #[trigger] inspect.ensures((verified,name),m)
+                    && (if matches_member(m,actual) { out == Ok(actual) } else {
+                        out matches Err(e) && e@ == "previous platform member differs from its producer: "@ + name@
+                    }),
+                None => match out {
+                    Ok(value) => value == actual && consume.ensures((verified,),Ok(())),
+                    Err(e) => consume.ensures((verified,),Err(e)),
+                },
+            }
+        },
+{
+    match retained_receipt(inherited,path,digest,actual) {
+        Err(ReceiptError::Inherited) => {
+            return Err("retained receipt differs from its original collector".to_string());
+        },
+        Err(ReceiptError::Declared) => {
+            let mut message = "original receipt disagrees with previous collector: ".to_string();
+            message.push_str(job);
+            return Err(message);
+        },
+        Ok(()) => (),
+    }
+    if let Some(name) = asset {
+        let m = inspect(verified,name);
+        assert(inspect.ensures((verified,name),m));
+        let ok = retained_asset(
+            delivery::text_fields(&[(m.receipt,actual)]),
+            m.selection.agrees(&m.selected),
+            m.identity.agrees(m.expected),
+            m.original.0.agrees(m.packaged.0) && m.original.1.agrees(m.packaged.1)
+                && m.original.2.agrees(m.packaged.2),
+        );
+        assert(ok == matches_member(m,actual));
+        if !ok {
+            let mut message = "previous platform member differs from its producer: ".to_string();
+            message.push_str(name);
+            return Err(message);
+        }
+    } else {
+        let result = consume(verified);
+        assert(consume.ensures((verified,),result));
+        result?;
+    }
+    Ok(actual)
+}
 
 pub fn inherited_origin(selected: bool, preview: bool, job: bool, run: bool) -> (valid: bool)
     ensures valid == (selected && preview && job && run),
@@ -1611,7 +1710,7 @@ mod native {
         Ok(release)
     }
 
-    // verus-boundary 1762c8e30c345d548e906a17c772bd6e8754709af249f2a9a65cdc4f28ac0888 Read packages, project selection and context facts to unit_source, supply filesystem and cached recipe reads, then verify and store each returned source by job.
+    // verus-boundary 0189df78b54405b800259c481730675f5e34b3a36cd2a2e2bfd812f87b904543 Supply package and receipt reads to unit_source and original_frontend, project JSON for accept_original and store the accepted digest by job.
     fn retained_origins(
         root: &Path,
         config: &crate::delivery::Config,
@@ -1802,63 +1901,50 @@ mod native {
                     unit,
                     &selected,
                     |directory, declared, source, selection| {
-                        if !super::same_text(&declared.job, &frontend.job) {
-                            return Err("previous unit consumed another platform frontend".into());
-                        }
-                        crate::frontend::validate_producer_metadata(
-                            root,
-                            directory,
-                            declared,
-                            &native,
-                            source,
-                            selection,
-                            Some((&release.source_commit, &release.source_tree)),
+                        super::original_frontend(
+                            &declared.job,
+                            &frontend.job,
+                            &release.source_commit,
+                            &release.source_tree,
                             loaded.recipe.limits.unit_seconds,
+                            |revision, seconds| {
+                                crate::frontend::validate_producer_metadata(
+                                    root, directory, declared, &native, source, selection,
+                                    revision, seconds,
+                                )
+                            },
                         )
                     },
                 )?;
                 let declaration = &report["originals"][unit.id()]["receipt.json"];
-                match super::retained_receipt(
+                let receipt_sha256 = super::accept_original(
+                    job,
                     pin,
                     declaration["path"].as_str(),
                     declaration["sha256"].as_str(),
                     &verified.sha256,
-                ) {
-                    Err(super::ReceiptError::Inherited) => {
-                        return Err("retained receipt differs from its original collector".into());
-                    }
-                    Err(super::ReceiptError::Declared) => {
-                        return Err(format!(
-                            "original receipt disagrees with previous collector: {job}"
-                        ));
-                    }
-                    Ok(()) => (),
-                }
-                if let Some(asset) = unit.asset() {
-                    let expected = &verified.receipt["assets"][asset];
-                    let packaged = &report["package"]["assets"][asset];
-                    let used = &report["assets"][asset];
-                    if !super::retained_asset(
-                        used["receipt_sha256"] == verified.sha256,
-                        used["selection"] == serde_json::json!(selected),
-                        used["identity"] == *expected,
-                        super::retained_fields(&[
-                            (&expected["sha256"], &packaged["sha256"]),
-                            (&expected["size"], &packaged["size"]),
-                            (&expected["mode"], &packaged["mode"]),
-                        ]),
-                    ) {
-                        return Err(format!(
-                            "previous platform member differs from its producer: {asset}"
-                        ));
-                    }
-                } else {
-                    receipt::verify_consumption(loaded, &verified, &report["assets"])?;
-                }
+                    &verified,
+                    unit.asset(),
+                    |original, asset| {
+                        let expected = &original.receipt["assets"][asset];
+                        let packaged = &report["package"]["assets"][asset];
+                        let used = &report["assets"][asset];
+                        super::OriginalMember {
+                            receipt: used["receipt_sha256"].as_str(),
+                            selection: &used["selection"],
+                            selected: serde_json::json!(selected),
+                            identity: &used["identity"],
+                            expected,
+                            original: receipt::content(expected),
+                            packaged: receipt::content(packaged),
+                        }
+                    },
+                    |original| receipt::verify_consumption(loaded, original, &report["assets"]),
+                )?;
                 Ok((
                     previous_sources,
                     serde_json::json!({
-                        "selection": selected, "receipt_sha256": verified.sha256,
+                        "selection": selected, "receipt_sha256": receipt_sha256,
                         "release": release,
                         "collector": collector,
                     }),

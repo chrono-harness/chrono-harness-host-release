@@ -716,6 +716,71 @@ fn public_size_and_receipt_identity_are_independent() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn previous_frontend_binds_revision_before_metadata(failed:bool) {
+    use policy::recipe::preview::original_frontend;
+    proof { reveal_strlit("other"); reveal_strlit("producer"); }
+    let wrong = original_frontend("other","producer","commit","tree",60,
+        |_:Option<(&str,&str)>,_:u64| -> (r:Result<u8,String>) requires false { Ok(0u8) });
+    assert(wrong matches Err(e) && e@ == "previous unit consumed another platform frontend"@);
+    let result = original_frontend("producer","producer","commit","tree",60,
+        |rev:Option<(&str,&str)>,seconds:u64| -> (r:Result<u8,String>)
+            requires rev == Some(("commit","tree")), seconds == 60,
+            ensures if failed { r matches Err(e) && e@ == "query"@ } else { r == Ok(7u8) }
+            { if failed { Err("query".to_string()) } else { Ok(7u8) } });
+    assert(failed ==> (result matches Err(e) && e@ == "query"@));
+    assert(!failed ==> result == Ok(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn previous_pin_precedes_declaration_and_both_precede_member(stale:bool,
+    unused:policy::recipe::preview::OriginalMember<ToolField>) {
+    use policy::recipe::preview::{accept_original,OriginalMember};
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let result = accept_original("compile",if stale { Some("b") } else { None },
+        None,None,"a",&1u8,Some("tool"),
+        |_:&u8,_:&str| -> (m:OriginalMember<ToolField>) requires false { unused },
+        |_:&u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(stale ==> (result matches Err(e) && e@ == "retained receipt differs from its original collector"@));
+    assert(!stale ==> (result matches Err(e) && e@ == "original receipt disagrees with previous collector: "@ + "compile"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn previous_member_checks_packaged_mode_and_delivers_digest(mode:u8) {
+    use policy::recipe::preview::{accept_original,OriginalMember};
+    let member = OriginalMember {
+        receipt:Some("digest"), selection:&ToolField(1), selected:ToolField(1),
+        identity:&ToolField(2), expected:&ToolField(2),
+        original:(&ToolField(3),&ToolField(4),&ToolField(5)),
+        packaged:(&ToolField(3),&ToolField(4),&ToolField(mode)),
+    };
+    let ghost expected = member;
+    let result = accept_original("compile",Some("digest"),Some("receipt.json"),Some("digest"),
+        "digest",&7u8,Some("tool"),
+        |original:&u8,name:&str| -> (m:OriginalMember<ToolField>)
+            requires *original == 7, name == "tool",
+            ensures m == expected,
+            { member },
+        |_:&u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(mode == 5 ==> result == Ok("digest"));
+    assert(mode != 5 ==> (result matches Err(e) && e@ == "previous platform member differs from its producer: "@ + "tool"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn previous_verifier_delivers_consumption_error_or_digest(failed:bool,
+    unused:policy::recipe::preview::OriginalMember<ToolField>) {
+    use policy::recipe::preview::{accept_original,OriginalMember};
+    let result = accept_original("verify",None,Some("receipt.json"),Some("digest"),
+        "digest",&9u8,None,
+        |_:&u8,_:&str| -> (m:OriginalMember<ToolField>) requires false { unused },
+        |original:&u8| -> (r:Result<(),String>)
+            requires *original == 9,
+            ensures if failed { r matches Err(e) && e@ == "staging"@ } else { r == Ok(()) }
+            { if failed { Err("staging".to_string()) } else { Ok(()) } });
+    assert(failed ==> (result matches Err(e) && e@ == "staging"@));
+    assert(!failed ==> result == Ok("digest"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn unit_job_precedes_the_directory_and_direct_uses_the_package() {
     use policy::recipe::preview::{OriginalContext,unit_source};
     proof { reveal_strlit("compile"); reveal_strlit("verify"); }
