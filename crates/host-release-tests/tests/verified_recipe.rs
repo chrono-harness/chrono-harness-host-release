@@ -4162,6 +4162,115 @@ fn receipt_checks_both_recomputed_selections() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn consumption_accepts_only_the_verifiers_operation(swapped:bool) {
+    use policy::receipt::{check_consumption, Consumption, StagedFile, Observation};
+    proof { reveal_strlit("check"); reveal_strlit("other"); }
+    let op = if swapped { "other" } else { "check" };
+    let checked = check_consumption(Ok((op,Vec::new())),Some(0),Some(0),Some(&[1u8,2,3]),
+        |rows:Vec<Consumption<ToolField>>| -> (r:Result<Vec<StagedFile>,String>)
+            requires rows.len() == 0,
+            ensures r matches Ok(v) && v.len() == 0 { Ok(Vec::new()) },
+        |_:&[u8]| -> (r:Result<Vec<Observation>,String>)
+            ensures r matches Ok(v) && v.len() == 3
+                && v@[0].phase == Some("staged") && v@[0].null_operation
+                && v@[1].phase == Some("before-verification") && v@[1].operation == Some("check")
+                && v@[2].phase == Some("after-verification") && v@[2].operation == Some("check")
+                && forall|i:int| 0 <= i < 3 ==> v@[i].matches == Some(true) && v@[i].files.len() == 0,
+            {
+                Ok(vec![
+                    Observation { phase:Some("staged"), matches:Some(true),
+                        operation:None, null_operation:true, files:Vec::new() },
+                    Observation { phase:Some("before-verification"), matches:Some(true),
+                        operation:Some("check"), null_operation:false, files:Vec::new() },
+                    Observation { phase:Some("after-verification"), matches:Some(true),
+                        operation:Some("check"), null_operation:false, files:Vec::new() },
+                ])
+            });
+    if swapped {
+        assert(checked matches Err(e) && e@ == "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs"@);
+    } else { assert(checked == Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn consumption_looks_up_the_asset_and_the_producer_separately(build:&policy::recipe::Unit)
+    requires build matches policy::recipe::Unit::Build{asset,..} && asset@ == "tool"@,
+{
+    use policy::receipt::{Lookups,resolve_need};
+    use policy::recipe::Unit;
+    let lineage = ToolField(11);
+    let choice = ToolField(22);
+    let name = "builder".to_string();
+    let facts = Lookups {
+        unit: |_:&str| -> (r:Result<&Unit,String>) ensures r == Ok(build) { Ok(build) },
+        lineage: |_:&str| -> (r:Option<(&ToolField,&ToolField)>)
+            ensures r == Some((&lineage,&choice)) { Some((&lineage,&choice)) },
+        used: |key:&str| -> (r:Option<(&str,&ToolField)>)
+            ensures if key@ == "tool"@ { r == Some(("tool",&lineage)) } else { r == None }
+            { if policy::same_text(key,"tool") { Some(("tool",&lineage)) } else { None } },
+        selected: |key:&str| -> (r:Option<(&str,&ToolField)>)
+            ensures if key@ == "builder"@ { r == Some(("builder",&choice)) } else { r == None }
+            { if policy::same_text(key,"builder") { Some(("builder",&choice)) } else { None } },
+    };
+    let row = resolve_need(&facts,&name);
+    assert(row matches Ok(v) && v.producer@ == "builder"@ && v.asset@ == "tool"@
+        && v.lineage.0 == 11 && v.selection.0 == 22
+        && v.used == Some(("tool",&lineage)) && v.selected == Some(("builder",&choice)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn consumption_returns_the_first_recipe_error() {
+    use policy::receipt::{Lookups, Consumption, resolve_inputs, resolved_prefix, resolved};
+    use policy::recipe::Unit;
+    let needs = vec!["z".to_string(),"a".to_string()];
+    let verify = Unit::Verify { id:String::new(), operation:"check".to_string(),
+        rust_toolchain:false, needs, handoff:String::new() };
+    let facts = Lookups {
+        unit: |id:&str| -> (r:Result<&Unit,String>)
+            ensures r matches Err(e) && e@ == id@
+            { Err(id.to_string()) },
+        lineage: |_:&str| -> (r:Option<(&ToolField,&ToolField)>) ensures r == None { None },
+        used: |_:&str| -> (r:Option<(&str,&ToolField)>) ensures r == None { None },
+        selected: |_:&str| -> (r:Option<(&str,&ToolField)>) ensures r == None { None },
+    };
+    let result = resolve_inputs(&verify,&facts);
+    assert forall|p:Seq<Consumption<ToolField>>| #[trigger] resolved_prefix(&facts,needs@,p)
+        implies p.len() == 0 by {
+        if p.len() > 0 { assert(resolved(&facts,&needs@[0],Ok(p[0]))); }
+    }
+    if let Ok((_,rows)) = &result {
+        assert(resolved_prefix(&facts,needs@,rows@));
+    }
+    assert(result matches Err(e) && e@ == "z"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn consumption_delivers_lookup_then_mapping_then_staging_errors() {
+    use policy::receipt::{check_consumption, Consumption, StagedFile, Observation};
+    let never = |_:Vec<Consumption<ToolField>>| -> (r:Result<Vec<StagedFile>,String>)
+        requires false { Ok(Vec::new()) };
+    let skipped = |_:&[u8]| -> (r:Result<Vec<Observation>,String>)
+        requires false { Ok(Vec::new()) };
+    let failed = check_consumption(Err("unit".to_string()),None,None,None,never,skipped);
+    assert(failed matches Err(e) && e@ == "unit"@);
+    let wrong = check_consumption(Ok(("op",Vec::new())),Some(0),Some(1),None,never,skipped);
+    assert(wrong matches Err(e)
+        && e@ == "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"@);
+    let missing = check_consumption(Ok(("op",Vec::new())),Some(0),Some(0),None,never,skipped);
+    assert(missing matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing consumer staging observations"@);
+    let files = check_consumption(Ok(("op",Vec::new())),Some(0),Some(0),Some(&[9u8]),
+        |_:Vec<Consumption<ToolField>>| -> (r:Result<Vec<StagedFile>,String>)
+            ensures r matches Err(e) && e@ == "source"@ { Err("source".to_string()) },skipped);
+    assert(files matches Err(e) && e@ == "source"@);
+    let decode = check_consumption(Ok(("op",Vec::new())),Some(0),Some(0),Some(&[9u8]),
+        |_:Vec<Consumption<ToolField>>| -> (r:Result<Vec<StagedFile>,String>)
+            ensures r matches Ok(v) && v.len() == 0 { Ok(Vec::new()) },
+        |bytes:&[u8]| -> (r:Result<Vec<Observation>,String>)
+            requires bytes.len() == 1 && bytes@[0] == 9,
+            ensures r matches Err(e) && e@ == "decode"@ { Err("decode".to_string()) });
+    assert(decode matches Err(e) && e@ == "decode"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn verifier_checks_every_producer_and_asset() {
     use policy::receipt::{Consumption, associated, verifier_inputs};
     proof {
