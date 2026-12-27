@@ -96,7 +96,7 @@ pub struct Summary {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75f497418f636b37d0ee438aa268219348e7e16eaa80a860c3aeaf4952598ebc Run the configured bootstrap process and deserialize its platform report.
+// verus-boundary 795ee2b8bc9e5452d36701361053d948035670e84a969fa665cbe24b28176fcf Bind the installed bootstrap process to one chrono-bulk exchange and deserialize only after report_reply accepts the observed result.
 pub fn query<T: DeserializeOwned>(
     root: &Path,
     environment: &Environment,
@@ -123,21 +123,31 @@ pub fn query<T: DeserializeOwned>(
         .clone();
     let exe = crate::files::resolve_program(root, "chrono-host-bootstrap", Some(&search))?;
     let digest = crate::files::file_identity(&exe)?.0;
+    let operation = "original-report-v1";
+    let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    let exchange = chrono_bulk::Exchange::new(
+        operation,
+        &bytes,
+        crate::observed::MAX_OUTPUT_BYTES as u64,
+        crate::observed::MAX_OUTPUT_BYTES as u64,
+        chrono_bulk::MAX_BYTES,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    exchange.configure(&mut env);
     let spec = crate::observed::CommandSpec {
         program: exe
             .to_str()
             .ok_or("bootstrap executable path must be UTF-8")?
             .into(),
-        args: vec!["original-report-v1".into()],
+        args: vec![operation.into()],
         env,
         timeout_seconds,
         output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
     };
-    let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
     let result = crate::observed::observe_with_search(
         root,
         &spec,
-        &bytes,
+        exchange.input(&bytes),
         &digest,
         std::time::Duration::from_secs(timeout_seconds),
         Some(&search),
@@ -146,6 +156,7 @@ pub fn query<T: DeserializeOwned>(
             stderr: &mut std::io::sink(),
         },
     )?;
+    drop(bytes);
     match report_reply(
         result.failure,
         result.exit_code,
@@ -154,7 +165,7 @@ pub fn query<T: DeserializeOwned>(
         result.stdout_complete,
         result.stderr_complete,
     ) {
-        ReportReply::Decode(bytes) => crate::codec::decode(&bytes),
+        ReportReply::Decode(bytes) => crate::codec::decode(&exchange.finish(bytes)?),
         ReportReply::ObservationFailure(message) => Err(message),
         ReportReply::Unsuccessful(status, stderr) => Err(format!(
             "bootstrap original report exited {status}: {}",

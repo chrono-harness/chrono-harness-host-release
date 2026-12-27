@@ -3,6 +3,18 @@
   "repository": "chrono-harness/chrono-harness-host-release",
   "requirements": [
     {
+      "id": "host-release/registration-transport",
+      "title": "验证登记响应和构建原件",
+      "behavior": "使用一次受观察的 execution-methods、test-owners 或 original-report-v1 查询，进程成功终结后才核验原始响应。",
+      "acceptance": [
+        "保留项目输入 64 MiB 限额。每个方向单独选择通道，低于 64 MiB 时使用管道，达到或超过阈值时使用可核验文件。响应上限为 256 MiB。",
+        "保留观测到的子进程失败和诊断。缺失或不符的回执不能提供方法或测试归属。",
+        "Bootstrap 的 original-report-v1 请求和响应分别选用管道，达到 64 MiB 时转用可核验文件，最多各 256 MiB。接收报告前先检查进程成功终结且双流完整。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-release/issues/461"]
+    },
+    {
       "id": "host-release/product-release-identity",
       "title": "从产品版本追到发行资产和安装结果",
       "behavior": "每个产品独立发行。维护者从公开版本定位对应 GitHub 原始 run/attempt、固定源码、实际发布资产与安装记录，并据此确认该版本交付的功能。",
