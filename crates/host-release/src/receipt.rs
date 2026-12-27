@@ -1,6 +1,7 @@
 //! 发布回执的消费边界：当前结果选原生产者，再核原始字节与实际操作。
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
+use vstd::hash_map::StringHashMap;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -8,8 +9,9 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    DependencyResult, delivery, execution, producer_lineage, recipe::Unit, same_text,
-    selected_producer, staging, transport,
+    DependencyResult, delivery, execution, producer_lineage,
+    recipe::{StageRow, Unit},
+    same_text, selected_producer, staging, transport,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{
@@ -314,6 +316,7 @@ pub(crate) fn check_source<'a,F>(commit: &'a str, tree: &'a str, inspect: F) -> 
     inspect("source-clean-final",None)
 }
 
+#[derive(Clone, Copy)]
 pub struct StagedFile<'a> {
     pub path: &'a str,
     pub digest: Option<&'a str>,
@@ -935,6 +938,180 @@ pub open spec fn trace_matches(rows:Seq<Observation>, op:&str, expected:Seq<Stag
         && observed(&rows[2],"after-verification",Some(op),expected)
 }
 
+/// Only the dependencies resolved for this verifier supply staging identities.
+/// Later entries replace earlier ones, as in the original ordered map.
+pub(crate) open spec fn asset_prefix<'a,T>(rows:Seq<Consumption<'a,T>>, n:int)
+    -> Map<Seq<char>,&'a T>
+    decreases n,
+{
+    if n <= 0 || n > rows.len() { Map::empty() }
+    else { asset_prefix(rows,n-1).insert(rows[n-1].asset@,rows[n-1].lineage) }
+}
+
+pub(crate) fn staging_assets<'a,T>(rows:&[Consumption<'a,T>]) -> (out:StringHashMap<&'a T>)
+    ensures out.well_formed(), out@ == asset_prefix(rows@,rows.len() as int),
+{
+    let mut assets = StringHashMap::new();
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), assets.well_formed(), assets@ == asset_prefix(rows@,i as int),
+        decreases rows.len()-i,
+    {
+        assets.insert(rows[i].asset.to_string(),rows[i].lineage);
+        i += 1;
+    }
+    assets
+}
+
+pub(crate) open spec fn projected<'a>(row:&StageRow, identity:Option<StagedFile<'a>>,
+    result:Result<Option<[StagedFile<'a>;2]>,String>) -> bool
+{
+    if identity matches Some(f) && f.clear && f.path@ == row.source@ {
+        result matches Ok(Some(pair)) && pair[0] == identity.unwrap()
+            && pair[1].path@ == row.destination@
+            && pair[1].digest == pair[0].digest && pair[1].size == pair[0].size
+            && pair[1].mode == pair[0].mode && pair[1].clear
+    } else {
+        result matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected build source differs from staging"@
+    }
+}
+
+/// An absent asset is unrelated. A selected asset with no source is invalid.
+/// Each selected destination carries the entire identity of its source.
+pub(crate) fn expected_pair<'a,T,F>(assets:&StringHashMap<&'a T>, row:&'a StageRow, read:F)
+    -> (out:Result<Option<[StagedFile<'a>;2]>,String>)
+    where F:FnOnce(&'a T)->Option<StagedFile<'a>>,
+    requires assets.well_formed(), assets@.contains_key(row.asset@)
+        ==> read.requires((assets@[row.asset@],)),
+    ensures if assets@.contains_key(row.asset@) {
+        exists|f:Option<StagedFile<'a>>|
+            #[trigger] read.ensures((assets@[row.asset@],),f) && projected(row,f,out)
+    } else { out == Ok(None) },
+{
+    let Some(asset) = assets.get(row.asset.as_str()) else { return Ok(None); };
+    let found = read(*asset);
+    assert(read.ensures((*asset,),found));
+    if let Some(source) = found {
+        if staging::selected_source(Some(source.path),row.source.as_str(),source.clear) {
+            let destination = StagedFile { path:row.destination.as_str(), ..source };
+            let pair = [source,destination];
+            assert(projected(row,found,Ok(Some(pair))));
+            return Ok(Some(pair));
+        }
+    }
+    let error = "E_RELEASE_RECEIPT: selected build source differs from staging".to_string();
+    assert(projected(row,found,Err(error)));
+    Err(error)
+}
+
+/// Stable path order makes the last occurrence the same one that a map
+/// insertion retains. Never collapse duplicates in the observed receipt.
+pub(crate) open spec fn plan_prefix<'a>(files:Seq<StagedFile<'a>>, n:int) -> Seq<StagedFile<'a>>
+    decreases n,
+{
+    if n <= 0 || n > files.len() { seq![] }
+    else {
+        let prefix = plan_prefix(files,n-1);
+        if n < files.len() && files[n-1].path@ == files[n].path@ { prefix }
+        else { prefix.push(files[n-1]) }
+    }
+}
+
+pub(crate) fn distinct_paths<'a>(mut files:Vec<StagedFile<'a>>) -> (out:Vec<StagedFile<'a>>)
+    ensures out@ == plan_prefix(files@,files.len() as int),
+{
+    let ghost original = files@;
+    let mut i = 0;
+    let mut kept = 0;
+    while i < files.len()
+        invariant kept <= i <= files.len(), files.len() == original.len(),
+            files@.take(kept as int) == plan_prefix(original,i as int),
+            forall|j:int| i <= j < files.len() ==> #[trigger] files@[j] == original[j],
+        decreases files.len() - i,
+    {
+        if i+1 == files.len() || !same_text(files[i].path,files[i+1].path) {
+            let ghost before = files@;
+            let current = files[i];
+            files[kept] = current;
+            assert(files@.take(kept+1) =~= before.take(kept as int).push(current));
+            kept += 1;
+        }
+        i += 1;
+    }
+    while files.len() > kept
+        invariant kept <= files.len(), files@.take(kept as int) == plan_prefix(original,original.len() as int),
+        decreases files.len() - kept,
+    {
+        let ghost before = files@;
+        files.pop();
+        assert(files@.take(kept as int) =~= before.take(kept as int));
+    }
+    assert(files@ =~= files@.take(kept as int));
+    files
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn bad_path<'a,T,F>(rows:&'a [T], read:F, prefix:Seq<StagedFile<'a>>,
+    bad:Option<StagedFile<'a>>) -> bool
+    where F:Fn(&'a T)->Option<StagedFile<'a>>,
+{
+    prefix.len() < rows.len() && read.ensures((&rows[prefix.len() as int],),bad)
+        && (bad is None || bad.unwrap().path@.len() == 0)
+        && forall|i:int| 0 <= i < prefix.len()
+            ==> #[trigger] read.ensures((&rows[i],),Some(prefix[i])) && prefix[i].path@.len() > 0
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn invalid_vector<'a,T,F>(rows:&'a [T], read:F) -> bool
+    where F:Fn(&'a T)->Option<StagedFile<'a>>,
+{
+    exists|p:Seq<StagedFile<'a>>,bad:Option<StagedFile<'a>>| #[trigger] bad_path(rows,read,p,bad)
+}
+
+/// Decode every file before checking the phase. Missing fields are ordered
+/// by the original vector, and repeated observations retain their multiplicity.
+pub(crate) fn observed_files<'a,T,F>(files:Option<&'a [T]>, read:F)
+    -> (out:Result<Vec<StagedFile<'a>>,String>)
+    where F:Fn(&'a T)->Option<StagedFile<'a>>,
+    requires forall|v:&'a T| #[trigger] read.requires((v,)),
+    ensures match files {
+        None => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing staging file vector"@,
+        Some(rows) => match out {
+            Ok(values) => values.len() == rows.len() && forall|i:int| 0 <= i < rows.len()
+                ==> #[trigger] read.ensures((&rows[i],),Some(values@[i])) && values@[i].path@.len() > 0,
+            Err(e) => e@ == "E_RELEASE_RECEIPT: missing path"@
+                && invalid_vector(rows,read),
+        },
+    },
+{
+    let Some(rows) = files else { return Err("E_RELEASE_RECEIPT: missing staging file vector".to_string()); };
+    let mut result = Vec::<StagedFile<'a>>::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len()
+        invariant files == Some(rows), i <= rows.len(), result.len() == i,
+            forall|v:&'a T| #[trigger] read.requires((v,)),
+            forall|j:int| 0 <= j < i ==> #[trigger] read.ensures((&rows[j],),Some(result@[j]))
+                && result@[j].path@.len() > 0,
+        decreases rows.len()-i,
+    {
+        let observed = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),observed));
+        let Some(file) = observed else {
+            assert(bad_path(rows,read,result@,observed));
+            assert(invalid_vector(rows,read));
+            return Err("E_RELEASE_RECEIPT: missing path".to_string());
+        };
+        if file.path.is_empty() {
+            assert(bad_path(rows,read,result@,observed));
+            assert(invalid_vector(rows,read));
+            return Err("E_RELEASE_RECEIPT: missing path".to_string());
+        }
+        result.push(file);
+        i += 1;
+    }
+    Ok(result)
+}
+
 /// File projection and JSON decoding can fail independently. Validate the
 /// selected sources before decoding snapshots, and decode all before judging.
 pub(crate) fn check_consumption<'a,T:Field,O,F,D>(
@@ -1014,7 +1191,7 @@ use crate::files::{file_identity, no_symlink_parents};
 use crate::verified_recipe::delivery::valid_digest as digest;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
-    recipe::{Loaded, Scope, Unit},
+    recipe::{Loaded, Scope, StageRow, Unit},
     staging, transport, verified_recipe as policy,
 };
 #[cfg(not(verus_keep_ghost))]
@@ -1543,7 +1720,7 @@ pub(crate) fn staged_file<'a>(path: &'a str, file: &'a Value) -> StagedFile<'a> 
 
 /// collector 核每项验证实际使用的资产向量，避免改换生产者后沿用旧成功。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 045bbf4e0c84b0f36226587888c027a5e8277744fe2b9167111cb32866d4b22e Supply recipe and JSON lookups for resolve_inputs. Project staged paths and sorted file observations for check_consumption.
+// verus-boundary e7cf986c9f31a547aaed397602b4b7a4f101ea2b50b597c5e93c34c631db43ea Supply recipe and JSON lookups for resolve_inputs. Decode file fields, flatten pairs and sort paths for distinct_paths and check_consumption.
 pub fn verify_consumption(
     loaded: &Loaded,
     verified: &Verified,
@@ -1567,6 +1744,8 @@ pub fn verify_consumption(
                 .map(|(key, v)| (key.as_str(), v))
         },
     };
+    let file: fn(&Value) -> Option<StagedFile> =
+        |value| value["path"].as_str().map(|path| staged_file(path, value));
     check_consumption(
         resolve_inputs(unit, &lookups),
         used.map(|m| m.len()),
@@ -1575,39 +1754,20 @@ pub fn verify_consumption(
             .as_array()
             .map(Vec::as_slice),
         |inputs| {
-            let expected_assets: BTreeMap<_, _> = inputs
-                .into_iter()
-                .map(|row| (row.asset, row.lineage))
-                .collect();
-            let mut expected_files = BTreeMap::new();
-            for row in &loaded.staging {
-                let Some(asset) = expected_assets.get(row.asset.as_str()) else {
-                    continue;
-                };
-                let identity = &asset["identity"];
-                if !crate::staging::selected_source(
-                    identity["path"].as_str(),
-                    &row.source,
-                    identity.get("error") == Some(&Value::Null),
-                ) {
-                    return Err(error("selected build source differs from staging"));
-                }
-                for path in [&row.source, &row.destination] {
-                    expected_files.insert(path.as_str(), staged_file(path, identity));
-                }
-            }
-            Ok(expected_files.into_values().collect())
+            let assets = staging_assets(&inputs);
+            let pairs = staging::select_bindings(true, &loaded.staging, |row| {
+                expected_pair(&assets, row, |asset| file(&asset["identity"]))
+            })?;
+            let mut files = pairs.into_flattened();
+            files.sort_by_key(|file| file.path);
+            Ok(distinct_paths(files))
         },
         |observations| {
             observations
                 .iter()
                 .map(|snapshot| {
-                    let mut files = snapshot["files"]
-                        .as_array()
-                        .ok_or_else(|| error("missing staging file vector"))?
-                        .iter()
-                        .map(|file| Ok(staged_file(text(file, "path")?, file)))
-                        .collect::<Result<Vec<_>, String>>()?;
+                    let mut files =
+                        observed_files(snapshot["files"].as_array().map(Vec::as_slice), file)?;
                     files.sort_unstable_by_key(|file| file.path);
                     Ok(Observation {
                         phase: snapshot["phase"].as_str(),

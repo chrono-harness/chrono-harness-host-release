@@ -4162,6 +4162,101 @@ fn receipt_checks_both_recomputed_selections() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn staging_uses_only_the_resolved_asset_and_keeps_both_paths(row:&policy::recipe::StageRow)
+    requires row.asset@ == "tool"@, row.source@ == "src"@, row.destination@ == "dst"@,
+{
+    use policy::receipt::{Consumption, StagedFile, staging_assets, expected_pair};
+    proof { reveal_strlit("tool"); reveal_strlit("other"); reveal_strlit("src"); reveal_strlit("dst"); }
+    let value = 8u8;
+    let other = 3u8;
+    let rows = [
+        Consumption { producer:"tool", asset:"other", lineage:&other, selection:&value,
+            used:None,selected:None },
+        Consumption { producer:"other", asset:"tool", lineage:&value, selection:&other,
+            used:None,selected:None },
+    ];
+    let assets = staging_assets(&rows);
+    proof { reveal_with_fuel(policy::receipt::asset_prefix, 3); }
+    assert(assets@["tool"@] == &value);
+    let pair = expected_pair(&assets,row,|v:&u8| -> (r:Option<StagedFile>)
+        requires *v == 8,
+        ensures r matches Some(f) && f.path@ == "src"@ && f.clear
+            && f.digest == Some("hash") && f.mode == Some(493u64) && f.size == Some(9u64),
+        { Some(StagedFile{path:"src",clear:true,digest:Some("hash"),mode:Some(493),size:Some(9)}) });
+    assert(pair matches Ok(Some(p)) && p[0].path@ == "src"@ && p[1].path@ == "dst"@
+        && p[1].digest == Some("hash") && p[1].mode == Some(493u64) && p[1].size == Some(9u64) && p[1].clear);
+    let empty = staging_assets::<u8>(&[]);
+    let skipped = expected_pair(&empty,row,|_:&u8| -> (r:Option<StagedFile>) requires false {None});
+    assert(skipped == Ok(None));
+    let missing = expected_pair(&assets,row,|_:&u8| -> (r:Option<StagedFile>) ensures r == None {None});
+    assert(missing matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected build source differs from staging"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn expected_source_needs_its_registered_path_and_a_clear_identity(row:&policy::recipe::StageRow, changed:bool)
+    requires row.asset@ == "tool"@, row.source@ == "src"@,
+{
+    use policy::receipt::{Consumption, StagedFile, staging_assets, expected_pair};
+    proof { reveal_strlit("src"); reveal_strlit("dst"); }
+    let value = 1u8;
+    let assets = staging_assets(&[Consumption {producer:"job",asset:"tool",lineage:&value,
+        selection:&value,used:None,selected:None}]);
+    let result = expected_pair(&assets,row,|_:&u8| -> (r:Option<StagedFile>)
+        ensures r matches Some(f) && f.clear == changed && f.path@ == (if changed {"dst"@} else {"src"@}),
+        { Some(StagedFile {path:if changed {"dst"} else {"src"},clear:changed,
+            digest:None,size:None,mode:None}) });
+    assert(result matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected build source differs from staging"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_plan_collapses_repeated_paths() {
+    use policy::receipt::{StagedFile,distinct_paths,observed_files};
+    proof { reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("c"); }
+    let first = StagedFile {path:"a",digest:None,size:Some(1u64),mode:None,clear:true};
+    let second = StagedFile {path:"a",digest:None,size:Some(2u64),mode:None,clear:true};
+    let b = StagedFile {path:"b",digest:None,size:None,mode:None,clear:true};
+    let c = StagedFile {path:"c",digest:None,size:None,mode:None,clear:true};
+    let plan = distinct_paths(vec![first,second,b,c,c]);
+    proof { reveal_with_fuel(policy::receipt::plan_prefix, 6); }
+    assert(plan@ == seq![second,b,c]);
+    let rows = [first,second,b,c,c];
+    let read = |file:&StagedFile<'static>| -> (r:Option<StagedFile>)
+        ensures r == Some(*file) { Some(*file) };
+    let files = observed_files(Some(&rows),read);
+    assert forall|p:Seq<StagedFile>,bad:Option<StagedFile>|
+        !(#[trigger] policy::receipt::bad_path(&rows,read,p,bad)) by {
+        if p.len() < 5 {
+            let file = rows@[p.len() as int];
+            assert(file.path@.len() == 1);
+            assert(read.ensures((&file,),bad) ==> bad == Some(file));
+        }
+    }
+    assert(files is Ok);
+    assert forall|i:int| 0 <= i < 5 implies #[trigger] files.unwrap()@[i] == rows@[i] by {
+        assert(read.ensures((&rows@[i],),Some(files.unwrap()@[i])));
+    }
+    assert(files.unwrap()@ =~= seq![first,second,b,c,c]);
+}
+
+#[cfg(verus_keep_ghost)]
+fn staged_vector_and_path_diagnostics_are_distinct(absent:bool) {
+    use policy::receipt::{StagedFile,observed_files};
+    proof { reveal_strlit(""); }
+    let missing = observed_files(None,|_:&u8| -> (r:Option<StagedFile>) { None });
+    assert(missing matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing staging file vector"@);
+    let rows = [1u8];
+    let read = |_:&u8| -> (r:Option<StagedFile>)
+        ensures if absent { r == None } else { r matches Some(f) && f.path@ == ""@ },
+        { if absent { None } else { Some(StagedFile{path:"",clear:true,digest:None,size:None,mode:None}) } };
+    let invalid = observed_files(Some(&rows),read);
+    if let Ok(values) = &invalid {
+        assert(read.ensures((&rows@[0],),Some(values@[0])));
+        assert(values@[0].path@.len() > 0);
+    }
+    assert(invalid matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing path"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn consumption_accepts_only_the_verifiers_operation(swapped:bool) {
     use policy::receipt::{check_consumption, Consumption, StagedFile, Observation};
     proof { reveal_strlit("check"); reveal_strlit("other"); }
