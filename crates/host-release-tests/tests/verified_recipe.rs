@@ -4583,6 +4583,140 @@ fn collector_requires_the_original_span_before_reading_source() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn declarations_keep_both_streams_and_the_dependency_first<'a>(rows:&'a [u8]) requires rows.len() == 2, rows[1] == 9 {
+    use policy::execution::{original_files,stream_failure,stream_prefix,missing_stream};
+    proof { reveal_strlit("stdout"); reveal_strlit("stderr"); }
+    let get = |row:&'a u8,stream:&'static str| -> (r:(Option<&'a str>,&'a u8))
+        ensures r.1 == row && r.0 == Some(stream)
+        { (Some(stream),row) };
+    let missing = original_files((None,&rows[0]),None,get);
+    let input = (Some("dep"),&rows[0]);
+    let no_rows = original_files(input,None,get);
+    let ok = original_files(input,Some(rows),get);
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original dependency path"@);
+    assert(no_rows matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original processes"@);
+    assert(!stream_failure(rows,get)) by {
+        assert forall|i:int| 0 <= i < rows.len() implies !(#[trigger] missing_stream(&rows[i],get)) by {}
+    }
+    assert(ok is Ok);
+    if let Ok((dep,files)) = ok {
+        assert(dep == ("dep",&rows[0]) && files.len() == 2);
+        assert(files@[1][0] == ("stdout",&rows[1]) && files@[1][1] == ("stderr",&rows[1]));
+    }
+    let broken = |row:&'a u8,stream:&'static str| -> (r:(Option<&'a str>,&'a u8))
+        ensures *row == 9 && stream@ == "stderr"@ ==> r.0 is None
+        { if *row == 9 && str::eq(stream,"stderr") { (None,row) } else { (Some(stream),row) } };
+    let late = original_files(input,Some(rows),broken);
+    assert(late matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original stream path"@) by {
+        if let Ok((_,files)) = late {
+            assert(stream_prefix(rows,broken,files@));
+            assert(broken.ensures((&rows[1],"stderr"),(Some(files@[1][1].0),files@[1][1].1)));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_metadata_and_copy_are_not_optional_on_failure() {
+    use policy::execution::{original_frontend,frontend_entry,copy_original};
+    let skip = original_frontend(false,9,|_:u64| -> (r:Result<u8,String>) requires false { Ok(0) });
+    let failed = original_frontend(true,9,|n:u64| -> (r:Result<u8,String>)
+        requires n == 9, ensures r matches Err(e) && e@ == "read"@ { Err("read".to_string()) });
+    let duplicate = frontend_entry("log",|name:String| -> (r:bool)
+        requires name@ == "frontend/"@ + "log"@, ensures !r { false });
+    assert(skip == Ok(None));
+    assert(failed matches Err(e) && e@ == "read"@);
+    assert(duplicate matches Err(e) && e@ == "E_RELEASE_EXECUTION: duplicate original frontend evidence path"@);
+    let copy = |name:&str,id:&u8| -> (r:Result<(String,u64),String>)
+        requires name@ == "err"@ && *id == 1,
+        ensures r matches Ok(v) && v.0@ == "sha"@ && v.1 == 8
+        { Ok(("sha".to_string(),8u64)) };
+    let same = copy_original("err",&1u8,Some("sha"),Some(8),copy);
+    let short = copy_original("err",&1u8,Some("sha"),Some(9),copy);
+    let bad = copy_original("err",&1u8,None,Some(8),copy);
+    let failed = copy_original("err",&1u8,None,None,|_:&str,_:&u8| -> (r:Result<(String,u64),String>)
+        ensures r matches Err(e) && e@ == "flush"@ { Err("flush".to_string()) });
+    assert(same == Ok(()));
+    let changed = "E_RELEASE_EXECUTION: original selected evidence changed during retention";
+    assert(short matches Err(e) && e@ == changed@);
+    assert(bad matches Err(e) && e@ == changed@);
+    assert(failed matches Err(e) && e@ == "flush"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn production_requires_the_selected_source_before_member_names() {
+    use policy::execution::package_members;
+    let v = ToolField(1);
+    let c = ToolField(2);
+    let t = ToolField(3);
+    let known = [&v,&c,&t];
+    let schema = Some("chrono-release/v1");
+    let keys:&[&str] = &["alpha","beta"];
+    let ok = package_members(schema,known,known,1,true,Some(keys),keys);
+    let tree = package_members(schema,[&v,&c,&c],known,1,true,None,keys);
+    let other = package_members(schema,known,known,1,false,None,keys);
+    let null = package_members(schema,known,known,1,true,None,keys);
+    let extra = package_members(schema,known,known,1,true,Some(keys),&["alpha"]);
+    let wrong = "E_RELEASE_EXECUTION: final package source/version/platform mismatch";
+    assert(ok == Ok(keys));
+    assert(tree matches Err(e) && e@ == wrong@);
+    assert(other matches Err(e) && e@ == wrong@);
+    assert(null matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing final package assets"@);
+    assert(extra matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset membership mismatch"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn packaged_files_use_disk_mode_and_the_matching_asset() {
+    use policy::execution::packed_asset;
+    use policy::transport::ExecutableIdentity;
+    proof {
+        reveal_strlit("a"); reveal_strlit("-"); reveal_strlit("p"); reveal_strlit("a-p");
+        assert("a-p"@ =~= "a"@ + "-"@ + "p"@);
+    }
+    let row = (Some("a-p"),Some("sha"),Some(8u64));
+    let disk = |path:&str| -> (r:Result<ExecutableIdentity,String>)
+        requires path@ == "a-p"@,
+        ensures r matches Ok(v) && v.sha256@ == "sha"@ && v.size == 8 && v.mode == 493
+        { Ok(ExecutableIdentity{sha256:"sha".to_string(),size:8,mode:493}) };
+    let read = |key:&str| -> (r:Result<ExecutableIdentity,String>)
+        requires key@ == "a"@,
+        ensures r matches Ok(v) && v.sha256@ == "sha"@ && v.size == 8 && v.mode == 448
+        { Ok(ExecutableIdentity{sha256:"sha".to_string(),size:8,mode:448}) };
+    let never = |_:&str| -> (r:Result<ExecutableIdentity,String>) requires false { Err(String::new()) };
+    let name = packed_asset("a","p",(None,None,None),never,never);
+    let error = packed_asset("a","p",row,|_:&str| -> (r:Result<ExecutableIdentity,String>)
+        ensures r matches Err(e) && e@ == "disk"@ { Err("disk".to_string()) },never);
+    let mode = packed_asset("a","p",row,disk,read);
+    assert(name matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset filename mismatch"@);
+    assert(error matches Err(e) && e@ == "disk"@);
+    assert(mode matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset byte/mode mismatch"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn extra_file_and_second_asset_errors_precede_the_manifest<N:policy::recipe::preview::Names>(files:&N)
+    requires files.keys().contains("release.json"@), files.keys().contains("a"@ + "-"@ + "p"@),
+        files.keys().contains("b"@ + "-"@ + "p"@),
+{
+    use policy::execution::assembled_package;
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let keys:&[&str] = &["a","b"];
+    let read = |name:&str| -> (r:Result<u8,String>)
+        ensures if name@ == "a"@ { r == Ok(5) } else { r matches Err(e) && e@ == "late"@ }
+        { if str::eq(name,"a") { Ok(5) } else { Err("late".to_string()) } };
+    let never = |_:&'static str| -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };
+    let extra = assembled_package(keys,"p",files,4,
+        |_:&str| -> (r:Result<u8,String>) requires false { Ok(0) },never);
+    assert(extra matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package file membership mismatch"@);
+    assert(!policy::native_delivery::asset_read(read,keys[1]));
+    assert forall|i:int| 0 <= i < 2 implies files.keys().contains(#[trigger] keys@[i]@ + "-"@ + "p"@) by {
+        assert(i == 0 || i == 1);
+    }
+    let late = assembled_package(keys,"p",files,3,read,never);
+    assert(late matches Err(e) && e@ == "late"@) by {
+        if let Ok((_,rows)) = late { assert(read.ensures((keys[1],),Ok(rows@[1].1))); }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn package_eligibility_precedes_the_manifest_read() {
     use policy::native_delivery::package_manifest;
     let never = || -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };

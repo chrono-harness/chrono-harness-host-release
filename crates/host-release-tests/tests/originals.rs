@@ -2950,6 +2950,9 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             if drift {
                 child["fault"] = json!("drift");
             }
+            if dir.starts_with("pack-") {
+                child["fault"] = json!(dir);
+            }
             if expected == 23 {
                 child["exit"] = json!(23);
                 child["stderr"] = json!("child error");
@@ -3087,6 +3090,32 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     );
     assert!(root.join("postpack/package/release.json").is_file());
     assert!(!root.join("postpack/release.json").exists());
+    for (dir, reason) in [
+        (
+            "pack-source",
+            "final package source/version/platform mismatch",
+        ),
+        ("pack-null", "missing final package assets"),
+        ("pack-member", "final package asset membership mismatch"),
+        ("pack-extra", "final package file membership mismatch"),
+        ("pack-name", "final package asset filename mismatch"),
+        ("pack-size", "final package asset byte/mode mismatch"),
+        ("pack-hash", "final package asset byte/mode mismatch"),
+        ("pack-mode", "final package asset byte/mode mismatch"),
+        ("pack-first", "final package asset byte/mode mismatch"),
+    ] {
+        let (rejected, _) = run("collect", dir, &selected, "0", 2, false);
+        snapshots(&rejected, "package", true);
+        assert_eq!(rejected["failure"]["phase"], "package-identity", "{dir}");
+        assert_eq!(
+            rejected["failure"]["message"],
+            format!("E_RELEASE_EXECUTION: {reason}"),
+            "{dir}"
+        );
+        assert!(rejected.get("package").is_none());
+        assert!(root.join(dir).join("package/release.json").is_file());
+        assert!(!root.join(dir).join("release.json").exists());
+    }
     let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     snapshots(&published, "package", true);
     let first_start = first_receipt["started_ns"].as_u64().unwrap();
@@ -3098,11 +3127,50 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         );
     }
     assert!(root.join("complete/release.json").is_file());
+    for id in ["build", "second", "verify"] {
+        let original = root.join(format!("{id}-out"));
+        let copy = root.join("complete/originals").join(id);
+        let raw = fs::read(original.join("receipt.json")).unwrap();
+        let receipt: Value = serde_json::from_slice(&raw).unwrap();
+        let index = &published["originals"][id];
+        assert_eq!(fs::read(copy.join("receipt.json")).unwrap(), raw);
+        assert_eq!(
+            index["receipt.json"],
+            json!({"path":"receipt.json","sha256":digest(&raw),"size":raw.len()})
+        );
+        let processes = receipt["processes"].as_array().unwrap();
+        let streams = processes
+            .iter()
+            .flat_map(|row| [&row["stdout"], &row["stderr"]]);
+        for declaration in std::iter::once(&receipt["dependency_input"]).chain(streams) {
+            let name = declaration["path"].as_str().unwrap();
+            assert_eq!(index[name], *declaration, "{id}/{name}");
+            let bytes = fs::read(copy.join(name)).unwrap();
+            assert_eq!(bytes, fs::read(original.join(name)).unwrap());
+            assert_eq!(declaration["sha256"], digest(&bytes));
+            assert_eq!(declaration["size"], bytes.len());
+        }
+        assert_eq!(index.as_object().unwrap().len(), 2 + 2 * processes.len());
+    }
+    assert_eq!(
+        published["package"]["release_sha256"],
+        digest(&fs::read(root.join("complete/release.json")).unwrap())
+    );
     assert_eq!(published["package"]["assets"].as_object().unwrap().len(), 2);
     for asset in ["tool", "other"] {
         let path = published["package"]["assets"][asset]["path"]
             .as_str()
             .unwrap();
+        let source = format!("out/{asset}");
+        let name = format!(
+            "{asset}-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        assert_eq!(
+            published["package"]["assets"][asset],
+            json!({"path":name,"sha256":digest(source.as_bytes()),"size":source.len(),"mode":0o755,"error":null})
+        );
         assert_eq!(
             fs::read(root.join("complete").join(path)).unwrap(),
             format!("out/{asset}").as_bytes()
@@ -13724,6 +13792,15 @@ mod preview_native {
                 } else {
                     package.join(&path)
                 };
+                for file in ["frontend/frontend.json", "frontend/original.json"] {
+                    let original = fs::read(source.parent().unwrap().join(file)).unwrap();
+                    let copied = root.join("result/originals").join(unit).join(file);
+                    assert_eq!(fs::read(copied).unwrap(), original);
+                    assert_eq!(
+                        got["originals"][unit][file],
+                        json!({"path":file,"size":original.len(),"sha256":sha(&original)})
+                    );
+                }
                 let bytes = fs::read(source).unwrap();
                 assert_eq!(fs::read(root.join("result").join(&path)).unwrap(), bytes);
                 assert_eq!(

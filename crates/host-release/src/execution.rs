@@ -22,9 +22,18 @@ use crate::verified_recipe::{
 };
 
 #[cfg(verus_keep_ghost)]
-use super::{receipt::Field, recipe::Unit, requires_rust};
+use super::{
+    delivery as fields, native_delivery as package,
+    receipt::Field,
+    recipe::{self, Unit},
+    requires_rust, same_executable, transport,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::{receipt::Field, verified_recipe::requires_rust};
+use crate::{
+    delivery as package,
+    receipt::Field,
+    verified_recipe::{delivery as fields, requires_rust, same_executable},
+};
 verus! {
 pub fn import_asset(build: bool, selected: bool) -> (needed: bool)
     ensures needed == (build && selected),
@@ -434,6 +443,290 @@ pub(crate) fn run_selected<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P, rows:&[Unit
     let stage = prepare(io,rows,op.is_none(),rust)?;
     consume(io,stage,op)
 }
+/// Preserve the original map insertion order, including the dependency before
+/// any stream. The adapter projects fields but never chooses a stream.
+pub(crate) type Original<'a,T> = (&'a str,&'a T);
+
+#[verifier::prophetic]
+pub(crate) open spec fn stream_prefix<'a,T,F>(rows:&'a [T], get:F,
+    files:Seq<[Original<'a,T>;2]>) -> bool
+    where F:Fn(&'a T,&'static str)->(Option<&'a str>,&'a T)
+{
+    files.len() <= rows.len() && forall|i:int| #![trigger files[i]] 0 <= i < files.len() ==> {
+        let pair = files[i];
+        get.ensures((&rows[i],"stdout"),(Some(pair[0].0),pair[0].1))
+        && get.ensures((&rows[i],"stderr"),(Some(pair[1].0),pair[1].1))
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn missing_stream<'a,T,F>(row:&'a T,get:F) -> bool
+    where F:Fn(&'a T,&'static str)->(Option<&'a str>,&'a T)
+{
+    (exists|v:&'a T| #[trigger] get.ensures((row,"stdout"),(None,v)))
+    || ((exists|name:&'a str,t:&'a T| #[trigger] get.ensures((row,"stdout"),(Some(name),t)))
+        && (exists|v:&'a T| #[trigger] get.ensures((row,"stderr"),(None,v))))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn stream_failure<'a,T,F>(rows:&'a [T],get:F) -> bool
+    where F:Fn(&'a T,&'static str)->(Option<&'a str>,&'a T)
+{
+    exists|prefix:Seq<[Original<'a,T>;2]>| #[trigger] stream_prefix(rows,get,prefix)
+        && prefix.len() < rows.len() && missing_stream(&rows[prefix.len() as int],get)
+}
+
+pub(crate) fn original_files<'a,T,F>(dependency:(Option<&'a str>,&'a T),
+    processes:Option<&'a [T]>, get:F)
+    -> (out:Result<(Original<'a,T>,Vec<[Original<'a,T>;2]>),String>)
+    where F:Fn(&'a T,&'static str)->(Option<&'a str>,&'a T),
+    requires processes matches Some(rows) ==> forall|i:int| 0 <= i < rows.len() ==>
+        #[trigger] get.requires((&rows[i],"stdout")),
+        processes matches Some(rows) ==> forall|i:int| 0 <= i < rows.len() ==>
+        #[trigger] get.requires((&rows[i],"stderr")),
+    ensures match (dependency.0,processes) {
+        (None,_) => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original dependency path"@,
+        (_,None) => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original processes"@,
+        (Some(path),Some(rows)) => match out {
+            Ok((dep,files)) => dep == (path,dependency.1) && files.len() == rows.len()
+                && stream_prefix(rows,get,files@),
+            Err(e) => e@ == "E_RELEASE_EXECUTION: missing original stream path"@
+                && stream_failure(rows,get),
+        },
+    },
+{
+    let Some(path) = dependency.0 else {
+        return Err("E_RELEASE_EXECUTION: missing original dependency path".to_string());
+    };
+    let Some(rows) = processes else {
+        return Err("E_RELEASE_EXECUTION: missing original processes".to_string());
+    };
+    let mut files:Vec<[Original<'a,T>;2]> = Vec::new();
+    while files.len() < rows.len()
+        invariant processes == Some(rows), dependency.0 == Some(path), stream_prefix(rows,get,files@),
+            forall|i:int| 0 <= i < rows.len() ==> #[trigger] get.requires((&rows[i],"stdout")),
+            forall|i:int| 0 <= i < rows.len() ==> #[trigger] get.requires((&rows[i],"stderr")),
+        decreases rows.len()-files.len(),
+    {
+        let row = &rows[files.len()];
+        let first = get(row,"stdout");
+        assert(get.ensures((row,"stdout"),first));
+        let Some(stdout) = first.0 else {
+            assert(get.ensures((row,"stdout"),(None,first.1)));
+            assert(stream_failure(rows,get)) by {
+                assert(missing_stream(row,get));
+                assert(stream_prefix(rows,get,files@));
+            }
+            return Err("E_RELEASE_EXECUTION: missing original stream path".to_string());
+        };
+        let second = get(row,"stderr");
+        assert(get.ensures((row,"stderr"),second));
+        let Some(stderr) = second.0 else {
+            assert(get.ensures((row,"stdout"),(Some(stdout),first.1)));
+            assert(get.ensures((row,"stderr"),(None,second.1)));
+            assert(stream_failure(rows,get)) by {
+                assert(missing_stream(row,get));
+                assert(stream_prefix(rows,get,files@));
+            }
+            return Err("E_RELEASE_EXECUTION: missing original stream path".to_string());
+        };
+        files.push([(stdout,first.1),(stderr,second.1)]);
+    }
+    Ok(((path,dependency.1),files))
+}
+
+pub(crate) fn original_frontend<T,F>(present:bool,seconds:u64,read:F)
+    -> (out:Result<Option<T>,String>)
+    where F:FnOnce(u64)->Result<T,String>,
+    requires present ==> read.requires((seconds,)),
+    ensures if present {
+        match out {
+            Ok(Some(files)) => read.ensures((seconds,),Ok(files)),
+            Ok(None) => false,
+            Err(e) => read.ensures((seconds,),Err(e)),
+        }
+    } else { out == Ok(None) },
+{
+    if !present { return Ok(None); }
+    Ok(Some(read(seconds)?))
+}
+
+pub(crate) fn frontend_entry<F>(name:&str,insert:F) -> (out:Result<(),String>)
+    where F:FnOnce(String)->bool,
+    requires forall|s:String| s@ == "frontend/"@ + name@ ==> #[trigger] insert.requires((s,)),
+    ensures exists|s:String| #[trigger] s@ == "frontend/"@ + name@ && (
+        (insert.ensures((s,),true) && out == Ok(()))
+        || (insert.ensures((s,),false) && (out matches Err(e)
+            && e@ == "E_RELEASE_EXECUTION: duplicate original frontend evidence path"@))),
+{
+    let mut key = "frontend/".to_string();
+    key.push_str(name);
+    if insert(key) { Ok(()) }
+    else { Err("E_RELEASE_EXECUTION: duplicate original frontend evidence path".to_string()) }
+}
+
+/// The copy completes (including flush) before its measured identity can
+/// authorize the original declaration. An I/O failure keeps its message.
+pub(crate) fn copy_original<'a,T,F>(name:&'a str,record:&'a T,hash:Option<&str>,size:Option<u64>,copy:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce(&'a str,&'a T)->Result<(String,u64),String>,
+    requires copy.requires((name,record)),
+    ensures (out matches Err(e) && copy.ensures((name,record),Err(e)))
+        || exists|v:(String,u64)| #[trigger] copy.ensures((name,record),Ok(v)) && (
+            if (hash matches Some(s) && s@ == v.0@) && size == Some(v.1) { out == Ok(()) }
+            else { out matches Err(e)
+                && e@ == "E_RELEASE_EXECUTION: original selected evidence changed during retention"@ }),
+{
+    let (sha,len) = copy(name,record)?;
+    if !fields::text_fields(&[(hash,sha.as_str())]) || size != Some(len) {
+        return Err("E_RELEASE_EXECUTION: original selected evidence changed during retention".to_string());
+    }
+    Ok(())
+}
+
+/// Compare the JSON identity fields as-is, including null. The selected
+/// platform may exist without a usable member object.
+pub(crate) fn package_members<'a,T:Field>(schema:Option<&str>, actual:[&T;3], pinned:[&T;3],
+    count:usize, selected:bool, members:Option<&'a [&'a str]>, planned:&[&str])
+    -> (out:Result<&'a [&'a str],String>)
+    ensures if !fields::text_pair((schema,"chrono-release/v1")) || count != 1 || !selected
+        || !(forall|i:int| 0 <= i < 3 ==> actual@[i].equals(pinned@[i])) {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package source/version/platform mismatch"@
+    } else {
+        match members {
+            None => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing final package assets"@,
+            Some(keys) => if package::same_inventory(keys,planned) { out == Ok(keys) }
+                else { out matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset membership mismatch"@ },
+        }
+    },
+{
+    let valid = package_matches(fields::text_fields(&[(schema,"chrono-release/v1")]),
+        actual[0].agrees(pinned[0]),actual[1].agrees(pinned[1]),actual[2].agrees(pinned[2]),count,selected);
+    assert forall|i:int| valid && 0 <= i < 3 implies actual@[i].equals(pinned@[i]) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    if !valid {
+        return Err("E_RELEASE_EXECUTION: final package source/version/platform mismatch".to_string());
+    }
+    let Some(keys) = members else { return Err("E_RELEASE_EXECUTION: missing final package assets".to_string()); };
+    if !recipe::ordered_members(keys,planned) {
+        return Err("E_RELEASE_EXECUTION: final package asset membership mismatch".to_string());
+    }
+    Ok(keys)
+}
+
+/// The manifest has unique keys and the native directory supplies distinct
+/// names. Appending one fixed suffix preserves distinctness and cannot name
+/// release.json. Requiring the exact count excludes additional files.
+pub(crate) open spec fn complete_package(members:&[&str],platform:&str,
+    names:Set<Seq<char>>,count:usize) -> bool
+{
+    count == members.len()+1 && names.contains("release.json"@)
+    && forall|i:int| 0 <= i < members.len() ==>
+        names.contains(#[trigger] members@[i]@ + "-"@ + platform@)
+}
+
+pub(crate) fn package_files<N:recipe::preview::Names>(members:&[&str],platform:&str,
+    files:&N,count:usize) -> (ok:bool)
+    ensures ok == complete_package(members,platform,files.keys(),count),
+{
+    if count == 0 || count-1 != members.len() || !files.has("release.json") { return false; }
+    let mut i = 0;
+    while i < members.len()
+        invariant i <= members.len(), count == members.len()+1, files.keys().contains("release.json"@),
+            forall|j:int| 0 <= j < i ==> files.keys().contains(#[trigger] members@[j]@ + "-"@ + platform@),
+        decreases members.len()-i,
+    {
+        let name = package::package_name(members[i],platform);
+        if !files.has(&name) {
+            assert(!files.keys().contains(members@[i as int]@ + "-"@ + platform@));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) open spec fn packed_identity(declared:package::AssetRecord,name:Seq<char>,
+    actual:transport::ExecutableIdentity,expected:transport::ExecutableIdentity) -> bool
+{
+    package::matches_file(declared,name,actual.sha256@,actual.size)
+        && actual.sha256@ == expected.sha256@ && actual.size == expected.size && actual.mode == expected.mode
+}
+
+/// A wrong filename takes priority over filesystem and receipt errors.
+/// Return the observation itself, not a reconstruction from either input.
+pub(crate) fn packed_asset<'a,O,R>(asset:&'a str,platform:&str,declared:package::AssetRecord,observe:O,read:R)
+    -> (out:Result<(String,transport::ExecutableIdentity),String>)
+    where O:FnOnce(&str)->Result<transport::ExecutableIdentity,String>,
+          R:FnOnce(&'a str)->Result<transport::ExecutableIdentity,String>,
+    requires forall|s:&str| s@ == asset@ + "-"@ + platform@ && fields::text_pair((declared.0,s))
+        ==> #[trigger] observe.requires((s,)),
+        forall|s:&str,v:transport::ExecutableIdentity| s@ == asset@ + "-"@ + platform@
+            && fields::text_pair((declared.0,s)) && #[trigger] observe.ensures((s,),Ok(v)) ==> read.requires((asset,)),
+    ensures exists|s:&str| #[trigger] s@ == asset@ + "-"@ + platform@ && (
+        if !fields::text_pair((declared.0,s)) {
+            out matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset filename mismatch"@
+        } else {
+            (out matches Err(e) && observe.ensures((s,),Err(e)))
+            || exists|a:transport::ExecutableIdentity| #[trigger] observe.ensures((s,),Ok(a)) && (
+                (out matches Err(e) && read.ensures((asset,),Err(e)))
+                || exists|b:transport::ExecutableIdentity| #[trigger] read.ensures((asset,),Ok(b))
+                    && if packed_identity(declared,s@,a,b) {
+                        out matches Ok(v) && v.0@ == s@ && v.1 == a
+                    } else { out matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package asset byte/mode mismatch"@ })
+        }),
+{
+    let name = package::package_name(asset,platform);
+    let path = name.as_str();
+    if !fields::text_fields(&[(declared.0,path)]) {
+        return Err("E_RELEASE_EXECUTION: final package asset filename mismatch".to_string());
+    }
+    let observed = observe(path);
+    assert(observe.ensures((path,),observed));
+    let a = observed?;
+    let b = read(asset)?;
+    if !same_executable(&a.sha256,a.size,a.mode,&b.sha256,b.size,b.mode)
+        || !fields::text_fields(&[(declared.1,a.sha256.as_str())]) || declared.2 != Some(a.size) {
+        return Err("E_RELEASE_EXECUTION: final package asset byte/mode mismatch".to_string());
+    }
+    Ok((name,a))
+}
+
+pub(crate) fn assembled_package<'a,N:recipe::preview::Names,A,F,M>(members:&[&'a str],
+    platform:&str,files:&N,count:usize,inspect:F,manifest:M)
+    -> (out:Result<((String,u64),Vec<(&'a str,A)>),String>)
+    where F:Fn(&'a str)->Result<A,String>, M:FnOnce(&'static str)->Result<(String,u64),String>,
+    requires forall|i:int| 0 <= i < members.len() && complete_package(members,platform,files.keys(),count)
+        ==> #[trigger] inspect.requires((members[i],)),
+        complete_package(members,platform,files.keys(),count)
+            && (forall|i:int| 0 <= i < members.len() ==> #[trigger] package::asset_read(inspect,members[i]))
+            ==> manifest.requires(("release.json",)),
+    ensures if !complete_package(members,platform,files.keys(),count) {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: final package file membership mismatch"@
+    } else {
+        match out {
+            Err(e) => package::inventory_error(inspect,members@,e)
+                || (manifest.ensures(("release.json",),Err(e)) && forall|i:int| 0 <= i < members.len()
+                    ==> #[trigger] package::asset_read(inspect,members[i])),
+            Ok((identity,rows)) => rows.len() == members.len()
+                && manifest.ensures(("release.json",),Ok(identity))
+                && forall|i:int| 0 <= i < members.len() ==> (#[trigger] rows@[i]).0 == members[i]
+                    && inspect.ensures((members[i],),Ok(rows@[i].1)),
+        }
+    },
+{
+    if !package_files(members,platform,files,count) {
+        return Err("E_RELEASE_EXECUTION: final package file membership mismatch".to_string());
+    }
+    let rows = package::read_inventory(members,inspect)?;
+    assert forall|i:int| 0 <= i < members.len() implies #[trigger] package::asset_read(inspect,members[i]) by {
+        assert(inspect.ensures((members[i],),Ok(rows@[i].1)));
+    }
+    let identity = manifest("release.json")?;
+    Ok((identity,rows))
+}
+
 pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
     count: usize, platform: bool) -> (ok: bool)
     ensures ok == (schema && version && commit && tree && count == 1 && platform),
@@ -658,6 +951,10 @@ pub(crate) fn retain_originals<'a,O,T,V,J,R,C>(recovery:Option<(u64,&'a O)>,
         }
         start = next;
         i += 1;
+    }
+    assert(exists|t:Seq<u64>| #[trigger] retained_prefix(recovery,rows@,job,has,seconds,copy,t,files@)
+        && t.last() == start) by {
+        assert(retained_prefix(recovery,rows@,job,has,seconds,copy,times,files@));
     }
     Ok((start,files))
 }
@@ -1430,7 +1727,7 @@ impl<'a> Execution<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 676365b64240062af21a40ff3a905337a92e3fbc368e79c0dfe0638906169c44 Copy the original process artifacts and retain their disk identities.
+// verus-boundary 5854c2408e1ece22ea290357811f223837d7166f598805fc74e8267419137f4b Project receipt fields into the ordered declaration map and supply metadata, source validation and exclusive file copies.
 fn retain_original(
     output: &Path,
     id: &str,
@@ -1444,93 +1741,88 @@ fn retain_original(
         "receipt.json".to_owned(),
         json!({"path":"receipt.json","sha256":verified.sha256,"size":fs::metadata(&source).map_err(error)?.len()}),
     )]);
-    declarations.insert(
-        verified.receipt["dependency_input"]["path"]
-            .as_str()
-            .ok_or_else(|| error("missing original dependency path"))?
-            .to_owned(),
-        verified.receipt["dependency_input"].clone(),
-    );
-    for process in verified.receipt["processes"]
-        .as_array()
-        .ok_or_else(|| error("missing original processes"))?
-    {
-        for stream in ["stdout", "stderr"] {
-            let declaration = &process[stream];
-            declarations.insert(
-                declaration["path"]
-                    .as_str()
-                    .ok_or_else(|| error("missing original stream path"))?
-                    .to_owned(),
-                declaration.clone(),
-            );
-        }
+    let dependency = &verified.receipt["dependency_input"];
+    let (input, streams) = original_files(
+        (dependency["path"].as_str(), dependency),
+        verified.receipt["processes"].as_array().map(Vec::as_slice),
+        |process, stream| {
+            let record = &process[stream];
+            (record["path"].as_str(), record)
+        },
+    )?;
+    for (name, record) in std::iter::once(input).chain(streams.into_iter().flatten()) {
+        declarations.insert(name.to_owned(), record.clone());
     }
-    if verified.receipt["frontend_input"].is_object() {
-        for (name, mut declaration) in
-            frontend::metadata_files(&verified.directory.join("frontend"), timeout_seconds)?
-        {
-            let name = format!("frontend/{name}");
-            declaration["path"] = json!(name);
-            if declarations.insert(name, declaration).is_some() {
-                return Err(error("duplicate original frontend evidence path"));
-            }
-        }
+    let metadata = original_frontend(
+        verified.receipt["frontend_input"].is_object(),
+        timeout_seconds,
+        |seconds| frontend::metadata_files(&verified.directory.join("frontend"), seconds),
+    )?;
+    for (name, mut declaration) in metadata.into_iter().flatten() {
+        frontend_entry(&name, |key| {
+            declaration["path"] = json!(key);
+            declarations.insert(key, declaration).is_none()
+        })?;
     }
-    for (name, declaration) in &declarations {
-        let source = receipt::original(&verified.directory, declaration)?;
-        let destination = crate::files::prepare_publication(&target, name)?;
-        let mut input = fs::File::open(source).map_err(error)?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)
-            .map_err(error)?;
-        let (sha, size) = crate::files::copy_hashed(&mut input, &mut output)?;
-        output.flush().map_err(error)?;
-        if declaration["sha256"] != sha || declaration["size"] != size {
-            return Err(error("original selected evidence changed during retention"));
-        }
-    }
+    let files: Vec<_> = declarations.iter().collect();
+    recipe::check_rows(&files, |_, &(name, declaration)| {
+        copy_original(
+            name,
+            declaration,
+            declaration["sha256"].as_str(),
+            declaration["size"].as_u64(),
+            |name, record| {
+                let source = receipt::original(&verified.directory, record)?;
+                let destination = crate::files::prepare_publication(&target, name)?;
+                let mut input = fs::File::open(source).map_err(error)?;
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(destination)
+                    .map_err(error)?;
+                let copied = crate::files::copy_hashed(&mut input, &mut output)?;
+                output.flush().map_err(error)?;
+                Ok(copied)
+            },
+        )
+    })?;
     Ok(json!(declarations))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 707ef5ef9967de527772289f1abd72c85c58d574bfc58c0a48eb3cefca7560d4 Read the assembled manifest and file metadata for package_matches.
+// verus-boundary 82bf873b502e96c1ce2f4687cb9069eddd22b8b2acdf3d9d5cae2a586134ace6 Supply the platform, JSON fields, ordered map keys, directory entries and measured identities and serialize the verified observations.
 fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Value, String> {
     let release = recipe::read_json(output, "release.json")?;
     let context = &report["context"];
-    let platform = format!(
-        "{}-{}",
-        match std::env::consts::OS {
-            "macos" => "macos",
-            "linux" => "linux",
-            other => other,
-        },
-        std::env::consts::ARCH
-    );
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let platforms = release["platforms"].as_object();
-    if !package_matches(
-        release["schema"] == "chrono-release/v1",
-        release["version"] == context["release_identity"]["version"],
-        release["source_commit"] == context["source_commit"],
-        release["source_tree"] == context["source_tree"],
+    let members = &release["platforms"][&platform];
+    let keys = members
+        .as_object()
+        .map(|map| map.keys().map(String::as_str).collect::<Vec<_>>());
+    let planned = loaded
+        .plan
+        .assets
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let assets = package_members(
+        release["schema"].as_str(),
+        [
+            &release["version"],
+            &release["source_commit"],
+            &release["source_tree"],
+        ],
+        [
+            &context["release_identity"]["version"],
+            &context["source_commit"],
+            &context["source_tree"],
+        ],
         platforms.map_or(0, |p| p.len()),
         platforms.is_some_and(|p| p.contains_key(&platform)),
-    ) {
-        return Err(error("final package source/version/platform mismatch"));
-    }
-    let members = release["platforms"][&platform]
-        .as_object()
-        .ok_or_else(|| error("missing final package assets"))?;
-    if members.keys().collect::<std::collections::BTreeSet<_>>()
-        != loaded.plan.assets.keys().collect()
-    {
-        return Err(error("final package asset membership mismatch"));
-    }
-    let expected: std::collections::BTreeSet<_> = std::iter::once("release.json".to_owned())
-        .chain(members.keys().map(|name| format!("{name}-{platform}")))
-        .collect();
+        keys.as_deref(),
+        &planned,
+    )?;
     let actual = fs::read_dir(output)
         .map_err(error)?
         .map(|entry| {
@@ -1542,29 +1834,34 @@ fn package_identity(output: &Path, loaded: &Loaded, report: &Value) -> Result<Va
             })
         })
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-    if actual != expected {
-        return Err(error("final package file membership mismatch"));
-    }
-    let mut observations = BTreeMap::new();
-    for (asset, declaration) in members {
-        let name = format!("{asset}-{platform}");
-        if declaration["file"] != name {
-            return Err(error("final package asset filename mismatch"));
-        }
-        let actual = transport::observe(output, &name)?;
-        let expected =
-            transport::ExecutableIdentity::from_receipt(&report["assets"][asset]["identity"])?;
-        if actual != expected
-            || declaration["sha256"] != actual.sha256
-            || declaration["size"] != actual.size
-        {
-            return Err(error("final package asset byte/mode mismatch"));
-        }
-        observations.insert(asset, actual.receipt(&name));
-    }
-    Ok(
-        json!({"release_sha256":file_identity(&output.join("release.json"))?.0,"assets":observations}),
-    )
+    let ((digest, _), rows) = assembled_package(
+        assets,
+        &platform,
+        &actual,
+        actual.len(),
+        |asset| {
+            let record = &members[asset];
+            packed_asset(
+                asset,
+                &platform,
+                (
+                    record["file"].as_str(),
+                    record["sha256"].as_str(),
+                    record["size"].as_u64(),
+                ),
+                |name| transport::observe(output, name),
+                |key| {
+                    transport::ExecutableIdentity::from_receipt(&report["assets"][key]["identity"])
+                },
+            )
+        },
+        |name| file_identity(&output.join(name)),
+    )?;
+    let observations: BTreeMap<_, _> = rows
+        .into_iter()
+        .map(|(key, (name, identity))| (key, identity.receipt(&name)))
+        .collect();
+    Ok(json!({"release_sha256":digest,"assets":observations}))
 }
 
 #[cfg(not(verus_keep_ghost))]
