@@ -4138,6 +4138,118 @@ fn compiler_fingerprint_keeps_direct_tools_and_resolves_each_proxy() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn selected_job_is_distinct_from_the_recipe_key<'a>(unit:&'a policy::recipe::Unit, retained:bool) {
+    use policy::execution::{selected_source,unit_id};
+    let pick = |id:&str| -> (p:(u8,&'a str))
+        requires id@ == unit_id(*unit),
+        ensures p.0 == 31 && p.1@ == "compile"@ { (31,"compile") };
+    let from_job = selected_source(unit,Some(4u8),pick,
+        |map:u8,job:&str| -> (o:Option<u8>)
+        requires map == 4 && job@ == "compile"@,
+        ensures o == if retained { Some(23u8) } else { None }
+        { if retained { Some(23) } else { None } });
+    assert(from_job == (31u8,if retained { Some(23u8) } else { None }));
+    let ordinary = selected_source(unit,None,pick,
+        |_:u8,_:&str| -> (o:Option<u8>) requires false { None });
+    assert(ordinary == (31u8,None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn selected_build_projects_the_imported_original(unit:&policy::recipe::Unit, prior:bool, failed:bool)
+    requires unit is Build,
+{
+    use policy::execution::{read_selected,SelectedInput,unit_id};
+    use policy::recipe::Unit;
+    let mut phase = String::new();
+    let unavailable = |_:&Unit,_:u8| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let out = read_selected(unit,&mut phase,(3u8,if prior {Some(8u8)} else {None}),
+        |row:&Unit,s:u8| -> (r:Result<u8,String>)
+            requires !prior && row == unit && s == 3,
+            ensures if failed { r matches Err(e) && e@ == "archive"@ } else { r == Ok(19) }
+            { if failed { Err("archive".to_string()) } else { Ok(19) } },
+        |row:&Unit,o:u8| -> (r:Result<u8,String>)
+            requires prior && row == unit && o == 8,
+            ensures if failed { r matches Err(e) && e@ == "member"@ } else { r == Ok(21) }
+            { if failed { Err("member".to_string()) } else { Ok(21) } },
+        unavailable,unavailable,
+        |b:u8| -> (parts:(u8,String,u8))
+            requires !failed && b == if prior {21u8} else {19u8},
+            ensures parts.0 == b && parts.1@ == "tool"@ && parts.2 == 7
+            { (b,"tool".to_string(),7) },
+        |v:&u8| -> (key:Option<u8>)
+            requires !failed && *v == if prior {21u8} else {19u8},
+            ensures key == Some(*v) { Some(*v) });
+    assert(phase@ == "selected-build:"@ + unit_id(*unit));
+    if failed {
+        assert(out matches Err(e) && e@ == if prior {"member"@} else {"archive"@});
+    } else {
+        assert(out matches Ok((SelectedInput::Build(v,a,l),Some(k)))
+            && a@ == "tool"@ && l == 7 && k == v && v == if prior {21u8} else {19u8});
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn selected_verifier_uses_its_own_key(unit:&policy::recipe::Unit, prior:bool, failed:bool)
+    requires unit is Verify,
+{
+    use policy::execution::{read_selected,SelectedInput,unit_id};
+    use policy::recipe::Unit;
+    let mut phase = String::new();
+    let unavailable = |_:&Unit,_:u8| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let out = read_selected(unit,&mut phase,(3u8,if prior {Some(8u8)} else {None}),
+        unavailable,unavailable,
+        |row:&Unit,s:u8| -> (r:Result<u8,String>)
+            requires !prior && row == unit && s == 3,
+            ensures if failed { r matches Err(e) && e@ == "receipt"@ } else { r == Ok(11) }
+            { if failed { Err("receipt".to_string()) } else { Ok(11) } },
+        |row:&Unit,o:u8| -> (r:Result<u8,String>)
+            requires prior && row == unit && o == 8,
+            ensures if failed { r matches Err(e) && e@ == "attempt"@ } else { r == Ok(28) }
+            { if failed { Err("attempt".to_string()) } else { Ok(28) } },
+        |_:u8| -> (parts:(u8,String,u8)) requires false { (0,String::new(),0) },
+        |v:&u8| -> (key:Option<u8>)
+            requires !failed && *v == if prior {28u8} else {11u8},
+            ensures key == if prior {None} else {Some(37u8)}
+            { if prior {None} else {Some(37)} });
+    assert(phase@ == "selected-verification:"@ + unit_id(*unit));
+    if failed {
+        assert(out matches Err(e) && e@ == if prior {"attempt"@} else {"receipt"@});
+    } else if prior {
+        assert(out == Ok((SelectedInput::Verification(28u8),None)));
+    } else {
+        assert(out == Ok((SelectedInput::Verification(11u8),Some(37u8))));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn consumption_checks_only_verifiers_and_records_keep_the_unit(unit:&policy::recipe::Unit) {
+    use policy::execution::{check_selected,record_selected,SelectedInput,unit_id};
+    let build:SelectedInput<u8,u8> = SelectedInput::Build(3,"tool".to_string(),17);
+    let denied = check_selected(&build,2u8,
+        |_:&u8,_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(denied matches Err(e) && e@ == "E_RELEASE_EXECUTION: expected verification unit"@);
+    let first = record_selected(unit,build,4u8,
+        |report:u8,name:String,lineage:u8|
+            requires report == 4 && name@ == "tool"@ && lineage == 17 { },
+        |_:u8,_:&str,_:&u8| requires false { });
+    assert(first.0@ == unit_id(*unit) && first.1 == 3);
+    let item:SelectedInput<u8,u8> = SelectedInput::Verification(8);
+    let bad = check_selected(&item,9u8,
+        |v:&u8,a:u8| -> (r:Result<(),String>)
+            requires *v == 8 && a == 9, ensures r matches Err(e) && e@ == "staging"@
+            { Err("staging".to_string()) });
+    assert(bad matches Err(e) && e@ == "staging"@);
+    let ok = check_selected(&item,5u8,
+        |v:&u8,a:u8| -> (r:Result<(),String>)
+            requires *v == 8 && a == 5, ensures r == Ok(()) { Ok(()) });
+    assert(ok == Ok(()));
+    let second = record_selected(unit,item,6u8,
+        |_:u8,_:String,_:u8| requires false { },
+        |report:u8,id:&str,v:&u8| requires report == 6 && id@ == unit_id(*unit) && *v == 8 { });
+    assert(second.0@ == unit_id(*unit) && second.1 == 8);
+}
+
+#[cfg(verus_keep_ghost)]
 proof fn only_selected_builds_supply_keys(build:policy::recipe::Unit,
     verifier:policy::recipe::Unit, other:policy::recipe::Unit,
     keys:Set<Seq<char>>, a:ToolField,b:ToolField)
