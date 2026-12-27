@@ -1,4 +1,22 @@
 [
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"source","path":"crates/host-release/src/bootstrap.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"test","path":"crates/host-release-tests/tests/originals.rs","owner":"host-release-tests"},
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"test","path":"crates/host-release-tests/tests/query_tool.rs","owner":"host-release-tests"},
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"proof","path":"crates/host-release/src/verified_recipe.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"host-release/registration-transport","criterion":"f6d91d9f50ecb29258c4598c783f6436acaa3d33","kind":"rule","rule":"evidence.failure","repository":"chrono-harness/chrono-harness-instructions","sha256":"92565581a21f091134767ab09a37deeb56336d84f8b98244bed177b0729ec13c"},
+
+  {"requirement":"host-release/registration-transport","criterion":"9444ba71a63cff35b537005317cdf2d58897635a","kind":"source","path":"crates/host-release/src/registrations.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"9444ba71a63cff35b537005317cdf2d58897635a","kind":"test","path":"crates/host-release-tests/tests/registrations.rs","owner":"host-release-tests"},
+  {"requirement":"host-release/registration-transport","criterion":"9444ba71a63cff35b537005317cdf2d58897635a","kind":"proof","path":"crates/host-release/src/verified_recipe.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"9444ba71a63cff35b537005317cdf2d58897635a","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"host-release/registration-transport","criterion":"9444ba71a63cff35b537005317cdf2d58897635a","kind":"rule","rule":"evidence.failure","repository":"chrono-harness/chrono-harness-instructions","sha256":"92565581a21f091134767ab09a37deeb56336d84f8b98244bed177b0729ec13c"},
+  {"requirement":"host-release/registration-transport","criterion":"befbff2cf6286c11c656cd671292b6a4be865248","kind":"source","path":"crates/host-release/src/registrations.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"befbff2cf6286c11c656cd671292b6a4be865248","kind":"test","path":"crates/host-release-tests/tests/registrations.rs","owner":"host-release-tests"},
+  {"requirement":"host-release/registration-transport","criterion":"befbff2cf6286c11c656cd671292b6a4be865248","kind":"proof","path":"crates/host-release/src/verified_recipe.rs","owner":"host-release"},
+  {"requirement":"host-release/registration-transport","criterion":"befbff2cf6286c11c656cd671292b6a4be865248","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"host-release/registration-transport","criterion":"befbff2cf6286c11c656cd671292b6a4be865248","kind":"rule","rule":"evidence.failure","repository":"chrono-harness/chrono-harness-instructions","sha256":"92565581a21f091134767ab09a37deeb56336d84f8b98244bed177b0729ec13c"},
+
   {"requirement":"host-release/product-release-identity","criterion":"c0afcd2151ccd6c26a3e8a2daed3e7b1e525572a","kind":"source","path":"crates/host-release/src/identity.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"c0afcd2151ccd6c26a3e8a2daed3e7b1e525572a","kind":"source","path":"crates/host-release/src/delivery.rs","owner":"host-release"},
   {"requirement":"host-release/product-release-identity","criterion":"c0afcd2151ccd6c26a3e8a2daed3e7b1e525572a","kind":"test","path":"crates/host-release-tests/tests/identity.rs","owner":"host-release-tests"},

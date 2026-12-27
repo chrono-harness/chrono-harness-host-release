@@ -3,6 +3,18 @@
   "repository": "chrono-harness/chrono-harness-host-release",
   "requirements": [
     {
+      "id": "host-release/registration-transport",
+      "title": "Verify registration responses and original build reports",
+      "behavior": "Use one observed execution-methods, test-owners or original-report-v1 query and verify the original response only after successful process completion.",
+      "acceptance": [
+        "Keep the 64 MiB projects input cap. Transfer each direction separately through a pipe below 64 MiB or a verified file at the threshold and above. Bound responses at 256 MiB.",
+        "Preserve the observed child failure and its diagnostic. A missing or mismatched receipt never supplies a method or test owner.",
+        "Exchange Bootstrap original-report-v1 requests and responses independently via pipes or verified files from 64 MiB up to 256 MiB. Check successful process completion and both streams before accepting the report."
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-release/issues/461"]
+    },
+    {
       "id": "host-release/product-release-identity",
       "title": "Trace a product version to release assets and installation results",
       "behavior": "Products ship independently. Maintainers trace each public version to its original GitHub run and attempt, pinned source, published assets and installation records to confirm what shipped.",

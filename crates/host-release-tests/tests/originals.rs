@@ -1558,6 +1558,40 @@ fn interleaved_frames_forward_only_new_bytes_and_bind_both_originals() {
 }
 
 #[test]
+fn bootstrap_query_checks_large_originals_before_decode_and_preserves_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let env = mock(root, "chrono-host-bootstrap");
+    let query = |value: &Value, reply| {
+        replies(root, &[(&["original-report-v1"], reply)]);
+        bootstrap::query::<String>(root, &env, value, 20)
+    };
+    let op = json!({"operation":"streams"});
+    for exit in [0, 2] {
+        let error = query(
+            &op,
+            json!({"stdin":op,"exit":exit,"stderr":"report lost","stdout":"chrono-bulk-v1 unbound\n"}),
+        )
+        .unwrap_err();
+        if exit == 0 {
+            assert!(error.contains("receipt mismatch"), "{error}");
+        } else {
+            assert_eq!(error, "bootstrap original report exited 2: report lost");
+        }
+    }
+    let start = std::time::Instant::now();
+    let request = json!({"operation":"streams","report":"x".repeat(1 << 26)});
+    let result = query(
+        &request,
+        json!({"bulk":true,"exit":0,"stderr":"","stdout":""}),
+    )
+    .unwrap();
+    eprintln!("original-report-v1 two files in {:?}", start.elapsed());
+    assert_eq!(result.len(), 1 << 26);
+    assert!(result.bytes().all(|b| b == b'y'));
+}
+
+#[test]
 fn bootstrap_report_rejects_changed_or_incomplete_process_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

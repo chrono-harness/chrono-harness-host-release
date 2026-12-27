@@ -23,6 +23,8 @@ mod identity;
 mod originals;
 #[cfg(verus_keep_ghost)]
 mod query_tool;
+#[cfg(verus_keep_ghost)]
+mod registrations;
 
 #[cfg(verus_keep_ghost)]
 #[path = "proof_support/host-release/publication.rs"]

@@ -511,13 +511,44 @@ fn main() -> ExitCode {
             } else {
                 &replies[serde_json::to_string(&spec["args"]).unwrap()]
             };
-            assert_eq!(
-                serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
-                reply["stdin"]
-            );
+            if reply["bulk"] != true {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request[split + 1..]).unwrap(),
+                    reply["stdin"]
+                );
+            }
             reply
         };
-        let stdout = reply["stdout"].as_str().unwrap().as_bytes();
+        let mut wire = Vec::new();
+        let stdout = if reply["bulk"] == true {
+            use chrono_bulk::{ENV, MAX_BYTES, Receiver};
+            assert!(env::var_os(ENV).is_none());
+            assert_eq!(spec["args"], json!(["original-report-v1"]));
+            let receiver = Receiver::parse(
+                "original-report-v1",
+                spec["env"][ENV].as_str().unwrap(),
+                MAX_BYTES,
+                MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(request[split + 1..].len(), 80);
+            let bytes = receiver.read(&request[split + 1..]).unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["operation"], "streams");
+            let report = value["report"].as_str().unwrap();
+            assert_eq!(report.len(), 1 << 26);
+            assert!(report.bytes().all(|b| b == b'x'));
+            drop(value);
+            drop(bytes);
+            let mut output = vec![b'y'; (1 << 26) + 2];
+            output[0] = b'"';
+            output[(1 << 26) + 1] = b'"';
+            receiver.write(&mut wire, &output).unwrap();
+            assert_eq!(wire.len(), 80);
+            wire.as_slice()
+        } else {
+            reply["stdout"].as_str().unwrap().as_bytes()
+        };
         let stderr = reply["stderr"].as_str().unwrap().as_bytes();
         let mut receipt = json!({"argv":spec["args"],"cwd":env::current_dir().unwrap(),"launcher_pid":std::process::id(),"child_pid":78,"executable":spec["program"],"sha256":header["expected_sha256"],"environment_digest":"env","exit_signal":null,"exit_code":reply["exit"],"failure":reply["failure"],"stdout_complete":true,"stderr_complete":true,"stdout_size":stdout.len(),"stderr_size":stderr.len(),"stdout_sha256":hash(stdout),"stderr_sha256":hash(stderr)});
         if replies["units"].is_array() {
