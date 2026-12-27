@@ -3126,6 +3126,9 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                     }
                 }
                 "stage-mode" => tracking["fault"] = json!(dir),
+                "changed-metadata-blocked" => {
+                    tracking["block_receipt"] = json!(format!("{dir}/dependency-file.json"))
+                }
                 _ => {}
             }
             calls.push(tracking);
@@ -3202,7 +3205,17 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         ];
         let mut args = vec![dir];
         if job == "collect" {
-            fs::write(root.join("metadata"), &deps).unwrap();
+            let metadata = match dir {
+                "changed-metadata-spelling" => format!(" {deps}\n"),
+                "changed-metadata-value" => {
+                    let mut other = dependencies.clone();
+                    other["verify"]["outputs"]["attempt"] = json!("2");
+                    other.to_string()
+                }
+                "changed-metadata-json" => "{".to_owned(),
+                _ => deps.clone(),
+            };
+            fs::write(root.join("metadata"), metadata).unwrap();
             args.push("--collect");
         } else {
             args.extend(["--unit", job]);
@@ -3581,6 +3594,74 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             fs::read(root.join("complete").join(path)).unwrap(),
             format!("out/{asset}").as_bytes()
         );
+    }
+    // The file describes the current downloads, not a replacement for needs.
+    // A bad verifier pin would fail next. Only equal JSON gets that far.
+    let mut stale = selected.clone();
+    stale["verify"]["outputs"]["artifact_id"] = json!("0".repeat(64));
+    let needs = stale.to_string();
+    let check_metadata = |receipt: &Value, dir: &str, bytes: &[u8]| {
+        assert_eq!(
+            fs::read(root.join(dir).join("dependency-file.json")).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            receipt["dependency_file"],
+            json!({
+                "source_path":"metadata", "path":"dependency-file.json",
+                "sha256":digest(bytes), "size":bytes.len()
+            })
+        );
+    };
+    check_metadata(&published, "complete", selected.to_string().as_bytes());
+    for dir in [
+        "changed-metadata-value",
+        "changed-metadata-json",
+        "changed-metadata-blocked",
+        "changed-metadata-spelling",
+    ] {
+        let (receipt, _) = run("collect", dir, &stale, "0", 2, false);
+        let output = root.join(dir);
+        let target = output.join("dependency-file.json");
+        assert_eq!(
+            fs::read(output.join("dependency-context.json")).unwrap(),
+            needs.as_bytes()
+        );
+        assert_eq!(receipt["assets"], published["assets"]);
+        assert!(receipt.get("verifications").is_none());
+        for path in ["originals", "release-plan.json", "package"] {
+            assert!(!output.join(path).exists());
+        }
+        let reason = &receipt["failure"]["message"];
+        if dir == "changed-metadata-spelling" {
+            assert_eq!(receipt["failure"]["phase"], "selected-verification:verify");
+            assert_eq!(
+                reason,
+                "E_RELEASE_RECEIPT: selected local original receipt digest mismatch"
+            );
+            check_metadata(&receipt, dir, format!(" {needs}\n").as_bytes());
+            continue;
+        }
+        assert_eq!(
+            receipt["failure"]["phase"], "consumer-tracking",
+            "{dir}: {reason}"
+        );
+        assert!(receipt.get("dependency_file").is_none());
+        if dir == "changed-metadata-blocked" {
+            assert!(target.is_dir());
+            let io = fs::File::create_new(target).unwrap_err();
+            assert_eq!(reason, &format!("E_RELEASE_EXECUTION: {io}"));
+        } else {
+            assert!(!target.exists());
+            assert_eq!(
+                reason,
+                if dir == "changed-metadata-json" {
+                    "EOF while parsing an object at line 1 column 1"
+                } else {
+                    "E_RELEASE_EXECUTION: native current dependency metadata differs from selected downloads"
+                }
+            );
+        }
     }
 
     // The ordinary reader must reject the second original before Git or a

@@ -4138,6 +4138,82 @@ fn compiler_fingerprint_keeps_direct_tools_and_resolves_each_proxy() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn collector_compares_values_but_returns_file_bytes(mismatch:bool, invalid:bool) {
+    use policy::execution::checked_dependencies;
+    let raw = [1u8,2u8];
+    let current:&[u8] = &[3u8];
+    let out = checked_dependencies("metadata",&raw,
+        |b:&[u8]| -> (r:Result<ToolField,String>)
+            requires b@ == raw@ || b@ == current@,
+            ensures if b@ == raw@ || !invalid {
+                r == Ok(ToolField(if b@ == raw@ || !mismatch {7u8} else {8u8}))
+            } else { r matches Err(e) && e@ == "needs JSON"@ }
+            {
+                if b.len() == 2 { Ok(ToolField(7)) }
+                else if invalid { Err("needs JSON".to_string()) }
+                else { Ok(ToolField(if mismatch {8} else {7})) }
+            },
+        |name:&str| -> (r:Result<&[u8],String>)
+            requires name@ == "CHRONO_RELEASE_DEPENDENCIES"@,
+            ensures r == Ok(current)
+            { Ok(current) });
+    if invalid {
+        assert(out matches Err(e) && e@ == "needs JSON"@);
+    } else if mismatch {
+        assert(out matches Err(e) && e@ ==
+            "E_RELEASE_EXECUTION: native current dependency metadata differs from selected downloads"@);
+    } else {
+        assert(out matches Ok((source,bytes)) && source@ == "metadata"@ && bytes@ == seq![1u8,2u8]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn dependency_file_error_precedes_needs(bad_file:bool) {
+    use policy::execution::checked_dependencies;
+    let raw = [8u8];
+    let out = checked_dependencies("file",&raw,
+        |b:&[u8]| -> (r:Result<ToolField,String>)
+            requires b@ == raw@,
+            ensures if bad_file { r matches Err(e) && e@ == "file JSON"@ } else { r == Ok(ToolField(1)) }
+            { if bad_file { Err("file JSON".to_string()) } else { Ok(ToolField(1)) } },
+        |_:&str| -> (r:Result<&[u8],String>)
+            requires !bad_file,
+            ensures r matches Err(e) && e@ == "binding"@ { Err("binding".to_string()) });
+    assert(out matches Err(e) && e@ == if bad_file {"file JSON"@} else {"binding"@});
+}
+
+#[cfg(verus_keep_ghost)]
+fn dependency_declaration_requires_the_same_flushed_file(fault:u8) {
+    use policy::execution::retain_dependencies;
+    let raw = [3u8,4u8];
+    let bytes:&[u8] = &raw;
+    let checked = if fault == 0 { Err("mismatch".to_string()) } else { Ok(("path",bytes)) };
+    let result = retain_dependencies(checked,
+        |name:&str| -> (r:Result<u8,String>)
+            requires fault != 0 && name@ == "dependency-file.json"@,
+            ensures if fault == 1 { r matches Err(e) && e@ == "create"@ } else { r == Ok(12) }
+            { if fault == 1 { Err("create".to_string()) } else { Ok(12) } },
+        |f:&u8,b:&[u8]| -> (r:Result<(),String>)
+            requires fault >= 2 && *f == 12 && b@ == seq![3u8,4u8],
+            ensures if fault == 2 { r matches Err(e) && e@ == "write"@ } else { r == Ok(()) }
+            { if fault == 2 { Err("write".to_string()) } else { Ok(()) } },
+        |f:&u8| -> (r:Result<(),String>)
+            requires fault >= 3 && *f == 12,
+            ensures if fault == 3 { r matches Err(e) && e@ == "flush"@ } else { r == Ok(()) }
+            { if fault == 3 { Err("flush".to_string()) } else { Ok(()) } },
+        |src:&str,dst:&str,b:&[u8]|
+            requires fault >= 4 && src@ == "path"@ && dst@ == "dependency-file.json"@
+                && b@ == seq![3u8,4u8] { });
+    if fault < 4 {
+        assert(result matches Err(e) && e@ == match fault {
+            0 => "mismatch"@, 1 => "create"@, 2 => "write"@, _ => "flush"@,
+        });
+    } else {
+        assert(result == Ok(()));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn selected_job_is_distinct_from_the_recipe_key<'a>(unit:&'a policy::recipe::Unit, retained:bool) {
     use policy::execution::{selected_source,unit_id};
     let pick = |id:&str| -> (p:(u8,&'a str))
