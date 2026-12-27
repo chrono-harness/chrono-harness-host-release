@@ -1,8 +1,10 @@
 //! 发布单执行物的流式 tar。数据容量由文件系统承载，不经过 JSON 字节数组。
 #[cfg(verus_keep_ghost)]
-use super::{delivery, executable_entry, executable_file, same_executable};
+use super::{delivery, executable_entry, executable_file, same_content, same_executable};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{delivery, executable_entry, executable_file, same_executable};
+use crate::verified_recipe::{
+    delivery, executable_entry, executable_file, same_content, same_executable,
+};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -11,6 +13,116 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Inspect the selected file before opening the tar reader. The size in
+/// the receipt covers the whole archive, including padding and end markers.
+pub(crate) fn check_archive<'a,P:Copy,O,U>(path:P, regular:Result<bool,String>,
+    declared:&ArchiveIdentity, expected:&'a ExecutableIdentity, observe:O, unpack:U)
+    -> (out:Result<ExecutableIdentity,String>)
+    where O:FnOnce(P)->Result<(String,u64),String>,
+          U:FnOnce(P,&'a ExecutableIdentity)->Result<(String,u64,u32),String>,
+    requires regular == Ok(true) ==> observe.requires((path,)),
+        forall|a:(String,u64)| regular == Ok(true) && #[trigger] observe.ensures((path,),Ok(a))
+            && a.0@ == declared.sha256@ && a.1 == declared.size ==> unpack.requires((path,expected)),
+    ensures match regular {
+        Err(e) => out == Err(e),
+        Ok(false) => out matches Err(e) && e@ == "E_RELEASE_TRANSPORT: archive is not a regular file"@,
+        Ok(true) => (out matches Err(e) && observe.ensures((path,),Err(e)))
+            || exists|a:(String,u64)| #[trigger] observe.ensures((path,),Ok(a)) && (
+                if a.0@ != declared.sha256@ || a.1 != declared.size {
+                    out matches Err(e) && e@ == "E_RELEASE_TRANSPORT: selected executable archive mismatch"@
+                } else { match out {
+                    Err(e) => unpack.ensures((path,expected),Err(e)),
+                    Ok(id) => unpack.ensures((path,expected),Ok((id.sha256,id.size,id.mode))),
+                } }),
+    },
+{
+    if !regular? {
+        return Err("E_RELEASE_TRANSPORT: archive is not a regular file".to_string());
+    }
+    let (digest,length) = observe(path)?;
+    if !same_content(&digest,length,&declared.sha256,declared.size) {
+        return Err("E_RELEASE_TRANSPORT: selected executable archive mismatch".to_string());
+    }
+    let (sha256,size,mode) = unpack(path,expected)?;
+    Ok(ExecutableIdentity { sha256,size,mode })
+}
+
+/// The tar name borrows the entry. Finish admission before moving that
+/// entry into the stream reader, and keep the mode from its header.
+pub(crate) fn copy_admitted<T,C>(entry:T, admitted:Result<(),String>, mode:u32, copy:C)
+    -> (out:Result<(String,u64,u32),String>)
+    where C:FnOnce(T)->Result<(String,u64),String>,
+    requires admitted.is_ok() ==> copy.requires((entry,)),
+    ensures match admitted {
+        Err(e) => out == Err(e),
+        Ok(()) => match out {
+            Err(e) => copy.ensures((entry,),Err(e)),
+            Ok(bytes) => bytes.2 == mode && copy.ensures((entry,),Ok((bytes.0,bytes.1))),
+        },
+    },
+{
+    admitted?;
+    let (hash,length) = copy(entry)?;
+    Ok((hash,length,mode))
+}
+
+pub(crate) open spec fn installed(id:ExecutableIdentity, raw:u32, expected:&ExecutableIdentity) -> bool {
+    id.sha256@ == expected.sha256@ && id.size == expected.size && raw & 4095 == expected.mode
+}
+
+/// Keep the temporary file private until the stream, permissions and
+/// destination have all been checked. Only persist can replace the target.
+pub(crate) fn finish_import<'a,T,D,F,S,M,R,P>(read:Result<ExecutableIdentity,String>,
+    expected:&ExecutableIdentity, temp:T, destination:D, relative:&'a str,
+    flush:F, set:S, mode:M, recheck:R, persist:P) -> (out:Result<ExecutableIdentity,String>)
+    where F:FnOnce(&T)->Result<(),String>, S:FnOnce(&T,u32)->Result<(),String>,
+        M:FnOnce(&T)->Result<u32,String>, R:FnOnce(&'a str)->Result<(),String>,
+        P:FnOnce(T,D)->Result<(),String>,
+    requires read.is_ok() ==> flush.requires((&temp,)),
+        read.is_ok() && flush.ensures((&temp,),Ok(())) ==> set.requires((&temp,read.unwrap().mode)),
+        read matches Ok(id) && flush.ensures((&temp,),Ok(())) && set.ensures((&temp,id.mode),Ok(()))
+            ==> mode.requires((&temp,)),
+        forall|raw:u32| read matches Ok(id) && flush.ensures((&temp,),Ok(()))
+            && set.ensures((&temp,id.mode),Ok(())) && #[trigger] mode.ensures((&temp,),Ok(raw))
+            && installed(id,raw,expected) ==> recheck.requires((relative,)),
+        forall|raw:u32| read matches Ok(id) && flush.ensures((&temp,),Ok(()))
+            && set.ensures((&temp,id.mode),Ok(())) && #[trigger] mode.ensures((&temp,),Ok(raw))
+            && installed(id,raw,expected) && recheck.ensures((relative,),Ok(()))
+            ==> persist.requires((temp,destination)),
+    ensures match read {
+        Err(e) => out == Err(e),
+        Ok(id) => (out matches Err(e) && flush.ensures((&temp,),Err(e)))
+            || (flush.ensures((&temp,),Ok(())) && (
+                (out matches Err(e) && set.ensures((&temp,id.mode),Err(e)))
+                || (set.ensures((&temp,id.mode),Ok(())) && (
+                    (out matches Err(e) && mode.ensures((&temp,),Err(e)))
+                    || exists|raw:u32| #[trigger] mode.ensures((&temp,),Ok(raw)) && (
+                        if !installed(id,raw,expected) {
+                            out matches Err(e) && e@ == "E_RELEASE_TRANSPORT: transported executable identity mismatch"@
+                        } else {
+                            (out matches Err(e) && recheck.ensures((relative,),Err(e)))
+                            || (recheck.ensures((relative,),Ok(())) && match out {
+                                Err(e) => persist.ensures((temp,destination),Err(e)),
+                                Ok(value) => value == id && persist.ensures((temp,destination),Ok(())),
+                            })
+                        }
+                    )
+                ))
+            )),
+    },
+{
+    let id = read?;
+    flush(&temp)?;
+    set(&temp,id.mode)?;
+    let actual = mode(&temp)? & 0o7777;
+    if !same_executable(&id.sha256,id.size,actual,&expected.sha256,expected.size,expected.mode) {
+        return Err("E_RELEASE_TRANSPORT: transported executable identity mismatch".to_string());
+    }
+    recheck(relative)?;
+    persist(temp,destination)?;
+    Ok(id)
+}
+
 /// Receipt sizes are unsigned. Check the entire JSON integer before narrowing
 /// a mode, even when its low bits alone would make an executable.
 pub(crate) open spec fn identity_error(hash:Option<&str>, size:Option<u64>, mode:Option<u64>)
@@ -248,48 +360,47 @@ pub fn pack(root: &Path, relative: &str, archive: &Path) -> Result<PackedExecuta
 /// 先核完整归档，再流式核单一文件，最后原子替换登记的消费路径。
 /// 原生 artifact/run/attempt 和 receipt 由上层在调用前核对。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b64822ad73c73830932980dd6f960d2c4de55f38021c336c2b5b72981d69877 Supply tar entries, streamed bytes and the final header to admit_member and single_member.
+// verus-boundary e33df170ba204db1ebee70da7905dc733ef11b8d5208c6954388d337f077813a Provide file metadata, tar fields and streaming IO to the archive and member checks.
 fn read_archive(
     archive: &Path,
     expected_archive: &ArchiveIdentity,
     expected: &ExecutableIdentity,
     output: &mut impl Write,
 ) -> Result<ExecutableIdentity, String> {
-    if !fs::symlink_metadata(archive).map_err(error)?.is_file() {
-        return Err(error("archive is not a regular file"));
-    }
-    let (sha256, size) = crate::files::file_identity(archive)?;
-    if !policy::same_content(
-        &sha256,
-        size,
-        &expected_archive.sha256,
-        expected_archive.size,
-    ) {
-        return Err(error("selected executable archive mismatch"));
-    }
-    let mut package = tar::Archive::new(File::open(archive).map_err(error)?);
-    let mut entries = package.entries().map_err(error)?;
-    let (sha256, size, mode) = single_member(
-        entries.next().map(|value| value.map_err(error)),
-        |mut entry| {
-            let mode = entry.header().mode().map_err(error)?;
-            admit_member(
-                entry.path_bytes().as_ref(),
-                entry.header().entry_type().is_file(),
-                entry.size(),
-                mode,
-                expected.size,
-                expected.mode,
-            )?;
-            let (sha256, size) = crate::files::copy_hashed(&mut entry, output)?;
-            Ok((sha256, size, mode))
+    check_archive(
+        archive,
+        fs::symlink_metadata(archive)
+            .map(|m| m.is_file())
+            .map_err(error),
+        expected_archive,
+        expected,
+        crate::files::file_identity,
+        |path, declared| {
+            let mut package = tar::Archive::new(File::open(path).map_err(error)?);
+            let mut entries = package.entries().map_err(error)?;
+            single_member(
+                entries.next().map(|value| value.map_err(error)),
+                |entry| {
+                    let mode = entry.header().mode().map_err(error)?;
+                    let admitted = admit_member(
+                        entry.path_bytes().as_ref(),
+                        entry.header().entry_type().is_file(),
+                        entry.size(),
+                        mode,
+                        declared.size,
+                        declared.mode,
+                    );
+                    copy_admitted(entry, admitted, mode, |mut member| {
+                        crate::files::copy_hashed(&mut member, output)
+                    })
+                },
+                || archive_finished(entries.next()).map_err(error),
+                &declared.sha256,
+                declared.size,
+                declared.mode,
+            )
         },
-        || archive_finished(entries.next()).map_err(error),
-        &expected.sha256,
-        expected.size,
-        expected.mode,
-    )?;
-    Ok(ExecutableIdentity { sha256, size, mode })
+    )
 }
 
 /// collector 只流式核归档内容，不暂存或执行工具。
@@ -304,7 +415,7 @@ pub fn validate(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9a42bbaadd6d7e6e0fede757735ef763ac006b754abfa60698d6fe962a1cbca9 Read archive bytes and install or validate the extracted executable.
+// verus-boundary 80e608cfa0fcc815576c88ae6bafe9d640057adc064679895666cb34d49d5e7e Prepare the destination and supply temporary file operations and the path recheck to finish_import.
 pub fn import(
     archive: &Path,
     expected_archive: &ArchiveIdentity,
@@ -317,30 +428,26 @@ pub fn import(
         .parent()
         .ok_or_else(|| error("missing destination parent"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    let identity = read_archive(archive, expected_archive, expected, temporary.as_file_mut())?;
-    temporary.as_file_mut().flush().map_err(error)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(identity.mode))
-        .map_err(error)?;
-    let actual_mode = temporary
-        .as_file()
-        .metadata()
-        .map_err(error)?
-        .permissions()
-        .mode()
-        & 0o7777;
-    if !policy::same_executable(
-        &identity.sha256,
-        identity.size,
-        actual_mode,
-        &expected.sha256,
-        expected.size,
-        expected.mode,
-    ) {
-        return Err(error("transported executable identity mismatch"));
-    }
-    crate::files::no_symlink_parents(root, relative)?;
-    temporary.persist(destination).map_err(error)?;
-    Ok(identity)
+    let read = read_archive(archive, expected_archive, expected, temporary.as_file_mut());
+    finish_import(
+        read,
+        expected,
+        temporary,
+        destination,
+        relative,
+        |file| file.as_file().flush().map_err(error),
+        |file, mode| {
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(error)
+        },
+        |file| {
+            file.as_file()
+                .metadata()
+                .map(|m| m.permissions().mode())
+                .map_err(error)
+        },
+        |path| crate::files::no_symlink_parents(root, path).map(|_| ()),
+        |file, target| file.persist(target).map(|_| ()).map_err(error),
+    )
 }

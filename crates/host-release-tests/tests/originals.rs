@@ -2151,6 +2151,98 @@ fn failure_evidence_uses_the_first_stream_marker_and_shares_the_copy_budget() {
 }
 
 #[test]
+fn archive_identity_precedes_copy_and_only_verified_permissions_reach_the_target() {
+    use chrono_host_release::transport::{self, ArchiveIdentity};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source");
+    let archive = root.join("tool.tar");
+    let link = root.join("link");
+    let dest = root.join("dest");
+    fs::write(&source, b"other").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
+    let packed = transport::pack(root, "source", &archive).unwrap();
+    let expected = &packed.executable;
+    assert_eq!(expected.mode, 0o751);
+    fs::write(&dest, b"prior").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    let unchanged = || {
+        assert_eq!(fs::read(&dest).unwrap(), b"prior");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    };
+    let reject = |path: &Path, identity: &ArchiveIdentity, reason: &str| {
+        let message = format!("E_RELEASE_TRANSPORT: {reason}");
+        assert_eq!(
+            transport::validate(path, identity, expected).unwrap_err(),
+            message
+        );
+        assert_eq!(
+            transport::import(path, identity, expected, root, "dest").unwrap_err(),
+            message
+        );
+        unchanged();
+    };
+    let short = ArchiveIdentity {
+        size: packed.archive.size - 1,
+        ..packed.archive.clone()
+    };
+    reject(&archive, &short, "selected executable archive mismatch");
+    symlink(&archive, &link).unwrap();
+    reject(&link, &packed.archive, "archive is not a regular file");
+    reject(&link, &short, "archive is not a regular file");
+    assert_eq!(
+        transport::import(&link, &short, expected, root, "link").unwrap_err(),
+        format!("symlink path is not allowed: {}", link.display())
+    );
+
+    // Change only the tar name. Rebind its header checksum and the outer digest.
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes[0] = b'X';
+    bytes[148..156].fill(b' ');
+    let sum: u32 = bytes[..512].iter().map(|b| u32::from(*b)).sum();
+    bytes[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let wrong = root.join("other.tar");
+    fs::write(&wrong, &bytes).unwrap();
+    let rebound = ArchiveIdentity {
+        sha256: Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        size: bytes.len() as u64,
+    };
+    reject(
+        &wrong,
+        &packed.archive,
+        "selected executable archive mismatch",
+    );
+    reject(
+        &wrong,
+        &rebound,
+        "invalid executable archive member/path/mode",
+    );
+
+    assert_eq!(
+        &transport::validate(&archive, &packed.archive, expected).unwrap(),
+        expected
+    );
+    unchanged();
+    assert_eq!(
+        &transport::import(&archive, &packed.archive, expected, root, "dest").unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"other");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
+        0o751
+    );
+}
+
+#[test]
 fn transport_checks_exactly_one_member_before_installing() {
     use chrono_host_release::transport::{self, ArchiveIdentity};
     use sha2::{Digest, Sha256};
@@ -3496,6 +3588,14 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             "E_RELEASE_RECEIPT: missing executable archive size",
         ),
         (
+            "import-permission",
+            "E_RELEASE_TRANSPORT: invalid executable archive member/path/mode",
+        ),
+        (
+            "import-length",
+            "E_RELEASE_TRANSPORT: selected executable archive mismatch",
+        ),
+        (
             "import-bytes",
             "E_RELEASE_TRANSPORT: selected executable archive mismatch",
         ),
@@ -3528,6 +3628,11 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 changed["transport"]["size"] = Value::Null;
             }
             "import-size" => changed["transport"]["size"] = json!("0"),
+            "import-length" => {
+                changed["transport"]["size"] =
+                    json!(second_receipt["transport"]["size"].as_u64().unwrap() + 1)
+            }
+            "import-permission" => changed["assets"]["other"]["mode"] = json!(0o711),
             "import-bytes" => changed["transport"]["sha256"] = json!("0".repeat(64)),
             _ => unreachable!(),
         }
@@ -3536,7 +3641,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         if dir != "import-pin" {
             inputs["second"]["outputs"]["artifact_id"] = json!(digest(&bytes));
         }
-        let job = if dir == "import-error" {
+        let job = if matches!(dir, "import-error" | "import-permission") {
             inputs.as_object_mut().unwrap().remove("verify");
             "verify"
         } else {
