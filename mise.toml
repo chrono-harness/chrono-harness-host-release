@@ -1,7 +1,7 @@
 [tools."http:chrono-host-release"]
-version = "0.2.3"
+version = "0.2.4"
 bin = "chrono-host-release"
 [tools."http:chrono-host-release".platforms]
-linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.3/chrono-host-release-linux-x86_64", checksum = "sha256:45232ab08d436592491785951244db3574dfe4e1b8e240eae15c778f6a3b9c50" }
-macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.3/chrono-host-release-macos-aarch64", checksum = "sha256:0d56fa7354cbd6a8551c297fc71fc7c87e6d9539b8c601577ef44aca108596d7" }
-linux-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.3/chrono-host-release-linux-aarch64", checksum = "sha256:03b228395745ad9501ee570c924473b16dfbd1925aef15d4e36621620467f628" }
+linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.4/chrono-host-release-linux-x86_64", checksum = "sha256:e09dc020392c6c7a71e04d8719f8336d61a49c908cf235940952ee6f3ae41c09" }
+macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.4/chrono-host-release-macos-aarch64", checksum = "sha256:6e9db806fa00884b16b7b5ed1cd6c60ff98f12cbbbb7c4401da5c3d910137c17" }
+linux-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.4/chrono-host-release-linux-aarch64", checksum = "sha256:5faaed1931a71957e018d785f3a8cdeac27fa05724980002e896e4173a98707b" }
