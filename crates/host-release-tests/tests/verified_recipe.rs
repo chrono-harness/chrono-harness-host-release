@@ -4131,6 +4131,153 @@ fn receipt_earlier_stream_precedes_later_failed_exit() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn tool_selection_preserves_presence_before_member_checks() {
+    use policy::receipt::tool_source;
+    proof { reveal_strlit("check"); reveal_strlit("other"); }
+    let ordinary = tool_source(false,Some("check"),Some("check"),&7u8,None);
+    let from_chain = tool_source(true,None,Some("other"),&7u8,Some(&9u8));
+    let missing = tool_source(true,None,None,&7u8,None);
+    let undeclared = tool_source(false,None,None,&7u8,Some(&9u8));
+    let action = tool_source(false,Some("check"),Some("other"),&7u8,Some(&9u8));
+    let omitted = tool_source(true,Some("check"),None,&7u8,None);
+    assert(ordinary == Ok(&7u8) && from_chain == Ok(&9u8));
+    assert(missing matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original selected tool evidence"@);
+    assert(undeclared matches Err(e) && e@ == "E_RELEASE_RECEIPT: undeclared Rust toolchain execution"@);
+    assert(action matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected verification action tool differs"@);
+    assert(omitted matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected verification action tool differs"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn compiler_action_already_in_the_tool_set() {
+    use policy::receipt::tool_members;
+    proof {
+        reveal_strlit("git"); reveal_strlit("cargo"); reveal_strlit("rustc");
+        reveal_strlit("rustup"); reveal_strlit("extra"); reveal_strlit("check");
+    }
+    let built = ["cargo","rustup","git","rustc"];
+    let build = tool_members(true,None,&built);
+    let alias = tool_members(true,Some("cargo"),&built);
+    let extra = tool_members(true,None,&["git","cargo","rustup","rustc","extra"]);
+    let distinct = tool_members(true,Some("check"),&built);
+    let plain = tool_members(false,Some("git"),&["git"]);
+    let separate = tool_members(true,Some("check"),&["git","cargo","rustup","check","rustc"]);
+    let verifier = tool_members(false,Some("cargo"),&["cargo","git"]);
+    let absent = tool_members(true,None,&["cargo","git","rustc","extra"]);
+    assert(separate && verifier && !absent);
+    let wrong = tool_members(false,Some("check"),&["git","extra"]);
+    assert(build && alias && plain);
+    assert(!extra && !distinct && !wrong);
+}
+
+#[cfg(verus_keep_ghost)]
+fn selected_executables_precede_comparison_of_the_two_copies() {
+    use policy::receipt::check_tools;
+    proof {
+        reveal_strlit("git"); reveal_strlit("cargo"); reveal_strlit("rustc");
+        reveal_strlit("rustup"); reveal_strlit("first"); reveal_strlit("second");
+    }
+    let keys:&[&str] = &["cargo","git","rustc","rustup"];
+    let read = |_:usize,name:&&str| -> (r:Result<(),String>)
+        ensures r matches Err(e) && e@ == if (*name)@ == "cargo"@ { "first"@ } else { "second"@ },
+    {
+        if policy::same_text(*name,"cargo") { Err("first".to_string()) } else { Err("second".to_string()) }
+    };
+    let good = |_:usize,_:&&str| -> (r:Result<(),String>) ensures r == Ok(()) { Ok(()) };
+    let a = ToolField(1);
+    let b = ToolField(2);
+    let absent = check_tools(true,None,None,&a,&b,good);
+    let membership = check_tools(true,None,Some(&["git"]),&a,&b,read);
+    let first = check_tools(true,None,Some(keys),&a,&b,read);
+    let differs = check_tools(true,None,Some(keys),&a,&b,good);
+    let exact = check_tools(true,None,Some(keys),&a,&a,good);
+    assert(absent matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original selected tool evidence"@);
+    assert(membership matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected executable membership differs"@);
+    assert(!read.ensures((0usize,&keys[0]),Ok(())));
+    assert(first matches Err(e) && e@ == "first"@) by {
+        if let Err(e) = first {
+            let i = choose|i:usize| i < keys.len() && #[trigger] read.ensures((i,&keys[i as int]),Err(e))
+                && forall|j:usize| j < i ==> #[trigger] read.ensures((j,&keys[j as int]),Ok(()));
+            assert(i == 0);
+        }
+    }
+    assert(differs matches Err(e) && e@ == "E_RELEASE_RECEIPT: execution/toolchain tool observations differ"@);
+    assert(exact.is_ok());
+}
+
+#[cfg(verus_keep_ghost)]
+fn tool_metadata_checks_path_size_mode_then_digest(hash:&str)
+    requires hash.spec_bytes().len() == 64, delivery::lower_hex(hash.spec_bytes()), hash@.len() > 0,
+{
+    use policy::receipt::tool_identity;
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof { reveal_strlit(""); reveal_strlit("x"); }
+    assert(vstd::string::is_ascii("x"));
+    assert("x".spec_bytes().len() == 1);
+    assert(73u64 & 73u64 == 73u64) by(bit_vector);
+    assert(420u64 & 73u64 == 0u64) by(bit_vector);
+    let empty = tool_identity(Some("x"),true,Some(1),Some(73),Some(""));
+    let good = tool_identity(Some("x"),true,Some(1),Some(73),Some(hash));
+    let readonly = tool_identity(Some("x"),true,Some(1),Some(420),Some(hash));
+    let path = tool_identity(Some(""),false,None,None,None);
+    let size = tool_identity(Some("x"),false,None,None,None);
+    let mode = tool_identity(Some("x"),false,Some(0),None,None);
+    let relative = tool_identity(Some("x"),false,Some(1),Some(73),None);
+    let missing = tool_identity(Some("x"),true,Some(1),Some(73),None);
+    let bad = tool_identity(Some("x"),true,Some(1),Some(73),Some("x"));
+    assert(path == Some("E_RELEASE_RECEIPT: missing path"));
+    assert(size == Some("E_RELEASE_RECEIPT: invalid executable size"));
+    assert(mode == Some("E_RELEASE_RECEIPT: invalid executable mode"));
+    assert(relative == Some("E_RELEASE_RECEIPT: invalid original tool executable identity"));
+    assert(missing == Some("E_RELEASE_RECEIPT: missing sha256"));
+    assert(bad == Some("E_RELEASE_RECEIPT: invalid original tool executable identity"));
+    assert(empty == missing && good.is_none() && readonly == relative);
+}
+
+#[cfg(verus_keep_ghost)]
+fn compiler_grouping_keeps_the_original_rows_and_their_order() {
+    use policy::receipt::{compiler_rows,by_phase};
+    let rows = [
+        (0u8,Some("compiler-version")), (1u8,None), (2u8,Some("toolchain-install")),
+        (3u8,Some("compiler-executable")), (4u8,Some("compiler-version")),
+    ];
+    let label = |r:&(u8,Option<&'static str>)| -> (v:Option<&str>) ensures v == r.1 { r.1 };
+    let actual = compiler_rows(true,&rows,label);
+    assert(actual.is_ok());
+    let g = actual.unwrap();
+    proof {
+        let seen = choose|seen:Seq<(&(u8,Option<&'static str>),Option<&str>)>|
+            seen.len()==rows.len() && g.installs@ == #[trigger] by_phase(seen,"toolchain-install"@)
+            && g.versions@ == by_phase(seen,"compiler-version"@)
+            && g.selectors@ == by_phase(seen,"compiler-executable"@)
+            && forall|i:int| 0 <= i < rows.len() ==> (#[trigger] seen[i]).0 == &rows[i]
+                && label.ensures((&rows[i],),seen[i].1);
+        assert forall|i:int| 0 <= i < 5 implies #[trigger] seen[i] == (&rows[i],rows[i].1) by {
+            assert(label.ensures((&rows[i],),seen[i].1));
+        }
+        reveal_strlit("compiler-version"); reveal_strlit("toolchain-install"); reveal_strlit("compiler-executable");
+        reveal_with_fuel(by_phase,6);
+        assert(g.versions@ =~= seq![&rows[0],&rows[4]]);
+        assert(g.selectors@ =~= seq![&rows[3]]);
+        assert(g.installs@ =~= seq![&rows[2]]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_selector_by_itself_still_requires_a_declared_compiler() {
+    use policy::receipt::compiler_rows;
+    let row = [7u8];
+    let extra = compiler_rows(false,&row,
+        |_:&u8| -> (v:Option<&str>) ensures v == Some("compiler-executable") { Some("compiler-executable") });
+    let unrelated = compiler_rows(false,&row,
+        |_:&u8| -> (v:Option<&str>) ensures v == Some("verification") { Some("verification") });
+    proof {
+        reveal_strlit("verification"); reveal_strlit("compiler-version");
+        reveal_strlit("toolchain-install"); reveal_strlit("compiler-executable");
+    }
+    assert(extra matches Err(e) && e@ == "E_RELEASE_RECEIPT: undeclared Rust toolchain execution"@);
+    assert(unrelated.is_ok());
+}
+#[cfg(verus_keep_ghost)]
 fn original_phase_requires_one_matching_name() {
     use policy::receipt::{phase,field_match};
     let rows = [0u8,1u8,2u8,3u8];

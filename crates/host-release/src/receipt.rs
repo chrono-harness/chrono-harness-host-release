@@ -8,11 +8,15 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
+use super::recipe::check_rows;
+#[cfg(verus_keep_ghost)]
 use super::{
     DependencyResult, delivery, execution, producer_lineage,
     recipe::{StageRow, Unit},
     same_text, selected_producer, staging, template_plan, transport,
 };
+#[cfg(not(verus_keep_ghost))]
+use crate::recipe::check_rows;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{
     DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
@@ -283,6 +287,227 @@ pub(crate) fn check_record<'a,T,E,R,D,A>(actual: &Producer, selected: &Producer,
     check_originals(rows,exit,read)?;
     dependencies()?;
     invocation()
+}
+
+/// The action binding is checked before looking for a Rust declaration.
+/// Even an explicit JSON null is a present declaration for a non-Rust job.
+pub(crate) fn tool_source<'a,T>(rust:bool, action:Option<&str>, recorded:Option<&str>,
+    execution:&'a T, compiler:Option<&'a T>) -> (out:Result<&'a T,String>)
+    ensures if action is Some && !delivery::text_pair((recorded,action.unwrap())) {
+        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected verification action tool differs"@
+    } else if rust {
+        match compiler {
+            None => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original selected tool evidence"@,
+            Some(t) => out == Ok(t),
+        }
+    } else if compiler is Some {
+        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: undeclared Rust toolchain execution"@
+    } else { out == Ok(execution) },
+{
+    if let Some(tool) = action {
+        if !delivery::text_fields(&[(recorded,tool)]) {
+            return Err("E_RELEASE_RECEIPT: selected verification action tool differs".to_string());
+        }
+    }
+    match (rust,compiler) {
+        (true,Some(selected)) => Ok(selected),
+        (true,None) => Err("E_RELEASE_RECEIPT: missing original selected tool evidence".to_string()),
+        (false,Some(_)) => Err("E_RELEASE_RECEIPT: undeclared Rust toolchain execution".to_string()),
+        (false,None) => Ok(execution),
+    }
+}
+
+pub(crate) open spec fn present_tool(keys:Seq<&str>,name:Seq<char>) -> bool {
+    exists|i:int| 0 <= i < keys.len() && (#[trigger] keys[i])@ == name
+}
+
+fn has_tool(keys:&[&str], name:&str) -> (found:bool)
+    ensures found == present_tool(keys@,name@),
+{
+    for i in 0..keys.len()
+        invariant forall|j:int| 0 <= j < i ==> (#[trigger] keys@[j])@ != name@,
+    {
+        if same_text(keys[i],name) { return true; }
+    }
+    false
+}
+
+pub(crate) open spec fn exact_tools(rust:bool, action:Option<&str>, keys:Seq<&str>) -> bool {
+    let separate = (action matches Some(a) && a@ != "git"@
+        && (!rust || (a@ != "rustup"@ && a@ != "cargo"@ && a@ != "rustc"@)));
+    &&& keys.len() == (if rust {4int} else {1int}) + (if separate {1int} else {0int})
+    &&& present_tool(keys,"git"@)
+    &&& rust ==> present_tool(keys,"rustup"@) && present_tool(keys,"cargo"@)
+        && present_tool(keys,"rustc"@)
+    &&& action is Some ==> present_tool(keys,action.unwrap()@)
+}
+
+/// Keys come from one JSON object, so they are unique. Count an action once
+/// even when it invokes git or a compiler already included by this recipe.
+pub(crate) fn tool_members(rust:bool, action:Option<&str>, keys:&[&str]) -> (ok:bool)
+    ensures ok == exact_tools(rust,action,keys@),
+{
+    let base:usize = if rust { 4 } else { 1 };
+    let mut count = base;
+    if let Some(name) = action {
+        if !has_tool(keys,name) { return false; }
+        if !same_text(name,"git") && !(rust && (same_text(name,"rustup")
+            || same_text(name,"cargo") || same_text(name,"rustc"))) {
+            count += 1;
+        }
+    }
+    count == keys.len() && has_tool(keys,"git") && (!rust ||
+        (has_tool(keys,"rustup") && has_tool(keys,"cargo") && has_tool(keys,"rustc")))
+}
+
+/// Check map membership before decoding identities. Only compare the execution
+/// copy after every entry of the selected toolchain has passed in map order.
+pub(crate) fn check_tools<'a,'b,T:Field,F>(rust:bool,action:Option<&str>,keys:Option<&'a [&'b str]>,
+    execution:&T, selected:&T, inspect:F) -> (out:Result<(),String>)
+    where F: Fn(usize,&'a &'b str)->Result<(),String>,
+    requires forall|i:usize| keys is Some && i < keys.unwrap().len()
+        ==> #[trigger] inspect.requires((i,&keys.unwrap()[i as int])),
+    ensures match keys {
+        None => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original selected tool evidence"@,
+        Some(k) => if !exact_tools(rust,action,k@) {
+            out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected executable membership differs"@
+        } else {
+            (out matches Err(e) && exists|i:usize| i < k.len()
+                && #[trigger] inspect.ensures((i,&k[i as int]),Err(e))
+                && forall|j:usize| j < i ==> #[trigger] inspect.ensures((j,&k[j as int]),Ok(())))
+            || ((forall|i:usize| i < k.len() ==> #[trigger] inspect.ensures((i,&k[i as int]),Ok(())))
+                && if rust && !execution.equals(selected) {
+                    out matches Err(e) && e@ == "E_RELEASE_RECEIPT: execution/toolchain tool observations differ"@
+                } else { out == Ok(()) })
+        },
+    },
+{
+    let Some(names) = keys else {
+        return Err("E_RELEASE_RECEIPT: missing original selected tool evidence".to_string());
+    };
+    if !tool_members(rust,action,names) {
+        return Err("E_RELEASE_RECEIPT: selected executable membership differs".to_string());
+    }
+    check_rows(names,inspect)?;
+    if rust && !execution.agrees(selected) {
+        return Err("E_RELEASE_RECEIPT: execution/toolchain tool observations differ".to_string());
+    }
+    Ok(())
+}
+
+/// The decoder supplies path absoluteness. Missing size and mode precede
+/// metadata validation, which in turn precedes any missing digest error.
+pub(crate) fn tool_identity(path:Option<&str>, absolute:bool, size:Option<u64>,
+    mode:Option<u64>, digest:Option<&str>) -> (out:Option<&'static str>)
+    ensures out == if path.is_none() || path.unwrap()@.len()==0 {
+        Some("E_RELEASE_RECEIPT: missing path")
+    } else if size.is_none() {
+        Some("E_RELEASE_RECEIPT: invalid executable size")
+    } else if mode.is_none() {
+        Some("E_RELEASE_RECEIPT: invalid executable mode")
+    } else if !absolute || size.unwrap()==0 || mode.unwrap()>4095 || mode.unwrap() & 73u64 == 0 {
+        Some("E_RELEASE_RECEIPT: invalid original tool executable identity")
+    } else if digest.is_none() || digest.unwrap()@.len()==0 {
+        Some("E_RELEASE_RECEIPT: missing sha256")
+    } else if digest.unwrap().spec_bytes().len()!=64 || !delivery::lower_hex(digest.unwrap().spec_bytes()) {
+        Some("E_RELEASE_RECEIPT: invalid original tool executable identity")
+    } else { None },
+{
+    match path {
+        Some(p) if !p.is_empty() => (),
+        _ => return Some("E_RELEASE_RECEIPT: missing path"),
+    }
+    let Some(n) = size else { return Some("E_RELEASE_RECEIPT: invalid executable size"); };
+    let Some(m) = mode else { return Some("E_RELEASE_RECEIPT: invalid executable mode"); };
+    if !executable_metadata(absolute,n,m) {
+        return Some("E_RELEASE_RECEIPT: invalid original tool executable identity");
+    }
+    match digest {
+        Some(d) if !d.is_empty() => if delivery::valid_digest(d) { None }
+            else { Some("E_RELEASE_RECEIPT: invalid original tool executable identity") },
+        _ => Some("E_RELEASE_RECEIPT: missing sha256"),
+    }
+}
+
+pub(crate) struct CompilerRows<'a,T> {
+    pub installs: Vec<&'a T>,
+    pub versions: Vec<&'a T>,
+    pub selectors: Vec<&'a T>,
+}
+
+pub(crate) open spec fn by_phase<'a,T>(seen:Seq<(&'a T,Option<&'a str>)>, name:Seq<char>) -> Seq<&'a T>
+    decreases seen.len(),
+{
+    if seen.len()==0 { seq![] } else {
+        let before = by_phase(seen.drop_last(),name);
+        if execution::operation(seen.last().1)==Some(name) { before.push(seen.last().0) }
+        else { before }
+    }
+}
+
+pub(crate) open spec fn compiler_phase(s:Option<&str>) -> bool {
+    delivery::text_pair((s,"toolchain-install")) || delivery::text_pair((s,"compiler-version"))
+        || delivery::text_pair((s,"compiler-executable"))
+}
+
+/// Partition once, retaining all occurrences in their original order.
+/// The same three labels are forbidden on a verifier without Rust.
+pub(crate) fn compiler_rows<'a,T,F>(rust:bool,rows:&'a [T],label:F)
+    -> (out:Result<CompilerRows<'a,T>,String>)
+    where F:Fn(&'a T)->Option<&'a str>,
+    requires forall|i:int| 0 <= i < rows.len() ==> #[trigger] label.requires((&rows[i],)),
+    ensures match out {
+        Err(e) => !rust && e@ == "E_RELEASE_RECEIPT: undeclared Rust toolchain execution"@
+            && exists|i:int,s:Option<&'a str>| 0 <= i < rows.len()
+                && #[trigger] label.ensures((&rows[i],),s) && compiler_phase(s),
+        Ok(groups) => exists|seen:Seq<(&'a T,Option<&'a str>)>|
+            seen.len()==rows.len() && groups.installs@ == #[trigger] by_phase(seen,"toolchain-install"@)
+            && groups.versions@ == by_phase(seen,"compiler-version"@)
+            && groups.selectors@ == by_phase(seen,"compiler-executable"@)
+            && forall|i:int| 0 <= i < rows.len() ==> (#[trigger] seen[i]).0 == &rows[i]
+                && label.ensures((&rows[i],),seen[i].1) && (rust || !compiler_phase(seen[i].1)),
+    },
+{
+    let mut installs = Vec::new();
+    let mut versions = Vec::new();
+    let mut selectors = Vec::new();
+    let ghost mut seen = Seq::<(&T,Option<&str>)>::empty();
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), seen.len()==i,
+            installs@ == by_phase(seen,"toolchain-install"@),
+            versions@ == by_phase(seen,"compiler-version"@),
+            selectors@ == by_phase(seen,"compiler-executable"@),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] label.requires((&rows[j],)),
+            forall|j:int| 0 <= j < i ==> (#[trigger] seen[j]).0 == &rows[j]
+                && label.ensures((&rows[j],),seen[j].1) && (rust || !compiler_phase(seen[j].1)),
+        decreases rows.len()-i,
+    {
+        let row = &rows[i];
+        let phase = label(row);
+        assert(label.ensures((&rows[i as int],),phase));
+        let install = delivery::text_fields(&[(phase,"toolchain-install")]);
+        let version = delivery::text_fields(&[(phase,"compiler-version")]);
+        let selector = delivery::text_fields(&[(phase,"compiler-executable")]);
+        if !rust && (install || version || selector) {
+            assert(compiler_phase(phase));
+            return Err("E_RELEASE_RECEIPT: undeclared Rust toolchain execution".to_string());
+        }
+        if install { installs.push(row); }
+        if version { versions.push(row); }
+        if selector { selectors.push(row); }
+        proof {
+            let extended = seen.push((row,phase));
+            assert(extended.drop_last() =~= seen);
+            assert(extended.last()==(row,phase));
+            assert(installs@ == by_phase(extended,"toolchain-install"@));
+            assert(versions@ == by_phase(extended,"compiler-version"@));
+            assert(selectors@ == by_phase(extended,"compiler-executable"@));
+            seen = extended;
+        }
+        i += 1;
+    }
+    Ok(CompilerRows { installs, versions, selectors })
 }
 
 /// Each source and unit phase must identify one original row. The shared
@@ -1681,19 +1906,17 @@ pub fn original(directory: &Path, declaration: &Value) -> Result<PathBuf, String
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c376103ef203e2db361231ea2030fa37761d06f089c0153f17af3179aa349520 Decode native tool metadata for executable_metadata and digest validation.
+// verus-boundary bc5feb8ab9231ad0d6061374e63c84a07f965ef0d3b2db7b6c105a7b2e55cb26 Supply raw fields and platform path absoluteness to tool_identity.
 fn executable(value: &Value) -> Result<(), String> {
-    let path = text(value, "path")?;
-    let size = value["size"]
-        .as_u64()
-        .ok_or_else(|| error("invalid executable size"))?;
-    let mode = value["mode"]
-        .as_u64()
-        .ok_or_else(|| error("invalid executable mode"))?;
-    if !executable_metadata(Path::new(path).is_absolute(), size, mode)
-        || !digest(text(value, "sha256")?)
-    {
-        return Err(error("invalid original tool executable identity"));
+    let path = value["path"].as_str();
+    if let Some(reason) = tool_identity(
+        path,
+        path.is_some_and(|p| Path::new(p).is_absolute()),
+        value["size"].as_u64(),
+        value["mode"].as_u64(),
+        value["sha256"].as_str(),
+    ) {
+        return Err(reason.to_string());
     }
     Ok(())
 }
@@ -1716,61 +1939,48 @@ fn observed_text(directory: &Path, process: &Value) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary df89279239ae5e07515421a62605e5df9da201a0c7e514981f5364c4297d202d Read original tool entries and match them against the configured executable paths.
+// verus-boundary 508a40f42fe8af087d3ed6a525fb740d32cd716cda851a2d8167d30be5ed6596 Resolve the registered action and project JSON declarations, phase labels and keys for tool_source, compiler_rows and check_tools.
 fn tools<'a>(
     loaded: &Loaded,
     unit: &Unit,
     receipt: &'a Value,
-    rows: &[Value],
-) -> Result<&'a Value, String> {
-    let mut required = BTreeSet::from(["git"]);
-    if let Some(operation) = unit.operation() {
-        let action = &loaded.actions[operation];
-        if receipt["action_tool"] != action.tool {
-            return Err(error("selected verification action tool differs"));
-        }
-        required.insert(&action.tool);
-    }
-    let requires_rust = policy::requires_rust(&unit.invocation());
-    let identities = if requires_rust {
-        required.extend(["rustup", "cargo", "rustc"]);
-        &receipt["toolchain"]["tools"]
-    } else {
-        if receipt.get("toolchain").is_some()
-            || rows.iter().any(|p| {
-                matches!(
-                    p["phase"].as_str(),
-                    Some("toolchain-install" | "compiler-version" | "compiler-executable")
-                )
-            })
-        {
-            return Err(error("undeclared Rust toolchain execution"));
-        }
-        &receipt["execution_tools"]
-    };
-    let observed = identities
+    rows: &'a [Value],
+) -> Result<(&'a Value, CompilerRows<'a, Value>), String> {
+    let rust = policy::requires_rust(&unit.invocation());
+    let action = unit.operation().map(|op| loaded.actions[op].tool.as_str());
+    let execution = &receipt["execution_tools"];
+    let identities = tool_source(
+        rust,
+        action,
+        receipt["action_tool"].as_str(),
+        execution,
+        receipt
+            .get("toolchain")
+            .map(|toolchain| &toolchain["tools"]),
+    )?;
+    let groups = compiler_rows(rust, rows, |row| row["phase"].as_str())?;
+    let keys = identities
         .as_object()
-        .ok_or_else(|| error("missing original selected tool evidence"))?;
-    if observed.keys().map(String::as_str).collect::<BTreeSet<_>>() != required {
-        return Err(error("selected executable membership differs"));
-    }
-    for identity in observed.values() {
-        executable(identity)?;
-    }
-    if requires_rust && receipt["execution_tools"] != *identities {
-        return Err(error("execution/toolchain tool observations differ"));
-    }
-    Ok(identities)
+        .map(|m| m.keys().map(String::as_str).collect::<Vec<_>>());
+    check_tools(
+        rust,
+        action,
+        keys.as_deref(),
+        execution,
+        identities,
+        |_, name| executable(&identities[*name]),
+    )?;
+    Ok((identities, groups))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary feb91d0f17cf5e8c3696f41b99850d17b7ce99690f63c3846faf1dfa1f2dfae1 Project the registered Rust invocation, environment, ordered process rows and JSON identities for check_toolchain. Compare argv and decode original streams with compiler_observations.
+// verus-boundary 94071e7125f8a654c022b4e923dbffe71fa7c38cbb90029f042d9265a5971cf4 Project the registered Rust invocation, environment, verified compiler row groups and JSON identities for check_toolchain. Compare argv and decode original streams with compiler_observations.
 fn verify_toolchain(
     loaded: &Loaded,
     unit: &Unit,
     directory: &Path,
     receipt: &Value,
-    rows: &[Value],
+    groups: CompilerRows<'_, Value>,
     identities: &Value,
 ) -> Result<(), String> {
     if !policy::requires_rust(&unit.invocation()) {
@@ -1782,17 +1992,11 @@ fn verify_toolchain(
     let active = &toolchain["active_compilers"];
     let names = active.as_object();
     let rustup = text(&identities["rustup"], "path")?;
-    let mut installs = Vec::new();
-    let mut versions = Vec::new();
-    let mut selectors = Vec::new();
-    for row in rows {
-        match row["phase"].as_str() {
-            Some("toolchain-install") => installs.push(row),
-            Some("compiler-version") => versions.push(row),
-            Some("compiler-executable") => selectors.push(row),
-            _ => (),
-        }
-    }
+    let CompilerRows {
+        installs,
+        versions,
+        selectors,
+    } = groups;
     let t = Toolchain {
         setting: cfg.rust_incremental,
         observed: receipt["environment"]["CARGO_INCREMENTAL"].as_str(),
@@ -2058,7 +2262,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 196b926b7336f5f82e8cc234389eb2575134b9528d8f654d1b693c61350109dc Supply process fields, trimmed UTF-8 or raw streams and recipe lookups to check_record, phase, check_source, source_call, verify_toolchain and unit_call.
+// verus-boundary a9656ff8deaf0a184a1e94926427b9266c31c77f383bc113ad55b77c97e924e6 Supply process fields, trimmed UTF-8 or raw streams and recipe lookups to check_record, tools, phase, check_source, source_call, verify_toolchain and unit_call.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -2187,7 +2391,7 @@ pub(crate) fn read_at(
             Ok(())
         },
         || {
-            let identities = tools(loaded, unit, &receipt, rows)?;
+            let (identities, groups) = tools(loaded, unit, &receipt, rows)?;
             let git = text(&identities["git"], "path")?;
             let select = |name: &str| phase(rows, name, |p| p["phase"].as_str());
             check_source(
@@ -2204,7 +2408,7 @@ pub(crate) fn read_at(
                     )
                 },
             )?;
-            verify_toolchain(loaded, unit, &directory, &receipt, rows, identities)?;
+            verify_toolchain(loaded, unit, &directory, &receipt, groups, identities)?;
             let (process, expected) = unit_call(
                 unit,
                 |name| {
