@@ -3046,10 +3046,18 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         }
         let out = run_cli(&root, ".", &args, b"", &vars);
         let err = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.status.code(), Some(expected), "{dir}: {err}");
         let bytes = fs::read(root.join(dir).join("receipt.json"))
             .unwrap_or_else(|_| panic!("{dir}: {err}"));
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{dir}: {err} started_ns={} finished_ns={} platform_started_ns={} platform_span_ns={}",
+            receipt["started_ns"],
+            receipt["finished_ns"],
+            receipt["platform_started_ns"],
+            receipt["platform_span_ns"]
+        );
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap(),
             calls.len().to_string(),
@@ -3203,6 +3211,22 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
     snapshots(&ok, "verification", true);
     selected["verify"] = verify;
+    // Finish the selected run after both package failures. Independent
+    // fault cases reuse its originals but have their own output directories.
+    let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
+    snapshots(&failed, "package", false);
+    assert_eq!(failed["failure"]["phase"], "package");
+    assert!(failed.get("package").is_none());
+    assert!(root.join("failed/originals/verify/receipt.json").is_file());
+    let (postpack, _) = run("collect", "postpack", &selected, "0", 2, true);
+    snapshots(&postpack, "package", false);
+    assert_eq!(
+        postpack["failure"]["message"],
+        "E_RELEASE_EXECUTION: changed consumer after package"
+    );
+    assert!(root.join("postpack/package/release.json").is_file());
+    assert!(!root.join("postpack/release.json").exists());
+    let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     for (dir, code) in [("transport", 2), ("child-transport", 23)] {
         let (receipt, _) = run("collect", dir, &selected, "0", code, false);
         snapshots(&receipt, "package", true);
@@ -3269,19 +3293,6 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             );
         }
     }
-    let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
-    snapshots(&failed, "package", false);
-    assert_eq!(failed["failure"]["phase"], "package");
-    assert!(failed.get("package").is_none());
-    assert!(root.join("failed/originals/verify/receipt.json").is_file());
-    let (postpack, _) = run("collect", "postpack", &selected, "0", 2, true);
-    snapshots(&postpack, "package", false);
-    assert_eq!(
-        postpack["failure"]["message"],
-        "E_RELEASE_EXECUTION: changed consumer after package"
-    );
-    assert!(root.join("postpack/package/release.json").is_file());
-    assert!(!root.join("postpack/release.json").exists());
     for (dir, reason) in [
         (
             "pack-source",
@@ -3348,7 +3359,6 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             assert!(!staging.join("release.json").exists());
         }
     }
-    let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     assert!(!root.join("complete/package").exists());
     snapshots(&published, "package", true);
     let first_start = first_receipt["started_ns"].as_u64().unwrap();
