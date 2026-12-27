@@ -87,5 +87,17 @@
       ]
     }
   ],
-  "deliveries": []
+  "deliveries": [
+    {
+      "requirement": "host-release/registration-transport",
+      "tag": "v0.2.4",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/461",
+        "https://github.com/chrono-harness/chrono-harness-host-release/pull/466",
+        "https://github.com/chrono-harness/chrono-harness-host-release/actions/runs/52097177531"
+      ]
+    }
+  ]
 }
