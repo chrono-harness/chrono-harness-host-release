@@ -371,18 +371,18 @@ pub struct Observation<'a> {
     pub files: Vec<StagedFile<'a>>,
 }
 
-pub open spec fn observed(row: &Observation, phase: &str, op: Option<&str>, expected: &[StagedFile]) -> bool {
+pub open spec fn observed(row: &Observation, phase: &str, op: Option<&str>, expected: Seq<StagedFile>) -> bool {
     row.matches == Some(true) && delivery::text_pair((row.phase, phase))
     && (match op {
         None => row.null_operation,
         Some(name) => delivery::text_pair((row.operation, name)),
     })
     && row.files.len() == expected.len() && forall|i:int| 0 <= i < expected.len()
-        ==> file_matches(&row.files@[i], &expected@[i])
+        ==> file_matches(&row.files@[i], &expected[i])
 }
 
 fn observation(row: &Observation, phase: &str, op: Option<&str>, expected: &[StagedFile]) -> (ok: bool)
-    ensures ok == observed(row, phase, op, expected),
+    ensures ok == observed(row, phase, op, expected@),
 {
     let operation = match op {
         None => row.null_operation,
@@ -393,10 +393,7 @@ fn observation(row: &Observation, phase: &str, op: Option<&str>, expected: &[Sta
 }
 
 pub fn consumption_trace(rows: &[Observation], operation: &str, expected: &[StagedFile]) -> (ok: bool)
-    ensures ok == (rows.len() == 3
-        && observed(&rows@[0], "staged", None, expected)
-        && observed(&rows@[1], "before-verification", Some(operation), expected)
-        && observed(&rows@[2], "after-verification", Some(operation), expected)),
+    ensures ok == trace_matches(rows@,operation,expected@),
 {
     rows.len() == 3 && observation(&rows[0], "staged", None, expected)
         && observation(&rows[1], "before-verification", Some(operation), expected)
@@ -797,8 +794,7 @@ fn association<T: Field>(row: &Consumption<T>) -> (ok: bool)
 /// Count this verifier's needs, including when the collector has more builds.
 pub(crate) fn verifier_inputs<T: Field>(rows: &[Consumption<T>],
     assets: Option<usize>, selected: Option<usize>) -> (ok: bool)
-    ensures ok == (assets == Some(rows.len()) && selected == Some(rows.len())
-        && forall|i: int| 0 <= i < rows.len() ==> associated(&rows@[i])),
+    ensures ok == mapped(rows@,assets,selected),
 {
     if assets != Some(rows.len()) || selected != Some(rows.len()) { return false; }
     let mut i = 0;
@@ -814,6 +810,175 @@ pub(crate) fn verifier_inputs<T: Field>(rows: &[Consumption<T>],
         i += 1;
     }
     true
+}
+
+/// Resolve only this verifier's producers, in recipe order. The collector
+/// can have additional builds. A unit id can also name a different asset.
+pub(crate) type Entry<'a,T> = Option<(&'a str,&'a T)>;
+pub(crate) struct Lookups<U,L,A,S> {
+    pub unit: U,
+    pub lineage: L,
+    pub used: A,
+    pub selected: S,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn resolved<'a,T,U,L,A,S>(get:&Lookups<U,L,A,S>, need:&String,
+    out:Result<Consumption<'a,T>,String>) -> bool
+    where U:Fn(&'a str)->Result<&'a Unit,String>, L:Fn(&'a str)->Option<(&'a T,&'a T)>,
+        A:Fn(&'a str)->Entry<'a,T>, S:Fn(&'a str)->Entry<'a,T>,
+{
+    exists|id:&'a str, found:Result<&'a Unit,String>| id@ == need@ &&
+        #[trigger] get.unit.ensures((id,),found) && match found {
+            Err(e) => out == Err(e),
+            Ok(Unit::Verify{..}) => out matches Err(e)
+                && e@ == "E_RELEASE_RECEIPT: verifier dependency is not a build"@,
+            Ok(Unit::Build{asset,..}) => match out {
+                Err(e) => e@ == "E_RELEASE_RECEIPT: missing selected build asset"@
+                    && exists|key:&'a str| key@ == asset@ && #[trigger] get.lineage.ensures((key,),None),
+                Ok(row) => row.asset@ == asset@ && row.producer == id
+                    && get.lineage.ensures((row.asset,),Some((row.lineage,row.selection)))
+                    && get.used.ensures((row.asset,),row.used)
+                    && get.selected.ensures((id,),row.selected),
+            },
+        }
+}
+
+pub(crate) fn resolve_need<'a,T,U,L,A,S>(get:&Lookups<U,L,A,S>, need:&'a String)
+    -> (out:Result<Consumption<'a,T>,String>)
+    where U:Fn(&'a str)->Result<&'a Unit,String>, L:Fn(&'a str)->Option<(&'a T,&'a T)>,
+        A:Fn(&'a str)->Entry<'a,T>, S:Fn(&'a str)->Entry<'a,T>,
+    requires
+        forall|k:&'a str| #[trigger] get.unit.requires((k,)),
+        forall|k:&'a str| #[trigger] get.lineage.requires((k,)),
+        forall|k:&'a str| #[trigger] get.used.requires((k,)),
+        forall|k:&'a str| #[trigger] get.selected.requires((k,)),
+    ensures resolved(get,need,out),
+{
+    let producer = need.as_str();
+    let found = (get.unit)(producer);
+    assert(get.unit.ensures((producer,),found));
+    let Some(asset) = found?.asset() else {
+        return Err("E_RELEASE_RECEIPT: verifier dependency is not a build".to_string());
+    };
+    let Some((lineage,selection)) = (get.lineage)(asset) else {
+        return Err("E_RELEASE_RECEIPT: missing selected build asset".to_string());
+    };
+    Ok(Consumption {
+        asset, producer, lineage, selection,
+        used: (get.used)(asset), selected: (get.selected)(producer),
+    })
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn resolved_prefix<'a,T,U,L,A,S>(get:&Lookups<U,L,A,S>,
+    needs:Seq<String>, rows:Seq<Consumption<'a,T>>) -> bool
+    where U:Fn(&'a str)->Result<&'a Unit,String>, L:Fn(&'a str)->Option<(&'a T,&'a T)>,
+        A:Fn(&'a str)->Entry<'a,T>, S:Fn(&'a str)->Entry<'a,T>,
+{
+    rows.len() <= needs.len() && forall|i:int| 0 <= i < rows.len()
+        ==> resolved(get,&needs[i],Ok(#[trigger] rows[i]))
+}
+
+/// Resolve every need before comparing either receipt map. A lookup error
+/// wins even when a previously collected entry is already inconsistent.
+pub(crate) fn resolve_inputs<'a,T,U,L,A,S>(unit:&'a Unit,get:&Lookups<U,L,A,S>)
+    -> (out:Result<(&'a str,Vec<Consumption<'a,T>>),String>)
+    where U:Fn(&'a str)->Result<&'a Unit,String>, L:Fn(&'a str)->Option<(&'a T,&'a T)>,
+        A:Fn(&'a str)->Entry<'a,T>, S:Fn(&'a str)->Entry<'a,T>,
+    requires
+        forall|k:&'a str| #[trigger] get.unit.requires((k,)),
+        forall|k:&'a str| #[trigger] get.lineage.requires((k,)),
+        forall|k:&'a str| #[trigger] get.used.requires((k,)),
+        forall|k:&'a str| #[trigger] get.selected.requires((k,)),
+    ensures match unit {
+        Unit::Build{..} => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: consumption receipt is not a verifier"@,
+        Unit::Verify{needs,operation,..} => match out {
+            Ok((op,rows)) => op@ == operation@ && rows.len() == needs.len()
+                && resolved_prefix(get,needs@,rows@),
+            Err(e) => exists|p:Seq<Consumption<'a,T>>| #[trigger] resolved_prefix(get,needs@,p)
+                && p.len() < needs.len() && resolved(get,&needs@[p.len() as int],Err(e)),
+        },
+    },
+{
+    let Unit::Verify{operation,needs,..} = unit else {
+        return Err("E_RELEASE_RECEIPT: consumption receipt is not a verifier".to_string());
+    };
+    let mut rows = Vec::with_capacity(needs.len());
+    let mut i = 0;
+    while i < needs.len()
+        invariant (unit matches Unit::Verify{needs:n,..} && n == needs),
+            i <= needs.len(), rows.len() == i, resolved_prefix(get,needs@,rows@),
+            forall|k:&'a str| #[trigger] get.unit.requires((k,)),
+            forall|k:&'a str| #[trigger] get.lineage.requires((k,)),
+            forall|k:&'a str| #[trigger] get.used.requires((k,)),
+            forall|k:&'a str| #[trigger] get.selected.requires((k,)),
+        decreases needs.len()-i,
+    {
+        let row = resolve_need(get,&needs[i])?;
+        rows.push(row);
+        i += 1;
+    }
+    Ok((operation.as_str(),rows))
+}
+
+pub(crate) open spec fn mapped<T:Field>(rows:Seq<Consumption<T>>,
+    assets:Option<usize>, selected:Option<usize>) -> bool
+{
+    assets == Some(rows.len() as usize) && selected == Some(rows.len() as usize)
+        && forall|i:int| 0 <= i < rows.len() ==> associated(&rows[i])
+}
+
+pub open spec fn trace_matches(rows:Seq<Observation>, op:&str, expected:Seq<StagedFile>) -> bool {
+    rows.len() == 3 && observed(&rows[0],"staged",None,expected)
+        && observed(&rows[1],"before-verification",Some(op),expected)
+        && observed(&rows[2],"after-verification",Some(op),expected)
+}
+
+/// File projection and JSON decoding can fail independently. Validate the
+/// selected sources before decoding snapshots, and decode all before judging.
+pub(crate) fn check_consumption<'a,T:Field,O,F,D>(
+    inputs:Result<(&'a str,Vec<Consumption<'a,T>>),String>,
+    assets:Option<usize>,selected:Option<usize>, observations:Option<&'a [O]>,
+    files:F, decode:D) -> (out:Result<(),String>)
+    where F:FnOnce(Vec<Consumption<'a,T>>)->Result<Vec<StagedFile<'a>>,String>,
+          D:FnOnce(&'a [O])->Result<Vec<Observation<'a>>,String>,
+    requires inputs is Ok && mapped(inputs.unwrap().1@,assets,selected)
+            && observations is Some ==> files.requires((inputs.unwrap().1,)),
+        forall|expected:Vec<StagedFile<'a>>| inputs is Ok
+            && mapped(inputs.unwrap().1@,assets,selected) && observations is Some
+            && #[trigger] files.ensures((inputs.unwrap().1,),Ok(expected)) ==> decode.requires((observations.unwrap(),)),
+    ensures match inputs {
+        Err(e) => out == Err(e),
+        Ok((op,rows)) => if !mapped(rows@,assets,selected) {
+            out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"@
+        } else if observations is None {
+            out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing consumer staging observations"@
+        } else {
+            (out matches Err(e) && files.ensures((rows,),Err(e))) ||
+            exists|expected:Vec<StagedFile<'a>>| #[trigger] files.ensures((rows,),Ok(expected)) && (
+                (out matches Err(e) && decode.ensures((observations.unwrap(),),Err(e))) ||
+                exists|trace:Vec<Observation<'a>>| #[trigger] decode.ensures((observations.unwrap(),),Ok(trace))
+                    && if trace_matches(trace@,op,expected@) { out == Ok(()) } else {
+                        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs"@
+                    }
+            )
+        },
+    },
+{
+    let (op,rows) = inputs?;
+    if !verifier_inputs(&rows,assets,selected) {
+        return Err("E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification".to_string());
+    }
+    let Some(snapshots) = observations else {
+        return Err("E_RELEASE_RECEIPT: missing consumer staging observations".to_string());
+    };
+    let expected = files(rows)?;
+    let trace = decode(snapshots)?;
+    if !consumption_trace(&trace,op,&expected) {
+        return Err("E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) type Content<'a, T> = (&'a T, &'a T, &'a T);
@@ -1378,7 +1543,7 @@ pub(crate) fn staged_file<'a>(path: &'a str, file: &'a Value) -> StagedFile<'a> 
 
 /// collector 核每项验证实际使用的资产向量，避免改换生产者后沿用旧成功。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bfa13854a1e4e8a051ca0c713a9e5defb807d637fc86b0ee68e8a479ed1eb861 Resolve recipe dependencies and borrow JSON entries for verifier_inputs and consumption_trace.
+// verus-boundary 045bbf4e0c84b0f36226587888c027a5e8277744fe2b9167111cb32866d4b22e Supply recipe and JSON lookups for resolve_inputs. Project staged paths and sorted file observations for check_consumption.
 pub fn verify_consumption(
     loaded: &Loaded,
     verified: &Verified,
@@ -1387,86 +1552,74 @@ pub fn verify_consumption(
     let receipt = &verified.receipt;
     let id = text(&receipt["unit"], "id")?;
     let unit = loaded.unit(id)?;
-    let Unit::Verify { operation, .. } = unit else {
-        return Err(error("consumption receipt is not a verifier"));
-    };
     let used = receipt["assets"].as_object();
     let selected = receipt["selected"].as_object();
-    let mut inputs = Vec::with_capacity(unit.needs().len());
-    let mut expected_assets = BTreeMap::new();
-    for need in unit.needs() {
-        let build = loaded.unit(need)?;
-        let asset = build
-            .asset()
-            .ok_or_else(|| error("verifier dependency is not a build"))?;
-        let lineage = assets
-            .get(asset)
-            .ok_or_else(|| error("missing selected build asset"))?;
-        inputs.push(Consumption {
-            asset,
-            producer: need,
-            lineage,
-            selection: &lineage["selection"],
-            used: used
-                .and_then(|m| m.get_key_value(asset))
-                .map(|(key, value)| (key.as_str(), value)),
-            selected: selected
+    let lookups = Lookups {
+        unit: |need: &str| loaded.unit(need),
+        lineage: |asset: &str| assets.get(asset).map(|value| (value, &value["selection"])),
+        used: |asset: &str| {
+            used.and_then(|m| m.get_key_value(asset))
+                .map(|(key, v)| (key.as_str(), v))
+        },
+        selected: |need: &str| {
+            selected
                 .and_then(|m| m.get_key_value(need))
-                .map(|(key, value)| (key.as_str(), value)),
-        });
-        expected_assets.insert(asset, lineage);
-    }
-    if !verifier_inputs(&inputs, used.map(|m| m.len()), selected.map(|m| m.len())) {
-        return Err(error(
-            "selected binary or producer lineage changed after verification",
-        ));
-    }
-    let observations = receipt["consumer_staging"]["observations"]
-        .as_array()
-        .ok_or_else(|| error("missing consumer staging observations"))?;
-    let mut expected_files = BTreeMap::new();
-    for row in &loaded.staging {
-        let Some(asset) = expected_assets.get(row.asset.as_str()) else {
-            continue;
-        };
-        let identity = &asset["identity"];
-        if !crate::staging::selected_source(
-            identity["path"].as_str(),
-            &row.source,
-            identity.get("error") == Some(&Value::Null),
-        ) {
-            return Err(error("selected build source differs from staging"));
-        }
-        for path in [&row.source, &row.destination] {
-            expected_files.insert(path.as_str(), staged_file(path, identity));
-        }
-    }
-    let expected = expected_files.into_values().collect::<Vec<_>>();
-    let rows = observations
-        .iter()
-        .map(|snapshot| {
-            let mut files = snapshot["files"]
-                .as_array()
-                .ok_or_else(|| error("missing staging file vector"))?
+                .map(|(key, v)| (key.as_str(), v))
+        },
+    };
+    check_consumption(
+        resolve_inputs(unit, &lookups),
+        used.map(|m| m.len()),
+        selected.map(|m| m.len()),
+        receipt["consumer_staging"]["observations"]
+            .as_array()
+            .map(Vec::as_slice),
+        |inputs| {
+            let expected_assets: BTreeMap<_, _> = inputs
+                .into_iter()
+                .map(|row| (row.asset, row.lineage))
+                .collect();
+            let mut expected_files = BTreeMap::new();
+            for row in &loaded.staging {
+                let Some(asset) = expected_assets.get(row.asset.as_str()) else {
+                    continue;
+                };
+                let identity = &asset["identity"];
+                if !crate::staging::selected_source(
+                    identity["path"].as_str(),
+                    &row.source,
+                    identity.get("error") == Some(&Value::Null),
+                ) {
+                    return Err(error("selected build source differs from staging"));
+                }
+                for path in [&row.source, &row.destination] {
+                    expected_files.insert(path.as_str(), staged_file(path, identity));
+                }
+            }
+            Ok(expected_files.into_values().collect())
+        },
+        |observations| {
+            observations
                 .iter()
-                .map(|file| Ok(staged_file(text(file, "path")?, file)))
-                .collect::<Result<Vec<_>, String>>()?;
-            files.sort_unstable_by_key(|file| file.path);
-            Ok(Observation {
-                phase: snapshot["phase"].as_str(),
-                operation: snapshot["operation"].as_str(),
-                null_operation: snapshot["operation"].is_null(),
-                matches: snapshot["matches"].as_bool(),
-                files,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if !consumption_trace(&rows, operation, &expected) {
-        return Err(error(
-            "verification staging phase, file membership or identity differs",
-        ));
-    }
-    Ok(())
+                .map(|snapshot| {
+                    let mut files = snapshot["files"]
+                        .as_array()
+                        .ok_or_else(|| error("missing staging file vector"))?
+                        .iter()
+                        .map(|file| Ok(staged_file(text(file, "path")?, file)))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    files.sort_unstable_by_key(|file| file.path);
+                    Ok(Observation {
+                        phase: snapshot["phase"].as_str(),
+                        operation: snapshot["operation"].as_str(),
+                        null_operation: snapshot["operation"].is_null(),
+                        matches: snapshot["matches"].as_bool(),
+                        files,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

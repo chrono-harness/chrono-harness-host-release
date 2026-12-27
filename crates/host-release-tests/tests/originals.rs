@@ -1070,6 +1070,130 @@ fn selected_assets_keep_all_destinations_in_plan_order_and_the_first_error() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn consumption_resolves_needs_before_rejecting_the_mapping_or_staging() {
+    use chrono_host_release::{
+        receipt::{Verified, verify_consumption},
+        recipe::Unit,
+    };
+    let mut loaded = release_inputs();
+    let mut check = |needs: &[&str], assets: Value| {
+        let Unit::Verify { needs: ids, .. } = &mut loaded.recipe.units[1] else {
+            unreachable!()
+        };
+        *ids = needs.iter().map(|s| s.to_string()).collect();
+        let original = Verified {
+            directory: Default::default(),
+            sha256: String::new(),
+            receipt: json!({"unit":{"id":"verify"},"assets":{},"selected":{}}),
+        };
+        verify_consumption(&loaded, &original, &assets).unwrap_err()
+    };
+    // A loaded recipe rejects these malformed dependencies earlier. At the
+    // receipt boundary they distinguish doing lookups in order from sorting,
+    // reversing, or checking an incomplete association too early.
+    assert_eq!(
+        check(&["missing", "build"], json!({})),
+        "E_RELEASE_RECIPE: unknown explicit release unit: missing"
+    );
+    assert_eq!(
+        check(&["build", "verify"], json!({})),
+        "E_RELEASE_RECEIPT: missing selected build asset"
+    );
+    assert_eq!(
+        check(&["build", "verify"], json!({"tool":{}})),
+        "E_RELEASE_RECEIPT: verifier dependency is not a build"
+    );
+    assert_eq!(
+        check(&["build"], json!({"tool":{}})),
+        "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+    );
+    assert_eq!(
+        check(&[], json!({})),
+        "E_RELEASE_RECEIPT: missing consumer staging observations"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn consumption_uses_asset_and_producer_names_in_their_own_maps() {
+    use chrono_host_release::{
+        receipt::{Verified, verify_consumption},
+        recipe::{StageRow, Unit},
+    };
+    let mut loaded = release_inputs();
+    // The recipe has unique unit ids and unique assets, but the two sets
+    // need not be disjoint. Neither map is indexed by iteration position.
+    loaded.recipe.units.push(Unit::Build {
+        id: "tool".into(),
+        manifest: "other.toml".into(),
+        asset: "build".into(),
+        needs: vec![],
+        handoff: "second-out".into(),
+    });
+    loaded
+        .plan
+        .assets
+        .insert("build".into(), "out/build".into());
+    loaded.staging.push(StageRow {
+        asset: "build".into(),
+        source: "out/build".into(),
+        destination: "bin/build".into(),
+    });
+    let Unit::Verify { needs, .. } = &mut loaded.recipe.units[1] else {
+        unreachable!()
+    };
+    needs.insert(0, "tool".into());
+    let file = |path: &str, size: u64| {
+        json!({"path":path, "size":size,"mode":493,"error":null,
+        "sha256":if size==1 {"a".repeat(64)} else {"b".repeat(64)}})
+    };
+    let assets = json!({
+        "tool":{"identity":file("out/tool",1),"selection":{"job":"first"}},
+        "build":{"identity":file("out/build",2),"selection":{"job":"second"}}
+    });
+    let files = json!([
+        file("out/tool", 1),
+        file("bin/build", 2),
+        file("out/build", 2),
+        file("bin/tool", 1)
+    ]);
+    let receipt = json!({"unit":{"id":"verify"},"assets":assets,
+    "selected":{"build":{"job":"first"},"tool":{"job":"second"}},
+    "consumer_staging":{"observations":[
+        {"phase":"staged","operation":null,"matches":true,"files":files},
+        {"phase":"before-verification","operation":"check","matches":true,"files":files},
+        {"phase":"after-verification","operation":"check","matches":true,"files":files}
+    ]}});
+    let check = |receipt| {
+        verify_consumption(
+            &loaded,
+            &Verified {
+                directory: Default::default(),
+                sha256: String::new(),
+                receipt,
+            },
+            &assets,
+        )
+    };
+    check(receipt.clone()).unwrap();
+    for field in ["assets", "selected"] {
+        let mut changed = receipt.clone();
+        changed[field]["build"] = receipt[field]["tool"].clone();
+        changed[field]["tool"] = receipt[field]["build"].clone();
+        assert_eq!(
+            check(changed).unwrap_err(),
+            "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
+        );
+    }
+    let mut bad = receipt.clone();
+    bad["consumer_staging"]["observations"][0]["matches"] = json!(false);
+    bad["consumer_staging"]["observations"][1]["files"][0]["path"] = Value::Null;
+    bad["consumer_staging"]["observations"][2]["files"] = Value::Null;
+    assert_eq!(check(bad).unwrap_err(), "E_RELEASE_RECEIPT: missing path");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn collector_checks_every_input_in_all_three_observations() {
     use chrono_host_release::{
         receipt::{Verified, verify_consumption},
@@ -4075,13 +4199,21 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             assert!(!root.join(dir).join(path).exists());
         }
     }
-    for dir in ["changed-lineage", "changed-selection", "changed-receipt"] {
+    for dir in [
+        "changed-lineage",
+        "changed-selection",
+        "changed-receipt",
+        "changed-lineage-and-staging",
+    ] {
         let mut changed = ok.clone();
         let other = changed["assets"]["tool"]["receipt_sha256"].clone();
         assert!(other.is_string());
-        if dir == "changed-lineage" {
+        if matches!(dir, "changed-lineage" | "changed-lineage-and-staging") {
             assert_ne!(changed["assets"]["other"]["receipt_sha256"], other);
             changed["assets"]["other"]["receipt_sha256"] = other;
+            if dir == "changed-lineage-and-staging" {
+                changed["consumer_staging"] = Value::Null;
+            }
         } else {
             assert_ne!(changed["selected"]["second"]["artifact_id"], other);
             changed["selected"]["second"]["artifact_id"] = other.clone();
@@ -4930,6 +5062,7 @@ fn run_cli(
     };
     Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap())
         .env_clear()
+        .env("TMPDIR", std::env::temp_dir())
         .env("PATH", root)
         .envs(vars.iter().copied())
         .current_dir(root)
@@ -5473,6 +5606,7 @@ fn updates_only_the_exact_public_release_page() {
             ])
             .current_dir(root)
             .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .env("PATH", root)
             .output()
             .unwrap()
@@ -12358,6 +12492,7 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
         let mut cmd = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
         cmd.current_dir(root)
             .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .env("PATH", root)
             .arg("publish-assets")
             .args(args);
@@ -13940,6 +14075,9 @@ mod preview_native {
             record["consumer_staging"]["observations"] = json!(rows);
             if fault == "consumer" {
                 record["consumer_staging"]["observations"][2]["matches"] = json!(false);
+            } else if fault == "usage-and-staging" {
+                record["assets"]["tool"]["receipt_sha256"] = Value::Null;
+                record["consumer_staging"] = Value::Null;
             }
             observe("verification", &["/check"], "");
             processes.last_mut().unwrap()["operation"] = json!("check");
@@ -14070,6 +14208,11 @@ mod preview_native {
             (
                 "consumer",
                 "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs",
+                "11",
+            ),
+            (
+                "usage-and-staging",
+                "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification",
                 "11",
             ),
         ] {
@@ -14344,6 +14487,7 @@ mod preview_native {
         }
         let mut cli = Command::new(&exe);
         cli.env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .current_dir(&root)
             .env("PATH", &root)
             .env("CHRONO_RELEASE_CHANNEL", "preview")
@@ -15180,6 +15324,7 @@ fn install_cli_commits_only_a_verified_installation_of_the_same_source() {
         fs::write(root.join("calls"), "0").unwrap();
         let out = Command::new(&exe)
             .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .env("PATH", &root)
             .current_dir(&root)
             .env("CHRONO_RELEASE_JOB", "install")
