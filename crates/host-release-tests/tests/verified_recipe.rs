@@ -4131,6 +4131,148 @@ fn receipt_earlier_stream_precedes_later_failed_exit() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn original_phase_requires_one_matching_name() {
+    use policy::receipt::{phase,field_match};
+    let rows = [0u8,1u8,2u8,3u8];
+    let field = |n:&u8| -> (s:Option<&str>)
+        ensures s == (if *n == 0 { None } else if *n == 2 { Some("build") } else { Some("tree") }),
+    {
+        if *n == 0 { None } else if *n == 2 { Some("build") } else { Some("tree") }
+    };
+    proof { reveal_strlit("build"); reveal_strlit("tree"); reveal_strlit("other"); }
+    let found = phase(&rows,"build",field);
+    let many = phase(&rows,"tree",field);
+    let none = phase(&rows,"other",field);
+    assert(!field_match(&rows[2],"build"@,field,false));
+    assert(!field_match(&rows[1],"tree"@,field,false));
+    assert(!field_match(&rows[3],"tree"@,field,false));
+    assert forall|i:usize| i < 4 && #[trigger] field_match(&rows[i as int],"build"@,field,true)
+        implies i == 2 by {
+        assert(i==0 || i==1 || i==2 || i==3);
+    }
+    assert(found == Ok(&rows[2]));
+    assert(many matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing or repeated original "@ + "tree"@ + " invocation"@);
+    assert(none matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing or repeated original "@ + "other"@ + " invocation"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn arguments_are_positional_and_preserve_empty_strings() {
+    use policy::receipt::{arguments,field_match};
+    proof { reveal_strlit("tool"); reveal_strlit(""); }
+    let expected = ["tool".to_string(),"".to_string()];
+    let read = |n:&u8| -> (s:Option<&str>)
+        ensures s == (if *n == 0 { None } else if *n == 1 { Some("tool") } else { Some("") }),
+    { if *n == 0 { None } else if *n == 1 { Some("tool") } else { Some("") } };
+    let valid:&[u8] = &[1u8,2u8];
+    let exact = arguments(Some(valid),&expected,read);
+    let reversed = arguments(Some(&[2u8,1u8]),&expected,read);
+    let invalid = arguments(Some(&[1u8,0u8]),&expected,read);
+    let extra = arguments(Some(&[1u8,2u8,2u8]),&expected,
+        |_:&u8| -> (s:Option<&str>) requires false { None });
+    let missing = arguments(None,&[],read);
+    assert forall|i:int| 0 <= i < 2 implies
+        #[trigger] field_match(&valid[i],expected[i]@,read,false) == false by {
+        assert(i == 0 || i == 1);
+    }
+    assert(exact.is_ok()) by {
+        if exact.is_err() {
+            let i = choose|i:int| 0 <= i < 2 && #[trigger] field_match(&valid[i],expected[i]@,read,false);
+            assert(!field_match(&valid[i],expected[i]@,read,false));
+        }
+    }
+    assert(reversed matches Err(e) && e@ == "E_RELEASE_RECEIPT: original registered invocation differs"@);
+    assert(invalid.is_err() && extra.is_err() && missing.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn source_identity_checks_the_object_before_stdout(wrong:bool) {
+    use policy::receipt::source_call;
+    proof { reveal_strlit("pin"); reveal_strlit("changed"); }
+    let out = source_call("git",Some(("HEAD^{tree}","pin")),
+        |a:Vec<String>| -> (v:Result<(),String>)
+            requires a.len()==3, a@[0]@=="git"@, a@[1]@=="rev-parse"@, a@[2]@=="HEAD^{tree}"@,
+            ensures v == Ok(()), { Ok(()) },
+        || -> (v:Result<String,String>)
+            ensures v matches Ok(s) && s@ == (if wrong { "changed"@ } else { "pin"@ }),
+        { if wrong { Ok("changed".to_string()) } else { Ok("pin".to_string()) } },
+        || -> (v:Result<Vec<u8>,String>) requires false { Ok(vec![]) });
+    assert(if wrong { out matches Err(e) && e@ == "E_RELEASE_RECEIPT: original source observation differs"@ }
+           else { out == Ok(()) });
+    let changed = source_call("git",Some(("HEAD","pin")),
+        |a:Vec<String>| -> (v:Result<(),String>)
+            requires a.len()==3, a@[2]@=="HEAD"@,
+            ensures v matches Err(e) && e@=="argv"@, { Err("argv".to_string()) },
+        || -> (v:Result<String,String>) requires false { Ok(String::new()) },
+        || -> (v:Result<Vec<u8>,String>) requires false { Ok(vec![]) });
+    assert(changed matches Err(e) && e@=="argv"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn source_status_keeps_every_byte_and_original_read_error() {
+    use policy::receipt::source_call;
+    let command = |a:Vec<String>| -> (r:Result<(),String>)
+        requires a.len()==4, a@[0]@=="g"@, a@[1]@=="status"@, a@[2]@=="--porcelain"@,
+                 a@[3]@=="--untracked-files=normal"@,
+        ensures r == Ok(()), { Ok(()) };
+    let skip = || -> (v:Result<String,String>) requires false { Ok(String::new()) };
+    let dirty = source_call("g",None,command,skip,|| -> (r:Result<Vec<u8>,String>)
+        ensures r matches Ok(v) && v.len()==1 && v@[0]==10, { Ok(vec![10u8]) });
+    let clean = source_call("g",None,command,skip,|| -> (r:Result<Vec<u8>,String>)
+        ensures r matches Ok(v) && v.len()==0, { Ok(vec![]) });
+    let failed = source_call("g",None,command,skip,|| -> (r:Result<Vec<u8>,String>)
+        ensures r matches Err(e) && e@=="read"@, { Err("read".to_string()) });
+    assert(dirty matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected source has no original clean observation"@);
+    assert(clean == Ok(()));
+    assert(failed matches Err(e) && e@=="read"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn recorded_build_selects_the_manifest_and_keeps_the_row(unit:&policy::recipe::Unit)
+    requires unit is Build,
+{
+    use policy::receipt::unit_call;
+    let result = unit_call(unit,
+        |p:&'static str| -> (r:Result<(u8,Option<&str>),String>)
+            requires p@=="build"@, ensures r==Ok((7u8,None)), { Ok((7,None)) },
+        || -> (r:Result<String,String>) ensures r matches Ok(s) && s@=="cargo"@,
+        { Ok("cargo".to_string()) },
+        |_:&str| -> (r:Result<(String,&[String]),String>) requires false { Ok((String::new(),&[])) });
+    assert(result matches Ok((k,a)) && k == 7 && a.len() == 6 && a@[0]@=="cargo"@
+        && a@[1]@=="build"@ && a@[2]@=="--release"@ && a@[3]@=="--locked"@
+        && a@[4]@=="--manifest-path"@ && (unit matches policy::recipe::Unit::Build{manifest,..} && a@[5]@ == manifest@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn verification_selects_the_operation_before_looking_up_its_tool(unit:&policy::recipe::Unit)
+    requires unit is Verify,
+{
+    use policy::receipt::unit_call;
+    let no_cargo = || -> (r:Result<String,String>) requires false { Ok(String::new()) };
+    let no_action = |_:&str| -> (r:Result<(String,&[String]),String>) requires false { Ok((String::new(),&[])) };
+    let missing = unit_call(unit,
+        |p:&'static str| -> (r:Result<(u8,Option<&str>),String>)
+            requires p@=="verification"@, ensures r matches Err(e) && e@=="missing"@,
+        { Err("missing".to_string()) },no_cargo,no_action);
+    let invalid = unit_call(unit,
+        |p:&'static str| -> (r:Result<(u8,Option<&str>),String>)
+            requires p@=="verification"@, ensures r==Ok((1u8,None)), { Ok((1,None)) },
+        no_cargo,no_action);
+    assert(missing matches Err(e) && e@=="missing"@);
+    assert(invalid matches Err(e) && e@=="E_RELEASE_RECEIPT: original verification operation differs"@);
+    let op = unit.operation();
+    let options = ["a b".to_string()];
+    let matched = unit_call(unit,
+        |p:&'static str| -> (r:Result<(u8,Option<&str>),String>)
+            requires p@=="verification"@, ensures r==Ok((3u8,op)), { Ok((3,op)) },
+        no_cargo,
+        |key:&str| -> (r:Result<(String,&[String]),String>)
+            requires (unit matches policy::recipe::Unit::Verify{operation,..} && key@ == operation@),
+            ensures r matches Ok((path,args)) && path@=="check"@ && args@==options@,
+        { Ok(("check".to_string(),&options)) });
+    assert(matched matches Ok((k,a)) && k==3 && a.len()==2 && a@[0]@=="check"@ && a@[1]@=="a b"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn receipt_source_requires_the_final_clean_file() {
     use policy::receipt::check_source;
     proof {

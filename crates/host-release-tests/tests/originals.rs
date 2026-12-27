@@ -4115,6 +4115,30 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     }
     for (dir, expected) in [
         (
+            "changed-duplicate-verify",
+            "missing or repeated original verification invocation",
+        ),
+        (
+            "changed-missing-tree",
+            "missing or repeated original tree-final invocation",
+        ),
+        (
+            "changed-extra-argument",
+            "original registered invocation differs",
+        ),
+        (
+            "changed-compiler-type",
+            "original registered invocation differs",
+        ),
+        (
+            "changed-source-argv",
+            "original registered invocation differs",
+        ),
+        (
+            "changed-clean-newline",
+            "selected source has no original clean observation",
+        ),
+        (
             "changed-operation",
             "original verification operation differs",
         ),
@@ -4171,6 +4195,49 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         let mut changed = ok.clone();
         let processes = changed["processes"].as_array_mut().unwrap();
         match dir {
+            "changed-duplicate-verify" => {
+                let check = processes
+                    .iter()
+                    .find(|p| p["phase"] == "verification")
+                    .unwrap()
+                    .clone();
+                processes.push(check);
+            }
+            "changed-missing-tree" => {
+                processes.retain(|p| p["phase"] != "tree-final");
+            }
+            "changed-extra-argument" => {
+                let check = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "verification")
+                    .unwrap();
+                check["argv"].as_array_mut().unwrap().push(json!("--extra"));
+            }
+            "changed-compiler-type" => {
+                let compiler = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "compiler-version")
+                    .unwrap();
+                compiler["argv"][1] = Value::Null;
+            }
+            "changed-source-argv" => {
+                // Both are invalid. Do not decode the stream before checking argv.
+                let source = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "tree-final")
+                    .unwrap();
+                source["argv"][2] = json!("HEAD");
+                source["stdout"] =
+                    installation_original(&root.join("verify-out"), "invalid", &[255]);
+            }
+            "changed-clean-newline" => {
+                let status = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "source-clean-final")
+                    .unwrap();
+                status["stdout"] =
+                    installation_original(&root.join("verify-out"), "newline", b"\n");
+            }
             "changed-operation" | "changed-argument" => {
                 let check = processes
                     .iter_mut()
@@ -14201,6 +14268,59 @@ mod preview_native {
             observe("verification", &["/check"], "");
             processes.last_mut().unwrap()["operation"] = json!("check");
         }
+        match (build, fault) {
+            (true, "duplicate-source") => {
+                let row = processes
+                    .iter()
+                    .find(|p| p["phase"] == "source-final")
+                    .unwrap()
+                    .clone();
+                processes.push(row);
+            }
+            (true, "duplicate-build") => {
+                let row = processes
+                    .iter()
+                    .find(|p| p["phase"] == "build")
+                    .unwrap()
+                    .clone();
+                processes.push(row);
+            }
+            (true, "extended-build") => {
+                let row = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "build")
+                    .unwrap();
+                row["argv"].as_array_mut().unwrap().push(json!("--extra"));
+            }
+            (true, "truncated-source") => {
+                let row = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "source-tree")
+                    .unwrap();
+                row["argv"] = json!(["/git", "rev-parse"]);
+            }
+            (true, "dirty-status") => {
+                let row = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "source-clean")
+                    .unwrap();
+                row["stdout"] = store(&dir, "dirty", b"\n");
+            }
+            (false, "non-array") => processes.last_mut().unwrap()["argv"] = json!("/check"),
+            (false, "wrong-operation") => {
+                let row = processes.last_mut().unwrap();
+                row["operation"] = Value::Null;
+                row["argv"] = Value::Null;
+            }
+            (false, "source-padding") => {
+                let row = processes
+                    .iter_mut()
+                    .find(|p| p["phase"] == "source-identity")
+                    .unwrap();
+                row["stdout"] = store(&dir, "padded", format!(" \t{commit}\r\n").as_bytes());
+            }
+            _ => (),
+        }
         record["processes"] = json!(processes);
         record["dependency_input"] = store(&dir, "dependencies", needs.to_string().as_bytes());
         let declared = store(&dir, "receipt.json", record.to_string().as_bytes());
@@ -14345,6 +14465,61 @@ mod preview_native {
             let (request, _) = prior_receipts(&root, fault);
             rejected(&root, &request, first, calls);
         }
+    }
+
+    #[test]
+    fn previous_units_require_unique_phases_exact_arguments_and_raw_clean_output() {
+        for (fault, first, calls) in [
+            (
+                "duplicate-source",
+                "missing or repeated original source-final invocation",
+                "10",
+            ),
+            (
+                "duplicate-build",
+                "missing or repeated original build invocation",
+                "10",
+            ),
+            (
+                "extended-build",
+                "original registered invocation differs",
+                "10",
+            ),
+            (
+                "truncated-source",
+                "original registered invocation differs",
+                "10",
+            ),
+            (
+                "dirty-status",
+                "selected source has no original clean observation",
+                "10",
+            ),
+            ("non-array", "original registered invocation differs", "11"),
+            (
+                "wrong-operation",
+                "original verification operation differs",
+                "11",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (request, _) = prior_receipts(&root, fault);
+            rejected(
+                &root,
+                &request,
+                &format!("E_RELEASE_RECEIPT: {first}"),
+                calls,
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (request, _) = prior_receipts(&root, "source-padding");
+        let out = invoke(&root, &request);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "11");
+        assert!(root.join(OUTPUT).is_file());
     }
 
     #[test]
