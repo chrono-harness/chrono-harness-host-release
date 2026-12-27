@@ -13,6 +13,77 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Reopen the observed path, and admit only that handle with the expected
+/// length and permission bits. No archive is opened in this step.
+pub(crate) fn reopen_source<'a,P:Copy,I,O,R>(root:P, relative:&'a str, observe:O, reopen:R)
+    -> (out:Result<(I,ExecutableIdentity),String>)
+    where O:FnOnce(P,&'a str)->Result<ExecutableIdentity,String>,
+        R:FnOnce(P,&'a str)->Result<(I,bool,u64,u32),String>,
+    requires forall|id:ExecutableIdentity| #[trigger] observe.ensures((root,relative),Ok(id))
+            ==> reopen.requires((root,relative)),
+        observe.requires((root,relative)),
+    ensures (out matches Err(e) && observe.ensures((root,relative),Err(e)))
+        || exists|id:ExecutableIdentity| #[trigger] observe.ensures((root,relative),Ok(id)) && (
+            (out matches Err(e) && reopen.ensures((root,relative),Err(e)))
+            || exists|file:(I,bool,u64,u32)| #[trigger] reopen.ensures((root,relative),Ok(file))
+                && if file.1 && file.2 == id.size && file.3 & 4095 == id.mode {
+                    out == Ok((file.0,id))
+                } else {
+                    out matches Err(e) && e@ == "E_RELEASE_TRANSPORT: source metadata changed before archiving"@
+                }
+        ),
+{
+    let id = observe(root,relative)?;
+    let (input,regular,len,raw_mode) = reopen(root,relative)?;
+    let name = [b'e',b'x',b'e',b'c',b'u',b't',b'a',b'b',b'l',b'e'];
+    assert(name@ =~= seq![101u8,120,101,99,117,116,97,98,108,101]);
+    if !executable_entry(&name,regular,len,raw_mode & 0o7777,id.size,id.mode) {
+        return Err("E_RELEASE_TRANSPORT: source metadata changed before archiving".to_string());
+    }
+    Ok((input,id))
+}
+
+/// Preserve the first failure. Only identify the archive after finishing
+/// the tar and flushing the same exclusively created output.
+pub(crate) fn write_archive<P:Copy,I,T,C,A,F,H>(path:P,
+    checked:Result<(I,ExecutableIdentity),String>, create:C, append:A, flush:F, identify:H)
+    -> (out:Result<PackedExecutable,String>)
+    where C:FnOnce(P,bool)->Result<T,String>,
+        A:FnOnce(&T,&I,&'static str,u64,u32)->Result<(),String>,
+        F:FnOnce(T)->Result<(),String>, H:FnOnce(P)->Result<(String,u64),String>,
+    requires match checked {
+        Err(_) => true,
+        Ok((input,id)) => create.requires((path,true))
+            && forall|f:T| #[trigger] create.ensures((path,true),Ok(f)) ==> (
+                append.requires((&f,&input,"executable",id.size,id.mode))
+                && (append.ensures((&f,&input,"executable",id.size,id.mode),Ok(())) ==>
+                    flush.requires((f,)) && (flush.ensures((f,),Ok(())) ==> identify.requires((path,))))
+            ),
+    },
+    ensures match checked {
+        Err(e) => out == Err(e),
+        Ok((input,id)) => (out matches Err(e) && create.ensures((path,true),Err(e)))
+            || exists|f:T| #[trigger] create.ensures((path,true),Ok(f)) && (
+                (out matches Err(e) && append.ensures((&f,&input,"executable",id.size,id.mode),Err(e)))
+                || (append.ensures((&f,&input,"executable",id.size,id.mode),Ok(())) && (
+                    (out matches Err(e) && flush.ensures((f,),Err(e)))
+                    || (flush.ensures((f,),Ok(())) && match out {
+                        Err(e) => identify.ensures((path,),Err(e)),
+                        Ok(p) => p.executable == id
+                            && identify.ensures((path,),Ok((p.archive.sha256,p.archive.size))),
+                    })
+                ))
+            ),
+    },
+{
+    let (input,executable) = checked?;
+    let output = create(path,true)?;
+    append(&output,&input,"executable",executable.size,executable.mode)?;
+    flush(output)?;
+    let (sha256,size) = identify(path)?;
+    Ok(PackedExecutable { executable, archive:ArchiveIdentity { sha256,size } })
+}
+
 /// Inspect the selected file before opening the tar reader. The size in
 /// the receipt covers the whole archive, including padding and end markers.
 pub(crate) fn check_archive<'a,P:Copy,O,U>(path:P, regular:Result<bool,String>,
@@ -314,47 +385,48 @@ pub fn observe(root: &Path, relative: &str) -> Result<ExecutableIdentity, String
 
 /// archive 可以位于源码根外，必须不存在。失败的部分原件由发布单元保管。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 489ddcce3d3d0dfc1c4fc3695e10698b6090c7128eeb611aacb204dea303431d Write the executable and metadata to the native archive.
+// verus-boundary 792bd808707ace58b0fde50994d94a1eff5a0014a1b5549bc4563ed77cf685b0 Supply the observed source, handle metadata, exclusive file creation, tar stream, flush and digest to reopen_source and write_archive.
 pub fn pack(root: &Path, relative: &str, archive: &Path) -> Result<PackedExecutable, String> {
-    let executable = observe(root, relative)?;
-    let source = crate::files::no_symlink_parents(root, relative)?;
-    let mut input = File::open(source).map_err(error)?;
-    let metadata = input.metadata().map_err(error)?;
-    if !policy::executable_entry(
-        b"executable",
-        metadata.is_file(),
-        metadata.len(),
-        metadata.permissions().mode() & 0o7777,
-        executable.size,
-        executable.mode,
-    ) {
-        return Err(error("source metadata changed before archiving"));
-    }
-    let output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(archive)
-        .map_err(error)?;
-    let mut builder = tar::Builder::new(output);
-    let mut header = tar::Header::new_gnu();
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(0);
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_mode(executable.mode);
-    header.set_size(executable.size);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, "executable", &mut input)
-        .map_err(error)?;
-    let mut output = builder.into_inner().map_err(error)?;
-    output.flush().map_err(error)?;
-    drop(output);
-    let (sha256, size) = crate::files::file_identity(archive)?;
-    Ok(PackedExecutable {
-        executable,
-        archive: ArchiveIdentity { sha256, size },
-    })
+    let checked = reopen_source(root, relative, observe, |root, relative| {
+        let source = crate::files::no_symlink_parents(root, relative)?;
+        let input = File::open(source).map_err(error)?;
+        let metadata = input.metadata().map_err(error)?;
+        Ok((
+            input,
+            metadata.is_file(),
+            metadata.len(),
+            metadata.permissions().mode(),
+        ))
+    });
+    write_archive(
+        archive,
+        checked,
+        |path, exclusive| {
+            OpenOptions::new()
+                .create_new(exclusive)
+                .write(true)
+                .open(path)
+                .map_err(error)
+        },
+        |output, mut input, name, size, mode| {
+            let mut builder = tar::Builder::new(output);
+            let mut header = tar::Header::new_gnu();
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(mode);
+            header.set_size(size);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, &mut input)
+                .map_err(error)?;
+            builder.into_inner().map_err(error)?;
+            Ok(())
+        },
+        |mut output| output.flush().map_err(error),
+        crate::files::file_identity,
+    )
 }
 
 /// 先核完整归档，再流式核单一文件，最后原子替换登记的消费路径。

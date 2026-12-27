@@ -519,6 +519,9 @@ fn main() -> ExitCode {
             }
             reply
         };
+        if let Some(path) = reply["occupied_archive"].as_str() {
+            fs::write(path, b"prior").unwrap();
+        }
         let mut wire = Vec::new();
         let stdout = if reply["bulk"] == true {
             use chrono_bulk::{ENV, MAX_BYTES, Receiver};

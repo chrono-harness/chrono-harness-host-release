@@ -2913,6 +2913,90 @@ fn unknown_asset_stops_before_decoding_its_staging_rows(rows: &[u8]) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn packing_observation_stops_before_reopen() {
+    use policy::transport::{reopen_source,ExecutableIdentity};
+    let result = reopen_source(7u8,"tool",
+        |p:u8, name:&str| -> (r:Result<ExecutableIdentity,String>)
+            requires p == 7, name@ == "tool"@,
+            ensures r matches Err(e) && e@ == "observe"@
+            { Err("observe".to_string()) },
+        |_:u8,_:&str| -> (r:Result<(u8,bool,u64,u32),String>)
+            requires false
+            { Err(String::new()) });
+    assert(result matches Err(e) && e@ == "observe"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn reopened_metadata_precedes_any_archive_collision(fault:u8)
+    requires fault <= 4,
+{
+    use policy::transport::{reopen_source,write_archive,ExecutableIdentity};
+    let raw = if fault == 3 { 0o100644u32 } else { 0o100755u32 };
+    assert(0o100644u32 & 4095u32 != 493u32) by(bit_vector);
+    assert(0o100755u32 & 4095u32 == 493u32) by(bit_vector);
+    let checked = reopen_source(8u8,"tool",
+        |p:u8, name:&str| -> (r:Result<ExecutableIdentity,String>)
+            requires p == 8, name@ == "tool"@,
+            ensures r matches Ok(id) && id.sha256@ == "source"@ && id.size == 9 && id.mode == 493
+            { Ok(ExecutableIdentity {sha256:"source".to_string(),size:9,mode:493}) },
+        |p:u8, name:&str| -> (r:Result<(u8,bool,u64,u32),String>)
+            requires p == 8, name@ == "tool"@,
+            ensures if fault == 0 { r matches Err(e) && e@ == "open"@ }
+                else { r == Ok((4,fault != 1,if fault == 2 { 8 } else { 9 },raw)) }
+            { if fault == 0 { Err("open".to_string()) }
+                else { Ok((4,fault != 1,if fault == 2 { 8 } else { 9 },raw)) } });
+    if fault == 4 {
+        assert(checked matches Ok((f,id)) && f == 4 && id.size == 9 && id.mode == 493 && id.sha256@ == "source"@);
+    }
+    let result = write_archive(3u8, checked,
+        |p:u8,exclusive:bool| -> (r:Result<u8,String>)
+            requires fault == 4, p == 3, exclusive,
+            ensures r matches Err(e) && e@ == "occupied"@
+            { Err("occupied".to_string()) },
+        |_:&u8,_:&u8,_:&str,_:u64,_:u32| -> (r:Result<(),String>) requires false { Ok(()) },
+        |_:u8| -> (r:Result<(),String>) requires false { Ok(()) },
+        |_:u8| -> (r:Result<(String,u64),String>) requires false { Err(String::new()) });
+    if fault == 0 {
+        assert(result matches Err(e) && e@ == "open"@);
+    } else if fault == 4 {
+        assert(result matches Err(e) && e@ == "occupied"@);
+    } else {
+        assert(result matches Err(e) && e@ == "E_RELEASE_TRANSPORT: source metadata changed before archiving"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn archive_receipt_requires_the_finished_output(fault:u8) {
+    use policy::transport::{write_archive,ExecutableIdentity};
+    let id = ExecutableIdentity {sha256:"source".to_string(),size:7,mode:489};
+    let result = write_archive(6u8,Ok((9u8,id)),
+        |p:u8,exclusive:bool| -> (r:Result<u8,String>)
+            requires p == 6, exclusive,
+            ensures r == Ok(3)
+            { Ok(3) },
+        |file:&u8,input:&u8,name:&str,size:u64,mode:u32| -> (r:Result<(),String>)
+            requires *file == 3, *input == 9, name@ == "executable"@, size == 7, mode == 489,
+            ensures if fault == 0 { r matches Err(e) && e@ == "archive"@ } else { r == Ok(()) }
+            { if fault == 0 { Err("archive".to_string()) } else { Ok(()) } },
+        |file:u8| -> (r:Result<(),String>)
+            requires fault != 0, file == 3,
+            ensures if fault == 1 { r matches Err(e) && e@ == "flush"@ } else { r == Ok(()) }
+            { if fault == 1 { Err("flush".to_string()) } else { Ok(()) } },
+        |path:u8| -> (r:Result<(String,u64),String>)
+            requires fault > 1, path == 6,
+            ensures if fault == 2 { r matches Err(e) && e@ == "digest"@ }
+                else { r matches Ok(a) && a.0@ == "tar"@ && a.1 == 2048 }
+            { if fault == 2 { Err("digest".to_string()) } else { Ok(("tar".to_string(),2048)) } });
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "archive"@),
+        1 => assert(result matches Err(e) && e@ == "flush"@),
+        2 => assert(result matches Err(e) && e@ == "digest"@),
+        _ => assert(result matches Ok(p) && p.executable == id
+            && p.archive.sha256@ == "tar"@ && p.archive.size == 2048),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn archive_gates_stop_before_the_first_forbidden_read(id:&policy::transport::ExecutableIdentity,
     link:bool, corrupt:bool)
 {
