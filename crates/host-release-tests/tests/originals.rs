@@ -2185,6 +2185,33 @@ fn failure_evidence_uses_the_first_stream_marker_and_shares_the_copy_budget() {
 }
 
 #[test]
+fn source_failure_precedes_archive_creation_and_a_collision_never_replaces_bytes() {
+    use chrono_host_release::transport::pack;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("tool");
+    let archive = root.join("executable.tar");
+    fs::write(&source, b"tool").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let failure = || {
+        pack(root, "tool", &archive)
+            .err()
+            .expect("packing must stop")
+    };
+    let invalid = "E_RELEASE_TRANSPORT: not a regular executable: tool";
+    assert_eq!(failure(), invalid);
+    assert!(!archive.exists());
+    fs::write(&archive, b"prior").unwrap();
+    assert_eq!(failure(), invalid);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    let occupied = fs::File::create_new(&archive).unwrap_err();
+    assert_eq!(failure(), format!("E_RELEASE_TRANSPORT: {occupied}"));
+    assert_eq!(fs::read(&archive).unwrap(), b"prior");
+}
+
+#[test]
 fn archive_identity_precedes_copy_and_only_verified_permissions_reach_the_target() {
     use chrono_host_release::transport::{self, ArchiveIdentity};
     use sha2::{Digest, Sha256};
@@ -2804,6 +2831,10 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
             commands["sequence"].as_array_mut().unwrap().insert(2,json!({"program":"git",
                 "args":["--no-replace-objects","rev-parse","--verify","--end-of-options",format!("{commit}:{workflow}")],
                 "stdout":format!("{blob}\n"),"stderr":"","exit":0,"fault":fault}));
+            if fault == "occupied" {
+                commands["sequence"][2]["occupied_archive"] =
+                    json!(format!("{dir}/executable.tar"));
+            }
             vars.extend([
                 ("GITHUB_ACTIONS", "true"),
                 ("GITHUB_REPOSITORY", "owner/repository"),
@@ -2848,6 +2879,19 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
         "archive":{"path":"executable.tar","size":archive.len(),"sha256":digest(&archive)},
         "executable":{"path":"release","sha256":hash,"size":size,"mode":mode,"error":null}})
     );
+    let out = run("occupied", &checkout, &source, "3", Some("occupied"));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let blocked = root.join("occupied");
+    let archive = blocked.join("executable.tar");
+    let error = fs::File::create_new(&archive).unwrap_err();
+    assert_eq!(
+        out.stderr,
+        format!("E_RELEASE_TRANSPORT: {error}\n").as_bytes()
+    );
+    assert_eq!(fs::read(&archive).unwrap(), b"prior");
+    for path in ["original.json", "stream", "frontend.json"] {
+        assert!(!blocked.join(path).exists());
+    }
     let mut changed = source.clone();
     changed["tree"] = json!("c".repeat(40));
     let out = run("drift", &checkout, &changed, "3", None);
@@ -3103,6 +3147,9 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 "",
             );
             build["build"] = json!(target);
+            if dir == "occupied" {
+                build["occupied_archive"] = json!(format!("{dir}/executable.tar"));
+            }
             calls.push(build);
         } else if dir != "mixed" && dir != "verifier" && !dir.starts_with("import-") {
             let mut tracking = call(
@@ -3261,7 +3308,29 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
         )
     };
+    let (blocked, _) = run("build", "occupied", &json!({}), "0", 2, false);
+    let path = root.join("occupied/executable.tar");
+    let error = fs::File::create_new(&path).unwrap_err();
+    assert_eq!(blocked["failure"]["phase"], "build");
+    assert_eq!(
+        blocked["failure"]["message"],
+        format!("E_RELEASE_TRANSPORT: {error}")
+    );
+    assert_eq!(blocked["assets"], json!({}));
+    assert!(blocked.get("transport").is_none());
+    assert_eq!(fs::read(path).unwrap(), b"prior");
     let (first_receipt, first) = run("build", "build-out", &json!({}), "0", 0, false);
+    let archive = fs::read(root.join("build-out/executable.tar")).unwrap();
+    assert_eq!(
+        first_receipt["assets"],
+        json!({"tool":{"path":"out/tool",
+        "size":8, "mode":0o755, "sha256":digest(b"out/tool"), "error":null}})
+    );
+    assert_eq!(
+        first_receipt["transport"],
+        json!({"path":"executable.tar",
+        "size":archive.len(), "sha256":digest(&archive)})
+    );
     let (_, different) = run("second", "second-out", &json!({}), "1", 0, false);
     let (mixed, _) = run(
         "verify",
