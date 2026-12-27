@@ -422,6 +422,76 @@ fn inputs<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],builds:bool,init
     Ok(last)
 }
 
+/// The collector compares decoded values but keeps the file's original
+/// spelling. A file error precedes the lookup of the current needs.
+pub(crate) fn checked_dependencies<'a,V:Field,D,N>(
+    source:&'a str, raw:&'a [u8], decode:D, needs:N,
+) -> (out:Result<(&'a str,&'a [u8]),String>)
+    where D:Fn(&'a [u8])->Result<V,String>,
+        N:FnOnce(&'static str)->Result<&'a [u8],String>,
+    requires decode.requires((raw,)),
+        forall|file:V| #[trigger] decode.ensures((raw,),Ok(file))
+            ==> needs.requires(("CHRONO_RELEASE_DEPENDENCIES",)),
+        forall|bytes:&'a [u8]| #[trigger] needs.ensures(("CHRONO_RELEASE_DEPENDENCIES",),Ok(bytes))
+            ==> decode.requires((bytes,)),
+    ensures (out matches Err(e) && decode.ensures((raw,),Err(e)))
+        || exists|file:V| #[trigger] decode.ensures((raw,),Ok(file)) && (
+            (out matches Err(e) && needs.ensures(("CHRONO_RELEASE_DEPENDENCIES",),Err(e)))
+            || exists|bytes:&'a [u8]| #[trigger] needs.ensures(("CHRONO_RELEASE_DEPENDENCIES",),Ok(bytes))
+                && ((out matches Err(e) && decode.ensures((bytes,),Err(e)))
+                    || exists|current:V| #[trigger] decode.ensures((bytes,),Ok(current)) &&
+                        if file.equals(&current) { out == Ok((source,raw)) }
+                        else { out matches Err(e)
+                            && e@ == "E_RELEASE_EXECUTION: native current dependency metadata differs from selected downloads"@ }
+                )
+        ),
+{
+    let file = decode(raw)?;
+    let bytes = needs("CHRONO_RELEASE_DEPENDENCIES")?;
+    let current = decode(bytes)?;
+    if !file.agrees(&current) {
+        return Err("E_RELEASE_EXECUTION: native current dependency metadata differs from selected downloads".to_string());
+    }
+    Ok((source,raw))
+}
+
+/// Bind the declaration to the bytes sent to the newly created file. A
+/// failed write or flush leaves the original error and no declaration.
+pub(crate) fn retain_dependencies<'a,T,C,W,F,R>(
+    checked:Result<(&'a str,&'a [u8]),String>, create:C, write:W, flush:F, record:R,
+) -> (out:Result<(),String>)
+    where C:FnOnce(&'static str)->Result<T,String>, W:FnOnce(&T,&'a [u8])->Result<(),String>,
+        F:FnOnce(&T)->Result<(),String>, R:FnOnce(&'a str,&'static str,&'a [u8]),
+    requires checked is Ok ==> create.requires(("dependency-file.json",)),
+        forall|f:T| checked is Ok
+            && #[trigger] create.ensures(("dependency-file.json",),Ok(f))
+            ==> write.requires((&f,checked.unwrap().1)),
+        forall|f:T| checked is Ok
+            && #[trigger] create.ensures(("dependency-file.json",),Ok(f))
+            && write.ensures((&f,checked.unwrap().1),Ok(())) ==> flush.requires((&f,)),
+        forall|f:T| checked is Ok
+            && #[trigger] create.ensures(("dependency-file.json",),Ok(f))
+            && write.ensures((&f,checked.unwrap().1),Ok(())) && flush.ensures((&f,),Ok(()))
+            ==> record.requires((checked.unwrap().0,"dependency-file.json",checked.unwrap().1)),
+    ensures match checked {
+        Err(e) => out == Err(e),
+        Ok((source,raw)) => (out matches Err(e) && create.ensures(("dependency-file.json",),Err(e)))
+            || exists|f:T| #[trigger] create.ensures(("dependency-file.json",),Ok(f)) && (
+                (out matches Err(e) && write.ensures((&f,raw),Err(e)))
+                || (write.ensures((&f,raw),Ok(())) && flush.ensures((&f,),out)
+                    && (out is Ok ==> record.ensures((source,"dependency-file.json",raw),())))
+            ),
+    },
+{
+    let (source,raw) = checked?;
+    let name = "dependency-file.json";
+    let file = create(name)?;
+    write(&file,raw)?;
+    flush(&file)?;
+    record(source,name,raw);
+    Ok(())
+}
+
 pub(crate) open spec fn collected<F:Field,T,S>(rows:Seq<Unit>, start:Log<F,T,S>,
     selected:Set<Seq<char>>, key:Option<F>, end:Log<F,T,S>,out:Result<(),String>) -> bool
 {
@@ -2773,33 +2843,31 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         stage.copy(&self.execution.root)
     }
 
-    // verus-boundary 930441d7f8a46cda5bfc4b392293eb6d34e6a2ff836320fe97684657838f5f06 Read and retain the collector dependency bytes matching the current environment.
+    // verus-boundary 52129d27e65a7c8cccb854efbee0784186635659c7a50e306855b481a1d648f9 Supply the registered file, JSON decoder, environment, file operations and receipt projection to checked_dependencies and retain_dependencies.
     fn dependencies(&mut self) -> Result<(), String> {
         let execution = &mut *self.execution;
-        let loaded = execution.loaded;
-        let metadata = &loaded.recipe.collector.dependency_metadata;
+        let metadata = &execution.loaded.recipe.collector.dependency_metadata;
         let raw = fs::read(no_symlink_parents(&execution.root, metadata)?).map_err(error)?;
-        if crate::codec::json(&raw)?
-            != crate::codec::json(
-                env(&execution.environment, "CHRONO_RELEASE_DEPENDENCIES")?.as_bytes(),
-            )?
-        {
-            return Err(error(
-                "native current dependency metadata differs from selected downloads",
-            ));
-        }
-        let file = execution.output.join("dependency-file.json");
-        let mut retained = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)
-            .map_err(error)?;
-        retained
-            .write_all(&raw)
-            .and_then(|()| retained.flush())
-            .map_err(error)?;
-        execution.report["dependency_file"] = json!({"path":"dependency-file.json","size":raw.len(),"sha256":crate::files::sha256(&raw),"source_path":metadata});
-        Ok(())
+        let checked = checked_dependencies(metadata, &raw, crate::codec::json, |key| {
+            env(&execution.environment, key).map(str::as_bytes)
+        });
+        retain_dependencies(
+            checked,
+            |name| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(execution.output.join(name))
+                    .map_err(error)
+            },
+            |mut file, bytes| file.write_all(bytes).map_err(error),
+            |mut file| file.flush().map_err(error),
+            |source, name, bytes| {
+                execution.report["dependency_file"] = json!({
+                    "path":name, "size":bytes.len(), "sha256":crate::files::sha256(bytes), "source_path":source
+                });
+            },
+        )
     }
 
     // verus-boundary 53c9d117f582acb03eb5b1a188f2a8694594d68150508ed6ca1bf33bf59fe3f7 Project ordered original receipts, job lookups and file copies for retain_originals and serialize its completed result.
