@@ -405,6 +405,22 @@ fn main() -> ExitCode {
                         assets["other"]["size"] = json!(0);
                         assets["tool"]["file"] = json!("wrong");
                     }
+                    // A child can create a destination after the output root was admitted.
+                    Some("pack-manifest-exists") => fs::write(
+                        directory.parent().unwrap().join("release.json"),
+                        b"existing",
+                    )
+                    .unwrap(),
+                    Some("pack-asset-exists") => fs::write(
+                        directory.parent().unwrap().join(format!("tool-{platform}")),
+                        b"existing",
+                    )
+                    .unwrap(),
+                    Some("pack-asset-link") => std::os::unix::fs::symlink(
+                        "missing",
+                        directory.parent().unwrap().join(format!("tool-{platform}")),
+                    )
+                    .unwrap(),
                     _ => {}
                 }
                 fs::write(directory.join("release.json"), release.to_string()).unwrap();

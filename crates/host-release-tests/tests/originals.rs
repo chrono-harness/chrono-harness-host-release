@@ -3116,7 +3116,48 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         assert!(root.join(dir).join("package/release.json").is_file());
         assert!(!root.join(dir).join("release.json").exists());
     }
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    for dir in [
+        "pack-manifest-exists",
+        "pack-asset-exists",
+        "pack-asset-link",
+    ] {
+        let (rejected, _) = run("collect", dir, &selected, "0", 2, false);
+        snapshots(&rejected, "package", true);
+        assert_eq!(rejected["failure"]["phase"], "package-identity", "{dir}");
+        assert!(rejected.get("package").is_none());
+        let output = root.join(dir);
+        let staging = output.join("package");
+        let tool = format!("tool-{platform}");
+        let other = format!("other-{platform}");
+        let manifest = dir == "pack-manifest-exists";
+        let blocked = output.join(if manifest { "release.json" } else { &tool });
+        let expected = if dir == "pack-asset-link" {
+            assert_eq!(fs::read_link(&blocked).unwrap(), Path::new("missing"));
+            format!("symlink path is not allowed: {}", blocked.display())
+        } else {
+            assert_eq!(fs::read(&blocked).unwrap(), b"existing");
+            "E_RELEASE_EXECUTION: package output collision".to_owned()
+        };
+        assert_eq!(rejected["failure"]["message"], expected, "{dir}");
+        // Only the completed prefix is visible. The failed member stays staged.
+        assert_eq!(fs::read(staging.join(&tool)).unwrap(), b"out/tool");
+        let (prefix, rest) = if manifest {
+            (&staging, &output)
+        } else {
+            (&output, &staging)
+        };
+        assert!(prefix.join("release.json").is_file());
+        assert_eq!(fs::read(prefix.join(&other)).unwrap(), b"out/other");
+        assert!(!rest.join(&other).exists());
+        if manifest {
+            assert!(!output.join(&tool).exists());
+        } else {
+            assert!(!staging.join("release.json").exists());
+        }
+    }
     let (published, _) = run("collect", "complete", &selected, "0", 0, false);
+    assert!(!root.join("complete/package").exists());
     snapshots(&published, "package", true);
     let first_start = first_receipt["started_ns"].as_u64().unwrap();
     assert_eq!(published["platform_started_ns"], first_start);

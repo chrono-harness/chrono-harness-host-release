@@ -727,6 +727,193 @@ pub(crate) fn assembled_package<'a,N:recipe::preview::Names,A,F,M>(members:&[&'a
     Ok((identity,rows))
 }
 
+pub(crate) open spec fn verification_call(args:Vec<String>, tool:String, options:&[String]) -> bool {
+    args.len() == options.len() + 1 && args@[0]@ == tool@
+        && forall|i:int| 0 <= i < options.len() ==> args@[i+1]@ == #[trigger] options@[i]@
+}
+
+/// A verification action needs its registered tool and options. Only the
+/// collector may write the plan and start the package command.
+pub(crate) fn selected_plan<'a,'b,V,K>(op:Option<&'a str>, verify:V, pack:K)
+    -> (out:Result<Vec<String>,String>)
+    where V:FnOnce(&'a str)->Result<(String,&'b [String]),String>,
+        K:FnOnce()->Result<Vec<String>,String>,
+    requires op matches Some(key) ==> verify.requires((key,)),
+        op is None ==> pack.requires(()),
+    ensures match op {
+        None => pack.ensures((),out),
+        Some(key) => (out matches Err(e) && verify.ensures((key,),Err(e)))
+            || exists|row:(String,&'b [String])| #[trigger] verify.ensures((key,),Ok(row))
+                && (out matches Ok(args) && verification_call(args,row.0,row.1)),
+    },
+{
+    if let Some(key) = op {
+        let (tool,options) = verify(key)?;
+        return Ok(verification_args(tool,options));
+    }
+    pack()
+}
+
+pub(crate) open spec fn pack_call(args:Vec<String>, program:String, root:String, plan:String, package:String) -> bool {
+    args.len() == 8 && args@[0] == program && args@[1]@ == "pack"@
+        && args@[2]@ == "--root"@ && args@[3] == root
+        && args@[4]@ == "--plan"@ && args@[5] == plan
+        && args@[6]@ == "--output"@ && args@[7] == package
+}
+
+pub(crate) fn pack_args<P,F>(program:&P,root:&P,plan:&P,package:&P,text:F)
+    -> (out:Result<Vec<String>,String>)
+    where F:Fn(&P)->Result<String,String>,
+    requires text.requires((program,)), text.requires((root,)), text.requires((plan,)), text.requires((package,)),
+    ensures (out matches Err(e) && text.ensures((program,),Err(e)))
+        || exists|p:String| #[trigger] text.ensures((program,),Ok(p)) && (
+            (out matches Err(e) && text.ensures((root,),Err(e)))
+            || exists|r:String| #[trigger] text.ensures((root,),Ok(r)) && (
+                (out matches Err(e) && text.ensures((plan,),Err(e)))
+                || exists|f:String| #[trigger] text.ensures((plan,),Ok(f)) && (
+                    (out matches Err(e) && text.ensures((package,),Err(e)))
+                    || exists|d:String| #[trigger] text.ensures((package,),Ok(d))
+                        && (out matches Ok(args) && pack_call(args,p,r,f,d))))),
+{
+    let p = text(program)?;
+    let r = text(root)?;
+    let f = text(plan)?;
+    let d = text(package)?;
+    Ok(vec![p,"pack".to_string(),"--root".to_string(),r,
+        "--plan".to_string(),f,"--output".to_string(),d])
+}
+
+/// The registered executable must resolve before a missing version can fail.
+/// The writer returns the path it wrote. No argv is built on a write error.
+pub(crate) fn pack_plan<'a,P,L,W,A>(asset:&'a str,version:Option<&'a str>,locate:L,write:W,args:A)
+    -> (out:Result<Vec<String>,String>)
+    where L:FnOnce(&'a str)->Result<P,String>,
+        W:FnOnce(&'static str,&'a str)->Result<P,String>,
+        A:FnOnce(P,P,&'static str)->Result<Vec<String>,String>,
+    requires locate.requires((asset,)),
+        version matches Some(v) ==> forall|p:P| #[trigger] locate.ensures((asset,),Ok(p))
+            ==> write.requires(("release-plan.json",v)),
+        forall|p:P,v:&'a str,f:P| #[trigger] locate.ensures((asset,),Ok(p)) && version == Some(v)
+            && #[trigger] write.ensures(("release-plan.json",v),Ok(f)) ==> args.requires((p,f,"package")),
+    ensures (out matches Err(e) && locate.ensures((asset,),Err(e)))
+        || exists|p:P| #[trigger] locate.ensures((asset,),Ok(p)) && match version {
+            None => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing resolved release version"@,
+            Some(v) => (out matches Err(e) && write.ensures(("release-plan.json",v),Err(e)))
+                || exists|f:P| #[trigger] write.ensures(("release-plan.json",v),Ok(f))
+                    && args.ensures((p,f,"package"),out),
+        },
+{
+    let program = locate(asset)?;
+    let Some(v) = version else {
+        return Err("E_RELEASE_EXECUTION: missing resolved release version".to_string());
+    };
+    let file = write("release-plan.json",v)?;
+    args(program,file,"package")
+}
+
+/// Destination resolution (including links) precedes the collision check.
+/// Do not even resolve the source after a collision.
+pub(crate) fn move_member<'a,P,D,C,M>(name:&'a str, destination:D, occupied:C, rename:M)
+    -> (out:Result<(),String>)
+    where D:FnOnce(&'a str)->Result<P,String>, C:FnOnce(&P)->bool,
+        M:FnOnce(&'a str,P)->Result<(),String>,
+    requires destination.requires((name,)),
+        forall|p:P| #[trigger] destination.ensures((name,),Ok(p)) ==> occupied.requires((&p,)),
+        forall|p:P| #[trigger] destination.ensures((name,),Ok(p)) && occupied.ensures((&p,),false)
+            ==> rename.requires((name,p)),
+    ensures (out matches Err(e) && destination.ensures((name,),Err(e)))
+        || exists|p:P| #[trigger] destination.ensures((name,),Ok(p)) && (
+            (occupied.ensures((&p,),true) && (out matches Err(e)
+                && e@ == "E_RELEASE_EXECUTION: package output collision"@))
+            || (occupied.ensures((&p,),false) && rename.ensures((name,p),out))),
+{
+    let target = destination(name)?;
+    if occupied(&target) {
+        return Err("E_RELEASE_EXECUTION: package output collision".to_string());
+    }
+    rename(name,target)
+}
+
+/// Unlike read-only validation, successful moves have observable effects
+/// even if a later member fails. Record their exact order in the proof.
+#[cfg(verus_keep_ghost)]
+pub(crate) enum OutputEvent<T> {
+    Move(Seq<char>,Result<(),String>),
+    Remove(Result<(),String>),
+    Record(T),
+}
+
+pub(crate) trait PackageOutput<T> {
+    spec fn events(&self) -> Seq<OutputEvent<T>>;
+    fn transfer(&mut self,name:&str) -> (r:Result<(),String>)
+        ensures final(self).events() == old(self).events().push(OutputEvent::Move(name@,r));
+    fn remove(&mut self) -> (r:Result<(),String>)
+        ensures final(self).events() == old(self).events().push(OutputEvent::Remove(r));
+    fn record(&mut self,identity:T)
+        ensures final(self).events() == old(self).events().push(OutputEvent::Record(identity));
+}
+
+pub(crate) open spec fn moved<T>(before:Seq<OutputEvent<T>>, names:Seq<String>, n:int) -> Seq<OutputEvent<T>> {
+    before.push(OutputEvent::Move("release.json"@,Ok(())))
+        + Seq::new(n as nat, |i:int| OutputEvent::Move(names[i]@,Ok(())))
+}
+
+pub(crate) open spec fn handed_off<T>(before:Seq<OutputEvent<T>>, names:Seq<String>, identity:T,
+    after:Seq<OutputEvent<T>>, out:Result<(),String>) -> bool
+{
+    let complete = moved(before,names,names.len() as int);
+    match out {
+        Err(e) => after == before.push(OutputEvent::Move("release.json"@,Err(e)))
+            || (exists|i:int| 0 <= i < names.len() && after ==
+                (#[trigger] moved(before,names,i)).push(OutputEvent::Move(names[i]@,Err(e))))
+            || after == complete.push(OutputEvent::Remove(Err(e))),
+        Ok(()) => after == complete.push(OutputEvent::Remove(Ok(()))).push(OutputEvent::Record(identity)),
+    }
+}
+
+pub(crate) fn publish_output<T,P:PackageOutput<T>>(io:&mut P,
+    checked:Result<(T,Option<Vec<String>>),String>) -> (out:Result<(),String>)
+    ensures match checked {
+        Err(e) => final(io).events() == old(io).events() && out == Err(e),
+        Ok((_,None)) => final(io).events() == old(io).events() && (out matches Err(e)
+            && e@ == "E_RELEASE_EXECUTION: missing package asset vector"@),
+        Ok((id,Some(names))) => handed_off(old(io).events(),names@,id,final(io).events(),out),
+    },
+{
+    let (identity,paths) = checked?;
+    let Some(names) = paths else {
+        return Err("E_RELEASE_EXECUTION: missing package asset vector".to_string());
+    };
+    let ghost before = io.events();
+    io.transfer("release.json")?;
+    assert(io.events() =~= moved(before,names@,0));
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(), io.events() == moved(before,names@,i as int),
+            before == old(io).events(), checked == Ok((identity,Some(names))),
+        decreases names.len()-i,
+    {
+        let result = io.transfer(names[i].as_str());
+        assert(io.events() == moved(before,names@,i as int).push(OutputEvent::Move(names@[i as int]@,result)));
+        result?;
+        assert(io.events() =~= moved(before,names@,i+1)) by {
+            let prev = moved(before,names@,i as int);
+            let next = moved(before,names@,i+1);
+            assert forall|j:int| 0 <= j < next.len() implies #[trigger] next[j] == io.events()[j] by {
+                if j < prev.len() {
+                    assert(next[j] == prev[j]);
+                } else {
+                    assert(next[j] == OutputEvent::Move(names@[i as int]@,Ok(())));
+                }
+            }
+        }
+        i += 1;
+    }
+    io.remove()?;
+    io.record(identity);
+    Ok(())
+}
+
 pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
     count: usize, platform: bool) -> (ok: bool)
     ensures ok == (schema && version && commit && tree && count == 1 && platform),
@@ -793,8 +980,7 @@ pub(crate) fn build_args(cargo: String, manifest: &str) -> (args: Vec<String>)
 }
 
 pub(crate) fn verification_args(tool: String, options: &[String]) -> (args: Vec<String>)
-    ensures args.len() == options.len() + 1, args@[0]@ == tool@,
-        forall|i:int| 0 <= i < options.len() ==> args@[i + 1]@ == #[trigger] options@[i]@,
+    ensures verification_call(args, tool, options),
 {
     let mut args = vec![tool];
     let mut i = 0;
@@ -1914,6 +2100,38 @@ fn units(execution: &mut Execution<'_>, lineage: &Lineage) -> Result<(), String>
     run_selected(&mut pipeline, &loaded.recipe.units, op, rust)
 }
 #[cfg(not(verus_keep_ghost))]
+struct Output<'a> {
+    package: PathBuf,
+    output: &'a Path,
+    report: &'a mut Value,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl PackageOutput<Value> for Output<'_> {
+    // verus-boundary afecc63516a0f6ab285ef020da9b9090106210f4c1ca0ca079ae2004156dcb29 Supply checked paths, destination metadata and the native rename for move_member.
+    fn transfer(&mut self, name: &str) -> Result<(), String> {
+        move_member(
+            name,
+            |key| no_symlink_parents(self.output, key),
+            |path| fs::symlink_metadata(path).is_ok(),
+            |key, target| {
+                fs::rename(no_symlink_parents(&self.package, key)?, target).map_err(error)
+            },
+        )
+    }
+
+    // verus-boundary 926e5b50775aceb33b23459180d48e2c1cdd35b0b8aed71275416973b7096fce Remove the emptied staging directory and report the filesystem error.
+    fn remove(&mut self) -> Result<(), String> {
+        fs::remove_dir(&self.package).map_err(error)
+    }
+
+    // verus-boundary 456d7f8c3ff0ef861a46640cc80ef1ae2dc8933e585944978c5db22432e08248 Serialize the exact identity into the execution report.
+    fn record(&mut self, identity: Value) {
+        self.report["package"] = identity;
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 struct Selected<'a, 'b> {
     execution: &'a mut Execution<'b>,
     lineage: &'a Lineage,
@@ -2095,39 +2313,43 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         self.execution.report["consumer_staging"] = stage.receipt();
     }
 
-    // verus-boundary c5ade45987aedee56df61319c3af92399ece20bc9036afcc95cfc728eeb2753c Resolve verification argv or materialize the versioned release plan for the package tool.
+    // verus-boundary b129352abf5b6f0d7a86f24ec45d2e72031e300a8ba16e5a75847fbad3863ee6 Supply registered actions, paths and JSON fields to selected_plan and write the versioned plan.
     fn plan(&mut self, op: Option<&str>) -> Result<Vec<String>, String> {
-        let execution = &mut *self.execution;
+        let execution = &*self.execution;
         let loaded = execution.loaded;
-        if let Some(operation) = op {
-            let action = &loaded.actions[operation];
-            return Ok(verification_args(
-                path_text(&execution.tools[&action.tool])?,
-                &action.argv,
-            ));
-        }
-        let program = no_symlink_parents(
-            &execution.root,
-            &loaded.plan.assets[&loaded.recipe.collector.package_asset],
-        )?;
-        let package = execution.output.join("package");
-        let mut plan = loaded.plan.clone();
-        plan.version = execution.report["context"]["release_identity"]["version"]
-            .as_str()
-            .ok_or_else(|| error("missing resolved release version"))?
-            .to_owned();
-        let plan_path = execution.output.join("release-plan.json");
-        write_json(&plan_path, &serde_json::to_value(plan).map_err(error)?)?;
-        Ok(vec![
-            path_text(&program)?,
-            "pack".into(),
-            "--root".into(),
-            path_text(&execution.root)?,
-            "--plan".into(),
-            path_text(&plan_path)?,
-            "--output".into(),
-            path_text(&package)?,
-        ])
+        selected_plan(
+            op,
+            |operation| {
+                let action = &loaded.actions[operation];
+                Ok((
+                    path_text(&execution.tools[&action.tool])?,
+                    action.argv.as_slice(),
+                ))
+            },
+            || {
+                pack_plan(
+                    &loaded.recipe.collector.package_asset,
+                    execution.report["context"]["release_identity"]["version"].as_str(),
+                    |asset| no_symlink_parents(&execution.root, &loaded.plan.assets[asset]),
+                    |file, version| {
+                        let path = execution.output.join(file);
+                        let mut plan = loaded.plan.clone();
+                        plan.version = version.to_owned();
+                        write_json(&path, &serde_json::to_value(plan).map_err(error)?)?;
+                        Ok(path)
+                    },
+                    |program, file, directory| {
+                        pack_args(
+                            &program,
+                            &execution.root,
+                            &file,
+                            &execution.output.join(directory),
+                            |p| path_text(p),
+                        )
+                    },
+                )
+            },
+        )
     }
 
     // verus-boundary 9cb477e497a48d9d265c85f80de052fd6d7a8f45731c06864d2146be99e87bc8 Run a registered child while preserving the original streams and exit.
@@ -2135,33 +2357,29 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         self.execution.run(phase, args, op).map(|_| ())
     }
 
-    // verus-boundary 524cc1e04315cef6010e858da2ad65a97e5b4a20b6f587196dd17de67f33df95 Check the assembled package identity and move its observed members to the unit output.
+    // verus-boundary 0b6b8ae0ce4235dff94b8c5ef3fcb4be62bb5de348c30abe971922825e7987fe Project the verified JSON identity and its asset paths in map order for publish_output.
     fn publish(&mut self) -> Result<(), String> {
         let execution = &mut *self.execution;
-        let loaded = execution.loaded;
         let package = execution.output.join("package");
         execution.phase = "package-identity".into();
-        let identity = package_identity(&package, loaded, &execution.report)?;
-        let assets = identity["assets"]
-            .as_object()
-            .ok_or_else(|| error("missing package asset vector"))?;
-        let names: Vec<_> = std::iter::once("release.json".to_owned())
-            .chain(
-                assets
-                    .values()
-                    .map(|v| v["path"].as_str().expect("observed asset path").to_owned()),
-            )
-            .collect();
-        for name in names {
-            let target = no_symlink_parents(&execution.output, &name)?;
-            if fs::symlink_metadata(&target).is_ok() {
-                return Err(error("package output collision"));
-            }
-            fs::rename(no_symlink_parents(&package, &name)?, target).map_err(error)?;
-        }
-        fs::remove_dir(package).map_err(error)?;
-        execution.report["package"] = identity;
-        Ok(())
+        let checked =
+            package_identity(&package, execution.loaded, &execution.report).map(|identity| {
+                let paths = identity["assets"].as_object().map(|assets| {
+                    assets
+                        .values()
+                        .map(|v| v["path"].as_str().expect("observed asset path").to_owned())
+                        .collect()
+                });
+                (identity, paths)
+            });
+        publish_output(
+            &mut Output {
+                package,
+                output: &execution.output,
+                report: &mut execution.report,
+            },
+            checked,
+        )
     }
 
     // verus-boundary 88bd335b8e05732082ae7c44b3b0c981403ef78cecaf9993425b35466ed7e05a Read final Git status, commit and tree via the original execution adapter.

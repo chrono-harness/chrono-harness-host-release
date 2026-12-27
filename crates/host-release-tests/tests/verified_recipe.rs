@@ -4717,6 +4717,129 @@ fn extra_file_and_second_asset_errors_precede_the_manifest<N:policy::recipe::pre
 }
 
 #[cfg(verus_keep_ghost)]
+fn selected_action_cannot_write_a_plan<'a>(options:&'a [String]) requires options.len() == 2 {
+    use policy::execution::selected_plan;
+    let verify = |key:&str| -> (r:Result<(String,&'a [String]),String>)
+        requires key@ == "check"@,
+        ensures r matches Ok(v) && v.0@ == "tool"@ && v.1 == options
+        { Ok(("tool".to_string(),options)) };
+    let result = selected_plan(Some("check"),verify,
+        || -> (r:Result<Vec<String>,String>) requires false { Err(String::new()) });
+    assert(result is Ok);
+    if let Ok(argv) = result {
+        assert(argv.len() == 3 && argv@[0]@ == "tool"@);
+        assert(argv@[1]@ == options[0]@ && argv@[2]@ == options[1]@);
+    }
+    let pack = selected_plan(None,|_:&str| -> (r:Result<(String,&'a [String]),String>)
+        requires false { Err(String::new()) },
+        || -> (r:Result<Vec<String>,String>) ensures r matches Err(e) && e@ == "plan"@
+        { Err("plan".to_string()) });
+    assert(pack matches Err(e) && e@ == "plan"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn package_plan_uses_the_resolved_version_and_the_written_path() {
+    use policy::execution::pack_plan;
+    let locate = |asset:&str| -> (r:Result<u8,String>)
+        requires asset@ == "self"@, ensures r == Ok(7) { Ok(7) };
+    let no_write = |_:&'static str,_:&str| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let no_args = |_:u8,_:u8,_:&'static str| -> (r:Result<Vec<String>,String>)
+        requires false { Err(String::new()) };
+    let missing = pack_plan("self",None,locate,no_write,no_args);
+    let first = pack_plan("self",None,|_:&str| -> (r:Result<u8,String>)
+        ensures r matches Err(e) && e@ == "path"@ { Err("path".to_string()) },no_write,no_args);
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing resolved release version"@);
+    assert(first matches Err(e) && e@ == "path"@);
+    let failed = pack_plan("self",Some("preview"),locate,
+        |f:&'static str,v:&str| -> (r:Result<u8,String>)
+        requires f@ == "release-plan.json"@ && v@ == "preview"@,
+        ensures r matches Err(e) && e@ == "write"@ { Err("write".to_string()) },no_args);
+    assert(failed matches Err(e) && e@ == "write"@);
+    let ok = pack_plan("self",Some("preview"),locate,
+        |f:&'static str,v:&str| -> (r:Result<u8,String>)
+        requires f@ == "release-plan.json"@ && v@ == "preview"@,
+        ensures r == Ok(9) { Ok(9) },
+        |program:u8,file:u8,dir:&'static str| -> (r:Result<Vec<String>,String>)
+        requires program == 7 && file == 9 && dir@ == "package"@,
+        ensures r matches Ok(a) && a.len() == 1 && a@[0]@ == "used"@
+        { Ok(vec!["used".to_string()]) });
+    assert(ok matches Ok(a) && a.len() == 1 && a@[0]@ == "used"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn pack_arguments_bind_every_path_and_the_first_error() {
+    use policy::execution::pack_args;
+    let text = |p:&&str| -> (v:Result<String,String>)
+        ensures v matches Ok(s) && s@ == (*p)@ { Ok((*p).to_string()) };
+    let ok = pack_args(&"bin",&"root",&"file",&"dir",text);
+    assert(ok is Ok);
+    if let Ok(a) = ok {
+        assert(a.len() == 8 && a@[0]@ == "bin"@ && a@[1]@ == "pack"@);
+        assert(a@[2]@ == "--root"@ && a@[3]@ == "root"@);
+        assert(a@[4]@ == "--plan"@ && a@[5]@ == "file"@);
+        assert(a@[6]@ == "--output"@ && a@[7]@ == "dir"@);
+    }
+    let err = pack_args(&0u8,&1u8,&2u8,&3u8,
+        |p:&u8| -> (r:Result<String,String>)
+            ensures if *p < 2 { r is Ok } else { r matches Err(e) &&
+                e@ == (if *p == 2 { "plan"@ } else { "output"@ }) }
+            { if *p < 2 { Ok(String::new()) } else if *p == 2 {
+                Err("plan".to_string()) } else { Err("output".to_string()) } });
+    assert(err matches Err(e) && e@ == "plan"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn member_target_precedes_collision_and_source() {
+    use policy::execution::move_member;
+    let checked = |name:&str| -> (r:Result<u8,String>) requires name@ == "file"@, ensures r == Ok(3) { Ok(3) };
+    let skip = |_:&str,_:u8| -> (r:Result<(),String>) requires false { Ok(()) };
+    let link = move_member("file",|_:&str| -> (r:Result<u8,String>)
+        ensures r matches Err(e) && e@ == "link"@ { Err("link".to_string()) },
+        |_:&u8| -> (r:bool) requires false { false },skip);
+    let collision = move_member("file",checked,
+        |p:&u8| -> (r:bool) requires *p == 3, ensures r { true },skip);
+    let failed = move_member("file",checked,|_:&u8| -> (r:bool) ensures !r { false },
+        |name:&str,p:u8| -> (r:Result<(),String>) requires name@ == "file"@ && p == 3,
+            ensures r matches Err(e) && e@ == "rename"@ { Err("rename".to_string()) });
+    assert(link matches Err(e) && e@ == "link"@);
+    assert(collision matches Err(e) && e@ == "E_RELEASE_EXECUTION: package output collision"@);
+    assert(failed matches Err(e) && e@ == "rename"@);
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn second_move_and_removal_failures_leave_distinct_prefixes(
+    names:Seq<String>, error:String)
+    requires names.len() == 2,
+{
+    use policy::execution::{handed_off,OutputEvent};
+    let start:Seq<OutputEvent<u8>> = Seq::empty();
+    let first = start.push(OutputEvent::Move("release.json"@,Ok(())))
+        .push(OutputEvent::Move(names[0]@,Ok(())));
+    let blocked = first.push(OutputEvent::Move(names[1]@,Err(error)));
+    let done = first.push(OutputEvent::Move(names[1]@,Ok(())));
+    let retained = done.push(OutputEvent::Remove(Err(error)));
+    let success = done.push(OutputEvent::Remove(Ok(()))).push(OutputEvent::Record(7));
+    assert(first =~= policy::execution::moved(start,names,1));
+    assert(done =~= policy::execution::moved(start,names,2));
+    assert(handed_off(start,names,7,blocked,Err(error)));
+    assert(handed_off(start,names,7,retained,Err(error)));
+    assert(handed_off(start,names,7,success,Ok(())));
+    let complete = policy::execution::moved(start,names,2);
+    let other = complete.push(OutputEvent::Remove(Ok(()))).push(OutputEvent::Record(9));
+    assert(success[4] == OutputEvent::Record(7));
+    assert(other[4] == OutputEvent::Record(9));
+    assert(!handed_off(start,names,9,success,Ok(())));
+    let invalid = retained.push(OutputEvent::Record(7));
+    assert(invalid.len() == 5);
+    assert forall|i:int| 0 <= i < 2 implies invalid !=
+        (#[trigger] policy::execution::moved(start,names,i)).push(OutputEvent::Move(names[i]@,Err(error))) by {
+        let attempted = policy::execution::moved(start,names,i).push(OutputEvent::Move(names[i]@,Err(error)));
+        assert(attempted.len() == i+2);
+    }
+    assert(!handed_off(start,names,7,invalid,Err(error)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn package_eligibility_precedes_the_manifest_read() {
     use policy::native_delivery::package_manifest;
     let never = || -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };
