@@ -716,6 +716,71 @@ fn public_size_and_receipt_identity_are_independent() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn restored_receipt_needs_each_pin_and_exact_github_lineage(fields:Option<usize>,
+    kind:Option<&str>,job:Option<&str>,run:Option<&str>,attempt:Option<&str>,
+    digest:&str, unit:u8, release:u8) {
+    use policy::recipe::preview::{RestoredLineage,restored_receipt};
+    let row = RestoredLineage { fields,kind,job,run,attempt };
+    let result = restored_receipt(digest,"digest",(&ToolField(unit),&ToolField(2)),
+        (&ToolField(release),&ToolField(3)),row,"verify","29","1");
+    let ghost accepted = digest@ == "digest"@ && unit == 2 && release == 3
+        && fields == Some(4) && (kind matches Some(k) && k@ == "github"@)
+        && (job matches Some(j) && j@ == "verify"@) && (run matches Some(r) && r@ == "29"@)
+        && (attempt matches Some(a) && a@ == "1"@);
+    assert(accepted ==> result == Ok(()));
+    assert(!accepted ==> (result matches Err(e)
+        && e@ == "restored original differs from the validated preview decision"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn restored_member_stops_before_decoding(absent:bool, source:&u8) {
+    use policy::recipe::preview::{RestoredMember,restore_member};
+    proof { reveal_strlit("old"); reveal_strlit("out"); }
+    let result = restore_member(if absent { None } else { Some("tool") },"linux",
+        |key:&str| -> (m:RestoredMember<u8>)
+            requires !absent, key == "tool",
+            ensures m.path == Some("old"), m.destination == "out",
+            { RestoredMember { identity:source, path:Some("old"),destination:"out" } },
+        |_:&u8| -> (r:Result<u8,String>) requires false { Ok(0u8) },
+        |_:String| -> (r:Result<u8,String>) requires false { Ok(0u8) },
+        |_:u8,_:&str,_:u8| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(absent ==> (result matches Err(e) && e@ == "expected a restored executable"@));
+    assert(!absent ==> (result matches Err(e)
+        && e@ == "restored member path differs from current release plan"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn restored_member_uses_the_original_key_path_and_identity(source:&u8,invalid:bool,
+    missing:bool,changed:bool) {
+    use policy::recipe::preview::{RestoredMember,restore_member};
+    proof {
+        reveal_strlit("tool"); reveal_strlit("-"); reveal_strlit("linux"); reveal_strlit("tool-linux");
+        assert("tool-linux"@ =~= "tool"@ + "-"@ + "linux"@);
+    }
+    let result = restore_member(Some("tool"),"linux",
+        |key:&str| -> (m:RestoredMember<u8>)
+            requires key == "tool",
+            ensures m.identity == source, m.path == Some("out"), m.destination == "out",
+            { RestoredMember { identity:source, path:Some("out"),destination:"out" } },
+        |id:&u8| -> (r:Result<u8,String>)
+            requires id == source,
+            ensures if invalid { r matches Err(e) && e@ == "identity"@ } else { r == Ok(7u8) }
+            { if invalid { Err("identity".to_string()) } else { Ok(7u8) } },
+        |file:String| -> (r:Result<u8,String>)
+            requires !invalid, file@ == "tool-linux"@,
+            ensures if missing { r matches Err(e) && e@ == "lookup"@ } else { r == Ok(8u8) }
+            { if missing { Err("lookup".to_string()) } else { Ok(8u8) } },
+        |path:u8,destination:&str,expected:u8| -> (r:Result<(),String>)
+            requires !invalid, !missing, path == 8, destination == "out", expected == 7,
+            ensures if changed { r matches Err(e) && e@ == "copy"@ } else { r == Ok(()) }
+            { if changed { Err("copy".to_string()) } else { Ok(()) } });
+    assert(invalid ==> (result matches Err(e) && e@ == "identity"@));
+    assert(!invalid && missing ==> (result matches Err(e) && e@ == "lookup"@));
+    assert(!invalid && !missing && changed ==> (result matches Err(e) && e@ == "copy"@));
+    assert(!invalid && !missing && !changed ==> result == Ok(("tool",source)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn previous_frontend_binds_revision_before_metadata(failed:bool) {
     use policy::recipe::preview::original_frontend;
     proof { reveal_strlit("other"); reveal_strlit("producer"); }
