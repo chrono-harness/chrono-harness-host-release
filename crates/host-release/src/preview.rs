@@ -823,6 +823,214 @@ pub(crate) fn restore_member<'a,T:'a,E,P,I,D,L,C>(
     Ok((name,m.identity))
 }
 
+/// Project the decoded needs in map order. A local call still rejects a
+/// non-object. Only a GitHub skip may trigger a frontend or filesystem read.
+pub(crate) type Need<'a> = (&'a str,Option<&'a str>);
+
+pub(crate) fn recovery_rows<'a>(github:bool, rows:Option<&'a [Need<'a>]>)
+    -> (out:Result<Option<&'a [Need<'a>]>, &'static str>)
+    ensures out == match rows {
+        None => Err("invalid release needs"),
+        Some(r) => if github && exists|i:int| 0 <= i < r.len()
+            && delivery::text_pair((r[i].1,"skipped")) { Ok(Some(r)) } else { Ok(None) },
+    },
+{
+    let r = rows.ok_or("invalid release needs")?;
+    let mut i = 0;
+    while i < r.len()
+        invariant rows == Some(r), i <= r.len(),
+            forall|j:int| 0 <= j < i ==> !delivery::text_pair((r[j].1,"skipped")),
+        decreases r.len()-i,
+    {
+        if delivery::text_fields(&[(r[i].1,"skipped")]) {
+            assert(delivery::text_pair((r[i as int].1,"skipped")));
+            return Ok(if needs_recovery(github,true) { Some(r) } else { None });
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// The recipe has an exact frontend for every platform. Recover using the
+/// first matching platform in registration order, before dependency binding.
+pub(crate) fn recovery_consumer<'a>(job:&str, bindings:&[(&'a str,&str,&'a str)])
+    -> (out:Result<(&'a str,&'a str), &'static str>)
+    ensures match out {
+        Ok(pair) => exists|i:int| 0 <= i < bindings.len() && bindings[i].1@ == job@
+            && pair == (bindings[i].0,bindings[i].2)
+            && forall|j:int| 0 <= j < i ==> bindings[j].1@ != job@,
+        Err(e) => e == "unregistered recovery consumer"
+            && forall|i:int| 0 <= i < bindings.len() ==> bindings[i].1@ != job@,
+    },
+{
+    let mut i = 0;
+    while i < bindings.len()
+        invariant i <= bindings.len(),
+            forall|j:int| 0 <= j < i ==> bindings[j].1@ != job@,
+        decreases bindings.len()-i,
+    {
+        let (platform,bound,frontend) = bindings[i];
+        if same_text(bound,job) {
+            assert(bindings[i as int].1@ == job@);
+            return Ok((platform,frontend));
+        }
+        i += 1;
+    }
+    Err("unregistered recovery consumer")
+}
+
+/// Select the frontend with the actual run and attempt before opening the
+/// package. A successful return carries the very bytes whose digest matched.
+pub(crate) fn pinned_plan<'a,'b,P,B,S,C,R>(platform:&'a str, frontend:&'a str,
+    run:&'a str, attempt:&'a str, select:S, package:C, read:R) -> (out:Result<B,String>)
+    where S:FnOnce(&'a str,&'a str,&'a str)->Result<Option<&'b str>,String>,
+        C:FnOnce(&'a str)->Result<Option<P>,String>, R:FnOnce(P)->Result<(String,B),String>,
+    requires select.requires((frontend,run,attempt)),
+        forall|pin:&'b str| #[trigger] select.ensures((frontend,run,attempt),Ok(Some(pin)))
+            ==> package.requires((platform,)),
+        forall|p:P,pin:&'b str| #[trigger] select.ensures((frontend,run,attempt),Ok(Some(pin)))
+            && #[trigger] package.ensures((platform,),Ok(Some(p))) ==> read.requires((p,)),
+    ensures
+        (out matches Err(e) && select.ensures((frontend,run,attempt),Err(e))) ||
+        (select.ensures((frontend,run,attempt),Ok(None)) && (out matches Err(e)
+            && e@ == "missing frontend selection digest"@)) ||
+        exists|pin:&'b str| #[trigger] select.ensures((frontend,run,attempt),Ok(Some(pin))) && (
+            (out matches Err(e) && package.ensures((platform,),Err(e))) ||
+            (package.ensures((platform,),Ok(None)) && (out matches Err(e)
+                && e@ == "unregistered recovery platform"@)) ||
+            exists|p:P| #[trigger] package.ensures((platform,),Ok(Some(p))) && (
+                (out matches Err(e) && read.ensures((p,),Err(e))) ||
+                exists|digest:String,bytes:B| #[trigger] read.ensures((p,),Ok((digest,bytes)))
+                    && if digest@ == pin@ { out == Ok(bytes) }
+                        else { out matches Err(e) && e@ == "preview decision differs from selected frontend"@ })),
+{
+    let chosen = select(frontend,run,attempt);
+    assert(select.ensures((frontend,run,attempt),chosen));
+    let Some(pin) = chosen? else { return Err("missing frontend selection digest".to_string()); };
+    let found = package(platform);
+    assert(package.ensures((platform,),found));
+    let Some(p) = found? else { return Err("unregistered recovery platform".to_string()); };
+    let loaded = read(p);
+    assert(read.ensures((p,),loaded));
+    let (digest,bytes) = loaded?;
+    if !same_text(digest.as_str(),pin) {
+        return Err("preview decision differs from selected frontend".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Membership is by job key, irrespective of result. The later receipt
+/// selector must still reject a retained job with non-skipped outputs.
+pub(crate) open spec fn in_needs(rows:Seq<Need>,job:Seq<char>) -> bool {
+    exists|i:int| 0 <= i < rows.len() && #[trigger] rows[i].0@ == job
+}
+
+fn need_index(rows:&[Need]) -> (keys:StringHashMap<()>)
+    ensures keys.well_formed(), forall|k:Seq<char>| #[trigger] keys@.contains_key(k)
+        <==> in_needs(rows@,k),
+{
+    let mut keys = StringHashMap::new();
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), keys.well_formed(),
+            forall|j:int| 0 <= j < i ==> keys@.contains_key(#[trigger] rows@[j].0@),
+            forall|k:Seq<char>| #[trigger] keys@.contains_key(k)
+                ==> exists|j:int| 0 <= j < i && #[trigger] rows@[j].0@ == k,
+        decreases rows.len()-i,
+    {
+        let name = rows[i].0;
+        keys.insert(name.to_string(),());
+        assert(rows@[i as int].0@ == name@);
+        i += 1;
+    }
+    keys
+}
+
+/// Pop pairs from the end. The adapter reconstitutes a map,
+/// so its input order can be reversed to avoid cloning the origin records.
+pub(crate) open spec fn scoped_origins<O>(rows:Seq<Need>, all:Seq<(String,O)>)
+    -> Seq<(String,O)>
+    decreases all.len(),
+{
+    if all.len() == 0 { Seq::empty() }
+    else {
+        let tail = scoped_origins(rows,all.drop_last());
+        if in_needs(rows,all.last().0@) { seq![all.last()] + tail } else { tail }
+    }
+}
+
+fn retain_needs<O>(rows:&[Need], mut all:Vec<(String,O)>) -> (out:Vec<(String,O)>)
+    ensures out@ == scoped_origins(rows@,all@),
+{
+    let keys = need_index(rows);
+    let ghost initial = all@;
+    let mut kept = Vec::new();
+    while all.len() > 0
+        invariant keys.well_formed(),
+            forall|k:Seq<char>| #[trigger] keys@.contains_key(k) <==> in_needs(rows@,k),
+            kept@ + scoped_origins(rows@,all@) == scoped_origins(rows@,initial),
+        decreases all.len(),
+    {
+        let ghost before = all@;
+        let ghost prior = kept@;
+        let pair = all.pop().unwrap();
+        assert(all@ =~= before.drop_last());
+        assert(pair == before.last());
+        if keys.get(pair.0.as_str()).is_some() {
+            assert(in_needs(rows@,pair.0@));
+            kept.push(pair);
+            assert(kept@ =~= prior + seq![pair]);
+        }
+        assert(kept@ + scoped_origins(rows@,all@) =~= prior + scoped_origins(rows@,before));
+    }
+    assert(kept@ =~= scoped_origins(rows@,initial));
+    kept
+}
+
+pub(crate) struct PlanHeader<'a,T> {
+    pub schema: Option<&'a str>,
+    pub platform: Option<&'a str>,
+    pub current: &'a T,
+    pub channel: Option<&'a str>,
+}
+
+pub(crate) open spec fn applies<T:Field>(h:PlanHeader<T>, platform:&str, release:&T) -> bool {
+    delivery::text_pair((h.schema,"chrono-release-preview-plan/v1"))
+        && delivery::text_pair((h.platform,platform))
+        && h.current.equals(release) && delivery::text_pair((h.channel,"preview"))
+}
+
+/// Decode all origins (including unrelated ones) before checking the clock.
+/// A bad origin wins over a missing start, but cannot mask a stale plan.
+pub(crate) fn recovery_plan<T:Field,O,F>(rows:&[Need], platform:&str, release:&T,
+    h:PlanHeader<T>, decode:F, start:Option<u64>) -> (out:Result<(Vec<(String,O)>,u64),String>)
+    where F:FnOnce()->Result<Vec<(String,O)>,String>,
+    requires applies(h,platform,release) ==> decode.requires(()),
+    ensures if !applies(h,platform,release) {
+        out matches Err(e) && e@ == "preview decision does not apply to this execution"@
+    } else {
+        (out matches Err(e) && decode.ensures((),Err(e))) ||
+        exists|pairs:Vec<(String,O)>| #[trigger] decode.ensures((),Ok(pairs)) &&
+            match start {
+                Some(ns) if ns > 0 => out matches Ok((v,s)) && s == ns
+                    && v@ == scoped_origins(rows@,pairs@),
+                _ => out matches Err(e) && e@ == "missing original recovery start"@,
+            }
+    },
+{
+    if !delivery::text_fields(&[(h.schema,"chrono-release-preview-plan/v1"),(h.platform,platform)])
+        || !h.current.agrees(release) || !delivery::text_fields(&[(h.channel,"preview")]) {
+        return Err("preview decision does not apply to this execution".to_string());
+    }
+    let result = decode();
+    assert(decode.ensures((),result));
+    let origins = retain_needs(rows,result?);
+    match start {
+        Some(ns) if ns > 0 => Ok((origins,ns)),
+        _ => Err("missing original recovery start".to_string()),
+    }
+}
+
 pub fn needs_recovery(github: bool, skipped: bool) -> (needed: bool)
     ensures needed == (github && skipped),
 { github && skipped }
@@ -1219,7 +1427,7 @@ mod native {
     }
 
     impl Recovery {
-        // verus-boundary e9277f670a95879d283d5a6fb5b46f41e7d36504682f62d47fedb2c07a6785c4 Decode the needs document and read the persisted recovery record for needs_recovery.
+        // verus-boundary 503135e27674f2f41e2005c05d1da641ef5a8863256870df31a81c46f6debe08 Project ordered recipe bindings and JSON, select the frontend and supply package files to pinned_plan and recovery_plan.
         pub(crate) fn from_needs(
             root: &Path,
             loaded: &Loaded,
@@ -1228,64 +1436,79 @@ mod native {
             context: &Value,
         ) -> Result<Option<Self>, String> {
             let needs = crate::codec::json(raw)?;
-            let rows = needs.as_object().ok_or("invalid release needs")?;
-            if !super::needs_recovery(
-                lineage.kind == Kind::Github,
-                rows.values().any(|row| row["result"] == "skipped"),
-            ) {
+            let rows = needs.as_object().map(|items| {
+                items
+                    .iter()
+                    .map(|(job, row)| (job.as_str(), row["result"].as_str()))
+                    .collect::<Vec<_>>()
+            });
+            let Some(rows) = super::recovery_rows(lineage.kind == Kind::Github, rows.as_deref())?
+            else {
                 return Ok(None);
-            }
-            let (platform, _) = loaded
+            };
+            let bindings = loaded
                 .recipe
                 .native_jobs
                 .iter()
-                .find(|(_, jobs)| jobs.values().any(|job| job == &lineage.job))
-                .ok_or("unregistered recovery consumer")?;
-            let frontend = &loaded.recipe.native_frontends[platform].job;
-            let selection =
-                crate::delivery::select(frontend, &needs, &lineage.run_id, &lineage.attempt)?;
-            let outputs = &needs[&selection.job]["outputs"];
-            let digest = outputs["preview_sha256"]
-                .as_str()
-                .ok_or("missing frontend selection digest")?;
-            let config: crate::delivery::Config = serde_json::from_value(recipe::read_json(
-                root,
-                ".chrono-harness/release/delivery.json",
-            )?)
-            .map_err(|e| e.to_string())?;
-            let package = config
-                .packages
-                .get(platform)
-                .ok_or("unregistered recovery platform")?;
-            let directory = crate::files::no_symlink_parents(root, &package.directory)?;
-            let bytes = fs::read(crate::files::no_symlink_parents(
-                &directory,
-                "preview.json",
-            )?)
-            .map_err(|e| e.to_string())?;
-            if crate::files::sha256(&bytes) != digest {
-                return Err("preview decision differs from selected frontend".into());
-            }
-            let decision = crate::codec::json(&bytes)?;
-            if decision["schema"] != "chrono-release-preview-plan/v1"
-                || decision["platform"] != *platform
-                || decision["current"] != context["release_identity"]
-                || decision["current"]["channel"] != "preview"
-            {
-                return Err("preview decision does not apply to this execution".into());
-            }
-            let mut origins: BTreeMap<String, Origin> =
-                serde_json::from_value(decision["validated_originals"].clone())
+                .flat_map(|(name, jobs)| {
+                    let frontend = loaded.recipe.native_frontends[name].job.as_str();
+                    jobs.values()
+                        .map(move |job| (name.as_str(), job.as_str(), frontend))
+                })
+                .collect::<Vec<_>>();
+            let (platform, frontend) = super::recovery_consumer(&lineage.job, &bindings)?;
+            let (directory, suffix, bytes) = super::pinned_plan(
+                platform,
+                frontend,
+                &lineage.run_id,
+                &lineage.attempt,
+                |job, run, attempt| {
+                    let selected = crate::delivery::select(job, &needs, run, attempt)?;
+                    Ok(needs[&selected.job]["outputs"]["preview_sha256"].as_str())
+                },
+                |name| {
+                    let mut config: crate::delivery::Config = serde_json::from_value(
+                        recipe::read_json(root, ".chrono-harness/release/delivery.json")?,
+                    )
                     .map_err(|e| e.to_string())?;
-            origins.retain(|job, _| rows.contains_key(job));
-            let started_ns = decision["recovery_started_ns"]
-                .as_u64()
-                .filter(|v| *v > 0)
-                .ok_or("missing original recovery start")?;
+                    Ok(config.packages.remove(name))
+                },
+                |package| {
+                    let directory = crate::files::no_symlink_parents(root, &package.directory)?;
+                    let bytes = fs::read(crate::files::no_symlink_parents(
+                        &directory,
+                        "preview.json",
+                    )?)
+                    .map_err(|e| e.to_string())?;
+                    Ok((
+                        crate::files::sha256(&bytes),
+                        (directory, package.platform, bytes),
+                    ))
+                },
+            )?;
+            let decision = crate::codec::json(&bytes)?;
+            let (origins, started_ns) = super::recovery_plan(
+                rows,
+                platform,
+                &context["release_identity"],
+                super::PlanHeader {
+                    schema: decision["schema"].as_str(),
+                    platform: decision["platform"].as_str(),
+                    current: &decision["current"],
+                    channel: decision["current"]["channel"].as_str(),
+                },
+                || {
+                    let decoded: BTreeMap<String, Origin> =
+                        serde_json::from_value(decision["validated_originals"].clone())
+                            .map_err(|e| e.to_string())?;
+                    Ok(decoded.into_iter().collect())
+                },
+                decision["recovery_started_ns"].as_u64(),
+            )?;
             Ok(Some(Self {
-                origins,
+                origins: origins.into_iter().collect(),
                 directory,
-                suffix: package.platform.clone(),
+                suffix,
                 started_ns,
             }))
         }
