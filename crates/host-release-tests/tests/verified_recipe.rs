@@ -5000,6 +5000,98 @@ fn final_git_errors_keep_the_observed_prefix<S:policy::execution::SourceRead>(io
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_builds_read_the_requested_original(unit:&policy::recipe::Unit, failed:bool) {
+    use policy::recipe::Unit;
+    let result = policy::receipt::read_build(unit,
+        |selected:&Unit| -> (r:Result<u8,String>)
+            requires selected == unit, selected is Build,
+            ensures if failed { r matches Err(e) && e@ == "pin"@ } else { r == Ok(9u8) }
+            { if failed { Err("pin".to_string()) } else { Ok(9u8) } });
+    match unit {
+        Unit::Build {asset,..} => {
+            assert(failed ==> (result matches Err(e) && e@ == "pin"@));
+            assert(!failed ==> (result matches Ok(p) && p.0@ == asset@ && p.1 == 9));
+        },
+        _ => assert(result matches Err(e)
+            && e@ == "E_RELEASE_RECEIPT: selected executable producer is not a build unit"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn executable_receipt_mode_is_checked_before_cast(hash:&str)
+    requires hash.spec_bytes().len() == 64, delivery::lower_hex(hash.spec_bytes()),
+{
+    use policy::transport::decode_executable;
+    assert(420u32 & 73u32 == 0) by(bit_vector);
+    assert(4095u32 & 73u32 != 0) by(bit_vector);
+    let digest = decode_executable(None,None,None);
+    assert(digest matches Err(e) && e@ == "E_RELEASE_TRANSPORT: invalid executable digest"@);
+    let size = decode_executable(Some(hash),None,None);
+    assert(size matches Err(e) && e@ == "E_RELEASE_TRANSPORT: invalid executable size"@);
+    let wide = decode_executable(Some(hash),Some(0),Some(4294967297));
+    assert(wide matches Err(e) && e@ == "E_RELEASE_TRANSPORT: invalid executable mode"@);
+    let plain = decode_executable(Some(hash),Some(0),Some(420));
+    assert(plain matches Err(e) && e@ == "E_RELEASE_TRANSPORT: missing executable mode"@);
+    let upper = decode_executable(Some(hash),Some(u64::MAX),Some(4095));
+    assert(upper matches Ok(id) && id.sha256@ == hash@ && id.size == u64::MAX && id.mode == 4095);
+}
+
+#[cfg(verus_keep_ghost)]
+fn invalid_members_never_lookup_the_archive(hash:&str, absent:bool,extra:bool,clear:bool,bad_mode:bool,
+    bad_path:bool)
+    requires hash.spec_bytes().len() == 64, delivery::lower_hex(hash.spec_bytes()),
+{
+    use policy::receipt::{BuildMember,StagedFile,import_member};
+    use policy::transport::{ArchiveIdentity,ExecutableIdentity};
+    assert(1u32 & 73u32 != 0) by(bit_vector);
+    proof { reveal_strlit("other"); reveal_strlit("executable.tar"); }
+    let file = StagedFile {path:"out/bin",digest:Some(hash),size:Some(8),
+        mode:if bad_mode { None } else { Some(1) },clear};
+    let m = BuildMember {count:if extra {2} else {1},key:Some("bin"),path:Some("out/bin"),file,
+        archive:if bad_path { Some("other") } else { Some("executable.tar") },digest:None,size:None};
+    let r = import_member("bin",if absent { None } else { Some(m) },
+        |_:&str| -> (r:Result<u8,String>) requires false { Ok(0u8) },
+        |_:u8,_:ArchiveIdentity,_:ExecutableIdentity,_:&str| -> (r:Result<(),String>) requires false { Ok(()) });
+    if absent {
+        assert(r matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing build asset identities"@);
+    } else if extra || !clear {
+        assert(r matches Err(e) && e@ == "E_RELEASE_RECEIPT: build asset membership/path differs"@);
+    } else if bad_mode {
+        assert(r matches Err(e) && e@ == "E_RELEASE_TRANSPORT: invalid executable mode"@);
+    } else if bad_path {
+        assert(r matches Err(e) && e@ == "E_RELEASE_RECEIPT: invalid executable transport declaration"@);
+    } else {
+        assert(r matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing sha256"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn import_keeps_the_selected_path_and_both_identities(hash:&str,tar:&str,missing:bool,changed:bool)
+    requires hash.spec_bytes().len() == 64, delivery::lower_hex(hash.spec_bytes()),
+        tar.spec_bytes().len() == 64, delivery::lower_hex(tar.spec_bytes()), tar@.len() > 0,
+{
+    use policy::receipt::{BuildMember,StagedFile,import_member};
+    use policy::transport::{ArchiveIdentity,ExecutableIdentity};
+    assert(493u32 & 73u32 != 0) by(bit_vector);
+    let file = StagedFile { path:"out/bin",digest:Some(hash),size:Some(7),mode:Some(493),clear:true };
+    let m = BuildMember {count:1,key:Some("bin"),path:Some("out/bin"),file,
+        archive:Some("executable.tar"),digest:Some(tar),size:Some(2048)};
+    let result = import_member("bin",Some(m),
+        |name:&str| -> (r:Result<u8,String>)
+            requires name == "executable.tar",
+            ensures if missing { r matches Err(e) && e@ == "lookup"@ } else { r == Ok(3u8) }
+            { if missing { Err("lookup".to_string()) } else { Ok(3u8) } },
+        |p:u8,a:ArchiveIdentity,e:ExecutableIdentity,path:&str| -> (r:Result<(),String>)
+            requires !missing, p == 3, path == "out/bin", a.sha256@ == tar@, a.size == 2048,
+                e.sha256@ == hash@, e.size == 7, e.mode == 493,
+            ensures if changed { r matches Err(err) && err@ == "bytes"@ } else { r == Ok(()) }
+            { if changed { Err("bytes".to_string()) } else { Ok(()) } });
+    assert(missing ==> (result matches Err(e) && e@ == "lookup"@));
+    assert(!missing && changed ==> (result matches Err(e) && e@ == "bytes"@));
+    assert(!missing && !changed ==> result == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn literal_tracking_keeps_path_order_and_duplicates() {
     let targets = ["b b",":(glob)*","b b"];
     let args = policy::execution::literal_args(&targets);
