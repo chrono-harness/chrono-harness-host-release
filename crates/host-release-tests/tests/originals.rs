@@ -4115,6 +4115,36 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     }
     for (dir, expected) in [
         (
+            "changed-extra-tool",
+            "selected executable membership differs",
+        ),
+        ("changed-tool-key", "selected executable membership differs"),
+        (
+            "changed-action-tool",
+            "selected verification action tool differs",
+        ),
+        (
+            "changed-tool-map",
+            "missing original selected tool evidence",
+        ),
+        ("changed-invalid-tool", "invalid executable size"),
+        (
+            "changed-tool-observation",
+            "execution/toolchain tool observations differ",
+        ),
+        (
+            "changed-duplicate-install",
+            "missing or repeated original toolchain-install invocation",
+        ),
+        (
+            "changed-duplicate-selector",
+            "missing or repeated original compiler-executable invocation",
+        ),
+        (
+            "changed-reverse-version",
+            "original registered invocation differs",
+        ),
+        (
             "changed-duplicate-verify",
             "missing or repeated original verification invocation",
         ),
@@ -4195,6 +4225,56 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         let mut changed = ok.clone();
         let processes = changed["processes"].as_array_mut().unwrap();
         match dir {
+            "changed-extra-tool" => {
+                let extra = changed["execution_tools"]["git"].clone();
+                changed["toolchain"]["tools"]["extra"] = extra.clone();
+                changed["execution_tools"]["extra"] = extra;
+            }
+            "changed-tool-key" => {
+                let tools = changed["toolchain"]["tools"].as_object_mut().unwrap();
+                let rustc = tools.remove("rustc").unwrap();
+                tools.insert("other".into(), rustc);
+            }
+            "changed-action-tool" => {
+                changed["action_tool"] = Value::Null;
+                changed["toolchain"]["tools"] = Value::Null;
+            }
+            "changed-tool-map" => changed["toolchain"]["tools"] = json!([]),
+            "changed-invalid-tool" => {
+                // The selected identity fails before the inconsistent copy.
+                changed["toolchain"]["tools"]["git"]["size"] = Value::Null;
+            }
+            "changed-tool-observation" => {
+                let mode = changed["execution_tools"]["cargo"]["mode"]
+                    .as_u64()
+                    .unwrap();
+                changed["execution_tools"]["cargo"]["mode"] = json!(mode ^ 0o004);
+            }
+            "changed-duplicate-install" | "changed-duplicate-selector" => {
+                let phase = if dir == "changed-duplicate-install" {
+                    "toolchain-install"
+                } else {
+                    "compiler-executable"
+                };
+                let extra = processes
+                    .iter()
+                    .find(|p| p["phase"] == phase)
+                    .unwrap()
+                    .clone();
+                processes.push(extra);
+            }
+            "changed-reverse-version" => {
+                let first = processes
+                    .iter()
+                    .position(|p| p["phase"] == "compiler-version")
+                    .unwrap();
+                let last = processes
+                    .iter()
+                    .rposition(|p| p["phase"] == "compiler-version")
+                    .unwrap();
+                assert_ne!(first, last);
+                processes.swap(first, last);
+            }
             "changed-duplicate-verify" => {
                 let check = processes
                     .iter()
@@ -14269,6 +14349,44 @@ mod preview_native {
             processes.last_mut().unwrap()["operation"] = json!("check");
         }
         match (build, fault) {
+            (true, "extra-tool") => {
+                record["execution_tools"]["extra"] = tools["git"].clone();
+                record["toolchain"]["tools"]["extra"] = tools["git"].clone();
+            }
+            (true, "different-tools") => {
+                let mode = record["execution_tools"]["cargo"]["mode"].as_u64().unwrap();
+                record["execution_tools"]["cargo"]["mode"] = json!(mode ^ 0o004);
+            }
+            (true, "duplicate-install") => {
+                let install = processes
+                    .iter()
+                    .find(|p| p["phase"] == "toolchain-install")
+                    .unwrap()
+                    .clone();
+                processes.push(install);
+            }
+            (false, "extra-check-tool") => {
+                record["execution_tools"]["extra"] = tools["git"].clone()
+            }
+            (false, "wrong-tool") => {
+                record["action_tool"] = json!("git");
+                record["toolchain"] = Value::Null;
+            }
+            (false, "null-toolchain") => {
+                record["toolchain"] = Value::Null;
+                record["execution_tools"] = Value::Null;
+            }
+            (false, "toolchain-install" | "compiler-version" | "compiler-executable") => {
+                let mut extra = processes.last().unwrap().clone();
+                extra["phase"] = json!(fault);
+                processes.push(extra);
+            }
+            (false, "missing-check-tool") => {
+                record["execution_tools"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("check");
+            }
             (true, "duplicate-source") => {
                 let row = processes
                     .iter()
@@ -14467,6 +14585,67 @@ mod preview_native {
         }
     }
 
+    #[test]
+    fn previous_units_require_exact_tools_and_only_declared_compilers() {
+        for (fault, first, calls) in [
+            ("extra-tool", "selected executable membership differs", "10"),
+            (
+                "different-tools",
+                "execution/toolchain tool observations differ",
+                "10",
+            ),
+            (
+                "duplicate-install",
+                "missing or repeated original toolchain-install invocation",
+                "10",
+            ),
+            (
+                "extra-check-tool",
+                "selected executable membership differs",
+                "11",
+            ),
+            (
+                "missing-check-tool",
+                "selected executable membership differs",
+                "11",
+            ),
+            (
+                "wrong-tool",
+                "selected verification action tool differs",
+                "11",
+            ),
+            (
+                "null-toolchain",
+                "undeclared Rust toolchain execution",
+                "11",
+            ),
+            (
+                "toolchain-install",
+                "undeclared Rust toolchain execution",
+                "11",
+            ),
+            (
+                "compiler-version",
+                "undeclared Rust toolchain execution",
+                "11",
+            ),
+            (
+                "compiler-executable",
+                "undeclared Rust toolchain execution",
+                "11",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (request, _) = prior_receipts(&root, fault);
+            rejected(
+                &root,
+                &request,
+                &format!("E_RELEASE_RECEIPT: {first}"),
+                calls,
+            );
+        }
+    }
     #[test]
     fn previous_units_require_unique_phases_exact_arguments_and_raw_clean_output() {
         for (fault, first, calls) in [
