@@ -23,7 +23,7 @@ use crate::verified_recipe::{
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    delivery as fields, native_delivery as package,
+    delivery as fields, native_delivery as package, process,
     receipt::Field,
     recipe::{self, Unit},
     requires_rust, same_executable, transport,
@@ -914,6 +914,292 @@ pub(crate) fn publish_output<T,P:PackageOutput<T>>(io:&mut P,
     Ok(())
 }
 
+/// Use the same monotonic start for every command in the unit. The wire
+/// timeout retains nanoseconds; only the command metadata rounds up.
+pub(crate) struct Budget {
+    pub seconds: u64,
+    pub nanos: u32,
+    pub ceiling: u64,
+}
+
+pub(crate) open spec fn time_left(unit:u64, platform:u64, elapsed:u64, fraction:u32) -> int {
+    let limit = if unit < platform { unit } else { platform };
+    (limit - elapsed) * 1000000000 - fraction
+}
+
+pub(crate) fn command_budget(argv:&[String], unit:u64, platform:u64, elapsed:u64, fraction:u32)
+    -> (out:Result<Budget,String>)
+    requires fraction < 1000000000,
+    ensures if argv.len() == 0 {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: empty release command"@
+    } else if time_left(unit,platform,elapsed,fraction) <= 0 {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release unit span exhausted"@
+    } else {
+        out matches Ok(b) && b.nanos < 1000000000
+            && b.seconds * 1000000000 + b.nanos == time_left(unit,platform,elapsed,fraction)
+            && b.ceiling == b.seconds + (if b.nanos > 0 { 1int } else { 0int })
+    },
+{
+    if argv.len() == 0 {
+        return Err("E_RELEASE_EXECUTION: empty release command".to_string());
+    }
+    let limit = if unit < platform { unit } else { platform };
+    if elapsed >= limit {
+        return Err("E_RELEASE_EXECUTION: registered release unit span exhausted".to_string());
+    }
+    let ceiling = limit - elapsed;
+    if fraction == 0 {
+        Ok(Budget { seconds:ceiling, nanos:0, ceiling })
+    } else {
+        Ok(Budget { seconds:ceiling-1, nanos:1000000000-fraction, ceiling })
+    }
+}
+
+/// The descriptor entry is never forwarded, even with an undecodable value.
+pub(crate) fn child_entry<'a>(key:Option<&'a str>, value:Option<&'a str>, descriptors:&str)
+    -> (out:Result<Option<(&'a str,&'a str)>,String>)
+    ensures match key {
+        None => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: non UTF-8 release environment key"@,
+        Some(k) => if k@ == descriptors@ { out == Ok(None) } else { match value {
+            None => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: non UTF-8 release environment value"@,
+            Some(v) => out == Ok(Some((k,v))),
+        }},
+    },
+{
+    let Some(k) = key else {
+        return Err("E_RELEASE_EXECUTION: non UTF-8 release environment key".to_string());
+    };
+    if str::eq(k,descriptors) { return Ok(None); }
+    let Some(v) = value else {
+        return Err("E_RELEASE_EXECUTION: non UTF-8 release environment value".to_string());
+    };
+    Ok(Some((k,v)))
+}
+
+/// Only pack needs the registered Git directory. Keep missing Git distinct
+/// from a path with no parent, and retain every old search entry in order.
+pub(crate) fn package_path<P,G,S>(phase:&str, lookup:G, split:S)
+    -> (out:Result<Option<Vec<P>>,String>)
+    where G:FnOnce(&'static str)->Option<Option<P>>, S:FnOnce(&'static str)->Vec<P>,
+    requires phase@ == "package"@ ==> lookup.requires(("git",)),
+        forall|p:P| phase@ == "package"@ && #[trigger] lookup.ensures(("git",),Some(Some(p)))
+            ==> split.requires(("PATH",)),
+    ensures if phase@ != "package"@ { out == Ok(None) } else {
+        match out {
+            Err(e) => (lookup.ensures(("git",),None)
+                && e@ == "E_RELEASE_EXECUTION: registered release Git tool is missing"@)
+                || (lookup.ensures(("git",),Some(None))
+                && e@ == "E_RELEASE_EXECUTION: registered release Git tool has no parent"@),
+            Ok(None) => false,
+            Ok(Some(paths)) => exists|parent:P, rest:Vec<P>|
+                #[trigger] lookup.ensures(("git",),Some(Some(parent))) && #[trigger] split.ensures(("PATH",),rest)
+                && paths@ == seq![parent] + rest@,
+        }
+    },
+{
+    if !str::eq(phase,"package") { return Ok(None); }
+    let Some(parent) = lookup("git") else {
+        return Err("E_RELEASE_EXECUTION: registered release Git tool is missing".to_string());
+    };
+    let Some(first) = parent else {
+        return Err("E_RELEASE_EXECUTION: registered release Git tool has no parent".to_string());
+    };
+    let mut paths = vec![first];
+    let mut prior = split("PATH");
+    paths.append(&mut prior);
+    Ok(Some(paths))
+}
+
+/// Proof-only order. Failure evidence (including its own diagnostics) goes
+/// before the process record, then transport errors in producer/stream order.
+#[cfg(verus_keep_ghost)]
+pub(crate) enum JournalEvent<R> {
+    Failure(Seq<char>,Option<Seq<char>>,i32,Seq<String>,Seq<u8>,Seq<u8>,R,String,R),
+    Record(R),
+    Errors(Seq<char>,Seq<String>),
+}
+
+pub(crate) trait Journal<R> {
+    spec fn events(&self) -> Seq<JournalEvent<R>>;
+    fn failure(&mut self, phase:&str, op:Option<&str>, code:i32, argv:&[String],
+        stdout:&[u8], stderr:&[u8], record:R) -> (v:(String,R))
+        ensures final(self).events() == old(self).events().push(JournalEvent::Failure(
+            phase@,operation(op),code,argv@,stdout@,stderr@,record,v.0,v.1));
+    fn record(&mut self, record:R)
+        ensures final(self).events() == old(self).events().push(JournalEvent::Record(record));
+    fn errors(&mut self, component:&str, failures:&[String])
+        ensures final(self).events() == old(self).events().push(JournalEvent::Errors(component@,failures@));
+}
+
+pub(crate) type ChildFailure = (String,i32,String);
+
+pub(crate) open spec fn recorded<R>(before:Seq<JournalEvent<R>>, record:R,
+    captured:process::CapturedProcess) -> Seq<JournalEvent<R>>
+{
+    before.push(JournalEvent::Record(record))
+        .push(JournalEvent::Errors("original process transport"@,captured.failures@))
+        .push(JournalEvent::Errors("original process transport"@,captured.stdout.failures@))
+        .push(JournalEvent::Errors("original process transport"@,captured.stderr.failures@))
+}
+
+pub(crate) fn complete_command<R,J:Journal<R>>(io:&mut J, child:&mut Option<ChildFailure>,
+    phase:&str, op:Option<&str>, argv:&[String], captured:process::CapturedProcess, record:R)
+    -> (out:Result<Vec<u8>,String>)
+    ensures
+        match captured.child_exit {
+            Some(code) if code != 0 => final(child).is_some() && final(child).unwrap().0@ == phase@
+                && final(child).unwrap().1 == code && exists|saved:R|
+                    final(io).events() == #[trigger] recorded(old(io).events().push(
+                        JournalEvent::Failure(phase@,operation(op),code,argv@,captured.stdout.bytes@,
+                            captured.stderr.bytes@,record,final(child).unwrap().2,saved)),saved,captured),
+            _ => *final(child) == *old(child) && final(io).events() == recorded(old(io).events(),record,captured),
+        },
+        if captured.child_exit == Some(0i32) && captured.captured() {
+            out == Ok(captured.stdout.bytes)
+        } else {
+            out matches Err(e) && e@ == match *final(child) {
+                Some(f) => f.2@,
+                None => "E_RELEASE_EXECUTION: original process or output transport failed"@,
+            }
+        },
+{
+    let mut record = record;
+    if let Some(code) = captured.child_exit {
+        if code != 0 {
+            let (message,saved) = io.failure(phase,op,code,argv,&captured.stdout.bytes,
+                &captured.stderr.bytes,record);
+            *child = Some((phase.to_string(),code,message));
+            record = saved;
+        }
+    }
+    let ghost prior = io.events();
+    io.record(record);
+    let component = "original process transport";
+    io.errors(component,&captured.failures);
+    io.errors(component,&captured.stdout.failures);
+    io.errors(component,&captured.stderr.failures);
+    assert(io.events() == recorded(prior,record,captured));
+    if !captured.passed() {
+        return Err(match child {
+            Some(f) => f.2.as_str().to_string(),
+            None => "E_RELEASE_EXECUTION: original process or output transport failed".to_string(),
+        });
+    }
+    Ok(captured.stdout.bytes)
+}
+
+/// A dirty status is a verdict only after both identity reads. A Git or
+/// decoding error still wins, and the failing command keeps its own phase.
+#[cfg(verus_keep_ghost)]
+pub(crate) enum SourceEvent {
+    Status(Seq<char>,Seq<&'static str>,Result<Vec<u8>,String>),
+    Identity(Seq<char>,Seq<&'static str>,Result<String,String>),
+}
+
+pub(crate) trait SourceRead {
+    spec fn reads(&self) -> Seq<SourceEvent>;
+    fn status(&mut self, phase:&str, args:&[&'static str]) -> (r:Result<Vec<u8>,String>)
+        ensures final(self).reads() == old(self).reads().push(SourceEvent::Status(phase@,args@,r));
+    fn identity(&mut self, phase:&str, args:&[&'static str]) -> (r:Result<String,String>)
+        ensures final(self).reads() == old(self).reads().push(SourceEvent::Identity(phase@,args@,r));
+}
+
+pub(crate) struct SourceCheck {
+    pub status:Vec<u8>,
+    pub commit:String,
+    pub tree:String,
+}
+
+pub(crate) open spec fn status_read(r:Result<Vec<u8>,String>) -> SourceEvent {
+    SourceEvent::Status("source-clean-final"@,seq!["status","--porcelain","--untracked-files=normal"],r)
+}
+pub(crate) open spec fn commit_read(r:Result<String,String>) -> SourceEvent {
+    SourceEvent::Identity("source-final"@,seq!["rev-parse","HEAD"],r)
+}
+pub(crate) open spec fn tree_read(r:Result<String,String>) -> SourceEvent {
+    SourceEvent::Identity("tree-final"@,seq!["rev-parse","HEAD^{tree}"],r)
+}
+
+pub(crate) fn read_source<S:SourceRead>(io:&mut S) -> (out:Result<SourceCheck,String>)
+    ensures ({
+        let before = old(io).reads();
+        let after = final(io).reads();
+        match out {
+            Err(e) => after == before.push(status_read(Err(e)))
+                || (exists|clean:Vec<u8>| after == before.push(#[trigger] status_read(Ok(clean))).push(commit_read(Err(e))))
+                || (exists|clean:Vec<u8>, id:String| after == before.push(#[trigger] status_read(Ok(clean)))
+                    .push(#[trigger] commit_read(Ok(id))).push(tree_read(Err(e)))),
+            Ok(c) => after == before.push(status_read(Ok(c.status)))
+                .push(commit_read(Ok(c.commit))).push(tree_read(Ok(c.tree))),
+        }
+    }),
+{
+    let status = io.status("source-clean-final",&["status","--porcelain","--untracked-files=normal"]);
+    assert(io.reads() == old(io).reads().push(status_read(status)));
+    let status = status?;
+    let commit = io.identity("source-final",&["rev-parse","HEAD"]);
+    assert(io.reads() == old(io).reads().push(status_read(Ok(status))).push(commit_read(commit)));
+    let commit = commit?;
+    let tree = io.identity("tree-final",&["rev-parse","HEAD^{tree}"])?;
+    Ok(SourceCheck { status, commit, tree })
+}
+
+pub(crate) fn fixed_source(read:Result<SourceCheck,String>,commit:Option<&str>,tree:Option<&str>)
+    -> (out:Result<(),String>)
+    ensures match read {
+        Err(e) => out == Err(e),
+        Ok(c) => if c.status.len() == 0 && operation(commit) == Some(c.commit@)
+            && operation(tree) == Some(c.tree@) { out == Ok(()) }
+            else { out matches Err(e) && e@ == "E_RELEASE_EXECUTION: fixed release source changed during unit"@ }
+    },
+{
+    let c = read?;
+    if !c.status.is_empty() || !fields::text_fields(&[(commit,c.commit.as_str()),(tree,c.tree.as_str())]) {
+        return Err("E_RELEASE_EXECUTION: fixed release source changed during unit".to_string());
+    }
+    Ok(())
+}
+
+/// The clock and OS values are external. Keep preparation errors ahead of
+/// launch and bind the complete argument tail and both timeout projections.
+pub(crate) fn launch<'a,E,P,T,Env,Path,Run>(argv:&'a [String],phase:&'a str,
+    unit:u64, platform:u64, elapsed:u64, fraction:u32, env:Env, path:Path, run:Run)
+    -> (out:Result<T,String>)
+    where Env:FnOnce()->Result<E,String>, Path:FnOnce(&'a str)->Result<P,String>,
+        Run:FnOnce(&'a String,&'a [String],Budget,E,P)->Result<T,String>,
+    requires fraction < 1000000000,
+        argv.len() > 0 && time_left(unit,platform,elapsed,fraction) > 0 ==> env.requires(()),
+        forall|e:E| argv.len() > 0 && time_left(unit,platform,elapsed,fraction) > 0
+            && #[trigger] env.ensures((),Ok(e)) ==> path.requires((phase,)),
+        forall|tail:&'a [String], b:Budget, e:E, p:P| argv.len() > 0
+            && time_left(unit,platform,elapsed,fraction) > 0 && env.ensures((),Ok(e))
+            && path.ensures((phase,),Ok(p)) && tail@ == argv@.subrange(1,argv.len() as int)
+            && b.nanos < 1000000000
+            && b.seconds * 1000000000 + b.nanos == time_left(unit,platform,elapsed,fraction)
+            && b.ceiling == b.seconds + (if b.nanos == 0 { 0int } else { 1int })
+            ==> #[trigger] run.requires((&argv@[0],tail,b,e,p)),
+    ensures if argv.len() == 0 {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: empty release command"@
+    } else if time_left(unit,platform,elapsed,fraction) <= 0 {
+        out matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release unit span exhausted"@
+    } else {
+        (out matches Err(e) && env.ensures((),Err(e)))
+        || exists|vars:E| #[trigger] env.ensures((),Ok(vars)) && (
+            (out matches Err(e) && path.ensures((phase,),Err(e)))
+            || exists|p:P, b:Budget, args:&'a [String]| path.ensures((phase,),Ok(p))
+                && #[trigger] run.ensures((&argv@[0],args,b,vars,p),out)
+                && args@ == argv@.subrange(1,argv.len() as int)
+                && b.nanos < 1000000000
+                && b.seconds * 1000000000 + b.nanos == time_left(unit,platform,elapsed,fraction)
+                && b.ceiling == b.seconds + (if b.nanos == 0 { 0int } else { 1int }))
+    },
+{
+    let budget = command_budget(argv,unit,platform,elapsed,fraction)?;
+    let variables = env()?;
+    let search = path(phase)?;
+    run(&argv[0],vstd::slice::slice_subrange(argv,1,argv.len()),budget,variables,search)
+}
+
 pub fn package_matches(schema: bool, version: bool, commit: bool, tree: bool,
     count: usize, platform: bool) -> (ok: bool)
     ensures ok == (schema && version && commit && tree && count == 1 && platform),
@@ -1345,6 +1631,69 @@ struct Execution<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl Journal<Value> for Execution<'_> {
+    // verus-boundary 6944ee1297b60d4b475c69b80fa3744fdbffdbef597a58dd110e70a5b597f2b8 Format the child diagnostic, retain native evidence and project its receipt fields.
+    fn failure(
+        &mut self,
+        phase: &str,
+        operation: Option<&str>,
+        code: i32,
+        argv: &[String],
+        stdout: &[u8],
+        stderr: &[u8],
+        mut record: Value,
+    ) -> (String, Value) {
+        let message = error(format!("original {phase} process exited {code}: {argv:?}"));
+        let directories = operation
+            .and_then(|op| self.loaded.recipe.failure_evidence.get(op))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let retained =
+            evidence::retain(&self.root, &self.output, phase, directories, stdout, stderr);
+        if let Some(value) = retained.nested {
+            record["failure_evidence"] = value;
+        }
+        if let Some(value) = retained.registered {
+            record["registered_failure_evidence"] = value;
+        }
+        for failure in retained.failures {
+            self.secondary("failure evidence", failure);
+        }
+        (message, record)
+    }
+
+    // verus-boundary 7271750265cd49f591ec45be03c2e62eb9393677cde8fbd11c583ccf27667b4b Append the native process JSON to the unit receipt.
+    fn record(&mut self, record: Value) {
+        self.report["processes"]
+            .as_array_mut()
+            .expect("producer-owned processes")
+            .push(record);
+    }
+
+    // verus-boundary 6615a4722d0a4182b7ac19dad00c32eda8a11f7a6a02e9f1994eba9e745d8a95 Write each secondary failure to the JSON report and diagnostic stream.
+    fn errors(&mut self, component: &str, failures: &[String]) {
+        for failure in failures {
+            self.secondary(component, failure);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl SourceRead for Execution<'_> {
+    // verus-boundary f69e45302a3a209f483f1b806ec71e07a6f9937872d0e4aa945fe63e5f498b76 Observe raw Git status bytes through the unit runner.
+    fn status(&mut self, phase: &str, args: &[&'static str]) -> Result<Vec<u8>, String> {
+        self.git(phase, args)
+    }
+
+    // verus-boundary fa19078e4d656a8ca023e2af8e234324cef0680be02119d69f740dbb1a79c081 Decode the Git output as UTF-8 and trim the identity from the process owner.
+    fn identity(&mut self, phase: &str, args: &[&'static str]) -> Result<String, String> {
+        String::from_utf8(self.git(phase, args)?)
+            .map(|s| s.trim().to_owned())
+            .map_err(error)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl<'a> Execution<'a> {
     // verus-boundary e4a13ac97caf0b235d448f7db5b8aba2a51acee546bd42bb65867e994ce77e93 Open the native output and receipt files and resolve the selected tools.
     fn begin(
@@ -1473,7 +1822,7 @@ impl<'a> Execution<'a> {
         );
     }
 
-    // verus-boundary e40b9d5d6c77261325a72b04f527d2395edd03681a1b6e64847da1b35ed3e8d1 Run the configured process and retain the actual command, streams and exit.
+    // verus-boundary ba95c2c2717592e8fd967919c07052fab2350b8a44ed6bce28c408d8ebb24fa5 Supply clock, OS environment, path codecs, process observation and receipt to launch and complete_command.
     fn run(
         &mut self,
         phase: &str,
@@ -1481,120 +1830,76 @@ impl<'a> Execution<'a> {
         operation: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         self.phase = phase.into();
-        let (program, args) = argv
-            .split_first()
-            .ok_or_else(|| error("empty release command"))?;
-        let timeout = Duration::from_secs(
-            self.loaded
-                .recipe
-                .limits
-                .unit_seconds
-                .min(self.loaded.recipe.limits.platform_seconds),
-        )
-        .checked_sub(self.started.elapsed())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| error("registered release unit span exhausted"))?;
-        let mut environment = self
-            .environment
-            .iter()
-            .filter(|(key, _)| {
-                key.as_os_str() != std::ffi::OsStr::new(crate::observed::DESCRIPTORS)
-            })
-            .map(|(key, value)| {
-                Ok((
-                    key.to_str()
-                        .ok_or_else(|| error("non UTF-8 release environment key"))?
-                        .to_owned(),
-                    value
-                        .to_str()
-                        .ok_or_else(|| error("non UTF-8 release environment value"))?
-                        .to_owned(),
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
-        if phase == "package" {
-            let git = self
-                .tools
-                .get("git")
-                .ok_or_else(|| error("registered release Git tool is missing"))?;
-            let parent = git
-                .parent()
-                .ok_or_else(|| error("registered release Git tool has no parent"))?;
-            let mut paths = vec![parent.to_owned()];
-            if let Some(existing) = self.environment.get(std::ffi::OsStr::new("PATH")) {
-                paths.extend(std::env::split_paths(existing));
-            }
-            let path = std::env::join_paths(paths).map_err(error)?;
-            environment.insert("PATH".into(), path.to_string_lossy().into_owned());
-        }
-        let command = crate::observed::CommandSpec {
-            program: program.clone(),
-            args: args.to_vec(),
-            env: environment,
-            timeout_seconds: timeout
-                .as_secs()
-                .saturating_add(u64::from(timeout.subsec_nanos() != 0)),
-            output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
-        };
-        let index = self.report["processes"]
-            .as_array()
-            .expect("producer-owned processes")
-            .len();
-        let captured = process::execute(
-            &self.root,
-            &command,
-            &self.output,
-            index,
-            timeout,
-            std::io::stdout(),
-            std::io::stderr(),
+        let limits = &self.loaded.recipe.limits;
+        let elapsed = self.started.elapsed();
+        let captured = launch(
+            &argv,
+            phase,
+            limits.unit_seconds,
+            limits.platform_seconds,
+            elapsed.as_secs(),
+            elapsed.subsec_nanos(),
+            || {
+                let mut vars = BTreeMap::new();
+                for (key, value) in &self.environment {
+                    if let Some((key, value)) =
+                        child_entry(key.to_str(), value.to_str(), crate::observed::DESCRIPTORS)?
+                    {
+                        vars.insert(key.to_owned(), value.to_owned());
+                    }
+                }
+                Ok(vars)
+            },
+            |name| {
+                package_path(
+                    name,
+                    |tool| self.tools.get(tool).map(|p| p.parent().map(Path::to_owned)),
+                    |key| {
+                        self.environment
+                            .get(std::ffi::OsStr::new(key))
+                            .into_iter()
+                            .flat_map(std::env::split_paths)
+                            .collect()
+                    },
+                )?
+                .map(|paths| {
+                    std::env::join_paths(paths)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .map_err(error)
+                })
+                .transpose()
+            },
+            |program, args, budget, mut env, path| {
+                if let Some(path) = path {
+                    env.insert("PATH".into(), path);
+                }
+                let command = crate::observed::CommandSpec {
+                    program: program.clone(),
+                    args: args.to_vec(),
+                    env,
+                    timeout_seconds: budget.ceiling,
+                    output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
+                };
+                let index = self.report["processes"]
+                    .as_array()
+                    .expect("producer-owned processes")
+                    .len();
+                process::execute(
+                    &self.root,
+                    &command,
+                    &self.output,
+                    index,
+                    Duration::new(budget.seconds, budget.nanos),
+                    std::io::stdout(),
+                    std::io::stderr(),
+                )
+            },
         )?;
-        let mut record = captured.receipt(phase, operation);
-        if let Some(code) = captured.child_exit.filter(|code| *code != 0) {
-            let message = error(format!("original {phase} process exited {code}: {argv:?}"));
-            self.child_failure = Some((phase.into(), code, message));
-            let directories = operation
-                .and_then(|op| self.loaded.recipe.failure_evidence.get(op))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let retained = evidence::retain(
-                &self.root,
-                &self.output,
-                phase,
-                directories,
-                &captured.stdout.bytes,
-                &captured.stderr.bytes,
-            );
-            if let Some(value) = retained.nested {
-                record["failure_evidence"] = value;
-            }
-            if let Some(value) = retained.registered {
-                record["registered_failure_evidence"] = value;
-            }
-            for failure in retained.failures {
-                self.secondary("failure evidence", failure);
-            }
-        }
-        self.report["processes"]
-            .as_array_mut()
-            .expect("producer-owned processes")
-            .push(record);
-        for failure in captured
-            .failures
-            .iter()
-            .chain(&captured.stdout.failures)
-            .chain(&captured.stderr.failures)
-        {
-            self.secondary("original process transport", failure);
-        }
-        if !captured.passed() {
-            return Err(self
-                .child_failure
-                .as_ref()
-                .map(|(_, _, message)| message.clone())
-                .unwrap_or_else(|| error("original process or output transport failed")));
-        }
-        Ok(captured.stdout.bytes)
+        let record = captured.receipt(phase, operation);
+        let mut child = self.child_failure.take();
+        let result = complete_command(self, &mut child, phase, operation, &argv, captured, record);
+        self.child_failure = child;
+        result
     }
 
     // verus-boundary 2aacf5d42a4b9667389c5b336f9dc01534249dad83522737b46f57b16864bac1 Run the configured process and retain the actual command, streams and exit.
@@ -1796,23 +2101,15 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
-    // verus-boundary fa42fe8c979cf5b557d692cdcca76e5fa07a62f083b0888262da8222d0d78843 Read final Git source identity and working tree state.
+    // verus-boundary b3543f55c99be1370f831db0f667415101fe8c27666d5c1e275285f611c29c30 Supply the observed Git reads and the two pinned JSON values to fixed_source.
     fn final_source(&mut self) -> Result<(), String> {
-        let clean = self.git(
-            "source-clean-final",
-            &["status", "--porcelain", "--untracked-files=normal"],
-        )?;
-        let source =
-            String::from_utf8(self.git("source-final", &["rev-parse", "HEAD"])?).map_err(error)?;
-        let tree = String::from_utf8(self.git("tree-final", &["rev-parse", "HEAD^{tree}"])?)
-            .map_err(error)?;
-        if !clean.is_empty()
-            || self.report["context"]["source_commit"] != source.trim()
-            || self.report["context"]["source_tree"] != tree.trim()
-        {
-            return Err(error("fixed release source changed during unit"));
-        }
-        Ok(())
+        let observed = read_source(self);
+        let context = &self.report["context"];
+        fixed_source(
+            observed,
+            context["source_commit"].as_str(),
+            context["source_tree"].as_str(),
+        )
     }
 
     // verus-boundary 7a1000fc76e07867337dfe6e89a17ffada66f687732eeeaf5035436ac94a4f0c Read the selected staging inputs and journal the resulting filesystem writes.

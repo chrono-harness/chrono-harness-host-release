@@ -4840,6 +4840,166 @@ proof fn second_move_and_removal_failures_leave_distinct_prefixes(
 }
 
 #[cfg(verus_keep_ghost)]
+fn deadline_uses_the_tighter_limit_and_original_fraction() {
+    use policy::execution::command_budget;
+    let command = [String::new()];
+    let empty = command_budget(&[],0,0,10,0);
+    assert(empty matches Err(e) && e@ == "E_RELEASE_EXECUTION: empty release command"@);
+    let last = command_budget(&command,20,10,9,999999999);
+    assert(last matches Ok(b) && b.seconds == 0 && b.nanos == 1 && b.ceiling == 1);
+    let whole = command_budget(&command,10,20,4,0);
+    assert(whole matches Ok(b) && b.seconds == 6 && b.nanos == 0 && b.ceiling == 6);
+    let full = command_budget(&command,u64::MAX,u64::MAX,0,1);
+    assert(full matches Ok(b) && b.seconds == u64::MAX-1 && b.ceiling == u64::MAX && b.nanos == 999999999);
+    let late = command_budget(&command,20,10,11,1);
+    assert(late matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release unit span exhausted"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn no_launch_after_expiry_or_preparation_failure() {
+    use policy::execution::{launch,Budget};
+    let args = ["tool".to_string(),"flag".to_string(),"two words".to_string()];
+    let never = |_:&String,_:&[String],_:Budget,_:u8,_:u8| -> (r:Result<u8,String>)
+        requires false { Ok(0) };
+    let skip = |_:&str| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let expired = launch(&args,"package",3,5,3,0,
+        || -> (r:Result<u8,String>) requires false { Ok(0) },skip,never);
+    assert(expired matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release unit span exhausted"@);
+    let invalid = launch(&args,"package",3,5,1,0,
+        || -> (r:Result<u8,String>) ensures r matches Err(e) && e@ == "env"@
+            { Err("env".to_string()) },skip,never);
+    assert(invalid matches Err(e) && e@ == "env"@);
+    let env = || -> (r:Result<u8,String>) ensures r == Ok(6) { Ok(6) };
+    let bad_path = launch(&args,"package",3,5,1,0,env,
+        |_:&str| -> (r:Result<u8,String>) ensures r matches Err(e) && e@ == "join"@
+            { Err("join".to_string()) },never);
+    assert(bad_path matches Err(e) && e@ == "join"@);
+    let started = launch(&args,"package",3,5,1,1,env,
+        |s:&str| -> (r:Result<u8,String>) requires s@ == "package"@, ensures r == Ok(9) { Ok(9) },
+        |tool:&String,rest:&[String],b:Budget,vars:u8,path:u8| -> (r:Result<u8,String>)
+            requires tool@ == "tool"@, rest.len() == 2, rest@[0]@ == "flag"@,
+                rest@[1]@ == "two words"@, b.seconds == 1, b.nanos == 999999999, b.ceiling == 2,
+                vars == 6, path == 9,
+            ensures r matches Err(e) && e@ == "spawn"@
+            { Err("spawn".to_string()) });
+    assert(started matches Err(e) && e@ == "spawn"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn environment_errors_and_package_search_are_ordered() {
+    use policy::execution::{child_entry,package_path};
+    let key = child_entry(None,None,"FD");
+    assert(key matches Err(e) && e@ == "E_RELEASE_EXECUTION: non UTF-8 release environment key"@);
+    let ignored = child_entry(Some("FD"),None,"FD");
+    assert(ignored == Ok(None));
+    proof { reveal_strlit("X"); reveal_strlit("FD"); reveal_strlit("Package"); reveal_strlit("package"); }
+    let value = child_entry(Some("X"),None,"FD");
+    assert(value matches Err(e) && e@ == "E_RELEASE_EXECUTION: non UTF-8 release environment value"@);
+    let entry = child_entry(Some("X"),Some("value"),"FD");
+    assert(entry == Ok(Some(("X","value"))));
+    let never = |_:&'static str| -> (v:Vec<u8>) requires false { Vec::new() };
+    let skip = package_path("Package",|_:&'static str| -> (p:Option<Option<u8>>) requires false { None },never);
+    assert(skip == Ok(None));
+    let missing = package_path("package",|_:&'static str| -> (p:Option<Option<u8>>)
+        ensures p == None { None },never);
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release Git tool is missing"@);
+    let parent = package_path("package",|_:&'static str| -> (p:Option<Option<u8>>)
+        ensures p == Some(None) { Some(None) },never);
+    assert(parent matches Err(e) && e@ == "E_RELEASE_EXECUTION: registered release Git tool has no parent"@);
+    let git = |s:&'static str| -> (p:Option<Option<u8>>) requires s@ == "git"@,
+        ensures p == Some(Some(9)) { Some(Some(9)) };
+    let search = package_path("package",git,|k:&'static str| -> (v:Vec<u8>)
+        requires k@ == "PATH"@, ensures v@ == seq![3u8,9u8,1u8] { vec![3,9,1] });
+    assert(search matches Ok(Some(v)) && v@ =~= seq![9u8,3u8,9u8,1u8]);
+    let alone = package_path("package",git,|_:&'static str| -> (v:Vec<u8>)
+        ensures v.len() == 0 { Vec::new() });
+    assert(alone matches Ok(Some(v)) && v@ =~= seq![9u8]);
+}
+
+#[cfg(verus_keep_ghost)]
+fn signal_precedes_transport_and_preserves_both_streams<J:policy::execution::Journal<u8>>(
+    log:&mut J, c:policy::process::CapturedProcess)
+    requires c.child_exit == Some(-9i32), c.failures.len() == 1,
+        c.stdout.failures.len() == 2, c.stderr.failures.len() == 3,
+{
+    use policy::execution::{complete_command, JournalEvent};
+    let mut child = None;
+    let argv = ["a b".to_string()];
+    let ghost n = log.events().len() as int;
+    let r = complete_command(log,&mut child,"verification",Some("check"),&argv,c,11);
+    assert(child matches Some(f) && f.0@ == "verification"@ && f.1 == -9 && (r matches Err(e) && e@ == f.2@));
+    assert(log.events().len() == n+5);
+    assert(log.events()[n as int] matches JournalEvent::Failure(p,op,code,args,out,err,prior,m,saved)
+        && p == "verification"@ && op == Some("check"@) && code == -9 && args == argv@
+        && out == c.stdout.bytes@ && err == c.stderr.bytes@ && prior == 11 && m == child.unwrap().2
+        && log.events()[n+1] == JournalEvent::Record(saved));
+    assert(log.events()[n+2] == JournalEvent::Errors("original process transport"@,c.failures@));
+    assert(log.events()[n+3] == JournalEvent::Errors("original process transport"@,c.stdout.failures@));
+    assert(log.events()[n+4] == JournalEvent::Errors("original process transport"@,c.stderr.failures@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn missing_exit_and_incomplete_stream_cannot_pass<J:policy::execution::Journal<u8>>(
+    log:&mut J, absent:policy::process::CapturedProcess, broken:policy::process::CapturedProcess,
+    ok:policy::process::CapturedProcess)
+    requires absent.child_exit.is_none(), broken.child_exit == Some(0i32), !broken.stdout.complete,
+        ok.child_exit == Some(0i32), ok.captured(),
+{
+    use policy::execution::{complete_command,JournalEvent};
+    let mut child = None;
+    let ghost n = log.events().len() as int;
+    let first = complete_command(log,&mut child,"build",None,&[],absent,7);
+    assert(child.is_none() && log.events()[n as int] == JournalEvent::Record(7u8));
+    assert(first matches Err(e) && e@ == "E_RELEASE_EXECUTION: original process or output transport failed"@);
+    child = Some(("old".to_string(),41,"original".to_string()));
+    let second = complete_command(log,&mut child,"build",None,&[],broken,8);
+    assert(second matches Err(e) && e@ == "original"@);
+    let last = complete_command(log,&mut child,"build",None,&[],ok,9);
+    assert(last == Ok(ok.stdout.bytes));
+    assert(child matches Some(f) && f.0@ == "old"@ && f.1 == 41);
+}
+
+#[cfg(verus_keep_ghost)]
+fn final_read_precedes_source_verdict() {
+    use policy::execution::{fixed_source,SourceCheck};
+    let failed = fixed_source(Err("decode".to_string()),None,None);
+    assert(failed matches Err(e) && e@ == "decode"@);
+    let missing = fixed_source(Ok(SourceCheck {status:vec![],commit:String::new(),tree:String::new()}),
+        Some(""),None);
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: fixed release source changed during unit"@);
+    let dirty = fixed_source(Ok(SourceCheck {status:vec![32],commit:"s".to_string(),tree:"t".to_string()}),
+        Some("s"),Some("t"));
+    assert(dirty matches Err(e) && e@ == "E_RELEASE_EXECUTION: fixed release source changed during unit"@);
+    let clean = fixed_source(Ok(SourceCheck {status:vec![],commit:"s".to_string(),tree:"t".to_string()}),
+        Some("s"),Some("t"));
+    assert(clean == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
+fn final_git_errors_keep_the_observed_prefix<S:policy::execution::SourceRead>(io:&mut S) {
+    use policy::execution::{read_source,SourceEvent};
+    let ghost before = io.reads();
+    let ghost n = before.len() as int;
+    let result = read_source(io);
+    let ghost after = io.reads();
+    if let Err(e) = result {
+        assert(n < after.len() <= n+3);
+        proof {
+            if after.len() == n+1 {
+                assert(after[n] == SourceEvent::Status("source-clean-final"@,
+                    seq!["status","--porcelain","--untracked-files=normal"],Err(e)));
+            } else if after.len() == n+2 {
+                assert(after[n+1] == SourceEvent::Identity("source-final"@,seq!["rev-parse","HEAD"],Err(e)));
+            } else {
+                assert(after[n+2] == SourceEvent::Identity("tree-final"@,seq!["rev-parse","HEAD^{tree}"],Err(e)));
+            }
+        }
+    } else {
+        assert(after.len() == n+3);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn package_eligibility_precedes_the_manifest_read() {
     use policy::native_delivery::package_manifest;
     let never = || -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };
