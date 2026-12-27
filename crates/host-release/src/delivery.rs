@@ -9,6 +9,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 use super::delivery as policy;
 #[cfg(verus_keep_ghost)]
+use super::execution;
+#[cfg(verus_keep_ghost)]
 use super::receipt;
 #[cfg(verus_keep_ghost)]
 use super::recipe;
@@ -1161,6 +1163,178 @@ pub(crate) fn collector_record<U,S>(start:Option<u64>, finish:Option<u64>,
     Ok(())
 }
 
+pub(crate) open spec fn same_inventory(actual:&[&str], expected:&[&str]) -> bool {
+    actual.len() == expected.len() && forall|i:int| 0 <= i < actual.len()
+        ==> actual@[i]@ == expected@[i]@
+}
+
+/// Only the selected platform can supply the members for the file pass.
+/// Never let a later digest read mask a bad identity or inventory.
+pub(crate) fn package_manifest<'a,F>(members:Option<&'a [&'a str]>, expected:&[&str],
+    schema:Option<&str>, fields:&[Option<&str>;3], identity:&[&str;3],
+    count:usize, recorded:Option<&str>, measure:F)
+    -> (out:Result<&'a [&'a str],String>)
+    where F:FnOnce()->Result<(String,u64),String>,
+    requires members matches Some(keys) && same_inventory(keys,expected)
+        && policy::text_pair((schema,"chrono-release/v1")) && count == 1
+        && (forall|i:int| 0 <= i < 3 ==> policy::text_pair((fields@[i],identity@[i])))
+        ==> measure.requires(()),
+    ensures match members {
+        None => out matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing declared platform"@,
+        Some(keys) => {
+            let mismatch = out matches Err(e) &&
+                e@ == "E_RELEASE_DELIVERY: platform package differs from the selected collector"@;
+            if policy::text_pair((schema,"chrono-release/v1")) && count == 1 && same_inventory(keys,expected)
+                && (forall|i:int| 0 <= i < 3 ==> policy::text_pair((fields@[i],identity@[i]))) {
+                (out matches Err(e) && measure.ensures((),Err(e)))
+                || exists|v:(String,u64)| #[trigger] measure.ensures((),Ok(v)) &&
+                    (if recorded matches Some(s) && s@ == v.0@ { out == Ok(keys) } else { mismatch })
+            } else { mismatch }
+        },
+    },
+{
+    let Some(keys) = members else { return Err("E_RELEASE_DELIVERY: missing declared platform".to_string()); };
+    let bound = execution::package_matches(
+        policy::text_fields(&[(schema,"chrono-release/v1")]),
+        policy::text_fields(&[(fields[0],identity[0])]),
+        policy::text_fields(&[(fields[1],identity[1])]),
+        policy::text_fields(&[(fields[2],identity[2])]),count,members.is_some());
+    assert forall|i:int| bound && 0 <= i < 3 implies policy::text_pair((fields@[i],identity@[i])) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    if bound && recipe::ordered_members(keys,expected) {
+        let measured = measure()?;
+        if policy::text_fields(&[(recorded,measured.0.as_str())]) { return Ok(keys); }
+    }
+    Err("E_RELEASE_DELIVERY: platform package differs from the selected collector".to_string())
+}
+
+pub(crate) type AssetRecord<'a> = (Option<&'a str>,Option<&'a str>,Option<u64>);
+
+pub(crate) open spec fn matches_file(row:AssetRecord, name:Seq<char>, digest:Seq<char>, size:u64) -> bool {
+    (row.0 matches Some(path) && path@ == name)
+        && (row.1 matches Some(hash) && hash@ == digest) && row.2 == Some(size)
+}
+
+/// Compare both records with one measurement at the generated name.
+pub(crate) fn package_asset<F>(asset:&str, platform:&str, declared:AssetRecord,
+    observed:AssetRecord, read:F) -> (out:Result<(),String>)
+    where F:FnOnce(&str)->Result<(String,u64),String>,
+    requires forall|s:&str| s@ == asset@ + "-"@ + platform@ ==> #[trigger] read.requires((s,)),
+    ensures exists|s:&str| #[trigger] s@ == asset@ + "-"@ + platform@ && (
+        (out matches Err(e) && read.ensures((s,),Err(e)))
+        || exists|v:(String,u64)| #[trigger] read.ensures((s,),Ok(v)) && (
+            if matches_file(declared,s@,v.0@,v.1) && matches_file(observed,s@,v.0@,v.1) {
+                out == Ok(())
+            } else { out matches Err(e) && e@ == "E_RELEASE_DELIVERY: platform asset differs: "@ + asset@ })),
+{
+    let name = package_name(asset,platform);
+    let path = name.as_str();
+    let result = read(path);
+    assert(read.ensures((path,),result));
+    let (sha,size) = result?;
+    let text = [(declared.0,path),(observed.0,path),
+        (declared.1,sha.as_str()),(observed.1,sha.as_str())];
+    let sizes = [(declared.2,size),(observed.2,size)];
+    if !policy::text_fields(&text) || !policy::number_fields(&sizes) {
+        proof {
+            if !(forall|i:int| 0 <= i < 4 ==> policy::text_pair(text@[i])) {
+                let i = choose|i:int| 0 <= i < 4 && !policy::text_pair(text@[i]);
+                assert(i == 0 || i == 1 || i == 2 || i == 3);
+            } else {
+                let i = choose|i:int| 0 <= i < 2 && sizes@[i].0 != Some(sizes@[i].1);
+                assert(i == 0 || i == 1);
+            }
+        }
+        let mut message = "E_RELEASE_DELIVERY: platform asset differs: ".to_string();
+        message.push_str(asset);
+        return Err(message);
+    }
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn checked_rows<'a,T,F>(rows:&'a [T], check:F, out:Result<(),String>) -> bool
+    where F:Fn(usize,&'a T)->Result<(),String>
+{
+    match out {
+        Ok(()) => forall|i:usize| i < rows.len() ==>
+            #[trigger] check.ensures((i,&rows[i as int]),Ok(())),
+        Err(e) => exists|i:usize| i < rows.len()
+            && #[trigger] check.ensures((i,&rows[i as int]),Err(e))
+            && forall|j:usize| j < i ==> #[trigger] check.ensures((j,&rows[j as int]),Ok(())),
+    }
+}
+
+/// A unit may have no files. An absent or malformed file map is different.
+pub(crate) fn retained_files<'a,T,F>(files:Option<&'a [T]>, read:F) -> (out:Result<(),String>)
+    where F:Fn(usize,&'a T)->Result<(),String>,
+    requires files matches Some(rows) ==> forall|i:usize| i < rows.len()
+        ==> #[trigger] read.requires((i,&rows[i as int])),
+    ensures match files {
+        None => out matches Err(e) && e@ == "E_RELEASE_DELIVERY: invalid retained originals"@,
+        Some(rows) => checked_rows(rows,read,out),
+    },
+{
+    let Some(rows) = files else { return Err("E_RELEASE_DELIVERY: invalid retained originals".to_string()); };
+    recipe::check_rows(rows,read)
+}
+
+pub(crate) fn collector_process<F:Fn(&'static str)->Result<(),String>>(
+    exit:Option<i64>, read:F) -> (out:Result<(),String>)
+    requires exit == Some(0i64) ==> read.requires(("stdout",)),
+        exit == Some(0i64) && read.ensures(("stdout",),Ok(())) ==> read.requires(("stderr",)),
+    ensures if exit != Some(0i64) {
+        out matches Err(e) && e@ == "E_RELEASE_DELIVERY: failed original collector process"@
+    } else {
+        (out is Err && read.ensures(("stdout",),out))
+        || (read.ensures(("stdout",),Ok(())) && read.ensures(("stderr",),out))
+    },
+{
+    if exit != Some(0) { return Err("E_RELEASE_DELIVERY: failed original collector process".to_string()); }
+    read("stdout")?;
+    read("stderr")
+}
+
+/// Validate the package in consumption order. A later malformed unit or
+/// process cannot replace a failed read in the already selected prefix.
+pub(crate) fn package_contents<'a,T,A,U,P>(assets:&'a [&'a str], asset:A,
+    originals:Option<&'a [&'a str]>, needs:&[&str], unit:U, processes:Option<&'a [T]>, process:P)
+    -> (out:Result<(),String>)
+    where A:Fn(usize,&'a &'a str)->Result<(),String>, U:Fn(usize,&'a &'a str)->Result<(),String>,
+        P:Fn(usize,&'a T)->Result<(),String>,
+    requires
+        forall|i:usize| i < assets.len() ==> #[trigger] asset.requires((i,&assets[i as int])),
+        originals matches Some(ids) ==> forall|i:usize| i < ids.len()
+            ==> #[trigger] unit.requires((i,&ids[i as int])),
+        processes matches Some(rows) ==> forall|i:usize| i < rows.len()
+            ==> #[trigger] process.requires((i,&rows[i as int])),
+    ensures (out is Err && checked_rows(assets,asset,out))
+        || (checked_rows(assets,asset,Ok(())) && match originals {
+            None => out matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing original receipts"@,
+            Some(ids) => if !same_inventory(ids,needs) {
+                out matches Err(e) && e@ == "E_RELEASE_DELIVERY: collector original membership differs"@
+            } else {
+                (out is Err && checked_rows(ids,unit,out))
+                || (checked_rows(ids,unit,Ok(())) && match processes {
+                    Some(rows) if rows.len() > 0 => checked_rows(rows,process,out),
+                    _ => out matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector processes"@,
+                })
+            },
+        }),
+{
+    recipe::check_rows(assets,asset)?;
+    let Some(ids) = originals else { return Err("E_RELEASE_DELIVERY: missing original receipts".to_string()); };
+    if !recipe::ordered_members(ids,needs) {
+        return Err("E_RELEASE_DELIVERY: collector original membership differs".to_string());
+    }
+    recipe::check_rows(ids,unit)?;
+    match processes {
+        Some(rows) if !rows.is_empty() => recipe::check_rows(rows,process),
+        _ => Err("E_RELEASE_DELIVERY: missing collector processes".to_string()),
+    }
+}
+
 pub fn canonical_positive(value: u64, canonical: bool) -> (valid: bool)
     ensures valid == (value > 0 && canonical),
 {
@@ -1172,7 +1346,7 @@ pub fn canonical_positive(value: u64, canonical: bool) -> (valid: bool)
 use crate::files::{file_identity, no_symlink_parents};
 #[cfg(not(verus_keep_ghost))]
 use crate::{
-    execution::Environment,
+    execution::{self, Environment},
     identity,
     publication::{self, Commands, Reply},
     receipt,
@@ -1273,7 +1447,7 @@ pub fn select(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ed6d9dfb452f6d84df25ab1e5360921664c2b7726d3ba961173ef0db921faf87 Project receipt fields for collector_record and read package members, original streams and file measurements.
+// verus-boundary a09bb8f17c6387a2525a7392c97c730055e16cdf0334400d80a5f96c5cfd627f Project receipt and manifest fields, ordered map keys and values for collector_record, package_manifest and package_contents. Supply file measurements and original reads to package_asset, retained_files and collector_process.
 pub fn verify_package(
     root: &Path,
     loaded: &Loaded,
@@ -1312,67 +1486,83 @@ pub fn verify_package(
         },
     )?;
     let release = recipe::read_json(&directory, "release.json")?;
-    let members = release["platforms"][&package.platform]
+    let platform = &release["platforms"][&package.platform];
+    let members = platform
         .as_object()
-        .ok_or_else(|| error("missing declared platform"))?;
-    if !crate::execution::package_matches(
-        release["schema"] == "chrono-release/v1",
-        release["version"] == identity.version,
-        release["source_commit"] == identity.source_commit,
-        release["source_tree"] == identity.source_tree,
+        .map(|map| map.keys().map(String::as_str).collect::<Vec<_>>());
+    let assets = package_manifest(
+        members.as_deref(),
+        &loaded
+            .plan
+            .assets
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        release["schema"].as_str(),
+        &[
+            release["version"].as_str(),
+            release["source_commit"].as_str(),
+            release["source_tree"].as_str(),
+        ],
+        &[
+            &identity.version,
+            &identity.source_commit,
+            &identity.source_tree,
+        ],
         release["platforms"].as_object().map_or(0, |p| p.len()),
-        release["platforms"].get(&package.platform).is_some(),
-    ) || members.keys().collect::<BTreeSet<_>>() != loaded.plan.assets.keys().collect()
-        || report["package"]["release_sha256"] != file_identity(&directory.join("release.json"))?.0
-    {
-        return Err(error(
-            "platform package differs from the selected collector",
-        ));
-    }
-    for (asset, declared) in members {
-        let name = package_name(asset, &package.platform);
-        let file = no_symlink_parents(&directory, &name)?;
-        let (sha, size) = file_identity(&file)?;
-        let observed = &report["package"]["assets"][asset];
-        if !crate::verified_recipe::delivery::text_fields(&[
-            (declared["file"].as_str(), &name),
-            (observed["path"].as_str(), &name),
-            (declared["sha256"].as_str(), &sha),
-            (observed["sha256"].as_str(), &sha),
-        ]) || !crate::verified_recipe::delivery::number_fields(&[
-            (declared["size"].as_u64(), size),
-            (observed["size"].as_u64(), size),
-        ]) {
-            return Err(error(format!("platform asset differs: {asset}")));
-        }
-    }
+        report["package"]["release_sha256"].as_str(),
+        || file_identity(&directory.join("release.json")),
+    )?;
     let originals = report["originals"]
         .as_object()
-        .ok_or_else(|| error("missing original receipts"))?;
-    if originals.keys().collect::<BTreeSet<_>>() != loaded.recipe.collector.needs.iter().collect() {
-        return Err(error("collector original membership differs"));
-    }
-    for (id, files) in originals {
-        for declaration in files
-            .as_object()
-            .ok_or_else(|| error("invalid retained originals"))?
-            .values()
-        {
-            receipt::original(&directory.join("originals").join(id), declaration)?;
-        }
-    }
-    let processes = report["processes"]
-        .as_array()
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| error("missing collector processes"))?;
-    for process in processes {
-        if process["exit_code"] != 0 {
-            return Err(error("failed original collector process"));
-        }
-        for stream in ["stdout", "stderr"] {
-            receipt::original(&directory, &process[stream])?;
-        }
-    }
+        .map(|map| map.keys().map(String::as_str).collect::<Vec<_>>());
+    let needs = loaded
+        .recipe
+        .collector
+        .needs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    package_contents(
+        assets,
+        |_, &asset| {
+            let declared = &platform[asset];
+            let observed = &report["package"]["assets"][asset];
+            package_asset(
+                asset,
+                &package.platform,
+                (
+                    declared["file"].as_str(),
+                    declared["sha256"].as_str(),
+                    declared["size"].as_u64(),
+                ),
+                (
+                    observed["path"].as_str(),
+                    observed["sha256"].as_str(),
+                    observed["size"].as_u64(),
+                ),
+                |name| file_identity(&no_symlink_parents(&directory, name)?),
+            )
+        },
+        originals.as_deref(),
+        &needs,
+        |_, &id| {
+            let files = report["originals"][id]
+                .as_object()
+                .map(|map| map.values().collect::<Vec<_>>());
+            retained_files(files.as_deref(), |_, declaration| {
+                receipt::original(&directory.join("originals").join(id), declaration).map(|_| ())
+            })
+        },
+        report["processes"].as_array().map(Vec::as_slice),
+        |_, row| {
+            collector_process(row["exit_code"].as_i64(), |stream| {
+                receipt::original(&directory, &row[stream]).map(|_| ())
+            })
+        },
+    )?;
     Ok(report)
 }
 
