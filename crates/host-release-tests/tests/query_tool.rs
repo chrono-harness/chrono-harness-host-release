@@ -371,14 +371,43 @@ fn main() -> ExitCode {
                     members[asset] =
                         json!({"file":filename,"size":bytes.len(),"sha256":hash(&bytes)});
                 }
-                fs::write(
-                    directory.join("release.json"),
-                    json!({"schema":"chrono-release/v1",
+                let mut release = json!({"schema":"chrono-release/v1",
                     "version":"1.0.0","source_commit":"a".repeat(40),"source_tree":"b".repeat(40),
-                    "platforms":{platform:members}})
-                    .to_string(),
-                )
-                .unwrap();
+                    "platforms":{(platform.clone()):members}});
+                let assets = &mut release["platforms"][&platform];
+                match reply["fault"].as_str() {
+                    Some("pack-source") => {
+                        *assets = Value::Null;
+                        release["source_tree"] = json!("c".repeat(40));
+                    }
+                    Some("pack-null") => *assets = Value::Null,
+                    Some("pack-member") => {
+                        assets.as_object_mut().unwrap().remove("tool");
+                        fs::write(directory.join("extra"), b"x").unwrap();
+                    }
+                    Some("pack-extra") => fs::write(directory.join("extra"), b"x").unwrap(),
+                    Some("pack-name") => {
+                        assets["tool"]["file"] = json!("other");
+                        fs::set_permissions(
+                            directory.join(format!("tool-{platform}")),
+                            fs::Permissions::from_mode(0o600),
+                        )
+                        .unwrap();
+                    }
+                    Some("pack-size") => assets["tool"]["size"] = json!(9),
+                    Some("pack-hash") => assets["tool"]["sha256"] = json!(hash(b"wrong")),
+                    Some("pack-mode") => fs::set_permissions(
+                        directory.join(format!("tool-{platform}")),
+                        fs::Permissions::from_mode(0o700),
+                    )
+                    .unwrap(),
+                    Some("pack-first") => {
+                        assets["other"]["size"] = json!(0);
+                        assets["tool"]["file"] = json!("wrong");
+                    }
+                    _ => {}
+                }
+                fs::write(directory.join("release.json"), release.to_string()).unwrap();
             }
             if reply["fault"] == "drift" {
                 fs::set_permissions("bin/tool", fs::Permissions::from_mode(0o700)).unwrap();
