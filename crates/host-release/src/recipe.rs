@@ -644,8 +644,7 @@ pub struct ReleasePlan {
     pub assets: BTreeMap<String, String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize))]
 pub struct StageRow {
     pub asset: String,
     pub source: String,

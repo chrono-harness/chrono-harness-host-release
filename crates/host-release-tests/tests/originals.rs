@@ -1194,6 +1194,112 @@ fn consumption_uses_asset_and_producer_names_in_their_own_maps() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn verifier_consumes_one_source_and_every_destination_only_for_its_own_build() {
+    use chrono_host_release::{
+        receipt::{Verified, verify_consumption},
+        recipe::StageRow,
+    };
+    let mut loaded = release_inputs();
+    let mut alias = loaded.staging[0].clone();
+    alias.destination = "alt/tool".into();
+    loaded.staging.push(alias);
+    loaded.staging.insert(
+        0,
+        StageRow {
+            asset: "other".into(),
+            source: "out/other".into(),
+            destination: "bin/other".into(),
+        },
+    );
+    let file =
+        |path: &str| json!({"path":path,"sha256":"a".repeat(64),"mode":493,"size":9,"error":null});
+    let selected = json!({"job":"first"});
+    let asset = json!({"identity":file("out/tool"),"selection":selected});
+    // The observation is deliberately out of order. The collector also has
+    // another build whose identity must never enter this verifier's trace.
+    let files = [file("bin/tool"), file("out/tool"), file("alt/tool")];
+    let rows = ["staged", "before-verification", "after-verification"].map(|phase| {
+        json!({"phase":phase, "matches":true, "files":files,
+            "operation":if phase == "staged" {None} else {Some("check")}})
+    });
+    let check = |asset: &Value, rows: Value| {
+        let receipt = json!({"unit":{"id":"verify"}, "assets":{"tool":asset},
+            "selected":{"build":selected},"consumer_staging":{"observations":rows}});
+        verify_consumption(
+            &loaded,
+            &Verified {
+                directory: Default::default(),
+                sha256: String::new(),
+                receipt,
+            },
+            &json!({"tool":asset, "other":{"identity":null}}),
+        )
+    };
+    check(&asset, json!(rows)).unwrap();
+    let mismatch =
+        "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs";
+    for index in 0..3 {
+        let mut missing = json!(rows);
+        missing[index]["files"]
+            .as_array_mut()
+            .unwrap()
+            .remove(index);
+        assert_eq!(check(&asset, missing).unwrap_err(), mismatch);
+        let mut extra = json!(rows);
+        extra[index]["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(files[index].clone());
+        assert_eq!(check(&asset, extra).unwrap_err(), mismatch);
+    }
+    let mut unrelated = json!(rows);
+    unrelated[0]["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(file("bin/other"));
+    assert_eq!(check(&asset, unrelated).unwrap_err(), mismatch);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn selected_source_errors_precede_decode_even_when_the_associations_agree() {
+    use chrono_host_release::receipt::{Verified, verify_consumption};
+    let loaded = release_inputs();
+    let check = |identity: Value, observations: Value| {
+        let assets = json!({"tool":{"identity":identity, "selection":{}}});
+        let receipt = json!({"unit":{"id":"verify"}, "assets":assets, "selected":{"build":{}},
+            "consumer_staging":{"observations":observations}});
+        verify_consumption(
+            &loaded,
+            &Verified {
+                directory: Default::default(),
+                sha256: String::new(),
+                receipt,
+            },
+            &assets,
+        )
+        .unwrap_err()
+    };
+    let malformed = json!([{"files":null},{"files":[{"path":""}]}]);
+    for identity in [
+        json!({"path":"out/other","error":null}),
+        json!({"error":null}),
+        json!({"path":"out/tool"}),
+        json!({"path":"out/tool","error":"read failed"}),
+    ] {
+        assert_eq!(
+            check(identity, malformed.clone()),
+            "E_RELEASE_RECEIPT: selected build source differs from staging"
+        );
+    }
+    assert_eq!(
+        check(json!({"path":"out/tool","error":null}), malformed),
+        "E_RELEASE_RECEIPT: missing staging file vector"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn collector_checks_every_input_in_all_three_observations() {
     use chrono_host_release::{
         receipt::{Verified, verify_consumption},
@@ -4204,11 +4310,17 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         "changed-selection",
         "changed-receipt",
         "changed-lineage-and-staging",
+        "changed-duplicate-staged-file",
     ] {
         let mut changed = ok.clone();
         let other = changed["assets"]["tool"]["receipt_sha256"].clone();
         assert!(other.is_string());
-        if matches!(dir, "changed-lineage" | "changed-lineage-and-staging") {
+        if dir == "changed-duplicate-staged-file" {
+            let files = changed["consumer_staging"]["observations"][1]["files"]
+                .as_array_mut()
+                .unwrap();
+            files.push(files[0].clone());
+        } else if matches!(dir, "changed-lineage" | "changed-lineage-and-staging") {
             assert_ne!(changed["assets"]["other"]["receipt_sha256"], other);
             changed["assets"]["other"]["receipt_sha256"] = other;
             if dir == "changed-lineage-and-staging" {
@@ -4238,7 +4350,9 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
         assert_eq!(
             rejected["failure"]["message"],
-            if dir == "changed-receipt" {
+            if dir == "changed-duplicate-staged-file" {
+                "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs"
+            } else if dir == "changed-receipt" {
                 "E_RELEASE_RECEIPT: selected dependencies differ from original current input"
             } else {
                 "E_RELEASE_RECEIPT: selected binary or producer lineage changed after verification"
@@ -14073,7 +14187,12 @@ mod preview_native {
                 json!({"phase":phase,"matches":true,"operation":if phase=="staged" {None} else {Some("check")},
                     "files":[source,destination]}));
             record["consumer_staging"]["observations"] = json!(rows);
-            if fault == "consumer" {
+            if fault == "duplicate-staged-file" {
+                record["consumer_staging"]["observations"][2]["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(source.clone());
+            } else if fault == "consumer" {
                 record["consumer_staging"]["observations"][2]["matches"] = json!(false);
             } else if fault == "usage-and-staging" {
                 record["assets"]["tool"]["receipt_sha256"] = Value::Null;
@@ -14207,6 +14326,11 @@ mod preview_native {
             ),
             (
                 "consumer",
+                "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs",
+                "11",
+            ),
+            (
+                "duplicate-staged-file",
                 "E_RELEASE_RECEIPT: verification staging phase, file membership or identity differs",
                 "11",
             ),
