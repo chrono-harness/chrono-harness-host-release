@@ -9,6 +9,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 use super::delivery as policy;
 #[cfg(verus_keep_ghost)]
+use super::receipt;
+#[cfg(verus_keep_ghost)]
 use super::recipe;
 #[cfg(verus_keep_ghost)]
 use super::workflow_identity::Channel;
@@ -1118,6 +1120,47 @@ pub(crate) fn installed_file<E, F:FnOnce()->Result<u32,E>>(
     Ok(bits & 0o111 != 0)
 }
 
+/// Read the two mandatory timestamps before checking the collector. Only
+/// a passed unit with its original span may request the release identity.
+pub(crate) fn collector_record<U,S>(start:Option<u64>, finish:Option<u64>,
+    platform:Option<u64>, span:Option<u64>, unit_seconds:u64, platform_seconds:u64,
+    schema:Option<&str>, status:Option<&str>, clear:bool, matched:bool, unit:U, source:S)
+    -> (out:Result<(),String>)
+    where U:FnOnce()->Result<bool,String>, S:FnOnce()->Result<bool,String>,
+    requires start is Some && finish is Some ==> unit.requires(()),
+        start is Some && finish is Some && unit.ensures((),Ok(true)) &&
+            policy::text_pair((schema,"chrono-release-unit/v1")) &&
+            policy::text_pair((status,"passed")) && clear && matched &&
+            policy::original_window(start.unwrap(),finish.unwrap(),platform,span,unit_seconds,platform_seconds)
+            ==> source.requires(()),
+    ensures
+        if start is None { out matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector start"@ }
+        else if finish is None { out matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector finish"@ }
+        else {
+            let mismatch = out matches Err(e) &&
+                e@ == "E_RELEASE_DELIVERY: collector source, identity, lineage or result mismatch"@;
+            (out matches Err(e) && unit.ensures((),Err(e)))
+            || exists|same:bool| #[trigger] unit.ensures((),Ok(same)) && (
+                if policy::text_pair((schema,"chrono-release-unit/v1")) &&
+                    policy::text_pair((status,"passed")) && clear && matched && same &&
+                    policy::original_window(start.unwrap(),finish.unwrap(),platform,span,unit_seconds,platform_seconds) {
+                    (out matches Err(e) && source.ensures((),Err(e))) ||
+                    (source.ensures((),Ok(true)) && out == Ok(())) ||
+                    (source.ensures((),Ok(false)) && mismatch)
+                } else { mismatch })
+        },
+{
+    let Some(begin) = start else { return Err("E_RELEASE_DELIVERY: missing collector start".to_string()); };
+    let Some(end) = finish else { return Err("E_RELEASE_DELIVERY: missing collector finish".to_string()); };
+    let same = unit()?;
+    if !receipt::passed_unit(schema,status,clear,matched,same)
+        || !policy::original_spans(begin,end,platform,span,unit_seconds,platform_seconds)
+        || !source()? {
+        return Err("E_RELEASE_DELIVERY: collector source, identity, lineage or result mismatch".to_string());
+    }
+    Ok(())
+}
+
 pub fn canonical_positive(value: u64, canonical: bool) -> (valid: bool)
     ensures valid == (value > 0 && canonical),
 {
@@ -1230,7 +1273,7 @@ pub fn select(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 69cf66c99545eef1c63e4def5ef20df6a0d3e25e18218b65ea5a47070ac475cf Read the platform package, original streams, fields and file measurements for publication_lineage, passed_unit, original_spans, package_name and package_matches.
+// verus-boundary ed6d9dfb452f6d84df25ab1e5360921664c2b7726d3ba961173ef0db921faf87 Project receipt fields for collector_record and read package members, original streams and file measurements.
 pub fn verify_package(
     root: &Path,
     loaded: &Loaded,
@@ -1247,34 +1290,27 @@ pub fn verify_package(
         &[&lineage.job, &lineage.run_id, &lineage.attempt],
         &[&selected.job, &selected.run_id, &selected.attempt],
     );
-    let start = report["started_ns"]
-        .as_u64()
-        .ok_or_else(|| error("missing collector start"))?;
-    let finish = report["finished_ns"]
-        .as_u64()
-        .ok_or_else(|| error("missing collector finish"))?;
-    if !receipt::passed_unit(
-        report["schema"].as_str(),
-        report["status"].as_str(),
-        report.get("failure") == Some(&Value::Null),
-        matched,
-        report["unit"] == serde_json::to_value(&loaded.recipe.collector).map_err(error)?,
-    ) || !crate::verified_recipe::delivery::original_spans(
-        start,
-        finish,
+    collector_record(
+        report["started_ns"].as_u64(),
+        report["finished_ns"].as_u64(),
         report["platform_started_ns"].as_u64(),
         report["platform_span_ns"].as_u64(),
         loaded.recipe.limits.unit_seconds,
         loaded.recipe.limits.platform_seconds,
-    ) || !receipt::bound_source(
-        report["context"]["release_identity"] == serde_json::to_value(identity).map_err(error)?,
-        report["context"]["source_commit"] == identity.source_commit,
-        report["context"]["source_tree"] == identity.source_tree,
-    ) {
-        return Err(error(
-            "collector source, identity, lineage or result mismatch",
-        ));
-    }
+        report["schema"].as_str(),
+        report["status"].as_str(),
+        report.get("failure") == Some(&Value::Null),
+        matched,
+        || Ok(report["unit"] == serde_json::to_value(&loaded.recipe.collector).map_err(error)?),
+        || {
+            Ok(receipt::bound_source(
+                report["context"]["release_identity"]
+                    == serde_json::to_value(identity).map_err(error)?,
+                report["context"]["source_commit"] == identity.source_commit,
+                report["context"]["source_tree"] == identity.source_tree,
+            ))
+        },
+    )?;
     let release = recipe::read_json(&directory, "release.json")?;
     let members = release["platforms"][&package.platform]
         .as_object()

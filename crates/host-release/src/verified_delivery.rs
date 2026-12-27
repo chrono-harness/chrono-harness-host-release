@@ -513,15 +513,21 @@ pub fn span_within_limit(elapsed: Option<u64>, seconds: u64) -> (valid: bool)
     }
 }
 
-/// 保留原生产时间窗；正式晋升不会重新计算或刷新原平台起点。
-pub fn original_spans(start: u64, finish: u64, platform: Option<u64>, span: Option<u64>, unit_seconds: u64, platform_seconds: u64) -> (valid: bool)
-    ensures valid == (match platform {
+pub open spec fn original_window(start:u64, finish:u64, platform:Option<u64>, span:Option<u64>,
+    unit_seconds:u64, platform_seconds:u64) -> bool
+{
+    match platform {
         Some(p) => p > 0 && p <= start && start <= finish
             && finish as int - start as int <= unit_seconds as int * 1000000000
             && span == Some((finish - p) as u64)
             && finish as int - p as int <= platform_seconds as int * 1000000000,
         None => false,
-    }),
+    }
+}
+
+/// 保留原生产时间窗；正式晋升不会重新计算或刷新原平台起点。
+pub fn original_spans(start: u64, finish: u64, platform: Option<u64>, span: Option<u64>, unit_seconds: u64, platform_seconds: u64) -> (valid: bool)
+    ensures valid == original_window(start,finish,platform,span,unit_seconds,platform_seconds),
 {
     match platform {
         Some(p) => {

@@ -329,7 +329,28 @@ fn main() -> ExitCode {
                 fs::write(target, target.as_bytes()).unwrap();
                 fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            if name == "out/tool" {
+            if name == "out/tool" && reply["preview"].is_object() {
+                let release = &reply["preview"];
+                let plan: Value = serde_json::from_slice(&fs::read(&args[4]).unwrap()).unwrap();
+                assert_eq!(plan["version"], release["version"]);
+                assert_eq!(plan["assets"], json!({"tool":"out/tool"}));
+                assert_eq!(fs::read("bin/tool").unwrap(), b"tool");
+                assert_eq!(fs::read("out/tool").unwrap(), b"tool");
+                let dir = std::path::Path::new(&args[6]);
+                let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+                let file = format!("tool-{platform}");
+                fs::create_dir(dir).unwrap();
+                fs::copy("out/tool", dir.join(&file)).unwrap();
+                fs::write(
+                    dir.join("release.json"),
+                    json!({"schema":"chrono-release/v1",
+                    "version":release["version"],"source_commit":release["source_commit"],
+                    "source_tree":release["source_tree"],"platforms":{platform:{"tool":{
+                    "file":file,"size":4,"sha256":hash(b"tool")}}}})
+                    .to_string(),
+                )
+                .unwrap();
+            } else if name == "out/tool" {
                 let directory = std::path::Path::new(&args[6]);
                 assert!(root.join("bin/tool").is_file());
                 let plan: Value = serde_json::from_slice(&fs::read(&args[4]).unwrap()).unwrap();

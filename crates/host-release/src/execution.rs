@@ -538,6 +538,130 @@ pub fn compiler_names() -> (names: [&'static str; 2])
     ["cargo", "rustc"]
 }
 
+/// Recovery counts once. Only an original produced in this run can
+/// move the clock earlier, even if a retained unit ran much longer ago.
+pub(crate) open spec fn next_start(previous:u64, reused:bool, start:Option<u64>)
+    -> Result<u64,Seq<char>>
+{
+    if reused { Ok(previous) }
+    else if start is None { Err("E_RELEASE_EXECUTION: missing original start"@) }
+    else if start.unwrap() < previous { Ok(start.unwrap()) }
+    else { Ok(previous) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn clock_step<'a,O,J,R>(recovery:Option<(u64,&'a O)>,
+    id:&'a str, start:Option<u64>, job:J, has:R, previous:u64, out:Result<u64,Seq<char>>) -> bool
+    where J:Fn(&'a str)->&'a str, R:Fn(&'a O,&'a str)->bool,
+{
+    match recovery {
+        None => out == next_start(previous,false,start),
+        Some((_,origins)) => exists|name:&'a str,reused:bool|
+            job.ensures((id,),name) && #[trigger] has.ensures((origins,name),reused)
+                && out == next_start(previous,reused,start),
+    }
+}
+
+pub(crate) fn original_start<'a,O,J,R>(recovery:Option<(u64,&'a O)>, id:&'a str,
+    start:Option<u64>, job:&J, has:&R, previous:u64) -> (out:Result<u64,String>)
+    where J:Fn(&'a str)->&'a str, R:Fn(&'a O,&'a str)->bool,
+    requires recovery is Some ==> job.requires((id,)),
+        forall|name:&'a str| recovery is Some && job.ensures((id,),name)
+            ==> #[trigger] has.requires((recovery.unwrap().1,name)),
+    ensures clock_step(recovery,id,start,*job,*has,previous,
+        match out { Ok(n) => Ok(n), Err(e) => Err(e@) }),
+{
+    if let Some((_,origins)) = recovery {
+        let name = job(id);
+        let reused = has(origins,name);
+        if reused { return Ok(previous); }
+    }
+    let Some(ns) = start else {
+        return Err("E_RELEASE_EXECUTION: missing original start".to_string());
+    };
+    Ok(if ns < previous { ns } else { previous })
+}
+
+/// In map order, bind every copied result to its unit and the exact
+/// original passed to the filesystem. The clock history is proof-only.
+#[verifier::prophetic]
+pub(crate) open spec fn retained_prefix<'a,O,T,V,J,R,C>(recovery:Option<(u64,&'a O)>,
+    rows:Seq<(&'a str,&'a T,Option<u64>)>, job:J, has:R, seconds:u64, copy:C,
+    times:Seq<u64>, files:Seq<(&'a str,V)>) -> bool
+    where J:Fn(&'a str)->&'a str, R:Fn(&'a O,&'a str)->bool,
+        C:Fn(&'a str,&'a T,u64)->Result<V,String>,
+{
+    files.len() <= rows.len() && times.len() == files.len()+1
+    && times[0] == (if recovery is Some { recovery.unwrap().0 } else { u64::MAX })
+    && forall|i:int| 0 <= i < files.len() ==> {
+        let row = rows[i];
+        (#[trigger] files[i]).0 == row.0
+        && clock_step(recovery,row.0,row.2,job,has,times[i],Ok(times[i+1]))
+        && copy.ensures((row.0,row.1,seconds),Ok(files[i].1))
+    }
+}
+
+pub(crate) fn retain_originals<'a,O,T,V,J,R,C>(recovery:Option<(u64,&'a O)>,
+    rows:&[(&'a str,&'a T,Option<u64>)], job:J, has:R, seconds:u64, copy:C)
+    -> (out:Result<(u64,Vec<(&'a str,V)>),String>)
+    where J:Fn(&'a str)->&'a str, R:Fn(&'a O,&'a str)->bool,
+        C:Fn(&'a str,&'a T,u64)->Result<V,String>,
+    requires
+        forall|i:int| recovery is Some && 0 <= i < rows.len() ==> #[trigger] job.requires((rows@[i].0,)),
+        forall|name:&'a str| recovery is Some ==> #[trigger] has.requires((recovery.unwrap().1,name)),
+        forall|i:int| 0 <= i < rows.len() ==> #[trigger] copy.requires((rows@[i].0,rows@[i].1,seconds)),
+    ensures match out {
+        Ok((start,files)) => files.len() == rows.len() && exists|times:Seq<u64>|
+            #[trigger] retained_prefix(recovery,rows@,job,has,seconds,copy,times,files@)
+            && times.last() == start,
+        Err(e) => exists|times:Seq<u64>,files:Seq<(&'a str,V)>|
+            #[trigger] retained_prefix(recovery,rows@,job,has,seconds,copy,times,files)
+            && files.len() < rows.len() && {
+                let row = rows@[files.len() as int];
+                clock_step(recovery,row.0,row.2,job,has,times.last(),Err(e@))
+                || ((exists|n:u64| clock_step(recovery,row.0,row.2,job,has,times.last(),Ok(n)))
+                    && copy.ensures((row.0,row.1,seconds),Err(e)))
+            },
+    },
+{
+    let mut start = match recovery { Some((n,_)) => n, None => u64::MAX };
+    let ghost mut times = seq![start];
+    let mut files:Vec<(&'a str,V)> = Vec::new();
+    let mut i = 0;
+    while i < rows.len()
+        invariant i == files.len(), i <= rows.len(), times.last() == start,
+            retained_prefix(recovery,rows@,job,has,seconds,copy,times,files@),
+            forall|j:int| recovery is Some && 0 <= j < rows.len() ==> #[trigger] job.requires((rows@[j].0,)),
+            forall|name:&'a str| recovery is Some ==> #[trigger] has.requires((recovery.unwrap().1,name)),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] copy.requires((rows@[j].0,rows@[j].1,seconds)),
+        decreases rows.len()-i,
+    {
+        let (id,original,ns) = rows[i];
+        let next = original_start(recovery,id,ns,&job,&has,start)?;
+        let result = copy(id,original,seconds);
+        assert(copy.ensures((id,original,seconds),result));
+        let value = result?;
+        let ghost prior = files@;
+        files.push((id,value));
+        proof {
+            let extended = times.push(next);
+            assert forall|j:int| 0 <= j < files.len() implies {
+                let row = rows@[j];
+                (#[trigger] files@[j]).0 == row.0
+                && clock_step(recovery,row.0,row.2,job,has,extended[j],Ok(extended[j+1]))
+                && copy.ensures((row.0,row.1,seconds),Ok(files@[j].1))
+            } by {
+                if j < i { assert(files@[j] == prior[j]); }
+                else { assert(files@[j] == (id,value)); }
+            }
+            times = extended;
+        }
+        start = next;
+        i += 1;
+    }
+    Ok((start,files))
+}
+
 pub enum UnitFailure {
     Child,
     Operation,
@@ -551,6 +675,22 @@ pub struct UnitCompletion {
     pub platform_span: Option<u64>,
 }
 
+pub open spec fn first_failure(child_failed:bool, operation_failed:bool, finished:Option<u64>,
+    started:u64, platform_started:Option<u64>, unit_seconds:u64, platform_seconds:u64)
+    -> Option<UnitFailure>
+{
+    if child_failed { Some(UnitFailure::Child) }
+    else if operation_failed { Some(UnitFailure::Operation) }
+    else if finished is None { Some(UnitFailure::Timestamp) }
+    else if finished.unwrap() < started
+        || finished.unwrap() as int - started as int > unit_seconds as int * 1000000000
+        { Some(UnitFailure::UnitSpan) }
+    else if platform_started is Some && (finished.unwrap() < platform_started.unwrap()
+        || finished.unwrap() as int - platform_started.unwrap() as int > platform_seconds as int * 1000000000)
+        { Some(UnitFailure::PlatformSpan) }
+    else { None }
+}
+
 pub fn unit_completion(
     child_failed: bool, operation_failed: bool, finished: Option<u64>,
     started: u64, platform_started: Option<u64>, unit_seconds: u64, platform_seconds: u64,
@@ -560,17 +700,8 @@ pub fn unit_completion(
             (Some(p), Some(f)) if p <= f => Some((f - p) as u64),
             _ => None,
         },
-        completion.failure == if child_failed { Some(UnitFailure::Child) }
-            else if operation_failed { Some(UnitFailure::Operation) }
-            else if finished is None { Some(UnitFailure::Timestamp) }
-            else if finished.unwrap() < started
-                || finished.unwrap() as int - started as int > unit_seconds as int * 1000000000
-                { Some(UnitFailure::UnitSpan) }
-            else if platform_started is Some && (finished.unwrap() < platform_started.unwrap()
-                || finished.unwrap() as int - platform_started.unwrap() as int
-                    > platform_seconds as int * 1000000000)
-                { Some(UnitFailure::PlatformSpan) }
-            else { None },
+        completion.failure == first_failure(child_failed,operation_failed,finished,started,
+            platform_started,unit_seconds,platform_seconds),
 {
     let platform_span = match (platform_started, finished) {
         (Some(p), Some(f)) => elapsed_ns(p, f),
@@ -592,6 +723,22 @@ pub fn unit_completion(
         Some(UnitFailure::Timestamp)
     };
     UnitCompletion { failure, platform_span }
+}
+
+/// A missing endpoint omits the field. A backwards pair emits an explicit
+/// null. An earlier operation error never suppresses an observed span.
+pub(crate) fn receipt_completion(child:bool, operation:bool, finished:Option<u64>,
+    started:u64, platform:Option<u64>, unit_seconds:u64, platform_seconds:u64)
+    -> (out:(Option<UnitFailure>,Option<Option<u64>>))
+    ensures out.0 == first_failure(child,operation,finished,started,platform,unit_seconds,platform_seconds),
+        out.1 == match (platform,finished) {
+            (Some(p),Some(f)) => Some(if p <= f { Some((f-p) as u64) } else { None }),
+            _ => None,
+        },
+{
+    let result = unit_completion(child,operation,finished,started,platform,unit_seconds,platform_seconds);
+    let field = if finished.is_some() && platform.is_some() { Some(result.platform_span) } else { None };
+    (result.failure,field)
 }
 
 /// A scope may complete successfully with no failing child.
@@ -1208,7 +1355,7 @@ impl<'a> Execution<'a> {
         Ok(staging)
     }
 
-    // verus-boundary a338bb9fa2bba1809acb560aedca5a5eb03c6f90bad034e7db120bb495b2aead Write streams and receipts using unit_completion and unit_exit.
+    // verus-boundary 96668474589fb4bbfd32faef6fb3a4bb3e931bc55a012fbfcd4bc8a3c8314f24 Read the clock, serialize receipt_completion fields, format diagnostics and publish the receipt for unit_exit.
     fn finish(mut self, outcome: Result<(), String>) -> i32 {
         let operation_failure = outcome.err();
         let child_failure = self.child_failure.take();
@@ -1228,7 +1375,7 @@ impl<'a> Execution<'a> {
         let started = self.report["started_ns"].as_u64().expect("producer start");
         let platform_started = self.report["platform_started_ns"].as_u64();
         let limits = &self.loaded.recipe.limits;
-        let completion = unit_completion(
+        let (cause, platform_span) = receipt_completion(
             child_failure.is_some(),
             operation_failure.is_some(),
             finished,
@@ -1237,11 +1384,11 @@ impl<'a> Execution<'a> {
             limits.unit_seconds,
             limits.platform_seconds,
         );
-        if finished.is_some() && platform_started.is_some() {
-            self.report["platform_span_ns"] = json!(completion.platform_span);
+        if let Some(span) = platform_span {
+            self.report["platform_span_ns"] = json!(span);
         }
         let child = child_failure.as_ref().map(|(_, code, _)| *code);
-        let failure = match completion.failure {
+        let failure = match cause {
             Some(UnitFailure::Child) => {
                 let (phase, _, message) = child_failure.expect("observed failing child");
                 self.phase = phase;
@@ -1609,37 +1756,33 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         Ok(())
     }
 
-    // verus-boundary 06cf4ffdaaac05dc2d8a5fdebb935fc4debfab62a88dadc64d08ce6075f59d4a Copy original evidence and record the earliest applicable platform start.
+    // verus-boundary 53c9d117f582acb03eb5b1a188f2a8694594d68150508ed6ca1bf33bf59fe3f7 Project ordered original receipts, job lookups and file copies for retain_originals and serialize its completed result.
     fn retain(&mut self) -> Result<(), String> {
         let execution = &mut *self.execution;
         let selected = &self.selected;
-        let mut retained = BTreeMap::new();
-        let mut started = execution
-            .recovery
-            .as_ref()
-            .map_or(u64::MAX, |r| r.started_ns);
-        for (id, original) in &self.originals {
-            if execution
+        let rows = self
+            .originals
+            .iter()
+            .map(|(id, original)| {
+                (
+                    id.as_str(),
+                    original,
+                    original.receipt["started_ns"].as_u64(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (started, files) = retain_originals(
+            execution
                 .recovery
                 .as_ref()
-                .is_none_or(|r| !r.origins.contains_key(&selected[id].job))
-            {
-                started = started.min(
-                    original.receipt["started_ns"]
-                        .as_u64()
-                        .ok_or_else(|| error("missing original start"))?,
-                );
-            }
-            retained.insert(
-                id,
-                retain_original(
-                    &execution.output,
-                    id,
-                    original,
-                    execution.loaded.recipe.limits.unit_seconds,
-                )?,
-            );
-        }
+                .map(|r| (r.started_ns, &r.origins)),
+            &rows,
+            |id| selected[id].job.as_str(),
+            |origins, job| origins.contains_key(job),
+            execution.loaded.recipe.limits.unit_seconds,
+            |id, original, seconds| retain_original(&execution.output, id, original, seconds),
+        )?;
+        let retained: BTreeMap<_, _> = files.into_iter().collect();
         execution.report["originals"] = json!(retained);
         execution.report["platform_started_ns"] = json!(started);
         Ok(())

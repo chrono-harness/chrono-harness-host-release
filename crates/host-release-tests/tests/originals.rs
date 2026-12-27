@@ -3016,7 +3016,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
         )
     };
-    let (_, first) = run("build", "build-out", &json!({}), "0", 0, false);
+    let (first_receipt, first) = run("build", "build-out", &json!({}), "0", 0, false);
     let (_, different) = run("second", "second-out", &json!({}), "1", 0, false);
     let (mixed, _) = run(
         "verify",
@@ -3089,6 +3089,14 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     assert!(!root.join("postpack/release.json").exists());
     let (published, _) = run("collect", "complete", &selected, "0", 0, false);
     snapshots(&published, "package", true);
+    let first_start = first_receipt["started_ns"].as_u64().unwrap();
+    assert_eq!(published["platform_started_ns"], first_start);
+    for result in [&published, &failed, &postpack] {
+        assert_eq!(
+            result["platform_span_ns"],
+            result["finished_ns"].as_u64().unwrap() - first_start
+        );
+    }
     assert!(root.join("complete/release.json").is_file());
     assert_eq!(published["package"]["assets"].as_object().unwrap().len(), 2);
     for asset in ["tool", "other"] {
@@ -12738,6 +12746,7 @@ mod preview_native {
             "size" => public["assets"][0]["size"] = json!(5),
             "digest" => public["assets"][0]["digest"] = json!(format!("sha256:{}", sha(b"Tool"))),
             "selection" => (),
+            "span" => receipt["platform_span_ns"] = json!(2),
             "earlier" | "other-tree" | "other-machine" | "producer" => {
                 let mut input = input;
                 let source = if fault == "producer" { "29" } else { "18" };
@@ -12783,6 +12792,10 @@ mod preview_native {
     fn previous_collector_and_public_asset_must_match_before_reusing_jobs() {
         let mismatch = "public asset differs from previous collector: tool-linux-x64";
         for (fault, first) in [
+            (
+                "span",
+                "E_RELEASE_DELIVERY: collector source, identity, lineage or result mismatch",
+            ),
             (
                 "latest-attempt",
                 "previous platform artifact differs from the fixed selection",
@@ -13236,6 +13249,7 @@ mod preview_native {
     fn recover_unit(fault: &str, collection: bool, error: Option<&str>) {
         use std::{os::unix::fs::PermissionsExt, process::Command};
         let rejected_plan = fault.starts_with("plan-");
+        let mixed = matches!(fault, "mixed" | "overdue");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (request, report) = prior_receipts(&root, "ok");
@@ -13319,7 +13333,7 @@ mod preview_native {
                 "",
             ));
         }
-        if error.is_none() {
+        if error.is_none() || mixed {
             calls.extend([
                 json!({"program":"unused","args":[],"stdout":"verified","stderr":"","exit":0}),
                 clean,
@@ -13331,14 +13345,17 @@ mod preview_native {
             // Only the source observations precede recovery selection.
             calls.truncate(3);
         }
-        if fault == "clock" {
-            // Stop after retaining both originals and recording the platform start.
-            calls.last_mut().unwrap()["block_receipt"] = json!("result/release-plan.json");
-            for unit in ["build", "verify"] {
-                let dir = root.join("package/originals").join(unit).join("frontend");
-                for name in ["chrono-host-bootstrap", "mock.json", "calls"] {
-                    fs::copy(front.join(name), dir.join(name)).unwrap();
-                }
+        let script_streams = |dir: &Path| {
+            for name in ["chrono-host-bootstrap", "mock.json"] {
+                fs::copy(front.join(name), dir.join(name)).unwrap();
+            }
+            fs::write(dir.join("calls"), "0").unwrap();
+        };
+        if fault == "clock" || fault == "late-copy" || mixed {
+            script_streams(&root.join("package/originals/build/frontend"));
+            if !mixed {
+                calls.last_mut().unwrap()["block_receipt"] = json!("result/release-plan.json");
+                script_streams(&root.join("package/originals/verify/frontend"));
             }
         }
         let mut script = json!({"job":job,"units":calls});
@@ -13361,7 +13378,7 @@ mod preview_native {
         let mut expected = Value::Null;
         let mut verifier = Value::Null;
         for (id, name) in [("build", "compile"), ("verify", "verify_job")] {
-            if id == "verify" && !collection {
+            if id == "verify" && (!collection || mixed) {
                 continue;
             }
             let file = package.join("originals").join(id).join("receipt.json");
@@ -13387,8 +13404,11 @@ mod preview_native {
                 }
             } else if fault == "attempt" {
                 row["lineage"]["attempt"] = json!("2");
-            } else if matches!(fault, "retain" | "clock") {
+            } else if matches!(fault, "retain" | "clock" | "late-copy") {
                 row["assets"]["tool"] = expected.clone();
+                if fault == "late-copy" {
+                    row["dependency_input"] = Value::Null;
+                }
             }
             let bytes = if fault == "decode" {
                 "{".to_string()
@@ -13408,7 +13428,7 @@ mod preview_native {
             if id == "build" {
                 expected = json!({"selection":selected,"receipt_sha256":digest,"transport":{"path":"original.tar"},
                     "identity":{"path":"out/tool","mode":493,"sha256":sha(b"tool"),"size":4,"error":null}});
-            } else if matches!(fault, "retain" | "clock") {
+            } else if matches!(fault, "retain" | "clock" | "late-copy") {
                 verifier = json!({"selection":selected,"receipt_sha256":digest});
             }
         }
@@ -13462,7 +13482,7 @@ mod preview_native {
             "plan-pin" => needs["producer"]["outputs"]["preview_sha256"] = json!("0".repeat(64)),
             _ => (),
         }
-        let mut cli = Command::new(exe);
+        let mut cli = Command::new(&exe);
         cli.env_clear()
             .current_dir(&root)
             .env("PATH", &root)
@@ -13473,8 +13493,68 @@ mod preview_native {
             .env("CHRONO_RELEASE_RUN", "42")
             .env("CHRONO_RELEASE_ATTEMPT", "1")
             .env("CHRONO_RELEASE_JOB", job)
-            .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string())
-            .args([".", "result"]);
+            .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string());
+        let mut measured = 37;
+        if mixed {
+            // Produce the fresh verifier receipt with the selected build. A
+            // later collector attempt can receive this earlier verifier job.
+            script["job"] = json!("verify_job");
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+            let mut check = Command::new(&exe);
+            check.env_clear().current_dir(&root);
+            for (name, value) in cli.get_envs() {
+                check.env(name, value.unwrap());
+            }
+            let out = check
+                .env("CHRONO_RELEASE_JOB", "verify_job")
+                .args([".", "verify-out", "--unit", "verify"])
+                .output()
+                .unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert_eq!(
+                out.stdout,
+                format!("{CURRENT}{NEW_TREE}verified{CURRENT}{NEW_TREE}").as_bytes()
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("calls")).unwrap(),
+                calls.len().to_string()
+            );
+            for dir in ["out", "bin"] {
+                fs::rename(root.join(dir), root.join(format!("verify-{dir}-saved"))).unwrap();
+            }
+            let raw = fs::read(root.join("verify-out/receipt.json")).unwrap();
+            let check: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(check["status"], "passed");
+            let start = check["started_ns"].as_u64().unwrap();
+            let end = check["finished_ns"].as_u64().unwrap();
+            assert!(end > start && start > 37);
+            let mut decision: Value = serde_json::from_str(&plan).unwrap();
+            let recovery = if fault == "overdue" { 37 } else { end };
+            measured = if fault == "overdue" { 37 } else { start };
+            decision["recovery_started_ns"] = json!(recovery);
+            let bytes = decision.to_string();
+            fs::write(package.join("preview.json"), &bytes).unwrap();
+            needs["producer"]["outputs"]["preview_sha256"] = json!(sha(bytes.as_bytes()));
+            needs["verify_job"] = json!({"result":"success","outputs":{"artifact_id":"43","run_id":"42","attempt":"1"}});
+            verifier = json!({"selection":{"job":"verify_job","artifact_id":"43","run_id":"42","attempt":"1"},"receipt_sha256":sha(&raw)});
+            cli.env("CHRONO_RELEASE_ATTEMPT", "2")
+                .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string());
+            let dir = root.join("verify-out/frontend");
+            script_streams(&dir);
+            fs::write(front.join("calls"), "0").unwrap();
+            let mut query = calls[4].clone();
+            query["stdin"]["directory"] = json!(dir);
+            let result = root.join("result");
+            let pack = json!({"program":"out/tool","args":["pack","--root",root,"--plan",
+                result.join("release-plan.json"),"--output",result.join("package")],
+                "preview":request["current"],"stdout":"packed","stderr":"","exit":0});
+            calls.splice(6..7, [calls[3].clone(), query, pack]);
+            script["job"] = json!(job);
+            script["units"] = json!(calls);
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+            fs::write(root.join("calls"), "0").unwrap();
+        }
+        cli.args([".", "result"]);
         if collection {
             fs::write(root.join("metadata"), needs.to_string()).unwrap();
             cli.arg("--collect");
@@ -13489,7 +13569,9 @@ mod preview_native {
         // The CLI streams the original Git observations and, on success,
         // the verification command followed by the final source readings.
         let source_output = format!("{CURRENT}{NEW_TREE}");
-        let stdout = if error.is_none() {
+        let stdout = if mixed {
+            format!("{source_output}packed{source_output}")
+        } else if error.is_none() {
             format!("{source_output}verified{source_output}")
         } else {
             source_output
@@ -13527,19 +13609,51 @@ mod preview_native {
         } else {
             assert_eq!(got["retained_origins"], origins, "{fault}");
         }
-        if fault == "clock" {
-            assert_eq!(got["platform_started_ns"], 37);
+        if matches!(fault, "retain" | "late-copy") {
+            for field in ["platform_started_ns", "platform_span_ns", "originals"] {
+                assert!(got.get(field).is_none());
+            }
+            assert_eq!(
+                root.join("result/originals/build/receipt.json").is_file(),
+                fault == "late-copy"
+            );
+            assert!(!root.join("result/originals/verify/receipt.json").exists());
+        }
+        if fault == "clock" || mixed {
+            assert_eq!(got["platform_started_ns"], measured);
             assert_eq!(
                 got["platform_span_ns"],
-                got["finished_ns"].as_u64().unwrap() - 37
+                got["finished_ns"].as_u64().unwrap() - measured
             );
             for unit in ["build", "verify"] {
                 let path = format!("originals/{unit}/receipt.json");
+                let source = if mixed && unit == "verify" {
+                    root.join("verify-out/receipt.json")
+                } else {
+                    package.join(&path)
+                };
+                let bytes = fs::read(source).unwrap();
+                assert_eq!(fs::read(root.join("result").join(&path)).unwrap(), bytes);
                 assert_eq!(
-                    fs::read(root.join("result").join(&path)).unwrap(),
-                    fs::read(package.join(&path)).unwrap()
+                    got["originals"][unit]["receipt.json"]["sha256"],
+                    sha(&bytes)
                 );
             }
+        }
+        if fault == "mixed" {
+            use chrono_host_release::delivery::{Package, verify_package};
+            let selection = serde_json::from_value(
+                json!({"job":"aggregate","run_id":"42","attempt":"2","artifact_id":"44"}),
+            )
+            .unwrap();
+            let identity = serde_json::from_value(request["current"].clone()).unwrap();
+            let package = Package {
+                directory: "result".into(),
+                platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            };
+            let received =
+                verify_package(&root, &release_inputs(), &package, &selection, &identity).unwrap();
+            assert_eq!(received, got);
         }
         let dest = root.join("out/tool");
         if error.is_none() || collection {
@@ -13553,6 +13667,29 @@ mod preview_native {
             assert!(!dest.exists() && !root.join("bin/tool").exists());
             assert!(got["assets"]["tool"].is_null());
         }
+    }
+
+    #[test]
+    fn mixed_collector_keeps_the_earlier_current_verifier_and_delivers_its_span() {
+        recover_unit("mixed", true, None);
+    }
+
+    #[test]
+    fn recovery_before_the_current_verifier_can_exhaust_the_platform_budget() {
+        recover_unit(
+            "overdue",
+            true,
+            Some("E_RELEASE_EXECUTION: registered release platform span exceeded"),
+        );
+    }
+
+    #[test]
+    fn second_copy_failure_keeps_the_first_file_but_no_partial_clock_or_index() {
+        recover_unit(
+            "late-copy",
+            true,
+            Some("E_RELEASE_EXECUTION: missing original dependency path"),
+        );
     }
 
     #[test]

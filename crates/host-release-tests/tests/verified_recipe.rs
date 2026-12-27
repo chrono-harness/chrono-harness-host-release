@@ -4506,6 +4506,82 @@ fn promotion_requires_one_unexpired_original_with_the_selected_identity() {
     expect_recipe(one && !missing && !ambiguous && valid && !wrong && !expired && !unknown && !empty && !wrong_run && !missing_expiry);
 }
 
+#[cfg(verus_keep_ghost)]
+fn mixed_originals_keep_the_current_clock_and_both_files() {
+    use policy::execution::{original_start,retain_originals,retained_prefix};
+    proof { reveal_strlit("build"); reveal_strlit("verify"); }
+    let job = |id:&str| -> (name:&str)
+        ensures name == if id@ == "build"@ { "old" } else { "new" }
+        { if str::eq(id,"build") { "old" } else { "new" } };
+    let has = |_:&u8,name:&str| -> (b:bool)
+        ensures b == (name@ == "old"@)
+        { str::eq(name,"old") };
+    proof { reveal_strlit("old"); reveal_strlit("new"); }
+    let origins = 1u8;
+    let plan = Some((90u64,&origins));
+    let old = original_start(plan,"build",None,&job,&has,90);
+    let missing = original_start(plan,"verify",None,&job,&has,90);
+    let later = original_start(plan,"verify",Some(95),&job,&has,90);
+    assert(old == Ok(90u64) && later == Ok(90u64));
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original start"@);
+    let a = 3u8;
+    let b = 5u8;
+    let rows:&[(&str,&u8,Option<u64>)] = &[("build",&a,Some(1)),("verify",&b,Some(70))];
+    let copy = |_:&str,f:&u8,n:u64| -> (v:Result<u8,String>)
+        requires n == 9,
+        ensures v == Ok(*f)
+        { Ok(*f) };
+    let result = retain_originals(plan,rows,job,has,9,copy);
+    match result {
+        Ok((start,files)) => {
+            assert(files.len() == 2);
+            let ghost times = choose|t:Seq<u64>|
+                #[trigger] retained_prefix(plan,rows@,job,has,9,copy,t,files@) && t.last() == start;
+            assert(files@[0] == ("build",3u8) && files@[1] == ("verify",5u8));
+            assert(times[1] == 90 && start == 70);
+        },
+        Err(_) => assert(false),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn collector_keeps_span_and_first_error_independently() {
+    use policy::execution::{receipt_completion,UnitFailure};
+    let child = receipt_completion(true,true,Some(15),10,Some(1),0,0);
+    let op = receipt_completion(false,true,None,10,Some(1),0,0);
+    let backwards = receipt_completion(false,false,Some(9),10,Some(11),1,1);
+    let exact = receipt_completion(false,false,Some(1000000001),10,Some(1),1,1);
+    let late = receipt_completion(false,false,Some(1000000002),10,Some(1),1,1);
+    assert(child == (Some(UnitFailure::Child),Some(Some(14u64))));
+    assert(op == (Some(UnitFailure::Operation),None));
+    assert(backwards == (Some(UnitFailure::UnitSpan),Some(None)));
+    assert(exact == (None,Some(Some(1000000000u64))));
+    assert(late == (Some(UnitFailure::PlatformSpan),Some(Some(1000000001u64))));
+}
+
+#[cfg(verus_keep_ghost)]
+fn collector_requires_the_original_span_before_reading_source() {
+    use policy::native_delivery::collector_record;
+    let unused = || -> (v:Result<bool,String>) requires false { Ok(false) };
+    let pass = || -> (v:Result<bool,String>) ensures v == Ok(true) { Ok(true) };
+    let fail = || -> (v:Result<bool,String>) ensures v matches Err(e) && e@ == "read"@
+        { Err("read".to_string()) };
+    let schema = Some("chrono-release-unit/v1");
+    let status = Some("passed");
+    let start = collector_record(None,None,None,None,1,1,None,None,false,false,unused,unused);
+    let end = collector_record(Some(2),None,None,None,1,1,None,None,false,false,unused,unused);
+    let unit = collector_record(Some(2),Some(3),None,None,1,1,None,None,false,false,fail,unused);
+    let span = collector_record(Some(2),Some(3),Some(1),Some(1),1,1,schema,status,true,true,pass,unused);
+    let source = collector_record(Some(2),Some(3),Some(1),Some(2),1,1,schema,status,true,true,pass,fail);
+    let ok = collector_record(Some(2),Some(3),Some(1),Some(2),1,1,schema,status,true,true,pass,pass);
+    assert(start matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector start"@);
+    assert(end matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector finish"@);
+    assert(unit matches Err(e) && e@ == "read"@);
+    assert(span matches Err(e) && e@ == "E_RELEASE_DELIVERY: collector source, identity, lineage or result mismatch"@);
+    assert(source matches Err(e) && e@ == "read"@);
+    assert(ok == Ok(()));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn promotion_does_not_refresh_the_original_platform_time_window() {
     let valid = delivery::original_spans(2, 1000000001, Some(1), Some(1000000000), 1, 1);
