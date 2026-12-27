@@ -1,14 +1,56 @@
 //! 发布单执行物的流式 tar。数据容量由文件系统承载，不经过 JSON 字节数组。
 #[cfg(verus_keep_ghost)]
-use super::{executable_entry, executable_file, same_executable};
+use super::{delivery, executable_entry, executable_file, same_executable};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{executable_entry, executable_file, same_executable};
+use crate::verified_recipe::{delivery, executable_entry, executable_file, same_executable};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Receipt sizes are unsigned. Check the entire JSON integer before narrowing
+/// a mode, even when its low bits alone would make an executable.
+pub(crate) open spec fn identity_error(hash:Option<&str>, size:Option<u64>, mode:Option<u64>)
+    -> Option<&'static str>
+{
+    if hash.is_none() || hash.unwrap().spec_bytes().len() != 64
+        || !delivery::lower_hex(hash.unwrap().spec_bytes()) {
+        Some("E_RELEASE_TRANSPORT: invalid executable digest")
+    } else if size.is_none() {
+        Some("E_RELEASE_TRANSPORT: invalid executable size")
+    } else if mode.is_none() || mode.unwrap() > 4095 {
+        Some("E_RELEASE_TRANSPORT: invalid executable mode")
+    } else if (mode.unwrap() as u32) & 73 == 0 {
+        Some("E_RELEASE_TRANSPORT: missing executable mode")
+    } else { None }
+}
+
+pub(crate) fn decode_executable(hash:Option<&str>, size:Option<u64>, mode:Option<u64>)
+    -> (out:Result<ExecutableIdentity,String>)
+    ensures match identity_error(hash,size,mode) {
+        Some(reason) => out matches Err(e) && e@ == reason@,
+        None => out matches Ok(id) && id.sha256@ == hash.unwrap()@
+            && Some(id.size) == size && Some(id.mode as u64) == mode,
+    },
+{
+    let sha256 = match hash {
+        Some(s) if delivery::valid_digest(s) => s.to_string(),
+        _ => return Err("E_RELEASE_TRANSPORT: invalid executable digest".to_string()),
+    };
+    let Some(size) = size else { return Err("E_RELEASE_TRANSPORT: invalid executable size".to_string()); };
+    let mode = match mode {
+        Some(m) if m <= 0o7777 => m as u32,
+        _ => return Err("E_RELEASE_TRANSPORT: invalid executable mode".to_string()),
+    };
+    if !executable_file(true,mode) {
+        return Err("E_RELEASE_TRANSPORT: missing executable mode".to_string());
+    }
+    Ok(ExecutableIdentity { sha256, size, mode })
+}
+
 /// Bind the raw tar header to the declared executable before copying any bytes.
 pub fn admit_member(name: &[u8], regular: bool, size: u64, mode: u32,
     declared_size: u64, declared_mode: u32) -> (out: Result<(), String>)
@@ -103,24 +145,13 @@ pub struct ExecutableIdentity {
 
 #[cfg(not(verus_keep_ghost))]
 impl ExecutableIdentity {
-    // verus-boundary 64ebce875211ed634ad013e36a7508af36c392c3e91c206870cf8040381e6022 Decode or serialize executable and transport receipt fields.
+    // verus-boundary 43c2df1df6fbb0895fbbee8970c3bdf173f784ad30e38c79278d2cbc00aef88f Project the three JSON fields for decode_executable.
     pub fn from_receipt(value: &Value) -> Result<Self, String> {
-        let sha256 = value["sha256"]
-            .as_str()
-            .filter(|s| crate::verified_recipe::delivery::valid_digest(s))
-            .ok_or_else(|| error("invalid executable digest"))?
-            .to_owned();
-        let size = value["size"]
-            .as_u64()
-            .ok_or_else(|| error("invalid executable size"))?;
-        let mode = value["mode"]
-            .as_u64()
-            .filter(|m| *m <= 0o7777)
-            .ok_or_else(|| error("invalid executable mode"))? as u32;
-        if !policy::executable_file(true, mode) {
-            return Err(error("missing executable mode"));
-        }
-        Ok(Self { sha256, size, mode })
+        decode_executable(
+            value["sha256"].as_str(),
+            value["size"].as_u64(),
+            value["mode"].as_u64(),
+        )
     }
 
     // verus-boundary 6dd6c3ce07778e64df167f98e4665bc21b0254e6ff12b8e1e4f56250d4ec9e5a Decode or serialize executable and transport receipt fields.

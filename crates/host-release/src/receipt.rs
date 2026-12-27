@@ -8,7 +8,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
+    DependencyResult, delivery, execution, producer_lineage, recipe::Unit, same_text,
+    selected_producer, staging, transport,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{
@@ -16,6 +17,111 @@ use crate::verified_recipe::{
 };
 
 verus! {
+/// Only the selected build may supply an executable. Preserve a reader
+/// failure before considering any fields in the returned receipt.
+pub(crate) fn read_build<'a,T,R>(unit:&'a Unit, read:R) -> (out:Result<(&'a str,T),String>)
+    where R:FnOnce(&'a Unit)->Result<T,String>,
+    requires unit is Build ==> read.requires((unit,)),
+    ensures match unit {
+        Unit::Build { asset,.. } => match out {
+            Err(e) => read.ensures((unit,),Err(e)),
+            Ok(pair) => pair.0@ == asset@ && read.ensures((unit,),Ok(pair.1)),
+        },
+        _ => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected executable producer is not a build unit"@,
+    },
+{
+    let Some(asset) = unit.asset() else {
+        return Err("E_RELEASE_RECEIPT: selected executable producer is not a build unit".to_string());
+    };
+    Ok((asset,read(unit)?))
+}
+
+pub(crate) struct BuildMember<'a> {
+    pub count: usize,
+    pub key: Option<&'a str>,
+    pub path: Option<&'a str>,
+    // The registered source is file.path. The receipt path is untrusted.
+    pub file: StagedFile<'a>,
+    pub archive: Option<&'a str>,
+    pub digest: Option<&'a str>,
+    pub size: Option<u64>,
+}
+
+pub(crate) open spec fn member_error(asset:&str,m:BuildMember) -> Option<&'static str> {
+    if m.count != 1 || !delivery::text_pair((m.key,asset))
+        || !delivery::text_pair((m.path,m.file.path)) || !m.file.clear {
+        Some("E_RELEASE_RECEIPT: build asset membership/path differs")
+    } else if transport::identity_error(m.file.digest,m.file.size,m.file.mode).is_some() {
+        transport::identity_error(m.file.digest,m.file.size,m.file.mode)
+    } else if !delivery::text_pair((m.archive,"executable.tar")) {
+        Some("E_RELEASE_RECEIPT: invalid executable transport declaration")
+    } else if m.digest.is_none() || m.digest.unwrap()@.len() == 0 {
+        Some("E_RELEASE_RECEIPT: missing sha256")
+    } else if m.digest.unwrap().spec_bytes().len() != 64
+        || !delivery::lower_hex(m.digest.unwrap().spec_bytes()) {
+        Some("E_RELEASE_RECEIPT: invalid executable transport declaration")
+    } else if m.size.is_none() {
+        Some("E_RELEASE_RECEIPT: missing executable archive size")
+    } else { None }
+}
+
+pub(crate) open spec fn declared_pair(m:BuildMember, a:transport::ArchiveIdentity,
+    e:transport::ExecutableIdentity) -> bool
+{
+    a.sha256@ == m.digest.unwrap()@ && Some(a.size) == m.size
+        && e.sha256@ == m.file.digest.unwrap()@ && Some(e.size) == m.file.size
+        && Some(e.mode as u64) == m.file.mode
+}
+
+/// The fixed archive name takes precedence over a missing digest. File
+/// lookup and installation require both declarations, in the selected root.
+pub(crate) fn import_member<'a,P,L,C>(asset:&str, member:Option<BuildMember<'a>>, locate:L, copy:C)
+    -> (out:Result<(),String>)
+    where L:FnOnce(&'static str)->Result<P,String>,
+          C:FnOnce(P,transport::ArchiveIdentity,transport::ExecutableIdentity,&'a str)->Result<(),String>,
+    requires member matches Some(m) && member_error(asset,m).is_none()
+            ==> locate.requires(("executable.tar",)),
+        forall|m:BuildMember<'a>,p:P,a:transport::ArchiveIdentity,e:transport::ExecutableIdentity|
+            member == Some(m) && member_error(asset,m).is_none() && #[trigger] declared_pair(m,a,e)
+            && #[trigger] locate.ensures(("executable.tar",),Ok(p)) ==> copy.requires((p,a,e,m.file.path)),
+    ensures match member {
+        None => out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing build asset identities"@,
+        Some(m) => match member_error(asset,m) {
+            Some(reason) => out matches Err(e) && e@ == reason@,
+            None => (out matches Err(err) && locate.ensures(("executable.tar",),Err(err)))
+                || exists|p:P,a:transport::ArchiveIdentity,e:transport::ExecutableIdentity|
+                    #[trigger] locate.ensures(("executable.tar",),Ok(p)) && #[trigger] declared_pair(m,a,e)
+                    && copy.ensures((p,a,e,m.file.path),out),
+        },
+    },
+{
+    let Some(m) = member else {
+        return Err("E_RELEASE_RECEIPT: missing build asset identities".to_string());
+    };
+    if m.count != 1 || !delivery::text_fields(&[(m.key,asset)])
+        || !staging::selected_source(m.path,m.file.path,m.file.clear) {
+        return Err("E_RELEASE_RECEIPT: build asset membership/path differs".to_string());
+    }
+    let executable = transport::decode_executable(m.file.digest,m.file.size,m.file.mode)?;
+    if !delivery::text_fields(&[(m.archive,"executable.tar")]) {
+        return Err("E_RELEASE_RECEIPT: invalid executable transport declaration".to_string());
+    }
+    let hash = match m.digest {
+        Some(h) if !h.is_empty() => h,
+        _ => return Err("E_RELEASE_RECEIPT: missing sha256".to_string()),
+    };
+    if !delivery::valid_digest(hash) {
+        return Err("E_RELEASE_RECEIPT: invalid executable transport declaration".to_string());
+    }
+    let Some(size) = m.size else {
+        return Err("E_RELEASE_RECEIPT: missing executable archive size".to_string());
+    };
+    let archive = transport::ArchiveIdentity { sha256:hash.to_string(), size };
+    assert(declared_pair(m,archive,executable));
+    let path = locate("executable.tar")?;
+    copy(path,archive,executable,m.file.path)
+}
+
 /// Needs and receipt reading must apply the same rule. An artifact id in a
 /// local selection is a content digest; only a GitHub id has decimal syntax.
 pub(crate) fn compatible(result: &DependencyResult, selected: &str, parent: &str,
@@ -744,7 +850,7 @@ use crate::verified_recipe::delivery::valid_digest as digest;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     recipe::{Loaded, Scope, Unit},
-    verified_recipe as policy,
+    staging, transport, verified_recipe as policy,
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -1218,7 +1324,7 @@ pub struct Imported {
 
 /// 所选原回执和 tar 共用一条消费路径；不另造未经回执校验的导入入口。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 683966ad1293df716a339ecc7b7e4619a5e13022c4510f34bb23306fb3790d46 Read and import the selected build bytes into the staging directory.
+// verus-boundary 5fed6fee49fd5c8e3bb8d9d46342a3f0b9a67aa15f44c456d9752ea48f132a07 Project the selected JSON and plan, supply the reader and archive IO, then serialize the imported lineage.
 pub fn import_build(
     loaded: &Loaded,
     root: &Path,
@@ -1227,40 +1333,33 @@ pub fn import_build(
     unit: &Unit,
     selection: &Selection,
 ) -> Result<Imported, String> {
-    let Unit::Build { asset, .. } = unit else {
-        return Err(error("selected executable producer is not a build unit"));
-    };
-    let verified = read(loaded, root, context, parent, unit, selection)?;
+    let (asset, verified) = read_build(unit, |selected| {
+        read(loaded, root, context, parent, selected, selection)
+    })?;
     let declared = &verified.receipt["assets"];
-    let members = declared
-        .as_object()
-        .ok_or_else(|| error("missing build asset identities"))?;
-    let source = &loaded.plan.assets[asset];
-    if members.len() != 1
-        || !members.contains_key(asset)
-        || declared[asset]["path"] != *source
-        || declared[asset].get("error") != Some(&Value::Null)
-    {
-        return Err(error("build asset membership/path differs"));
-    }
     let identity = &declared[asset];
-    let executable = crate::transport::ExecutableIdentity::from_receipt(identity)?;
     let transport = &verified.receipt["transport"];
-    if transport["path"] != "executable.tar" || !digest(text(transport, "sha256")?) {
-        return Err(error("invalid executable transport declaration"));
-    }
-    let archive = crate::transport::ArchiveIdentity {
-        sha256: text(transport, "sha256")?.into(),
-        size: transport["size"]
-            .as_u64()
-            .ok_or_else(|| error("missing executable archive size"))?,
-    };
-    let file = no_symlink_parents(&verified.directory, "executable.tar")?;
-    crate::transport::import(&file, &archive, &executable, root, source)?;
+    let member = declared.as_object().map(|members| BuildMember {
+        count: members.len(),
+        key: members.keys().next().map(String::as_str),
+        path: identity["path"].as_str(),
+        file: staged_file(&loaded.plan.assets[asset], identity),
+        archive: transport["path"].as_str(),
+        digest: transport["sha256"].as_str(),
+        size: transport["size"].as_u64(),
+    });
+    import_member(
+        asset,
+        member,
+        |name| no_symlink_parents(&verified.directory, name),
+        |file, archive, executable, source| {
+            transport::import(&file, &archive, &executable, root, source).map(|_| ())
+        },
+    )?;
     let lineage = json!({"receipt_sha256":verified.sha256,"transport":transport,"identity":identity,"selection":selection});
     Ok(Imported {
         original: verified,
-        asset: asset.clone(),
+        asset: asset.to_owned(),
         lineage,
     })
 }

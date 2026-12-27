@@ -2763,6 +2763,43 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn executable_receipt_rejects_the_first_bad_field_before_narrowing() {
+    use chrono_host_release::transport::ExecutableIdentity;
+    let hash = "0".repeat(64);
+    let valid = json!({"sha256":hash,"size":0,"mode":0o7777});
+    assert_eq!(
+        ExecutableIdentity::from_receipt(&valid).unwrap(),
+        ExecutableIdentity {
+            sha256: hash.clone(),
+            size: 0,
+            mode: 0o7777
+        }
+    );
+    for (value, reason) in [
+        (
+            json!({"sha256":"F".repeat(64)}),
+            "invalid executable digest",
+        ),
+        (json!({"sha256":hash,"size":-1}), "invalid executable size"),
+        (json!({"sha256":hash,"size":0}), "invalid executable mode"),
+        (
+            json!({"sha256":hash,"size":0,"mode":0o10001}),
+            "invalid executable mode",
+        ),
+        (
+            json!({"sha256":hash,"size":0,"mode":0o644}),
+            "missing executable mode",
+        ),
+    ] {
+        assert_eq!(
+            ExecutableIdentity::from_receipt(&value).unwrap_err(),
+            format!("E_RELEASE_TRANSPORT: {reason}")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_fingerprint_projects_only_matching_proxies_to_their_own_active_compiler() {
     use chrono_host_release::receipt::Verified;
     let identity = |h: &str, size: u64, mode: u32| json!({"sha256":h,"size":size,"mode":mode});
@@ -2941,7 +2978,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             );
             build["build"] = json!(target);
             calls.push(build);
-        } else if dir != "mixed" && dir != "verifier" {
+        } else if dir != "mixed" && dir != "verifier" && !dir.starts_with("import-") {
             let mut tracking = call(
                 "git",
                 &[
@@ -3418,6 +3455,108 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             fs::read(root.join("complete").join(path)).unwrap(),
             format!("out/{asset}").as_bytes()
         );
+    }
+
+    // The ordinary reader must reject the second original before Git or a
+    // replacement. Keep the first accepted asset, and rebind the local digest
+    // except when testing that the outer receipt check takes precedence.
+    let build = root.join("second-out/receipt.json");
+    let original = fs::read(&build).unwrap();
+    let second_receipt: Value = serde_json::from_slice(&original).unwrap();
+    let imported = &published["assets"]["other"];
+    assert_eq!(imported["receipt_sha256"], digest(&original));
+    assert_eq!(imported["identity"], second_receipt["assets"]["other"]);
+    assert_eq!(imported["transport"], second_receipt["transport"]);
+    assert_eq!(imported["selection"], published["selected"]["second"]);
+    let target = root.join("out/other");
+    let prior = fs::read(&target).unwrap();
+    let membership = "E_RELEASE_RECEIPT: build asset membership/path differs";
+    let declaration = "E_RELEASE_RECEIPT: invalid executable transport declaration";
+    for (dir, expected) in [
+        (
+            "import-pin",
+            "E_RELEASE_RECEIPT: selected local original receipt digest mismatch",
+        ),
+        (
+            "import-map",
+            "E_RELEASE_RECEIPT: missing build asset identities",
+        ),
+        ("import-extra", membership),
+        ("import-error", membership),
+        ("import-path", membership),
+        (
+            "import-mode",
+            "E_RELEASE_TRANSPORT: invalid executable mode",
+        ),
+        ("import-name", declaration),
+        ("import-empty", "E_RELEASE_RECEIPT: missing sha256"),
+        ("import-hash", declaration),
+        (
+            "import-size",
+            "E_RELEASE_RECEIPT: missing executable archive size",
+        ),
+        (
+            "import-bytes",
+            "E_RELEASE_TRANSPORT: selected executable archive mismatch",
+        ),
+    ] {
+        let mut changed = second_receipt.clone();
+        match dir {
+            "import-pin" | "import-map" => changed["assets"] = Value::Null,
+            "import-extra" => changed["assets"]["extra"] = json!({}),
+            "import-error" => {
+                assert_eq!(
+                    changed["assets"]["other"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("error"),
+                    Some(Value::Null)
+                );
+            }
+            "import-path" => {
+                changed["assets"]["other"]["path"] = json!("out/tool");
+                changed["assets"]["other"]["size"] = Value::Null;
+            }
+            "import-mode" => {
+                changed["assets"]["other"]["mode"] = json!((1_u64 << 32) + 0o755);
+                changed["transport"] = Value::Null;
+            }
+            "import-name" => changed["transport"] = json!({"path":"other.tar"}),
+            "import-empty" => changed["transport"]["sha256"] = json!(""),
+            "import-hash" => {
+                changed["transport"]["sha256"] = json!("A".repeat(64));
+                changed["transport"]["size"] = Value::Null;
+            }
+            "import-size" => changed["transport"]["size"] = json!("0"),
+            "import-bytes" => changed["transport"]["sha256"] = json!("0".repeat(64)),
+            _ => unreachable!(),
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let mut inputs = selected.clone();
+        if dir != "import-pin" {
+            inputs["second"]["outputs"]["artifact_id"] = json!(digest(&bytes));
+        }
+        let job = if dir == "import-error" {
+            inputs.as_object_mut().unwrap().remove("verify");
+            "verify"
+        } else {
+            "collect"
+        };
+        fs::write(&build, &bytes).unwrap();
+        fs::write(&target, b"previous").unwrap();
+        let (rejected, _) = run(job, dir, &inputs, "0", 2, false);
+        fs::write(&build, &original).unwrap();
+        assert_eq!(fs::read(&build).unwrap(), original);
+        assert_eq!(
+            rejected["failure"]["phase"], "selected-build:second",
+            "{dir}"
+        );
+        assert_eq!(rejected["failure"]["message"], expected, "{dir}");
+        assert_eq!(rejected["assets"]["tool"], published["assets"]["tool"]);
+        assert!(rejected["assets"].get("other").is_none());
+        assert!(rejected.get("consumer_staging").is_none());
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        fs::write(&target, &prior).unwrap();
     }
 
     // Rebind the outer receipt in all cases. Only changed-selection also
