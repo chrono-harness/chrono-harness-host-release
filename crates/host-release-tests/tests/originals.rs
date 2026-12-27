@@ -942,6 +942,20 @@ fn receipt_recomputes_mixed_dependencies_before_reading_frontend_metadata() {
         receipt.clone(),
         "missing original frontend metadata reference",
     );
+    // The caller has no source fields. The reference and the retained
+    // bytes must both pass before looking for a commit or starting a query.
+    let mut declared = receipt.clone();
+    declared["frontend_input"] = original("other.json", b"{}");
+    check(
+        &rows,
+        declared.clone(),
+        "missing original frontend metadata reference",
+    );
+    fs::create_dir(dir.join("frontend")).unwrap();
+    declared["frontend_input"] = original("frontend/frontend.json", b"{}");
+    check(&rows, declared.clone(), "missing source_commit");
+    fs::write(dir.join("frontend/frontend.json"), b"[]").unwrap();
+    check(&rows, declared, "original process/input bytes changed");
     let mut wrong = receipt.clone();
     wrong["frontend_selection"]["artifact_id"] = json!("14");
     check(
@@ -14238,7 +14252,7 @@ mod preview_native {
             calls.push(json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
                 "stdin":{"operation":"retained","profile":PROFILE,"platform":{"system":"Linux","machine":"x64"},
                 "source":source,"report":"{}","directory":front,"revision":{"commit":commit,"tree":tree}},
-                "stdout":summary.to_string(),"stderr":"failed query\n","exit":if fault=="query" {7} else {0}}));
+                "stdout":summary.to_string(),"stderr":"failed query\n","exit":if matches!(fault,"query"|"frontend-digest-query") {7} else {0}}));
         }
         let mut needs = json!({(producer):{"result":"success","outputs":{"artifact_id":"33","run_id":run,"attempt":"1"}}});
         let mut record = json!({"schema":"chrono-release-unit/v1","status":"passed","failure":null,
@@ -14349,6 +14363,29 @@ mod preview_native {
             processes.last_mut().unwrap()["operation"] = json!("check");
         }
         match (build, fault) {
+            (true, "frontend-alias") => {
+                // Leave the canonical manifest intact. The other file has
+                // identical bytes, size and digest but is not the reference.
+                record["frontend_input"] =
+                    store(&dir, "other.json", manifest.to_string().as_bytes());
+            }
+            (true, "frontend-digest" | "frontend-digest-query") => {
+                record["frontend_input"]["sha256"] = json!("0".repeat(64));
+            }
+            (false, "frontend-mode" | "frontend-mode-tools") => {
+                // Both files remain executable. Only one read bit differs.
+                let mut changed = manifest;
+                let mode = changed["executable"]["mode"].as_u64().unwrap();
+                changed["executable"]["mode"] = json!(mode ^ 0o004);
+                record["frontend_input"] = store(
+                    &dir,
+                    "frontend/frontend.json",
+                    changed.to_string().as_bytes(),
+                );
+                if fault == "frontend-mode-tools" {
+                    record["execution_tools"] = Value::Null;
+                }
+            }
             (true, "extra-tool") => {
                 record["execution_tools"]["extra"] = tools["git"].clone();
                 record["toolchain"]["tools"]["extra"] = tools["git"].clone();
@@ -14585,6 +14622,32 @@ mod preview_native {
         }
     }
 
+    #[test]
+    fn previous_frontend_requires_its_original_before_query_and_its_producer_before_tools() {
+        let changed = "original process/input bytes changed";
+        let different = "original unit producer differs from selected frontend";
+        for (fault, first, calls) in [
+            (
+                "frontend-alias",
+                "missing original frontend metadata reference",
+                "9",
+            ),
+            ("frontend-digest", changed, "9"),
+            ("frontend-digest-query", changed, "9"),
+            ("frontend-mode", different, "11"),
+            ("frontend-mode-tools", different, "11"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (request, _) = prior_receipts(&root, fault);
+            rejected(
+                &root,
+                &request,
+                &format!("E_RELEASE_RECEIPT: {first}"),
+                calls,
+            );
+        }
+    }
     #[test]
     fn previous_units_require_exact_tools_and_only_declared_compilers() {
         for (fault, first, calls) in [

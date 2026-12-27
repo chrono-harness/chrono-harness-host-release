@@ -15,6 +15,8 @@ use super::{
     recipe::{StageRow, Unit},
     same_text, selected_producer, staging, template_plan, transport,
 };
+#[cfg(verus_keep_ghost)]
+use super::{bootstrap::SourceObservation, frontend};
 #[cfg(not(verus_keep_ghost))]
 use crate::recipe::check_rows;
 #[cfg(not(verus_keep_ghost))]
@@ -22,6 +24,8 @@ use crate::verified_recipe::{
     DependencyResult, delivery, execution, producer_lineage, same_text, selected_producer,
     template_plan,
 };
+#[cfg(not(verus_keep_ghost))]
+use crate::{bootstrap::SourceObservation, frontend};
 
 verus! {
 /// Only the selected build may supply an executable. Preserve a reader
@@ -287,6 +291,123 @@ pub(crate) fn check_record<'a,T,E,R,D,A>(actual: &Producer, selected: &Producer,
     check_originals(rows,exit,read)?;
     dependencies()?;
     invocation()
+}
+
+pub(crate) open spec fn source_error(commit:Option<&str>, tree:Option<&str>) -> Option<&'static str> {
+    if commit.is_none() || commit.unwrap()@.len() == 0 {
+        Some("E_RELEASE_RECEIPT: missing source_commit")
+    } else if tree.is_none() || tree.unwrap()@.len() == 0 {
+        Some("E_RELEASE_RECEIPT: missing source_tree")
+    } else { None }
+}
+
+pub(crate) open spec fn frontend_revision(commit:Option<&str>,tree:Option<&str>,s:SourceObservation) -> bool {
+    source_error(commit,tree).is_none() && frontend::field(&s.commit) == Some(commit.unwrap()@)
+        && frontend::field(&s.tree) == Some(tree.unwrap()@) && s.dirty == Some(false) && s.error.is_none()
+}
+
+/// The frontend must describe the same clean checkout as this unit, including
+/// a retained unit built at an older revision. Check commit before tree.
+pub(crate) fn frontend_source(commit:Option<&str>,tree:Option<&str>) -> (out:Result<SourceObservation,String>)
+    ensures match source_error(commit,tree) {
+        Some(reason) => out matches Err(e) && e@ == reason@,
+        None => out matches Ok(s) && frontend_revision(commit,tree,s),
+    },
+{
+    let revision = match commit {
+        Some(c) if !c.is_empty() => c.to_string(),
+        _ => return Err("E_RELEASE_RECEIPT: missing source_commit".to_string()),
+    };
+    let snapshot = match tree {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => return Err("E_RELEASE_RECEIPT: missing source_tree".to_string()),
+    };
+    Ok(SourceObservation { commit:Some(revision), tree:Some(snapshot), dirty:Some(false), error:None })
+}
+
+/// An unselected frontend requires no IO. For a selected one, authenticate
+/// the referenced bytes before looking up its declaration or running a query.
+pub(crate) fn frontend_manifest<'a,S,T,D,R,L,V>(
+    agrees:bool, selected:Option<&'a S>, reference:(&'a T,Option<&str>),
+    commit:Option<&str>, tree:Option<&str>, read:R, lookup:L, validate:V)
+    -> (out:Result<Option<T>,String>)
+    where R:FnOnce(&'a T)->Result<(),String>, L:FnOnce(&'a S)->Result<D,String>,
+        V:FnOnce(&'static str,D,SourceObservation,&'a S)->Result<T,String>,
+    requires
+        agrees && selected.is_some() && delivery::text_pair((reference.1,"frontend/frontend.json"))
+            ==> read.requires((reference.0,)),
+        agrees && selected.is_some() && delivery::text_pair((reference.1,"frontend/frontend.json"))
+            && read.ensures((reference.0,),Ok(())) ==> lookup.requires((selected.unwrap(),)),
+        forall|d:D,s:SourceObservation| agrees && selected.is_some()
+            && delivery::text_pair((reference.1,"frontend/frontend.json"))
+            && read.ensures((reference.0,),Ok(())) && #[trigger] lookup.ensures((selected.unwrap(),),Ok(d))
+            && #[trigger] frontend_revision(commit,tree,s)
+            ==> validate.requires(("frontend",d,s,selected.unwrap())),
+    ensures if !agrees {
+        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected dependencies differ from original current input"@
+    } else if selected.is_none() {
+        out == Ok(None)
+    } else if !delivery::text_pair((reference.1,"frontend/frontend.json")) {
+        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original frontend metadata reference"@
+    } else {
+        (out matches Err(e) && read.ensures((reference.0,),Err(e))) ||
+        (read.ensures((reference.0,),Ok(())) && (
+            (out matches Err(e) && lookup.ensures((selected.unwrap(),),Err(e))) ||
+            exists|d:D| #[trigger] lookup.ensures((selected.unwrap(),),Ok(d)) && match source_error(commit,tree) {
+                Some(reason) => out matches Err(e) && e@ == reason@,
+                None => exists|s:SourceObservation| #[trigger] frontend_revision(commit,tree,s)
+                    && match out {
+                        Err(e) => validate.ensures(("frontend",d,s,selected.unwrap()),Err(e)),
+                        Ok(m) => m.is_some() && validate.ensures(("frontend",d,s,selected.unwrap()),Ok(m.unwrap())),
+                    },
+            }
+        ))
+    },
+{
+    if !agrees {
+        return Err("E_RELEASE_RECEIPT: selected dependencies differ from original current input".to_string());
+    }
+    let Some(front) = selected else { return Ok(None); };
+    if !delivery::text_fields(&[(reference.1,"frontend/frontend.json")]) {
+        return Err("E_RELEASE_RECEIPT: missing original frontend metadata reference".to_string());
+    }
+    read(reference.0)?;
+    let declared = lookup(front)?;
+    assert(lookup.ensures((front,),Ok(declared)));
+    let source = frontend_source(commit,tree)?;
+    assert(frontend_revision(commit,tree,source));
+    Ok(Some(validate("frontend",declared,source,front)?))
+}
+
+/// Decode the executable from the validated manifest first. Only then
+/// read the producer from the unit context, never from the manifest itself.
+pub(crate) fn bind_frontend<T,F>(checked:Result<Option<T>,String>,context:&T,decode:F)
+    -> (out:Result<(),String>)
+    where F:Fn(&T,&'static str)->Result<transport::ExecutableIdentity,String>,
+    requires
+        forall|m:T| checked == Ok(Some(m)) ==> #[trigger] decode.requires((&m,"executable")),
+        forall|m:T,id:transport::ExecutableIdentity| checked == Ok(Some(m))
+            && #[trigger] decode.ensures((&m,"executable"),Ok(id)) ==> decode.requires((context,"producer")),
+    ensures match checked {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(()),
+        Ok(Some(m)) => (out matches Err(e) && decode.ensures((&m,"executable"),Err(e))) ||
+            exists|expected:transport::ExecutableIdentity| #[trigger] decode.ensures((&m,"executable"),Ok(expected)) && (
+                (out matches Err(e) && decode.ensures((context,"producer"),Err(e))) ||
+                exists|actual:transport::ExecutableIdentity| #[trigger] decode.ensures((context,"producer"),Ok(actual))
+                    && if frontend::executable_matches(&actual,&expected) { out == Ok(()) } else {
+                        out matches Err(e) && e@ == "E_RELEASE_RECEIPT: original unit producer differs from selected frontend"@
+                    }),
+    },
+{
+    let Some(manifest) = checked? else { return Ok(()); };
+    let expected = decode(&manifest,"executable")?;
+    assert(decode.ensures((&manifest,"executable"),Ok(expected)));
+    let actual = decode(context,"producer")?;
+    if !frontend::same(&actual,&expected) {
+        return Err("E_RELEASE_RECEIPT: original unit producer differs from selected frontend".to_string());
+    }
+    Ok(())
 }
 
 /// The action binding is checked before looking for a Rust declaration.
@@ -2262,7 +2383,7 @@ pub fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a9656ff8deaf0a184a1e94926427b9266c31c77f383bc113ad55b77c97e924e6 Supply process fields, trimmed UTF-8 or raw streams and recipe lookups to check_record, tools, phase, check_source, source_call, verify_toolchain and unit_call.
+// verus-boundary 9a36c9236df4c9edf211f08b54e3f5c58e5704a2b88ac6a5a118a524fcc532b2 Supply process fields, trimmed UTF-8 or raw streams and recipe lookups to check_record, frontend_manifest, bind_frontend, tools, phase, check_source, source_call, verify_toolchain and unit_call.
 pub(crate) fn read_at(
     loaded: &Loaded,
     directory: PathBuf,
@@ -2344,51 +2465,28 @@ pub(crate) fn read_at(
             };
             let selected =
                 select_retained(loaded, Scope::Unit(unit.id()), &lineage, &input, &origins)?;
-            if !selection_matches(
+            let agrees = selection_matches(
                 &receipt["selected"],
                 &json!(selected.units),
                 &receipt["frontend_selection"],
                 || json!(selected.frontend),
-            ) {
-                return Err(error(
-                    "selected dependencies differ from original current input",
-                ));
-            }
-            if let Some(frontend) = &selected.frontend {
-                if !delivery::text_fields(&[(
-                    receipt["frontend_input"]["path"].as_str(),
-                    "frontend/frontend.json",
-                )]) {
-                    return Err(error("missing original frontend metadata reference"));
-                }
-                original(&directory, &receipt["frontend_input"])?;
-                let declared = crate::frontend::declaration(loaded, frontend)?;
-                let source = crate::bootstrap::SourceObservation {
-                    commit: Some(text(context, "source_commit")?.into()),
-                    tree: Some(text(context, "source_tree")?.into()),
-                    dirty: Some(false),
-                    error: None,
-                };
-                let manifest =
-                    validate_frontend(&directory.join("frontend"), declared, &source, frontend)?;
-                let expected =
-                    crate::transport::ExecutableIdentity::from_receipt(&manifest["executable"])?;
-                let actual =
-                    crate::transport::ExecutableIdentity::from_receipt(&context["producer"])?;
-                if !policy::same_executable(
-                    &actual.sha256,
-                    actual.size,
-                    actual.mode,
-                    &expected.sha256,
-                    expected.size,
-                    expected.mode,
-                ) {
-                    return Err(error(
-                        "original unit producer differs from selected frontend",
-                    ));
-                }
-            }
-            Ok(())
+            );
+            let reference = &receipt["frontend_input"];
+            let checked = frontend_manifest(
+                agrees,
+                selected.frontend.as_ref(),
+                (reference, reference["path"].as_str()),
+                context["source_commit"].as_str(),
+                context["source_tree"].as_str(),
+                |input| original(&directory, input).map(|_| ()),
+                |front| frontend::declaration(loaded, front),
+                |relative, declared, source, front| {
+                    validate_frontend(&directory.join(relative), declared, &source, front)
+                },
+            );
+            bind_frontend(checked, context, |record, key| {
+                transport::ExecutableIdentity::from_receipt(&record[key])
+            })
         },
         || {
             let (identities, groups) = tools(loaded, unit, &receipt, rows)?;

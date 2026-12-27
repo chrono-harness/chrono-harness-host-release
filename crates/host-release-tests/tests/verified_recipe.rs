@@ -4131,6 +4131,107 @@ fn receipt_earlier_stream_precedes_later_failed_exit() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn absent_or_wrong_frontend_never_opens_an_original() {
+    use policy::{bootstrap::SourceObservation,receipt::frontend_manifest};
+    proof { reveal_strlit("frontend/frontend.json"); reveal_strlit("other.json"); }
+    let never = |_:&u8| -> (r:Result<(),String>) requires false { Ok(()) };
+    let no_query = |_:&'static str,_:(),_:SourceObservation,_:&u8| -> (r:Result<u8,String>)
+        requires false { Ok(0u8) };
+    let changed = frontend_manifest(false,None,(&3u8,None),None,None,never,never,no_query);
+    let absent = frontend_manifest(true,None,(&3u8,None),None,None,never,never,no_query);
+    let missing = frontend_manifest(true,Some(&1u8),(&3u8,None),None,None,never,never,no_query);
+    let alias = frontend_manifest(true,Some(&1u8),(&3u8,Some("other.json")),None,None,never,never,no_query);
+    assert(changed matches Err(e) && e@ == "E_RELEASE_RECEIPT: selected dependencies differ from original current input"@);
+    assert(absent == Ok(None));
+    assert(missing matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original frontend metadata reference"@);
+    assert(alias matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing original frontend metadata reference"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn frontend_original_then_declaration_then_revision() {
+    use policy::{bootstrap::SourceObservation,receipt::frontend_manifest};
+    proof { reveal_strlit(""); reveal_strlit("c"); }
+    let input = (&4u8,Some("frontend/frontend.json"));
+    let chosen = Some(&9u8);
+    let read = |p:&u8| -> (r:Result<(),String>) requires *p == 4 ensures r == Ok(()) { Ok(()) };
+    let lookup = |s:&u8| -> (r:Result<(),String>) requires *s == 9 ensures r == Ok(()) { Ok(()) };
+    let never = |_:&'static str,_:(),_:SourceObservation,_:&u8| -> (r:Result<u8,String>)
+        requires false { Ok(0u8) };
+    let damaged = frontend_manifest(true,chosen,input,None,None,
+        |_:&u8| -> (r:Result<(),String>) ensures r matches Err(e) && e@ == "bytes"@ { Err("bytes".to_string()) },
+        |_:&u8| -> (r:Result<(),String>) requires false { Ok(()) },never);
+    let unknown = frontend_manifest(true,chosen,input,None,None,read,
+        |_:&u8| -> (r:Result<(),String>) ensures r matches Err(e) && e@ == "job"@ { Err("job".to_string()) },never);
+    let commit = frontend_manifest(true,chosen,input,Some(""),None,read,lookup,never);
+    let tree = frontend_manifest(true,chosen,input,Some("c"),Some(""),read,lookup,never);
+    assert(damaged matches Err(e) && e@ == "bytes"@);
+    assert(unknown matches Err(e) && e@ == "job"@);
+    assert(commit matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing source_commit"@);
+    assert(tree matches Err(e) && e@ == "E_RELEASE_RECEIPT: missing source_tree"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn frontend_validation_gets_the_selected_revision_and_forwards_its_result(fail:bool) {
+    use policy::{bootstrap::SourceObservation,receipt::frontend_manifest};
+    proof { reveal_strlit("commit"); reveal_strlit("tree"); }
+    let out = frontend_manifest(true,Some(&9u8),(&4u8,Some("frontend/frontend.json")),Some("commit"),Some("tree"),
+        |r:&u8| -> (v:Result<(),String>) requires *r == 4 ensures v == Ok(()) { Ok(()) },
+        |s:&u8| -> (v:Result<u8,String>) requires *s == 9 ensures v == Ok(17u8) { Ok(17u8) },
+        |dir:&'static str,declared:u8,source:SourceObservation,job:&u8| -> (v:Result<u8,String>)
+            requires dir@ == "frontend"@ && declared == 17 && *job == 9,
+                source.commit matches Some(c) && c@ == "commit"@,
+                source.tree matches Some(t) && t@ == "tree"@,
+                source.dirty == Some(false) && source.error.is_none(),
+            ensures if fail { v matches Err(e) && e@ == "query"@ } else { v == Ok(31u8) }
+            { if fail { Err("query".to_string()) } else { Ok(31u8) } });
+    if fail { assert(out matches Err(e) && e@ == "query"@); }
+    else { assert(out == Ok(Some(31u8))); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn frontend_validation_and_manifest_errors_precede_unit_decoding() {
+    use policy::{receipt::bind_frontend,transport::ExecutableIdentity};
+    let never = |_:&u8,_:&'static str| -> (r:Result<ExecutableIdentity,String>)
+        requires false { Err("late".to_string()) };
+    let absent = bind_frontend(Ok(None),&2u8,never);
+    let failed = bind_frontend(Err("query".to_string()),&2u8,never);
+    let malformed = bind_frontend(Ok(Some(1u8)),&2u8,
+        |v:&u8,key:&'static str| -> (r:Result<ExecutableIdentity,String>)
+            requires *v == 1 && key@ == "executable"@
+            ensures r matches Err(e) && e@ == "manifest"@
+            { Err("manifest".to_string()) });
+    assert(absent == Ok(()));
+    assert(failed matches Err(e) && e@ == "query"@);
+    assert(malformed matches Err(e) && e@ == "manifest"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn frontend_binding_compares_both_records_and_all_three_fields(changed:u8) {
+    use policy::{receipt::bind_frontend,transport::ExecutableIdentity};
+    proof { reveal_strlit("ok"); reveal_strlit("other"); }
+    let out = bind_frontend(Ok(Some(1u8)),&2u8,
+        |v:&u8,key:&'static str| -> (r:Result<ExecutableIdentity,String>)
+            requires (*v == 1 && key@ == "executable"@) || (*v == 2 && key@ == "producer"@)
+            ensures if *v == 2 && changed == 4 { r matches Err(e) && e@ == "producer"@ }
+                else { r matches Ok(id)
+                    && id.sha256@ == (if *v == 2 && changed == 1 { "other"@ } else { "ok"@ })
+                    && id.size == (if *v == 2 && changed == 2 { 5u64 } else { 4u64 })
+                    && id.mode == (if *v == 2 && changed == 3 { 489u32 } else { 493u32 }) }
+        {
+            if *v == 2 && changed == 4 { return Err("producer".to_string()); }
+            Ok(ExecutableIdentity {
+                sha256:if *v == 2 && changed == 1 { "other".to_string() } else { "ok".to_string() },
+                size:if *v == 2 && changed == 2 { 5 } else { 4 },
+                mode:if *v == 2 && changed == 3 { 489 } else { 493 },
+            })
+        });
+    if changed == 4 { assert(out matches Err(e) && e@ == "producer"@); }
+    else if 1 <= changed && changed <= 3 {
+        assert(out matches Err(e) && e@ == "E_RELEASE_RECEIPT: original unit producer differs from selected frontend"@);
+    } else { assert(out == Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn tool_selection_preserves_presence_before_member_checks() {
     use policy::receipt::tool_source;
     proof { reveal_strlit("check"); reveal_strlit("other"); }
