@@ -2957,15 +2957,35 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 child["exit"] = json!(23);
                 child["stderr"] = json!("child error");
             }
+            if matches!(dir, "transport" | "child-transport") {
+                child["failure"] = json!("lost stream");
+            }
             if dir != "replaced" && !dir.starts_with("changed-") {
                 calls.push(child);
             }
         }
-        if expected == 0 {
-            let [id, tree, clean] = git();
+        if expected == 0 || dir.starts_with("final-") {
+            let [mut id, mut tree, mut clean] = git();
+            match dir {
+                "final-tree" => tree["stdout"] = json!("c".repeat(40)),
+                "final-commit" => id["stdout"] = json!("c".repeat(40)),
+                "final-dirty" => clean["stdout"] = json!(" M Cargo.toml\n"),
+                "final-error" => {
+                    clean["stdout"] = json!(" M Cargo.toml\n");
+                    id["stdout"] = json!("changed");
+                    tree["exit"] = json!(17);
+                }
+                _ => {
+                    id["stdout"] = json!(format!(" {source}\n"));
+                    tree["stdout"] = json!(format!("{}\n", tree["stdout"].as_str().unwrap()));
+                }
+            }
             calls.extend([clean, id, tree]);
         }
-        let mut script = json!({"job":job,"units":calls});
+        let path =
+            std::env::join_paths([root.join("first"), root.clone(), root.join("last")]).unwrap();
+        let path = path.to_str().unwrap();
+        let mut script = json!({"job":job,"units":calls,"unit_path":path});
         script[json!(["execution-methods"]).to_string()] =
             json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
@@ -2978,6 +2998,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             ("CHRONO_RELEASE_JOB", job),
             ("CHRONO_RELEASE_DEPENDENCIES", &deps),
             ("CARGO_INCREMENTAL", incremental),
+            ("PATH", path),
         ];
         let mut args = vec![dir];
         if job == "collect" {
@@ -3077,6 +3098,72 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
     snapshots(&ok, "verification", true);
     selected["verify"] = verify;
+    for (dir, code) in [("transport", 2), ("child-transport", 23)] {
+        let (receipt, _) = run("collect", dir, &selected, "0", code, false);
+        snapshots(&receipt, "package", true);
+        assert_eq!(receipt["failure"]["phase"], "package");
+        assert_eq!(
+            receipt["secondary_failures"],
+            json!([{
+                "phase":"package","component":"original process transport","message":"lost stream"
+            }])
+        );
+        let child = receipt["processes"].as_array().unwrap().last().unwrap();
+        assert_eq!(child["phase"], "package");
+        assert_eq!(child["observation"]["failure"], "lost stream");
+        if code == 23 {
+            assert_eq!(child["exit_code"], 23);
+            let argv: Vec<String> = serde_json::from_value(child["argv"].clone()).unwrap();
+            assert_eq!(
+                receipt["failure"]["message"],
+                format!("E_RELEASE_EXECUTION: original package process exited 23: {argv:?}")
+            );
+        } else {
+            assert_eq!(child["exit_code"], 0);
+            assert_eq!(receipt["failure"]["exit_code"], Value::Null);
+            assert_eq!(
+                receipt["failure"]["message"],
+                "E_RELEASE_EXECUTION: original process or output transport failed"
+            );
+        }
+        assert!(receipt.get("package").is_none());
+    }
+    for dir in ["final-tree", "final-commit", "final-dirty", "final-error"] {
+        let child = dir == "final-error";
+        let (receipt, _) = run(
+            "collect",
+            dir,
+            &selected,
+            "0",
+            if child { 17 } else { 2 },
+            false,
+        );
+        assert!(receipt["package"].is_object());
+        let rows = receipt["processes"].as_array().unwrap();
+        let phases: Vec<_> = rows[rows.len() - 3..]
+            .iter()
+            .map(|r| r["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(phases, ["source-clean-final", "source-final", "tree-final"]);
+        assert_eq!(receipt["failure"]["phase"], "tree-final");
+        if child {
+            assert_eq!(receipt["failure"]["exit_code"], 17);
+            let argv = [
+                root.join("git").to_str().unwrap().to_owned(),
+                "rev-parse".into(),
+                "HEAD^{tree}".into(),
+            ];
+            assert_eq!(
+                receipt["failure"]["message"],
+                format!("E_RELEASE_EXECUTION: original tree-final process exited 17: {argv:?}")
+            );
+        } else {
+            assert_eq!(
+                receipt["failure"]["message"],
+                "E_RELEASE_EXECUTION: fixed release source changed during unit"
+            );
+        }
+    }
     let (failed, _) = run("collect", "failed", &selected, "0", 23, true);
     snapshots(&failed, "package", false);
     assert_eq!(failed["failure"]["phase"], "package");

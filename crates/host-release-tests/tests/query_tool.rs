@@ -308,6 +308,18 @@ fn main() -> ExitCode {
             }
             let timeout: Duration = serde_json::from_value(header["timeout"].clone()).unwrap();
             assert!(!timeout.is_zero() && timeout <= Duration::from_secs(10));
+            if let Some(path) = replies.get("unit_path") {
+                let path = path.as_str().unwrap();
+                let expected = if name == "out/tool" {
+                    // Setup and the preceding Git calls already consumed part of this unit.
+                    assert!(timeout < Duration::from_secs(10));
+                    format!("{}:{path}", root.display())
+                } else {
+                    path.to_owned()
+                };
+                assert_eq!(spec["env"]["PATH"], expected);
+                assert!(spec["env"].get("CHRONO_PROCESS_FDS").is_none());
+            }
             assert_eq!(
                 spec["timeout_seconds"],
                 timeout.as_secs() + u64::from(timeout.subsec_nanos() != 0)
