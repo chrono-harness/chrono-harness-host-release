@@ -26,7 +26,9 @@ use super::{
     delivery as fields, native_delivery as package, process,
     receipt::Field,
     recipe::{self, Unit},
-    requires_rust, same_executable, transport,
+    requires_rust, same_executable,
+    staging::Staging,
+    transport,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{
@@ -50,7 +52,9 @@ pub(crate) enum Event<F,T,S> {
     Read(Unit,Result<(T,Option<F>),String>),
     Check(T,Result<(),String>),
     Record(Unit,T),
-    Stage(Result<S,String>),
+    Select(Result<S,String>),
+    Track(Seq<char>,Seq<Seq<char>>,Result<Vec<u8>,String>),
+    Copy(S,Result<(),String>),
     Dependencies(Result<(),String>),
     Retain(Result<(),String>),
     Observe(S,Seq<char>,Option<Seq<char>>,bool,S),
@@ -87,17 +91,23 @@ pub(crate) trait Pipeline<F,T,S> {
         ensures final(self).log() == old(self).log().push(Event::Record(*unit,item)),
             final(self).selected() == old(self).selected(), final(self).local() == old(self).local();
 
-    fn stage(&mut self) -> (r: Result<S,String>)
-        ensures final(self).log() == old(self).log().push(Event::Stage(r)), final(self).selected()==old(self).selected();
+    fn select_stage(&mut self) -> (r:Result<S,String>)
+        ensures final(self).log() == old(self).log().push(Event::Select(r)), final(self).selected()==old(self).selected();
+    fn tracking(&mut self,phase:&str,args:&[&str]) -> (r:Result<Vec<u8>,String>)
+        ensures final(self).log() == old(self).log().push(Event::Track(phase@,arguments(args@),r)),
+            final(self).selected()==old(self).selected();
+    fn copy(&mut self,stage:&S) -> (r:Result<(),String>)
+        ensures final(self).log() == old(self).log().push(Event::Copy(*stage,r)), final(self).selected()==old(self).selected();
     fn dependencies(&mut self) -> (r: Result<(),String>)
         ensures final(self).log() == old(self).log().push(Event::Dependencies(r)), final(self).selected()==old(self).selected();
     fn retain(&mut self) -> (r: Result<(),String>)
         ensures final(self).log() == old(self).log().push(Event::Retain(r));
 
     fn observe(&mut self, stage:&mut S, phase:&str, op:Option<&str>) -> (ok: bool)
-        ensures final(self).log() == old(self).log().push(Event::Observe(*old(stage),phase@,operation(op),ok,*final(stage)));
+        ensures final(self).log() == old(self).log().push(Event::Observe(*old(stage),phase@,operation(op),ok,*final(stage))),
+            final(self).selected()==old(self).selected();
     fn save(&mut self, stage:&S)
-        ensures final(self).log() == old(self).log().push(Event::Save(*stage));
+        ensures final(self).log() == old(self).log().push(Event::Save(*stage)), final(self).selected()==old(self).selected();
     fn plan(&mut self, op:Option<&str>) -> (r: Result<Vec<String>,String>)
         ensures final(self).log() == old(self).log().push(Event::Plan(operation(op),r));
     fn run(&mut self, phase:&str, args:Vec<String>, op:Option<&str>) -> (r: Result<(),String>)
@@ -280,32 +290,141 @@ fn collect<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],key:Option<F>) 
     io.retain()
 }
 
-pub(crate) open spec fn prepared<F:Field,T,S>(rows:Seq<Unit>, start:Log<F,T,S>,
-    selected:Set<Seq<char>>, local:Option<F>, package:bool, rust:bool,
+pub(crate) open spec fn arguments(args:Seq<&str>) -> Seq<Seq<char>> {
+    Seq::new(args.len(),|i:int| args[i]@)
+}
+
+pub(crate) open spec fn literals(targets:Seq<Seq<char>>) -> Seq<Seq<char>> {
+    seq!["--literal-pathspecs"@,"ls-files"@,"-z"@,"--"@] + targets
+}
+
+pub(crate) fn literal_args<'a>(targets:&[&'a str]) -> (args:Vec<&'a str>)
+    ensures arguments(args@) == literals(arguments(targets@)),
+{
+    let mut args = vec!["--literal-pathspecs","ls-files","-z","--"];
+    let mut i = 0;
+    while i < targets.len()
+        invariant i <= targets.len(), args.len() == i+4,
+            args@[0]@ == "--literal-pathspecs"@, args@[1]@ == "ls-files"@, args@[2]@ == "-z"@, args@[3]@ == "--"@,
+            forall|j:int| 0 <= j < i ==> #[trigger] args@[j+4] == targets@[j],
+        decreases targets.len()-i,
+    {
+        args.push(targets[i]);
+        i += 1;
+    }
+    assert(arguments(args@) =~= literals(arguments(targets@))) by {
+        assert forall|j:int| 0 <= j < args.len() implies
+            #[trigger] arguments(args@)[j] == literals(arguments(targets@))[j] by {
+            if j >= 4 { assert(args@[(j-4)+4] == targets@[j-4]); }
+        }
+    }
+    args
+}
+
+pub(crate) open spec fn tracked<F,T>(start:Log<F,T,Staging>,stage:Staging,
+    end:Log<F,T,Staging>,out:Result<(),String>) -> bool
+{
+    if stage.targets().len() == 0 { end == start && out == Ok(()) }
+    else {
+        exists|read:Result<Vec<u8>,String>| end == #[trigger] start.push(
+            Event::Track("consumer-tracking"@,literals(stage.targets()),read))
+            && match read {
+                Err(e) => out == Err(e),
+                Ok(bytes) => if bytes.len() == 0 { out == Ok(()) }
+                    else { out matches Err(e) && e@ == "E_RELEASE_EXECUTION: release consumer destination is tracked by Git"@ },
+            }
+    }
+}
+
+pub(crate) fn check_targets<F,T,P:Pipeline<F,T,Staging>>(io:&mut P,stage:&Staging) -> (out:Result<(),String>)
+    ensures tracked(old(io).log(),*stage,final(io).log(),out), final(io).selected()==old(io).selected(),
+{
+    let paths = stage.destinations();
+    if paths.is_empty() { return Ok(()); }
+    assert(arguments(paths@) =~= stage.targets());
+    let args = literal_args(&paths);
+    let read = io.tracking("consumer-tracking",&args);
+    assert(io.log() == old(io).log().push(Event::Track("consumer-tracking"@,literals(stage.targets()),read)));
+    if !read?.is_empty() {
+        return Err("E_RELEASE_EXECUTION: release consumer destination is tracked by Git".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn saved_copy<F,T,S>(start:Log<F,T,S>,stage:S,
     end:Log<F,T,S>,out:Result<S,String>) -> bool
 {
+    exists|copied:Result<(),String>,ok:bool,last:S| end == #[trigger] start.push(Event::Copy(stage,copied))
+        .push(Event::Observe(stage,"staged"@,None,ok,last)).push(Event::Save(last)) &&
+        match copied {
+            Err(e) => out == Err(e),
+            Ok(()) => if ok { out == Ok(last) }
+                else { out matches Err(e) && e@ == "E_RELEASE_EXECUTION: release staging identity mismatch"@ },
+        }
+}
+
+/// Keep the first copy error, but never discard a partial filesystem observation.
+pub(crate) fn copy_and_record<F,T,S,P:Pipeline<F,T,S>>(io:&mut P,stage:S) -> (out:Result<S,String>)
+    ensures saved_copy(old(io).log(),stage,final(io).log(),out), final(io).selected()==old(io).selected(),
+{
+    let mut current = stage;
+    let copied = io.copy(&current);
+    let ok = io.observe(&mut current,"staged",None);
+    io.save(&current);
+    assert(io.log() == old(io).log().push(Event::Copy(stage,copied))
+        .push(Event::Observe(stage,"staged"@,None,ok,current)).push(Event::Save(current)));
+    copied?;
+    if !ok {
+        return Err("E_RELEASE_EXECUTION: release staging identity mismatch".to_string());
+    }
+    Ok(current)
+}
+
+pub(crate) open spec fn staged<F,T>(start:Log<F,T,Staging>,end:Log<F,T,Staging>,
+    out:Result<Staging,String>) -> bool
+{
+    (out matches Err(e) && end == start.push(Event::Select(Err(e)))) ||
+    exists|stage:Staging| {
+        let ready = #[trigger] start.push(Event::Select(Ok(stage)));
+        (out matches Err(e) && tracked(ready,stage,end,Err(e))) ||
+        exists|checked:Log<F,T,Staging>| #[trigger] tracked(ready,stage,checked,Ok(()))
+            && saved_copy(checked,stage,end,out)
+    }
+}
+
+fn stage<F,T,P:Pipeline<F,T,Staging>>(io:&mut P) -> (out:Result<Staging,String>)
+    ensures staged(old(io).log(),final(io).log(),out), final(io).selected()==old(io).selected(),
+{
+    let selected = io.select_stage()?;
+    check_targets(io,&selected)?;
+    copy_and_record(io,selected)
+}
+
+pub(crate) open spec fn prepared<F:Field,T>(rows:Seq<Unit>, start:Log<F,T,Staging>,
+    selected:Set<Seq<char>>, local:Option<F>, package:bool, rust:bool,
+    end:Log<F,T,Staging>,out:Result<Staging,String>) -> bool
+{
     (out matches Err(e) && scanned(rows,selected,true,start,None,end,Err(e))) ||
-    exists|built:Log<F,T,S>,key:Option<F>|
+    exists|built:Log<F,T,Staging>,key:Option<F>|
         #[trigger] scanned(rows,selected,true,start,None,built,Ok(key)) &&
         if package && key is None {
             end==built && (out matches Err(e) && e@ == "E_RELEASE_EXECUTION: collector has no selected producers"@)
         } else if !package && rust && key is Some && !equal(key,local) {
             end==built && (out matches Err(e) && e@ == "E_RELEASE_EXECUTION: verification toolchain differs from selected producers"@)
         } else if !package {
-            end==built.push(Event::Stage(out))
+            staged(built,end,out)
         } else {
-            (out matches Err(e) && end==built.push(Event::Stage(Err(e)))) ||
-                exists|stage:S| {
-                    let staged = #[trigger] built.push(Event::Stage(Ok(stage)));
+            (out matches Err(e) && staged(built,end,Err(e))) ||
+                exists|stage:Staging,after:Log<F,T,Staging>| #[trigger] staged(built,after,Ok(stage)) && {
                     match out {
-                        Err(e) => collected(rows,staged,selected,key,end,Err(e)),
-                        Ok(s) => s==stage && collected(rows,staged,selected,key,end,Ok(())),
+                        Err(e) => collected(rows,after,selected,key,end,Err(e)),
+                        Ok(s) => s==stage && collected(rows,after,selected,key,end,Ok(())),
                     }
                 }
         }
 }
 
-fn prepare<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],package:bool,rust:bool) -> (out:Result<S,String>)
+fn prepare<F:Field,T,P:Pipeline<F,T,Staging>>(io:&mut P,rows:&[Unit],package:bool,rust:bool) -> (out:Result<Staging,String>)
     ensures prepared(rows@,old(io).log(),old(io).selected(),old(io).local(),package,rust,final(io).log(),out),
 {
     let key = inputs(io,rows,true,None)?;
@@ -316,7 +435,7 @@ fn prepare<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P,rows:&[Unit],package:bool,ru
     } else if rust && key.is_some() && !matches_fingerprint(&key,&io.fingerprint()) {
         return Err("E_RELEASE_EXECUTION: verification toolchain differs from selected producers".to_string());
     }
-    let stage = io.stage()?;
+    let stage = stage(io)?;
     if package {
         collect(io,rows,key)?;
     }
@@ -431,12 +550,12 @@ fn consume<F,T,S,P:Pipeline<F,T,S>>(io:&mut P, stage:S,op:Option<&str>)
     attempt(io,stage,args,op)
 }
 
-pub(crate) fn run_selected<F:Field,T,S,P:Pipeline<F,T,S>>(io:&mut P, rows:&[Unit], op:Option<&str>,rust:bool)
+pub(crate) fn run_selected<F:Field,T,P:Pipeline<F,T,Staging>>(io:&mut P, rows:&[Unit], op:Option<&str>,rust:bool)
     -> (out:Result<(),String>)
     ensures
         (out matches Err(e) && prepared(rows@,old(io).log(),old(io).selected(),old(io).local(),
             op is None,rust,final(io).log(),Err(e)))
-        || exists|ready:Log<F,T,S>,stage:S| #[trigger] prepared(rows@,old(io).log(),
+        || exists|ready:Log<F,T,Staging>,stage:Staging| #[trigger] prepared(rows@,old(io).log(),
             old(io).selected(),old(io).local(),op is None,rust,ready,Ok(stage))
             && consumed(ready,stage,operation(op),final(io).log(),out),
 {
@@ -2112,29 +2231,6 @@ impl<'a> Execution<'a> {
         )
     }
 
-    // verus-boundary 7a1000fc76e07867337dfe6e89a17ffada66f687732eeeaf5035436ac94a4f0c Read the selected staging inputs and journal the resulting filesystem writes.
-    fn stage(&mut self) -> Result<Staging, String> {
-        let mut staging = Staging::selected(self.loaded, &self.report["assets"])?;
-        let destinations = staging.destinations();
-        if !destinations.is_empty() {
-            let args: Vec<_> = ["--literal-pathspecs", "ls-files", "-z", "--"]
-                .into_iter()
-                .chain(destinations)
-                .collect();
-            if !self.git("consumer-tracking", &args)?.is_empty() {
-                return Err(error("release consumer destination is tracked by Git"));
-            }
-        }
-        let copied = staging.copy(&self.root);
-        let intact = staging.observe(&self.root, "staged", None);
-        self.report["consumer_staging"] = staging.receipt();
-        copied?;
-        if !intact {
-            return Err(error("release staging identity mismatch"));
-        }
-        Ok(staging)
-    }
-
     // verus-boundary 96668474589fb4bbfd32faef6fb3a4bb3e931bc55a012fbfcd4bc8a3c8314f24 Read the clock, serialize receipt_completion fields, format diagnostics and publish the receipt for unit_exit.
     fn finish(mut self, outcome: Result<(), String>) -> i32 {
         let operation_failure = outcome.err();
@@ -2534,9 +2630,19 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         self.originals.insert(unit.id().to_owned(), original);
     }
 
-    // verus-boundary 5cebaf7db312aa4395a43ad2d010b3582912e2b42048627ee21a25f07509ee38 Copy selected artifacts and save the initial filesystem snapshot.
-    fn stage(&mut self) -> Result<Staging, String> {
-        self.execution.stage()
+    // verus-boundary 007a1797d25585ac8cb4a29095d24dba0b45f037e2e8d1164d55132f9824281b Decode the selected asset JSON and recipe through Staging::selected.
+    fn select_stage(&mut self) -> Result<Staging, String> {
+        Staging::selected(self.execution.loaded, &self.execution.report["assets"])
+    }
+
+    // verus-boundary b96bb3baf2e25738913bea40f214a3a6838d5c788dfe909afd9047b7bc6007fc Forward the literal pathspec and return the original Git output.
+    fn tracking(&mut self, phase: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.execution.git(phase, args)
+    }
+
+    // verus-boundary bf79c48f81d44422e9301b0facf2fee06d2c67a02adcfb3114247b3608d8196d Supply the physical checkout root for the selected copies.
+    fn copy(&mut self, stage: &Staging) -> Result<(), String> {
+        stage.copy(&self.execution.root)
     }
 
     // verus-boundary 930441d7f8a46cda5bfc4b392293eb6d34e6a2ff836320fe97684657838f5f06 Read and retain the collector dependency bytes matching the current environment.
