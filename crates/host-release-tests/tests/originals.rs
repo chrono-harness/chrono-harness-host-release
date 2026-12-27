@@ -3704,6 +3704,35 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let context = root.join("verify-out/dependency-context.json");
     let before = fs::read(&file).unwrap();
     let original_context = fs::read(&context).unwrap();
+    // The recipe leaves incremental compilation open. A valid verifier
+    // receipt can still disagree with both selected builds. That conflict
+    // must win even when the recorded consumption also differs.
+    for dir in ["changed-incremental", "changed-incremental-and-lineage"] {
+        let mut changed = ok.clone();
+        assert_eq!(changed["environment"]["CARGO_INCREMENTAL"], "0");
+        changed["environment"]["CARGO_INCREMENTAL"] = json!("1");
+        if dir == "changed-incremental-and-lineage" {
+            changed["assets"]["other"]["receipt_sha256"] = json!("0".repeat(64));
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let mut inputs = selected.clone();
+        inputs["verify"]["outputs"]["artifact_id"] = json!(digest(&bytes));
+        let (rejected, _) = run("collect", dir, &inputs, "0", 2, false);
+        fs::write(&file, &before).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(rejected["failure"]["phase"], "selected-verification:verify");
+        assert_eq!(
+            rejected["failure"]["message"],
+            "E_RELEASE_EXECUTION: selected verification toolchain differs from producers",
+            "{dir}"
+        );
+        assert_eq!(rejected["assets"], published["assets"]);
+        assert!(rejected.get("verifications").is_none());
+        for path in ["originals", "release-plan.json", "package"] {
+            assert!(!root.join(dir).join(path).exists());
+        }
+    }
     for (dir, expected) in [
         (
             "changed-operation",
@@ -14266,6 +14295,16 @@ mod preview_native {
             let message = reason.replace("{member}", member.to_str().unwrap());
             let reason = message.as_str();
             assert_eq!(got["failure"]["message"], reason, "{fault}: {stderr}");
+            // Restored jobs are named compile and verify_job. The caller
+            // diagnoses the recipe unit, including on consumption failure.
+            if matches!(fault, "attempt" | "consumption") {
+                assert_eq!(
+                    got["failure"]["phase"], "selected-verification:verify",
+                    "{fault}"
+                );
+            } else if !collection && !rejected_plan {
+                assert_eq!(got["failure"]["phase"], "selected-build:build", "{fault}");
+            }
             assert_eq!(out.status.code(), Some(2));
             assert_eq!(got["status"], "failed");
             assert_eq!(stderr, format!("{reason}\n"));

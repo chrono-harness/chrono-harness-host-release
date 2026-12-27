@@ -45,6 +45,159 @@ pub fn consistent_compiler(requires_rust: bool, mismatch: bool) -> (ok: bool)
     ensures ok == (requires_rust ==> !mismatch),
 { !requires_rust || !mismatch }
 
+/// The recipe key identifies the selection. Only its producing job can
+/// identify a retained origin. A current job in a mixed run has no origin.
+pub(crate) fn selected_source<'a,S,R,O,P,G>(unit:&'a Unit, recovery:Option<R>, select:P, get:G)
+    -> (out:(S,Option<O>))
+    where P:FnOnce(&'a str)->(S,&'a str), G:FnOnce(R,&'a str)->Option<O>,
+    requires forall|id:&'a str| id@ == unit_id(*unit) ==> #[trigger] select.requires((id,)),
+        forall|id:&'a str,pair:(S,&'a str)| id@ == unit_id(*unit) && recovery is Some
+            && #[trigger] select.ensures((id,),pair) ==> get.requires((recovery.unwrap(),pair.1)),
+    ensures exists|id:&'a str,pair:(S,&'a str)| id@ == unit_id(*unit)
+        && #[trigger] select.ensures((id,),pair) && out.0 == pair.0
+        && match recovery { None => out.1 == None, Some(r) => get.ensures((r,pair.1),out.1) },
+{
+    let id = unit.id();
+    let pair = select(id);
+    let origin = match recovery {
+        Some(r) => get(r,pair.1),
+        None => None,
+    };
+    (pair.0,origin)
+}
+
+pub(crate) open spec fn unit_id(unit:Unit) -> Seq<char> {
+    match unit { Unit::Build{id,..} => id@, Unit::Verify{id,..} => id@ }
+}
+
+pub(crate) enum SelectedInput<V,L> {
+    Build(V,String,L),
+    Verification(V),
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn from_source<'a,S,O,T,C,R>(unit:&'a Unit, source:(S,Option<O>),
+    current:C, restored:R, out:Result<T,String>) -> bool
+    where C:FnOnce(&'a Unit,S)->Result<T,String>, R:FnOnce(&'a Unit,O)->Result<T,String>,
+{
+    match source.1 {
+        Some(o) => restored.ensures((unit,o),out),
+        None => current.ensures((unit,source.0),out),
+    }
+}
+
+/// Keep the unit phase on a failed read. Never retry a retained failure
+/// against a current receipt. Project the key from the very original handed
+/// to the pipeline, before it checks conflicts and records that input.
+pub(crate) fn read_selected<'a,S,O,B,V,L,F,C,R,D,T,P,K>(
+    unit:&'a Unit, phase:&mut String, source:(S,Option<O>),
+    build:C, import:R, verify:D, restored:T, split:P, compiler:K)
+    -> (out:Result<(SelectedInput<V,L>,Option<F>),String>)
+    where C:FnOnce(&'a Unit,S)->Result<B,String>, R:FnOnce(&'a Unit,O)->Result<B,String>,
+        D:FnOnce(&'a Unit,S)->Result<V,String>, T:FnOnce(&'a Unit,O)->Result<V,String>,
+        P:FnOnce(B)->(V,String,L), K:FnOnce(&V)->Option<F>,
+    requires
+        unit is Build && source.1 is None ==> build.requires((unit,source.0)),
+        unit is Build && source.1 is Some ==> import.requires((unit,source.1.unwrap())),
+        unit is Verify && source.1 is None ==> verify.requires((unit,source.0)),
+        unit is Verify && source.1 is Some ==> restored.requires((unit,source.1.unwrap())),
+        forall|b:B| unit is Build && #[trigger] from_source(unit,source,build,import,Ok(b))
+            ==> split.requires((b,)),
+        forall|b:B,v:V,a:String,l:L| unit is Build && from_source(unit,source,build,import,Ok(b))
+            && #[trigger] split.ensures((b,),(v,a,l)) ==> compiler.requires((&v,)),
+        forall|v:V| unit is Verify && #[trigger] from_source(unit,source,verify,restored,Ok(v))
+            ==> compiler.requires((&v,)),
+    ensures
+        final(phase)@ == (if unit is Build { "selected-build:"@ } else { "selected-verification:"@ })
+            + unit_id(*unit),
+        match unit {
+            Unit::Build{..} => match out {
+                Err(e) => from_source(unit,source,build,import,Err(e)),
+                Ok((SelectedInput::Build(v,a,l),key)) => compiler.ensures((&v,),key)
+                    && exists|b:B| #[trigger] from_source(unit,source,build,import,Ok(b))
+                        && split.ensures((b,),(v,a,l)),
+                _ => false,
+            },
+            Unit::Verify{..} => match out {
+                Err(e) => from_source(unit,source,verify,restored,Err(e)),
+                Ok((SelectedInput::Verification(v),key)) =>
+                    from_source(unit,source,verify,restored,Ok(v)) && compiler.ensures((&v,),key),
+                _ => false,
+            },
+        },
+{
+    let mut name = if unit.asset().is_some() {
+        "selected-build:".to_string()
+    } else {
+        "selected-verification:".to_string()
+    };
+    name.push_str(unit.id());
+    *phase = name;
+    match unit {
+        Unit::Build{..} => {
+            let imported = match source.1 {
+                Some(o) => import(unit,o)?,
+                None => build(unit,source.0)?,
+            };
+            assert(from_source(unit,source,build,import,Ok(imported)));
+            let (v,asset,lineage) = split(imported);
+            let key = compiler(&v);
+            Ok((SelectedInput::Build(v,asset,lineage),key))
+        },
+        Unit::Verify{..} => {
+            let v = match source.1 {
+                Some(o) => restored(unit,o)?,
+                None => verify(unit,source.0)?,
+            };
+            assert(from_source(unit,source,verify,restored,Ok(v)));
+            let key = compiler(&v);
+            Ok((SelectedInput::Verification(v),key))
+        },
+    }
+}
+
+pub(crate) fn check_selected<'a,V,L,A,C>(item:&'a SelectedInput<V,L>,assets:A,check:C)
+    -> (out:Result<(),String>)
+    where C:FnOnce(&'a V,A)->Result<(),String>,
+    requires item matches SelectedInput::Verification(v) ==> check.requires((v,assets)),
+    ensures match item {
+        SelectedInput::Verification(v) => check.ensures((v,assets),out),
+        _ => out matches Err(e) && e@ == "E_RELEASE_EXECUTION: expected verification unit"@,
+    },
+{
+    let SelectedInput::Verification(verified) = item else {
+        return Err("E_RELEASE_EXECUTION: expected verification unit".to_string());
+    };
+    check(verified,assets)
+}
+
+/// JSON writes are external. Both branches retain the exact original under
+/// the recipe id, even when the build asset or producing job has another name.
+pub(crate) fn record_selected<'a,V,L,R,A,C>(unit:&'a Unit,item:SelectedInput<V,L>,report:R,
+    asset:A, verification:C) -> (out:(&'a str,V))
+    where A:FnOnce(R,String,L), C:FnOnce(R,&'a str,&V),
+    requires item matches SelectedInput::Build(_,name,l) ==> asset.requires((report,name,l)),
+        item matches SelectedInput::Verification(v) ==> forall|id:&'a str| id@ == unit_id(*unit)
+            ==> #[trigger] verification.requires((report,id,&v)),
+    ensures out.0@ == unit_id(*unit), match item {
+        SelectedInput::Build(v,name,l) => out.1 == v && asset.ensures((report,name,l),()),
+        SelectedInput::Verification(v) => out.1 == v && verification.ensures((report,out.0,&v),()),
+    },
+{
+    let id = unit.id();
+    let original = match item {
+        SelectedInput::Build(v,name,lineage) => {
+            asset(report,name,lineage);
+            v
+        },
+        SelectedInput::Verification(v) => {
+            verification(report,id,&v);
+            v
+        },
+    };
+    (id,original)
+}
+
 /// Proof-only history. The native adapter owns receipt decoding, filesystem
 /// operations and commands. It may only record the input returned by read.
 #[cfg(verus_keep_ghost)]
@@ -2532,10 +2685,7 @@ struct Selected<'a, 'b> {
     originals: BTreeMap<String, Verified>,
 }
 #[cfg(not(verus_keep_ghost))]
-enum Input {
-    Build(receipt::Imported),
-    Verification(Verified),
-}
+type Input = SelectedInput<Verified, Value>;
 #[cfg(not(verus_keep_ghost))]
 impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
     // verus-boundary 0551b6f7bd3b7f1f0d38172141a61ae279ef5800135c3462c4d7b060c2e348d5 Look up a unit in the decoded original dependency selection.
@@ -2553,81 +2703,59 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
         .compiler_fingerprint()
     }
 
-    // verus-boundary d85421654a6ac7268c7107e656c4765a607b96baaf430e4ccfdf031728517495 Read the selected original via the validated recovery or ordinary receipt path and return its compiler projection.
+    // verus-boundary 178eef477919009fde85fcd686cfe73eb4c81e071f3cc842113ea1bc0cc4e51d Project the selected and retained maps, receipt readers and JSON fingerprint for selected_source and read_selected.
     fn read(&mut self, unit: &Unit) -> Result<(Input, Option<Value>), String> {
         let execution = &mut *self.execution;
+        let source = selected_source(
+            unit,
+            execution.recovery.as_ref(),
+            |id| {
+                let selection = &self.selected[id];
+                (selection, selection.job.as_str())
+            },
+            |r, job| r.origins.get(job).map(|origin| (r, origin)),
+        );
         let loaded = execution.loaded;
-        let selection = &self.selected[unit.id()];
-        let recovery = execution
-            .recovery
-            .as_ref()
-            .and_then(|r| r.origins.get(&selection.job).map(|o| (r, o)));
-        match unit {
-            Unit::Build { .. } => {
-                execution.phase = format!("selected-build:{}", unit.id());
-                let imported = match recovery {
-                    Some((r, origin)) => r.import(&execution.root, loaded, unit, origin)?,
-                    None => receipt::import_build(
-                        loaded,
-                        &execution.root,
-                        &execution.report["context"],
-                        self.lineage,
-                        unit,
-                        selection,
-                    )?,
-                };
-                let key = imported.original.compiler_fingerprint();
-                Ok((Input::Build(imported), key))
-            }
-            Unit::Verify { .. } => {
-                execution.phase = format!("selected-verification:{}", unit.id());
-                let verified = match recovery {
-                    Some((r, origin)) => r.verified(unit, origin)?,
-                    None => receipt::read(
-                        loaded,
-                        &execution.root,
-                        &execution.report["context"],
-                        self.lineage,
-                        unit,
-                        selection,
-                    )?,
-                };
-                let key = verified.compiler_fingerprint();
-                Ok((Input::Verification(verified), key))
-            }
-        }
-    }
-
-    // verus-boundary 5ffb141175ce22bd7f7a0f2b510c1d69ebdaa07309d2968194a490b9d014cde8 Supply the selected assets and verification receipt to verify_consumption.
-    fn check(&mut self, item: &Input) -> Result<(), String> {
-        let Input::Verification(verified) = item else {
-            return Err(error("expected verification unit"));
-        };
-        receipt::verify_consumption(
-            self.execution.loaded,
-            verified,
-            &self.execution.report["assets"],
+        let root = &execution.root;
+        let context = &execution.report["context"];
+        read_selected(
+            unit,
+            &mut execution.phase,
+            source,
+            |row, selection| {
+                receipt::import_build(loaded, root, context, self.lineage, row, selection)
+            },
+            |row, (r, origin)| r.import(root, loaded, row, origin),
+            |row, selection| receipt::read(loaded, root, context, self.lineage, row, selection),
+            |row, (r, origin)| r.verified(row, origin),
+            |b| (b.original, b.asset, b.lineage),
+            Verified::compiler_fingerprint,
         )
     }
 
-    // verus-boundary 30ec8f6eee45a043d93566fbb2d62cc4ed23e7813ecde75cf5623e79f3659c1a Bind the accepted original to its asset or verification entry.
+    // verus-boundary eb978213c37eecdb6bb2ddbce0bc7325bd86ed4146fcd1e81dfaec49cb5be7a9 Supply the asset JSON and the loaded plan for check_selected.
+    fn check(&mut self, item: &Input) -> Result<(), String> {
+        check_selected(item, &self.execution.report["assets"], |v, assets| {
+            receipt::verify_consumption(self.execution.loaded, v, assets)
+        })
+    }
+
+    // verus-boundary 718b071d5be9799b9edb379522a0d720e6030d6eb4d6a3875d31db4435bc4fc5 Serialize the selected fields and keep the original returned by record_selected in the native map.
     fn record(&mut self, unit: &Unit, item: Input) {
-        let execution = &mut *self.execution;
-        let original = match item {
-            Input::Build(imported) => {
-                execution.report["assets"][&imported.asset] = imported.lineage;
-                imported.original
-            }
-            Input::Verification(verified) => {
-                if execution.report.get("verifications").is_none() {
-                    execution.report["verifications"] = json!({});
+        let (id, original) = record_selected(
+            unit,
+            item,
+            &mut self.execution.report,
+            |report, name, lineage| report["assets"][&name] = lineage,
+            |report, id, verified| {
+                if report.get("verifications").is_none() {
+                    report["verifications"] = json!({});
                 }
-                execution.report["verifications"][unit.id()] =
-                    json!({"receipt_sha256":verified.sha256,"selection":self.selected[unit.id()]});
-                verified
-            }
-        };
-        self.originals.insert(unit.id().to_owned(), original);
+                report["verifications"][id] =
+                    json!({"receipt_sha256":verified.sha256,"selection":self.selected[id]});
+            },
+        );
+        self.originals.insert(id.to_owned(), original);
     }
 
     // verus-boundary 007a1797d25585ac8cb4a29095d24dba0b45f037e2e8d1164d55132f9824281b Decode the selected asset JSON and recipe through Staging::selected.
