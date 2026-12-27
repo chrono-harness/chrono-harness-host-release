@@ -4582,6 +4582,107 @@ fn collector_requires_the_original_span_before_reading_source() {
     assert(ok == Ok(()));
 }
 
+#[cfg(verus_keep_ghost)]
+fn package_eligibility_precedes_the_manifest_read() {
+    use policy::native_delivery::package_manifest;
+    let never = || -> (r:Result<(String,u64),String>) requires false { Err(String::new()) };
+    let measure = || -> (r:Result<(String,u64),String>)
+        ensures r matches Ok(v) && v.0@ == "sha"@ && v.1 == 9
+        { Ok(("sha".to_string(),9u64)) };
+    let schema = Some("chrono-release/v1");
+    let fields = &[Some("v"),Some("c"),Some("t")];
+    let pinned = &["v","c","t"];
+    let members:&[&str] = &["tool","other"];
+    let missing = package_manifest(None,members,None,fields,pinned,2,None,never);
+    let wrong = package_manifest(Some(members),members,schema,fields,pinned,2,None,never);
+    let extra = package_manifest(Some(members),&["tool"],schema,fields,pinned,1,None,never);
+    let absent = package_manifest(Some(members),members,schema,fields,pinned,1,None,measure);
+    let ok = package_manifest(Some(members),members,schema,fields,pinned,1,Some("sha"),measure);
+    let mismatch = "E_RELEASE_DELIVERY: platform package differs from the selected collector";
+    assert(missing matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing declared platform"@);
+    assert(wrong matches Err(e) && e@ == mismatch@);
+    assert(extra matches Err(e) && e@ == mismatch@);
+    assert(absent matches Err(e) && e@ == mismatch@);
+    assert(ok == Ok(members));
+}
+
+#[cfg(verus_keep_ghost)]
+fn package_asset_requires_both_records_for_the_same_file() {
+    use policy::native_delivery::package_asset;
+    proof {
+        reveal_strlit("a"); reveal_strlit("-"); reveal_strlit("p"); reveal_strlit("a-p");
+        assert("a-p"@ =~= "a"@ + "-"@ + "p"@);
+    }
+    let read = |path:&str| -> (r:Result<(String,u64),String>)
+        requires path@ == "a-p"@,
+        ensures r matches Ok(v) && v.0@ == "sha"@ && v.1 == 7
+        { Ok(("sha".to_string(),7u64)) };
+    let row = (Some("a-p"),Some("sha"),Some(7u64));
+    let valid = package_asset("a","p",row,row,read);
+    let missing = package_asset("a","p",row,(row.0,None,row.2),read);
+    let short = package_asset("a","p",(row.0,row.1,Some(6)),row,read);
+    assert(valid == Ok(()));
+    assert(missing matches Err(e) && e@ == "E_RELEASE_DELIVERY: platform asset differs: "@ + "a"@);
+    assert(short matches Err(e) && e@ == "E_RELEASE_DELIVERY: platform asset differs: "@ + "a"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn package_stops_at_the_first_bad_file_before_processes() {
+    use policy::native_delivery::{retained_files,package_contents,checked_rows};
+    let read = |_:usize,row:&u8| -> (r:Result<(),String>)
+        ensures if *row == 1 { r == Ok(()) } else { r matches Err(e) && e@ == "file"@ }
+        { if *row == 1 { Ok(()) } else { Err("file".to_string()) } };
+    let files:&[u8] = &[1u8,2u8];
+    let no_files:&[u8] = &[];
+    let empty = retained_files(Some(no_files),read);
+    let broken = retained_files(Some(files),read);
+    assert(empty is Ok) by {
+        if let Err(e) = empty { assert(checked_rows(no_files,read,Err(e))); }
+    }
+    assert(broken matches Err(e) && e@ == "file"@) by {
+        if broken is Ok { assert(read.ensures((1usize,&files[1]),Ok(()))); }
+    }
+    let good = |_:usize,_:&&str| -> (r:Result<(),String>) ensures r == Ok(()) { Ok(()) };
+    let bad = |_:usize,_:&&str| -> (r:Result<(),String>)
+        ensures r matches Err(e) && e@ == "unit"@ { Err("unit".to_string()) };
+    let ids:&[&str] = &["build"];
+    let unit = package_contents(&["tool"],good,Some(ids),ids,bad,None,read);
+    assert(!checked_rows(ids,bad,Ok(()))) by { assert(!bad.ensures((0usize,&ids[0]),Ok(()))); }
+    assert(unit matches Err(e) && e@ == "unit"@);
+    let none = package_contents(&["tool"],good,Some(ids),ids,good,Some(&[]),read);
+    assert(none matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing collector processes"@);
+    let jobs:&[u8] = &[1u8];
+    let assets:&[&str] = &["tool"];
+    let ok = package_contents(assets,good,Some(ids),ids,good,Some(jobs),read);
+    assert(ok is Ok) by {
+        if let Err(e) = ok {
+            assert(!checked_rows(assets,good,Err(e)));
+            assert(!checked_rows(ids,good,Err(e)));
+            assert(checked_rows(jobs,read,Err(e)));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn collector_streams_follow_a_zero_exit_in_order() {
+    use policy::native_delivery::collector_process;
+    proof { reveal_strlit("stdout"); reveal_strlit("stderr"); }
+    let never = |_:&'static str| -> (r:Result<(),String>) requires false { Ok(()) };
+    let first = |s:&'static str| -> (r:Result<(),String>)
+        requires s@ == "stdout"@,
+        ensures r matches Err(e) && e@ == "first"@
+        { Err("first".to_string()) };
+    let second = |s:&'static str| -> (r:Result<(),String>)
+        ensures if s@ == "stdout"@ { r == Ok(()) } else { r matches Err(e) && e@ == "second"@ }
+        { if str::eq(s,"stdout") { Ok(()) } else { Err("second".to_string()) } };
+    let exit = collector_process(None,never);
+    let stdout = collector_process(Some(0),first);
+    let stderr = collector_process(Some(0),second);
+    assert(exit matches Err(e) && e@ == "E_RELEASE_DELIVERY: failed original collector process"@);
+    assert(stdout matches Err(e) && e@ == "first"@);
+    assert(stderr matches Err(e) && e@ == "second"@);
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn promotion_does_not_refresh_the_original_platform_time_window() {
     let valid = delivery::original_spans(2, 1000000001, Some(1), Some(1000000000), 1, 1);

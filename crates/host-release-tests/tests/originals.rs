@@ -12839,6 +12839,98 @@ mod preview_native {
         }
     }
 
+    #[test]
+    fn previous_package_checks_both_asset_records_all_originals_and_each_stream_in_order() {
+        let package = "E_RELEASE_DELIVERY: platform package differs from the selected collector";
+        let asset = "E_RELEASE_DELIVERY: platform asset differs: tool";
+        let processes = "E_RELEASE_DELIVERY: missing collector processes";
+        let failed = "E_RELEASE_DELIVERY: failed original collector process";
+        for (fault, first) in [
+            ("platform", "E_RELEASE_DELIVERY: missing declared platform"),
+            ("identity", package),
+            ("members", package),
+            ("manifest", package),
+            ("declared", asset),
+            ("observed", asset),
+            ("size", asset),
+            ("absent", "E_RELEASE_DELIVERY: missing original receipts"),
+            (
+                "units",
+                "E_RELEASE_DELIVERY: collector original membership differs",
+            ),
+            ("unit", "E_RELEASE_DELIVERY: invalid retained originals"),
+            ("files", "E_RELEASE_RECEIPT: missing path"),
+            ("no-rows", processes),
+            ("empty", processes),
+            ("exit", failed),
+            ("float", failed),
+            ("negative", failed),
+            ("second", failed),
+            ("stdout", "E_RELEASE_RECEIPT: missing path"),
+            ("stderr", "E_RELEASE_RECEIPT: missing original size"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            previous_package(&root, &mut request, "selection");
+            let dir = root.join("package");
+            let path = dir.join("receipt.json");
+            let mut r: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let manifest = dir.join("release.json");
+            let mut m: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            let bad = json!("0".repeat(64));
+            match fault {
+                "platform" => {
+                    m["version"] = json!("wrong");
+                    m["platforms"] = json!({});
+                }
+                "identity" => m["source_tree"] = json!(NEW_TREE),
+                "members" => m["platforms"]["linux-x64"]["other"] = json!({}),
+                "manifest" => r["package"]["release_sha256"] = bad,
+                "declared" => m["platforms"]["linux-x64"]["tool"]["sha256"] = bad,
+                "observed" => r["package"]["assets"]["tool"]["sha256"] = bad,
+                "size" => r["package"]["assets"]["tool"]["size"] = json!(3),
+                "absent" => r["originals"] = Value::Null,
+                "units" => r["originals"] = json!({"build":null,"other":{}}),
+                "unit" => r["originals"]["verify"] = Value::Null,
+                "files" => {
+                    fs::create_dir_all(dir.join("originals/build")).unwrap();
+                    fs::write(dir.join("originals/build/a"), b"input").unwrap();
+                    r["originals"] = json!({"build":{
+                        "a":{"path":"a","size":5,"sha256":sha(b"input")},"b":{}},"verify":null});
+                }
+                "no-rows" => r["processes"] = Value::Null,
+                "empty" => r["processes"] = json!([]),
+                "exit" => r["processes"] = json!([{"exit_code":"0"}]),
+                "float" => r["processes"] = json!([{"exit_code":0.0}]),
+                "negative" => r["processes"] = json!([{"exit_code":-1}]),
+                "second" => r["processes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"exit_code":1})),
+                "stdout" | "stderr" => {
+                    if fault == "stdout" {
+                        r["processes"][0]["stdout"] = json!({});
+                    }
+                    r["processes"][0]["stderr"] = json!({"path":"stream"});
+                    r["processes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"exit_code":1}));
+                }
+                _ => unreachable!(),
+            }
+            if fault != "manifest" {
+                let bytes = m.to_string();
+                fs::write(manifest, &bytes).unwrap();
+                r["package"]["release_sha256"] = json!(sha(bytes.as_bytes()));
+            }
+            fs::write(path, r.to_string()).unwrap();
+            rejected(&root, &request, first, "9");
+        }
+    }
+
     fn replace_original(root: &Path, report: &mut Value, bytes: &[u8]) {
         fs::write(root.join("package/originals/build/receipt.json"), bytes).unwrap();
         report["originals"]["build"]["receipt.json"] =
