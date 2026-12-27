@@ -1379,8 +1379,8 @@ impl Field for Value {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a62b851368e206ab75ae5f2b116f07c3ad9baee73f7e8fe57ed6ea7ccaac9009 Borrow the digest, size and mode from a decoded tool receipt without interpreting the path.
-fn content(value: &Value) -> Content<'_, Value> {
+// verus-boundary 0f0ddb9f46604a9f307cfe80311a6ea46690629579592c16f77bd5a987c56e1c Borrow the digest, size and mode from a decoded tool or package member without interpreting the path.
+pub(crate) fn content(value: &Value) -> Content<'_, Value> {
     (&value["sha256"], &value["size"], &value["mode"])
 }
 
