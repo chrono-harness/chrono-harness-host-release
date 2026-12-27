@@ -13235,6 +13235,7 @@ mod preview_native {
     // runs from its selected frontend, with Rust doubles for all commands.
     fn recover_unit(fault: &str, collection: bool, error: Option<&str>) {
         use std::{os::unix::fs::PermissionsExt, process::Command};
+        let rejected_plan = fault.starts_with("plan-");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (request, report) = prior_receipts(&root, "ok");
@@ -13290,7 +13291,9 @@ mod preview_native {
         )
         .unwrap();
         fs::write(front.join("calls"), "0").unwrap();
-        let job = if collection {
+        let job = if fault == "plan-job" {
+            "other"
+        } else if collection {
             "aggregate"
         } else {
             "verify_job"
@@ -13323,6 +13326,20 @@ mod preview_native {
                 head,
                 tree,
             ]);
+        }
+        if rejected_plan {
+            // Only the source observations precede recovery selection.
+            calls.truncate(3);
+        }
+        if fault == "clock" {
+            // Stop after retaining both originals and recording the platform start.
+            calls.last_mut().unwrap()["block_receipt"] = json!("result/release-plan.json");
+            for unit in ["build", "verify"] {
+                let dir = root.join("package/originals").join(unit).join("frontend");
+                for name in ["chrono-host-bootstrap", "mock.json", "calls"] {
+                    fs::copy(front.join(name), dir.join(name)).unwrap();
+                }
+            }
         }
         let mut script = json!({"job":job,"units":calls});
         let methods =
@@ -13370,7 +13387,7 @@ mod preview_native {
                 }
             } else if fault == "attempt" {
                 row["lineage"]["attempt"] = json!("2");
-            } else if fault == "retain" {
+            } else if matches!(fault, "retain" | "clock") {
                 row["assets"]["tool"] = expected.clone();
             }
             let bytes = if fault == "decode" {
@@ -13391,14 +13408,60 @@ mod preview_native {
             if id == "build" {
                 expected = json!({"selection":selected,"receipt_sha256":digest,"transport":{"path":"original.tar"},
                     "identity":{"path":"out/tool","mode":493,"sha256":sha(b"tool"),"size":4,"error":null}});
-            } else if fault == "retain" {
+            } else if matches!(fault, "retain" | "clock") {
                 verifier = json!({"selection":selected,"receipt_sha256":digest});
             }
         }
-        let plan=json!({"schema":"chrono-release-preview-plan/v1","platform":"test","current":request["current"],
-            "recovery_started_ns":1,"validated_originals":origins}).to_string();
+        let mut plan = json!({"schema":"chrono-release-preview-plan/v1","platform":"test",
+            "current":request["current"],"recovery_started_ns":1,"validated_originals":origins});
+        match fault {
+            "clock" => plan["recovery_started_ns"] = json!(37),
+            "filter" => {
+                // A plan can also contain another consumer's producers.
+                for job in ["a", "z"] {
+                    plan["validated_originals"][job] = origins["compile"].clone();
+                    plan["validated_originals"][job]["selection"]["job"] = json!(job);
+                }
+            }
+            "plan-package" => {
+                let path = root.join(".chrono-harness/release/delivery.json");
+                let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                config["packages"] = json!({});
+                fs::write(path, config.to_string()).unwrap();
+            }
+            "plan-schema" => plan["schema"] = json!("other"),
+            "plan-platform" => plan["platform"] = json!("linux-x64"),
+            "plan-current" => plan["current"]["verified_ci"]["attempt"] = json!(2),
+            "plan-origins" => plan["validated_originals"]["unneeded"] = Value::Null,
+            // Membership is by key. A frontend is present but cannot serve as
+            // a retained business job. Dependency selection must see it.
+            "plan-overlap" => {
+                plan["validated_originals"]["producer"] = origins["compile"].clone();
+                plan["validated_originals"]["producer"]["selection"]["job"] = json!("producer");
+            }
+            "plan-start" => plan["recovery_started_ns"] = json!(0),
+            "plan-type" => plan["recovery_started_ns"] = json!("1"),
+            _ => (),
+        }
+        if matches!(fault, "plan-current" | "plan-origins") {
+            plan["recovery_started_ns"] = Value::Null;
+        }
+        let plan = if matches!(fault, "plan-pin" | "plan-json") {
+            "{".to_string()
+        } else {
+            plan.to_string()
+        };
         fs::write(package.join("preview.json"), &plan).unwrap();
         needs["producer"]["outputs"]["preview_sha256"] = json!(sha(plan.as_bytes()));
+        match fault {
+            "plan-needs" => needs = json!([]),
+            "plan-job" => needs["producer"] = Value::Null,
+            "plan-front" => needs["producer"]["outputs"] = json!({}),
+            "plan-newer" => needs["producer"]["outputs"]["attempt"] = json!("2"),
+            "plan-missing" => needs["producer"]["outputs"]["preview_sha256"] = Value::Null,
+            "plan-pin" => needs["producer"]["outputs"]["preview_sha256"] = json!("0".repeat(64)),
+            _ => (),
+        }
         let mut cli = Command::new(exe);
         cli.env_clear()
             .current_dir(&root)
@@ -13454,7 +13517,30 @@ mod preview_native {
             calls.len().to_string(),
             "{fault}: {stderr}"
         );
-        assert_eq!(fs::read_to_string(front.join("calls")).unwrap(), "1");
+        assert_eq!(
+            fs::read_to_string(front.join("calls")).unwrap(),
+            if rejected_plan { "0" } else { "1" }
+        );
+        if rejected_plan {
+            assert!(got.get("retained_origins").is_none());
+            assert!(got.get("dependency_input").is_none());
+        } else {
+            assert_eq!(got["retained_origins"], origins, "{fault}");
+        }
+        if fault == "clock" {
+            assert_eq!(got["platform_started_ns"], 37);
+            assert_eq!(
+                got["platform_span_ns"],
+                got["finished_ns"].as_u64().unwrap() - 37
+            );
+            for unit in ["build", "verify"] {
+                let path = format!("originals/{unit}/receipt.json");
+                assert_eq!(
+                    fs::read(root.join("result").join(&path)).unwrap(),
+                    fs::read(package.join(&path)).unwrap()
+                );
+            }
+        }
         let dest = root.join("out/tool");
         if error.is_none() || collection {
             assert_eq!(got["assets"]["tool"], expected);
@@ -13466,6 +13552,66 @@ mod preview_native {
         } else {
             assert!(!dest.exists() && !root.join("bin/tool").exists());
             assert!(got["assets"]["tool"].is_null());
+        }
+    }
+
+    #[test]
+    fn recovery_clock_reaches_collector_even_on_a_later_plan_write_failure() {
+        let conflict = std::io::Error::from_raw_os_error(17);
+        recover_unit(
+            "clock",
+            true,
+            Some(&format!("E_RELEASE_EXECUTION: {conflict}")),
+        );
+    }
+
+    #[test]
+    fn recovery_only_reports_producers_in_the_consumers_needs() {
+        recover_unit("filter", false, None);
+    }
+
+    #[test]
+    fn recovery_pins_the_plan_before_decoding_or_accepting_origins() {
+        let stale = "preview decision does not apply to this execution";
+        let start = "missing original recovery start";
+        for (fault, reason) in [
+            (
+                "plan-pin",
+                "preview decision differs from selected frontend",
+            ),
+            (
+                "plan-json",
+                "EOF while parsing an object at line 1 column 1",
+            ),
+            ("plan-schema", stale),
+            ("plan-platform", stale),
+            ("plan-current", stale),
+            ("plan-origins", "invalid type: null, expected struct Origin"),
+            ("plan-start", start),
+            ("plan-type", start),
+            (
+                "plan-overlap",
+                "E_RELEASE_RECEIPT: retained producer is not a registered dependency",
+            ),
+        ] {
+            recover_unit(fault, false, Some(reason));
+        }
+    }
+
+    #[test]
+    fn recovery_selects_the_registered_frontend_before_opening_the_plan() {
+        for (fault, reason) in [
+            ("plan-needs", "invalid release needs"),
+            ("plan-job", "unregistered recovery consumer"),
+            ("plan-front", "E_RELEASE_DELIVERY: missing artifact_id"),
+            (
+                "plan-newer",
+                "E_RELEASE_DELIVERY: current dependency cannot select producer",
+            ),
+            ("plan-missing", "missing frontend selection digest"),
+            ("plan-package", "unregistered recovery platform"),
+        ] {
+            recover_unit(fault, false, Some(reason));
         }
     }
 

@@ -716,6 +716,102 @@ fn public_size_and_receipt_identity_are_independent() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn recovery_trigger_and_first_registered_pair(github:bool, result:Option<&str>) {
+    use policy::recipe::preview::{recovery_rows,recovery_consumer};
+    proof { reveal_strlit("some"); reveal_strlit("other"); reveal_strlit("ok"); reveal_strlit("skipped"); }
+    let invalid = recovery_rows(github,None);
+    let rows = [("job",Some("ok")),("other",result)];
+    let picked = recovery_rows(github,Some(&rows));
+    let ghost trigger = github && (result matches Some(s) && s@ == "skipped"@);
+    assert(invalid == Err("invalid release needs"));
+    assert(trigger ==> (picked matches Ok(Some(r)) && r@ == rows@));
+    assert(!trigger ==> picked == Ok(None));
+    let bindings = [("x","other","a"),("y","some","b"),("z","some","c")];
+    let consumer = recovery_consumer("some",&bindings);
+    let missing = recovery_consumer("ok",&bindings);
+    assert(consumer == Ok(("y","b")));
+    assert(missing == Err("unregistered recovery consumer"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recovery_source_stops_at_the_first_error(step:u8) {
+    use policy::recipe::preview::pinned_plan;
+    proof { reveal_strlit("old"); reveal_strlit("pin"); }
+    let v = pinned_plan("linux","front","29","2",
+        |job:&str,run:&str,attempt:&str| -> (r:Result<Option<&'static str>,String>)
+            requires job == "front",run == "29",attempt == "2",
+            ensures if step == 0 { r matches Err(e) && e@ == "front"@ }
+                else if step == 1 { r == Ok(None) } else { r == Ok(Some("pin")) }
+            { if step == 0 { Err("front".to_string()) }
+                else if step == 1 { Ok(None) } else { Ok(Some("pin")) } },
+        |platform:&str| -> (r:Result<Option<u8>,String>)
+            requires step >= 2, platform == "linux",
+            ensures if step == 2 { r matches Err(e) && e@ == "delivery"@ }
+                else if step == 3 { r == Ok(None) } else { r == Ok(Some(7)) }
+            { if step == 2 { Err("delivery".to_string()) }
+                else if step == 3 { Ok(None) } else { Ok(Some(7u8)) } },
+        |p:u8| -> (r:Result<(String,u8),String>)
+            requires step >= 4, p == 7,
+            ensures if step == 4 { r matches Err(e) && e@ == "read"@ }
+                else { r matches Ok((hash,bytes)) && bytes == 19
+                    && hash@ == (if step == 5 { "old"@ } else { "pin"@ }) }
+            { if step == 4 { Err("read".to_string()) }
+                else { Ok(((if step == 5 { "old" } else { "pin" }).to_string(),19u8)) } });
+    assert(step == 0 ==> (v matches Err(e) && e@ == "front"@));
+    assert(step == 1 ==> (v matches Err(e) && e@ == "missing frontend selection digest"@));
+    assert(step == 2 ==> (v matches Err(e) && e@ == "delivery"@));
+    assert(step == 3 ==> (v matches Err(e) && e@ == "unregistered recovery platform"@));
+    assert(step == 4 ==> (v matches Err(e) && e@ == "read"@));
+    assert(step == 5 ==> (v matches Err(e) && e@ == "preview decision differs from selected frontend"@));
+    assert(step > 5 ==> v == Ok(19));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recovery_requires_each_header_field_before_decoding(schema:Option<&str>, name:Option<&str>,
+    channel:Option<&str>, current:u8, start:Option<u64>) {
+    use policy::recipe::preview::{PlanHeader,recovery_plan};
+    let ghost applicable = (schema matches Some(s) && s@ == "chrono-release-preview-plan/v1"@)
+        && (name matches Some(n) && n@ == "linux"@)
+        && (channel matches Some(c) && c@ == "preview"@) && current == 9;
+    let h = PlanHeader { schema, platform:name, current:&ToolField(current), channel };
+    let v = recovery_plan(&[],"linux",&ToolField(9),h,
+        || -> (r:Result<Vec<(String,u8)>,String>)
+            requires applicable,
+            ensures r matches Err(e) && e@ == "malformed origin"@,
+            { Err("malformed origin".to_string()) }, start);
+    assert(!applicable ==> (v matches Err(e)
+        && e@ == "preview decision does not apply to this execution"@));
+    assert(applicable ==> (v matches Err(e) && e@ == "malformed origin"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recovery_carries_both_matching_keys_and_the_exact_start(start:Option<u64>) {
+    use policy::recipe::preview::{PlanHeader,recovery_plan,scoped_origins,in_needs};
+    let h = PlanHeader { schema:Some("chrono-release-preview-plan/v1"), platform:Some("linux"),
+        current:&ToolField(9), channel:Some("preview") };
+    let rows = [("v",Some("success")),("b",Some("skipped"))];
+    let v = recovery_plan(&rows,"linux",&ToolField(9),h,
+        || -> (r:Result<Vec<(String,u8)>,String>)
+            ensures r matches Ok(a) && a.len() == 3
+                && a[0].0@ == "b"@ && a[0].1 == 11
+                && a[1].0@ == "x"@ && a[1].1 == 22
+                && a[2].0@ == "v"@ && a[2].1 == 33,
+            { Ok(vec![("b".to_string(),11u8),("x".to_string(),22u8),("v".to_string(),33u8)]) }, start);
+    proof {
+        reveal_strlit("v"); reveal_strlit("b"); reveal_strlit("x");
+        reveal_with_fuel(scoped_origins,4);
+        assert(in_needs(rows@,"v"@)) by { assert(rows@[0].0@ == "v"@); }
+        assert(in_needs(rows@,"b"@)) by { assert(rows@[1].0@ == "b"@); }
+        assert(!in_needs(rows@,"x"@));
+    }
+    assert((start is None || start == Some(0u64)) ==>
+        (v matches Err(e) && e@ == "missing original recovery start"@));
+    assert((start matches Some(t) && t > 0) ==> (v matches Ok((a,n))
+        && Some(n) == start && a.len() == 2 && a[0].0@ == "v"@ && a[0].1 == 33
+        && a[1].0@ == "b"@ && a[1].1 == 11));
+}
+
+#[cfg(verus_keep_ghost)]
 fn restored_receipt_needs_each_pin_and_exact_github_lineage(fields:Option<usize>,
     kind:Option<&str>,job:Option<&str>,run:Option<&str>,attempt:Option<&str>,
     digest:&str, unit:u8, release:u8) {
