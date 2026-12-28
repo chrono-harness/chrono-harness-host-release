@@ -1513,6 +1513,96 @@ fn wrapper_attempt_and_selected_commit_survive_the_evidence_reads() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn config_reads_only_the_selected_commit_and_decodes_only_success(revision:&str, fault:u8)
+    requires revision.spec_bytes().len() == 40, delivery::lower_hex(revision.spec_bytes()),
+{
+    use policy::template_plan::read_fixed_config;
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof { reveal_strlit("x"); assert(vstd::string::is_ascii("x")); }
+    let bad = read_fixed_config("x",
+        |reason:&str| -> (e:u8) requires reason=="release config requires a commit SHA", ensures e==1 { 1 },
+        |_:&str| -> (r:Result<(i32,u8),u8>) requires false { Err(2) },
+        |_:i32,_:u8| -> (e:u8) requires false { 3 },
+        |_:u8| -> (r:Result<u8,u8>) requires false { Ok(4) });
+    assert(bad==Err(1u8));
+    let actual = read_fixed_config(revision,
+        |_:&str| -> (e:u8) requires false { 1 },
+        |sha:&str| -> (r:Result<(i32,u8),u8>) requires sha==revision,
+            ensures if fault==0 { r==Err(2u8) } else if fault==1 { r==Ok((17i32,8u8)) }
+                else { r==Ok((0i32,9u8)) }
+            { if fault==0 { Err(2) } else if fault==1 { Ok((17,8)) } else { Ok((0,9)) } },
+        |code:i32,body:u8| -> (e:u8)
+            requires fault==1, code==17, body==8, ensures e==3 { 3 },
+        |body:u8| -> (r:Result<u8,u8>) requires fault>=2, body==9,
+            ensures if fault==2 { r==Err(4u8) } else { r==Ok(5u8) }
+            { if fault==2 { Err(4) } else { Ok(5) } });
+    match fault {
+        0 => assert(actual==Err(2u8)),
+        1 => assert(actual==Err(3u8)),
+        2 => assert(actual==Err(4u8)),
+        _ => assert(actual==Ok(5u8)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn declared_files_validate_source_then_kind_then_binary_then_list(revision:&str, rows:&[u8])
+    requires revision.spec_bytes().len()==40, delivery::lower_hex(revision.spec_bytes()),
+{
+    use policy::template_plan::release_entries;
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof { reveal_strlit("x"); assert(vstd::string::is_ascii("x")); }
+    proof { reveal_strlit("binary"); reveal_strlit("other"); }
+    let absent = release_entries::<u8>("x",None,None,None);
+    let source = release_entries::<u8>("x",None,None,Some(None));
+    let product = release_entries::<u8>(revision,Some("other"),None,Some(None));
+    let binary = release_entries::<u8>(revision,Some("binary"),None,Some(None));
+    let list = release_entries::<u8>(revision,Some("binary"),Some("app"),Some(None));
+    let valid = release_entries(revision,Some("binary"),Some("app"),Some(Some(rows)));
+    assert(absent == Ok(None));
+    assert(source == Err("release files require a commit SHA"));
+    assert(product == Err("release_files requires a binary plan"));
+    assert(binary == Err("missing binary"));
+    assert(list == Err("release_files must be a list of repository paths"));
+    assert(valid == Ok(Some(("app",rows))));
+}
+
+#[cfg(verus_keep_ghost)]
+fn file_reads_keep_the_full_path_return_the_basename_and_stop_on_error(revision:&str, fault:u8) {
+    use policy::template_plan::{read_release_file,release_byte};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("d/Z"); reveal_strlit("Z"); reveal_strlit("mac");
+        reveal_strlit("linux"); reveal_strlit("SHA256SUMS");
+        assert(vstd::string::is_ascii("d/Z") && vstd::string::is_ascii("Z"));
+    }
+    let path = "d/Z";
+    assert forall|i:int| 0 <= i < path.spec_bytes().len() implies release_byte(path.spec_bytes(),i) by {
+        assert(i==0 || i==1 || i==2);
+    }
+    let result = read_release_file(revision,path,"Z",["mac","linux"],fault==0,
+        |p:&str,sha:&str| -> (r:Result<(i32,u8),String>)
+            requires fault>0, p=="d/Z", sha==revision,
+            ensures if fault==1 { r matches Err(e) && e@=="io"@ }
+                else if fault==2 { r==Ok((1i32,5u8)) } else { r==Ok((0i32,7u8)) }
+            { if fault==1 { Err("io".to_string()) } else if fault==2 { Ok((1,5)) } else { Ok((0,7)) } },
+        |p:&str,sha:&str| -> (e:String)
+            requires fault==2, p=="d/Z", sha==revision, ensures e@=="exit"@
+            { "exit".to_string() });
+    match fault {
+        0 => assert(result matches Err(e) && e@=="invalid or duplicate release asset name"@),
+        1 => assert(result matches Err(e) && e@=="io"@),
+        2 => assert(result matches Err(e) && e@=="exit"@),
+        _ => assert(result==Ok(("Z",7u8))),
+    }
+    let invalid = read_release_file(revision,"d//Z","Z",["Z","linux"],true,
+        |_:&str,_:&str| -> (r:Result<(i32,u8),String>) requires false { Err(String::new()) },
+        |_:&str,_:&str| -> (e:String) requires false { String::new() });
+    proof { reveal_strlit("d//Z"); assert(vstd::string::is_ascii("d//Z")); }
+    assert(!release_byte("d//Z".spec_bytes(),2));
+    assert(invalid matches Err(e) && e@=="invalid release file path"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn main_never_reads_preview_and_landing_owns_the_revision() {
     use policy::template_plan::{Trigger, PlanStart, start_plan, fixed_source};
     let ignored = start_plan(&Trigger::Main,

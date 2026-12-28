@@ -859,6 +859,147 @@ pub(crate) fn bound_parents<'a>(ids: &[&'a str], commit: Option<&str>, revision:
     Ok((ids[0],ids[1]))
 }
 
+/// Plan and publication both require a fixed commit. Preserve transport
+/// failures and decode only a successful response, never its error body.
+pub(crate) fn read_fixed_config<'a,T,V,E,I,R,F,D>(
+    revision:&'a str, invalid:I, read:R, failed:F, decode:D,
+) -> (out:Result<V,E>)
+    where I:FnOnce(&'static str)->E, R:FnOnce(&'a str)->Result<(i32,T),E>,
+        F:FnOnce(i32,T)->E, D:FnOnce(T)->Result<V,E>,
+    requires
+        if revision.spec_bytes().len() == 40 && super::delivery::lower_hex(revision.spec_bytes()) {
+            read.requires((revision,)) &&
+            forall|r:(i32,T)| #[trigger] read.ensures((revision,),Ok(r)) ==>
+                if r.0 == 0 { decode.requires((r.1,)) } else { failed.requires((r.0,r.1)) }
+        } else { invalid.requires(("release config requires a commit SHA",)) },
+    ensures
+        if revision.spec_bytes().len() == 40 && super::delivery::lower_hex(revision.spec_bytes()) {
+            (out matches Err(e) && read.ensures((revision,),Err(e)))
+            || exists|r:(i32,T)| #[trigger] read.ensures((revision,),Ok(r)) && (
+                if r.0 == 0 { decode.ensures((r.1,),out) }
+                else { out matches Err(e) && failed.ensures((r.0,r.1),e) })
+        } else { out matches Err(e) && invalid.ensures(("release config requires a commit SHA",),e) },
+{
+    if !super::component_pin::source_commit(revision.as_bytes()) {
+        return Err(invalid("release config requires a commit SHA"));
+    }
+    let response = read(revision)?;
+    if response.0 != 0 { return Err(failed(response.0,response.1)); }
+    decode(response.1)
+}
+
+/// Absence is distinct from a present but malformed list. Preserve the
+/// original order of source, product, binary and list errors.
+pub(crate) fn release_entries<'a,T>(
+    revision:&str, kind:Option<&str>, binary:Option<&'a str>, declared:Option<Option<&'a [T]>>
+) -> (out:Result<Option<(&'a str,&'a [T])>,&'static str>)
+    ensures out == match declared {
+        None => Ok(None),
+        Some(rows) => if revision.spec_bytes().len() != 40 || !super::delivery::lower_hex(revision.spec_bytes()) {
+            Err("release files require a commit SHA")
+        } else if !super::delivery::text_pair((kind,"binary")) {
+            Err("release_files requires a binary plan")
+        } else {
+            match (binary,rows) {
+                (None,_) => Err("missing binary"),
+                (Some(_),None) => Err("release_files must be a list of repository paths"),
+                (Some(b),Some(r)) => Ok(Some((b,r))),
+            }
+        },
+    },
+{
+    let Some(rows) = declared else { return Ok(None); };
+    if !super::component_pin::source_commit(revision.as_bytes()) {
+        return Err("release files require a commit SHA");
+    }
+    if !text_fields(&[(kind,"binary")]) { return Err("release_files requires a binary plan"); }
+    let Some(bin) = binary else { return Err("missing binary"); };
+    let Some(items) = rows else { return Err("release_files must be a list of repository paths"); };
+    Ok(Some((bin,items)))
+}
+
+/// The shared relative-path check has already rejected traversal. A
+/// repository path additionally needs nonempty, non-dot ASCII segments.
+pub(crate) open spec fn release_byte(p:Seq<u8>, i:int) -> bool {
+    if p[i] == 47 {
+        i > 0 && i+1 < p.len() && p[i-1] != 47
+    } else {
+        super::delivery::name_byte(p[i])
+        && !(p[i] == 46 && (i == 0 || p[i-1] == 47) && (i+1 == p.len() || p[i+1] == 47))
+    }
+}
+
+pub(crate) open spec fn asset_path(p:Seq<u8>) -> bool {
+    p.len() > 0 && forall|i:int| 0 <= i < p.len() ==> release_byte(p,i)
+}
+
+pub(crate) fn release_path(p:&[u8]) -> (ok:bool)
+    ensures ok == asset_path(p@),
+{
+    if p.is_empty() { return false; }
+    for i in 0..p.len()
+        invariant p.len() > 0, forall|j:int| 0 <= j < i ==> release_byte(p@,j),
+    {
+        let b = p[i];
+        if b == 47 {
+            if i == 0 || i+1 == p.len() || p[i-1] == 47 {
+                assert(!release_byte(p@,i as int));
+                return false;
+            }
+        } else {
+            if !(65 <= b && b <= 90 || 97 <= b && b <= 122 || 48 <= b && b <= 57
+                || b == 45 || b == 46 || b == 95) {
+                assert(!release_byte(p@,i as int));
+                return false;
+            }
+            if b == 46 && (i == 0 || p[i-1] == 47) && (i+1 == p.len() || p[i+1] == 47) {
+                assert(!release_byte(p@,i as int));
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) open spec fn available_name(name:&str, reserved:[&str;2], used:bool) -> bool {
+    name.spec_bytes().len() > 0 && name.spec_bytes()[0] != 46
+    && name@ != "SHA256SUMS"@ && name@ != reserved[0]@ && name@ != reserved[1]@ && !used
+}
+
+/// Only admitted rows may read bytes. The API reads the whole repository
+/// path while the local file and the expected asset use its basename.
+pub(crate) fn read_release_file<'a,T,G,F>(
+    revision:&'a str, path:&'a str, name:&'a str, reserved:[&str;2], used:bool, read:G, failed:F,
+) -> (out:Result<(&'a str,T),String>)
+    where G:FnOnce(&'a str,&'a str)->Result<(i32,T),String>, F:FnOnce(&'a str,&'a str)->String,
+    requires asset_path(path.spec_bytes()) && available_name(name,reserved,used) ==> (
+        read.requires((path,revision)) && forall|r:(i32,T)| #[trigger] read.ensures((path,revision),Ok(r))
+            && r.0 != 0 ==> failed.requires((path,revision))
+    ),
+    ensures if !asset_path(path.spec_bytes()) {
+        out matches Err(e) && e@ == "invalid release file path"@
+    } else if !available_name(name,reserved,used) {
+        out matches Err(e) && e@ == "invalid or duplicate release asset name"@
+    } else {
+        (out matches Err(e) && read.ensures((path,revision),Err(e))) ||
+        exists|r:(i32,T)| #[trigger] read.ensures((path,revision),Ok(r)) &&
+            if r.0 == 0 { out == Ok((name,r.1)) }
+            else { out matches Err(e) && failed.ensures((path,revision),e) }
+    },
+{
+    if !release_path(path.as_bytes()) {
+        return Err("invalid release file path".to_string());
+    }
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes[0] == 46 || name == "SHA256SUMS"
+        || name == reserved[0] || name == reserved[1] || used {
+        return Err("invalid or duplicate release asset name".to_string());
+    }
+    let reply = read(path,revision)?;
+    if reply.0 != 0 { return Err(failed(path,revision)); }
+    Ok((name,reply.1))
+}
+
 pub(crate) enum PlanStart<T> { Ignore, Continue(Option<T>) }
 
 /// Preserve lazy input checks. A main event cannot fall through to
@@ -1240,35 +1381,48 @@ pub mod host {
         ))
     }
 
-    /// Both historical Python entrypoints used the same config_at(repo, commit) read.
-    // verus-boundary dc0353473e807c6cd5c1e334439fa5dbc57778a96dc0d13f824547826f907ed9 Read configuration and release files at the supplied Git revision.
+    /// Read the pinned configuration for both planning and publication.
+    // verus-boundary f7a5135598029f1875b37177448b56c42d8560499056621e084ff851cd014a9c Supply the GitHub process, error frames and JSON decoding to read_fixed_config.
     pub(crate) fn fixed_config(
         commands: &mut impl Commands,
         repo: &str,
         revision: &str,
         native_failure: Option<&str>,
     ) -> Result<Value, Failure> {
-        check(sha(revision), "release config requires a commit SHA")
-            .map_err(|e| Failure::from(e).at("require.raise").at("config.require"))?;
-        let path = format!("repos/{repo}/contents/.chrono-harness/release.json?ref={revision}");
-        let args = ["api".to_owned(), path];
-        let reply = commands.execute("gh", &args)?;
-        if reply.exit != 0 {
-            let native = native_failure
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), reply.exit));
-            return Err(Failure::gh_exit(&args, reply.exit, Some(native))
-                .at("api.check_output")
-                .at("config.api"));
-        }
-        let response = super::super::component_cli::host::json_input(
-            super::super::component_cli::host::utf8(&reply.stdout)?,
-        )?;
-        super::super::component_cli::host::json_input(&component_pin::host::decode(&response)?)
+        super::read_fixed_config(
+            revision,
+            |reason| {
+                Failure::from(reason)
+                    .at("require.raise")
+                    .at("config.require")
+            },
+            |sha| {
+                let path = format!("repos/{repo}/contents/.chrono-harness/release.json?ref={sha}");
+                let args = ["api".to_owned(), path];
+                let reply = commands.execute("gh", &args)?;
+                Ok((reply.exit, (args, reply.stdout)))
+            },
+            |exit, (args, _)| {
+                let native = native_failure
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), exit));
+                Failure::gh_exit(&args, exit, Some(native))
+                    .at("api.check_output")
+                    .at("config.api")
+            },
+            |(_, bytes)| {
+                let response = super::super::component_cli::host::json_input(
+                    super::super::component_cli::host::utf8(&bytes)?,
+                )?;
+                super::super::component_cli::host::json_input(&component_pin::host::decode(
+                    &response,
+                )?)
+            },
+        )
     }
 
     /// Release files are read at the same immutable revision as the plan.
-    // verus-boundary 3c6a04054650be56a94114591f6258d94ba2171da7442293c72714fffc5b3f69 Read configuration and release files at the supplied Git revision.
+    // verus-boundary 5dbbfe9a7d3cc8230a9c28749a81ebe3b3a535c888114003d805c72bef531d12 Project JSON, relative paths, platform and existing names, command bytes and ordered map entries for release_entries and read_release_file.
     pub(crate) fn release_files(
         commands: &mut impl Commands,
         repo: &str,
@@ -1276,58 +1430,43 @@ pub mod host {
         config: &Value,
     ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
         let mut files = std::collections::BTreeMap::new();
-        let Some(paths) = config.get("release_files") else {
+        let Some((binary, entries)) = super::release_entries(
+            revision,
+            config["kind"].as_str(),
+            config["binary"].as_str(),
+            config
+                .get("release_files")
+                .map(|v| v.as_array().map(Vec::as_slice)),
+        )?
+        else {
             return Ok(files);
         };
-        check(sha(revision), "release files require a commit SHA")?;
-        check(
-            config["kind"] == "binary",
-            "release_files requires a binary plan",
-        )?;
-        let binary = field(config, "binary")?;
-        let reserved = [
-            "SHA256SUMS".to_owned(),
-            format!("{binary}-macos-aarch64"),
-            format!("{binary}-linux-x86_64"),
-        ];
-        for entry in paths
-            .as_array()
-            .ok_or("release_files must be a list of repository paths")?
-        {
+        let names = super::super::template_publish::host::binary_names(binary);
+        for entry in entries {
             let path = entry.as_str().ok_or("expected a release file path")?;
             crate::files::relative_path(path)?;
-            check(
-                path.split('/').all(|part| {
-                    !part.is_empty()
-                        && part != "."
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-                }),
-                "invalid release file path",
+            let basename = path.rsplit('/').next().unwrap_or_default();
+            let (name, bytes) = super::read_release_file(
+                revision,
+                path,
+                basename,
+                [&names[0], &names[1]],
+                files.contains_key(basename),
+                |path, sha| {
+                    let reply = commands.execute(
+                        "gh",
+                        &[
+                            "api".into(),
+                            "-H".into(),
+                            "Accept: application/vnd.github.raw+json".into(),
+                            format!("repos/{repo}/contents/{path}?ref={sha}"),
+                        ],
+                    )?;
+                    Ok((reply.exit, reply.stdout))
+                },
+                |path, sha| format!("cannot read release file {path} at {sha}"),
             )?;
-            let name = path.rsplit('/').next().unwrap();
-            check(
-                !name.starts_with('.')
-                    && !reserved.iter().any(|s| s == name)
-                    && !files.contains_key(name),
-                "invalid or duplicate release asset name",
-            )?;
-            let endpoint = format!("repos/{repo}/contents/{path}?ref={revision}");
-            let reply = commands.execute(
-                "gh",
-                &[
-                    "api".into(),
-                    "-H".into(),
-                    "Accept: application/vnd.github.raw+json".into(),
-                    endpoint,
-                ],
-            )?;
-            check(
-                reply.exit == 0,
-                &format!("cannot read release file {path} at {revision}"),
-            )?;
-            files.insert(name.to_owned(), reply.stdout);
+            files.insert(name.to_owned(), bytes);
         }
         Ok(files)
     }
