@@ -21,6 +21,193 @@ use super::delivery::text_fields;
 use super::delivery::text_pair;
 
 verus! {
+/// The selected stable tag must point to a commit already on main.
+/// Explicit releases and rolling releases use the same comparison direction.
+pub(crate) fn stable_revision<C, E, R, A>(session:C, tag:&str, read:R, contains:A)
+    -> (out:Result<String,E>)
+    where R:FnOnce(C,&str)->Result<(C,String),E>, A:FnOnce(C,&String,&str)->Result<(),E>,
+    requires
+        read.requires((session,tag)),
+        forall|next:C, sha:String| #[trigger] read.ensures((session,tag),Ok((next,sha)))
+            ==> contains.requires((next,&sha,"main")),
+    ensures
+        (out matches Err(e) && read.ensures((session,tag),Err(e)))
+        || exists|next:C, sha:String| #[trigger] read.ensures((session,tag),Ok((next,sha)))
+            && match out {
+                Ok(commit) => commit == sha && contains.ensures((next,&sha,"main"),Ok(())),
+                Err(e) => contains.ensures((next,&sha,"main"),Err(e)),
+            },
+{
+    let observation = read(session,tag);
+    assert(read.ensures((session,tag),observation));
+    let (next,sha) = observation?;
+    assert(read.ensures((session,tag),Ok((next,sha))));
+    contains(next,&sha,"main")?;
+    Ok(sha)
+}
+
+pub(crate) enum ReleaseOutput {
+    Ignore,
+    Complete(String,String),
+    Preview(String,String,Option<String>),
+    Stable(String,String,String),
+}
+
+/// Workflow outputs are ordered. Only a preview can carry a landing receipt,
+/// and only promotion to stable can carry the preview tag.
+pub(crate) fn plan_fields(action:ReleaseOutput) -> (out:Vec<(&'static str,String)>)
+    ensures out.len() > 0, out@[0].0@ == "mode"@,
+        match action {
+            ReleaseOutput::Ignore => out.len()==1 && out@[0].1@=="complete"@,
+            ReleaseOutput::Complete(sha,tag) => out.len()==3 && out@[0].1@=="complete"@
+                && out@[1] == ("sha",sha) && out@[2] == ("tag",tag),
+            ReleaseOutput::Preview(sha,tag,receipt) => out.len()>=3 && out@[0].1@=="preview"@
+                && out@[1] == ("sha",sha) && out@[2] == ("tag",tag)
+                && match receipt {
+                    None => out.len()==3,
+                    Some(body) => out.len()==4 && out@[3] == ("landing",body),
+                },
+            ReleaseOutput::Stable(sha,tag,preview) => out.len()==4 && out@[0].1@=="stable"@
+                && out@[1] == ("sha",sha) && out@[2] == ("tag",tag) && out@[3]==("preview",preview),
+        },
+{
+    let mut out = Vec::new();
+    let (mode,sha,tag,extra) = match action {
+        ReleaseOutput::Ignore => {
+            out.push(("mode","complete".to_string()));
+            return out;
+        },
+        ReleaseOutput::Complete(s,t) => ("complete",s,t,None),
+        ReleaseOutput::Preview(s,t,receipt) => ("preview",s,t,
+            match receipt { Some(body) => Some(("landing",body)), None => None }),
+        ReleaseOutput::Stable(s,t,p) => ("stable",s,t,Some(("preview",p))),
+    };
+    out.push(("mode",mode.to_string()));
+    out.push(("sha",sha));
+    out.push(("tag",tag));
+    if let Some(pair) = extra { out.push(pair); }
+    out
+}
+
+/// The release plan accepts only a direct commit with a 40-digit hexadecimal ID.
+pub(crate) fn direct_commit(kind:Option<&str>, revision:&str) -> (ok:bool)
+    ensures ok == (text_pair((kind,"commit")) && revision.spec_bytes().len() == 40
+        && super::delivery::lower_hex(revision.spec_bytes())),
+{
+    text_fields(&[(kind,"commit")]) && super::component_pin::source_commit(revision.as_bytes())
+}
+
+/// Both release history and the two PR lookups need every page.
+pub(crate) fn following_page(page:u64, rows:usize) -> (next:Result<Option<u64>,&'static str>)
+    ensures next == if rows < 100 { Ok(None) } else if page == u64::MAX {
+        Err("release page limit")
+    } else { Ok(Some((page+1) as u64)) },
+{
+    if !super::template_publish::next_page(rows) { return Ok(None); }
+    if page == u64::MAX { return Err("release page limit"); }
+    Ok(Some(page+1))
+}
+
+/// A missing field is not a JSON null. Preserve row order, duplicates and
+/// the last page when passing all four observations to the version judge.
+pub(crate) fn release_history<T:Copy, F:Fn(usize)->[Option<T>;4]>(count:usize, read:F)
+    -> (out:Result<Vec<[T;4]>,&'static str>)
+    requires forall|i:usize| i < count ==> read.requires((i,)),
+    ensures match out {
+        Err(e) => e@ == "invalid release listing"@ && exists|i:usize, row:[Option<T>;4]|
+            i < count && #[trigger] read.ensures((i,),row)
+            && (row@[0] is None || row@[1] is None || row@[2] is None || row@[3] is None),
+        Ok(rows) => rows.len() == count && forall|i:usize| i < count ==> {
+            let r = #[trigger] rows@[i as int];
+            read.ensures((i,), [Some(r@[0]), Some(r@[1]), Some(r@[2]), Some(r@[3])])
+        },
+    },
+{
+    let mut rows:Vec<[T;4]> = Vec::new();
+    while rows.len() < count
+        invariant rows.len() <= count,
+            forall|i:usize| i < count ==> read.requires((i,)),
+            forall|i:usize| i < rows.len() ==> {
+                let r = #[trigger] rows@[i as int];
+                read.ensures((i,), [Some(r@[0]), Some(r@[1]), Some(r@[2]), Some(r@[3])])
+            },
+        decreases count - rows.len(),
+    {
+        let i = rows.len();
+        let row = read(i);
+        assert(read.ensures((i,),row));
+        let [Some(tag),Some(draft),Some(pre),Some(time)] = row else {
+            return Err("invalid release listing");
+        };
+        assert(row == [Some(tag), Some(draft), Some(pre), Some(time)]);
+        rows.push([tag,draft,pre,time]);
+    }
+    Ok(rows)
+}
+
+/// Skip unrelated serials without checking them. Within one serial the
+/// earliest successful run in provider order supplies the preview.
+pub(crate) fn first_preview<N:Fn(usize)->Option<u64>, C:Fn(usize)->bool>(
+    count:usize, serial:u64, number:N, checked:C,
+) -> (chosen:Option<usize>)
+    requires
+        forall|i:usize| i < count ==> number.requires((i,)),
+        forall|i:usize| i < count ==> checked.requires((i,)),
+    ensures
+        chosen matches Some(i) ==> i < count && number.ensures((i,),Some(serial)) && checked.ensures((i,),true),
+        forall|j:usize| j < count && (chosen is None || j < chosen.unwrap()) ==>
+            (exists|n:Option<u64>| #[trigger] number.ensures((j,),n) && n != Some(serial)) || checked.ensures((j,),false),
+{
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count,
+            forall|j:usize| j < count ==> number.requires((j,)),
+            forall|j:usize| j < count ==> checked.requires((j,)),
+            forall|j:usize| j < i ==>
+                (exists|n:Option<u64>| #[trigger] number.ensures((j,),n) && n != Some(serial)) || checked.ensures((j,),false),
+        decreases count - i,
+    {
+        let n = number(i);
+        assert(number.ensures((i,),n));
+        if n == Some(serial) && checked(i) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn preview_attempt(id:Option<u64>, attempt:Option<u64>)
+    -> (out:Result<(u64,u64),&'static str>)
+    ensures out == match (id,attempt) {
+        (None,_) => Err("invalid id"),
+        (Some(_),None) => Err("invalid attempt"),
+        (Some(i),Some(a)) => if i==0 || a==0 { Err("invalid preview attempt") } else { Ok((i,a)) },
+    },
+{
+    let Some(i) = id else { return Err("invalid id"); };
+    let Some(a) = attempt else { return Err("invalid attempt"); };
+    if i == 0 || a == 0 { return Err("invalid preview attempt"); }
+    Ok((i,a))
+}
+
+/// A covered candidate completes at the stable revision, including on a
+/// dispatch replay. Compare stable...candidate, never the reverse.
+pub(crate) fn completed_release<'a, E, F:FnOnce(&str,&str)->Result<bool,E>>(
+    latest:Option<(&'a str,&'a str)>, candidate:&str, compare:F,
+) -> (out:Result<Option<(&'a str,&'a str)>,E>)
+    requires latest matches Some((_,commit)) ==> compare.requires((commit,candidate)),
+    ensures match latest {
+        None => out == Ok(None),
+        Some((tag,commit)) => match out {
+            Err(e) => compare.ensures((commit,candidate),Err(e)),
+            Ok(None) => compare.ensures((commit,candidate),Ok(false)),
+            Ok(Some(pair)) => pair == (tag,commit) && compare.ensures((commit,candidate),Ok(true)),
+        }
+    },
+{
+    let Some((tag,commit)) = latest else { return Ok(None); };
+    if compare(commit,candidate)? { Ok(Some((tag,commit))) } else { Ok(None) }
+}
+
 pub enum LandingInvocation { Codeql, PullCheck, Invalid }
 
 /// Original workflow ValueError locations. Other errors remain native diagnostics.
@@ -1740,13 +1927,13 @@ pub mod host {
         fn config(&mut self, repo: &str, revision: &str) -> Result<Value, Failure> {
             fixed_config(self.commands, repo, revision, None)
         }
-        // verus-boundary 04a1c5b60736db45450af284bccfee826d497385dec177dd88066cd7552a87be Request and decode GitHub data or pagination for the plan.
+        // verus-boundary de7deff39dfe36dff8ca747e063828f1ccb7eb369cf03206c0d38f96aec5da43 Request and decode GitHub data or pagination for the plan.
         fn reference(&mut self, repo: &str, name: &str) -> Result<String, String> {
             let data = self.get(repo, &format!("git/ref/{name}"))?;
             let object = &data["object"];
             let revision = field(object, "sha")?;
             check(
-                object["type"] == "commit" && sha(revision),
+                super::direct_commit(object["type"].as_str(), revision),
                 &format!("{name} must point directly to a commit"),
             )?;
             Ok(revision.to_owned())
@@ -1775,7 +1962,7 @@ pub mod host {
                 super::PageSource::LandingJobs,
             )
         }
-        // verus-boundary 5fb10ced893d11d0587bab8ee0c00754b90695650a01f62587df24e366d15ac6 Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary 5c468aaf38158318bde3338d6d339762d2239bed155239c922e3f5027b4d2aff Collect GitHub comparisons and release responses for the configured promotion judge.
         fn preview_push(
             &mut self,
             repo: &str,
@@ -1783,42 +1970,69 @@ pub mod host {
             revision: &str,
             number: u64,
         ) -> Result<Value, String> {
-            let runs = self.rows(repo,
+            let mut runs = self.rows(repo,
                 &format!("actions/workflows/{workflow}/runs?event=push&branch=dev&head_sha={revision}&per_page=100"),
                 super::PageSource::PreviewRuns)?;
-            runs.into_iter()
-                .find(|run| {
-                    run["run_number"] == number
-                        && checked_run(run, repo, "dev", workflow, revision, None).is_ok()
-                })
-                .ok_or_else(|| {
-                    format!("no successful {workflow} dev push {number} for {repo}@{revision}")
-                })
+            let index = super::first_preview(
+                runs.len(),
+                number,
+                |i| runs[i]["run_number"].as_u64(),
+                |i| checked_run(&runs[i], repo, "dev", workflow, revision, None).is_ok(),
+            );
+            index.map(|i| std::mem::take(&mut runs[i])).ok_or_else(|| {
+                format!("no successful {workflow} dev push {number} for {repo}@{revision}")
+            })
         }
-        // verus-boundary b6ca70fade0db99797abe1dfedab3a7ce0914d0506902010f8ab2be28022e2fc Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary 05ea83ae417e3053b3798b6f39d7bd62c7403d65ac102b3b1f3e2e66f7fbca8f Collect GitHub comparisons and release responses for the configured promotion judge.
         fn latest(
             &mut self,
             repo: &str,
             judge: &mut impl PlanJudge,
         ) -> Result<Option<(String, String)>, String> {
             let rows = self.all_pages(repo, "releases")?;
-            let mut reduced = Vec::new();
-            for row in &rows {
-                let mut item = json!({});
-                for key in ["tag_name", "draft", "prerelease", "published_at"] {
-                    item[key] = row.get(key).ok_or("invalid release listing")?.clone();
-                }
-                reduced.push(item);
-            }
-            let latest = judge.other("template-latest-stable-v1", json!(reduced))?;
+            let fields = super::release_history(rows.len(), |i| {
+                let r = &rows[i];
+                [
+                    r.get("tag_name"),
+                    r.get("draft"),
+                    r.get("prerelease"),
+                    r.get("published_at"),
+                ]
+            })?;
+            let reduced = fields
+                .into_iter()
+                .map(|[tag, draft, preview, time]| {
+                    json!({
+                        "tag_name": tag, "draft": draft,
+                        "prerelease": preview, "published_at": time
+                    })
+                })
+                .collect();
+            let latest = judge.other("template-latest-stable-v1", Value::Array(reduced))?;
             let Some(tag) = latest.as_str() else {
                 return Ok(None);
             };
-            let commit = self.reference(repo, &format!("tags/{tag}"))?;
-            self.contains(repo, &commit, "main", judge)?;
+            let commit = self.stable_revision(repo, tag, judge)?;
             Ok(Some((tag.to_owned(), commit)))
         }
-        // verus-boundary 85fb115ad0a6d75e64a89b267fbf2e9f762906c6c4d4ff0f78c51707615e5652 Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary 471266a9efdfee2b2f44a3aec04edc41668ef0962f25f24cd14f63992299bdd7 Supply the GitHub tag lookup and ancestry judge for stable_revision.
+        fn stable_revision(
+            &mut self,
+            repo: &str,
+            tag: &str,
+            judge: &mut impl PlanJudge,
+        ) -> Result<String, String> {
+            super::stable_revision(
+                self,
+                tag,
+                |api, name| {
+                    let commit = api.reference(repo, &format!("tags/{name}"))?;
+                    Ok((api, commit))
+                },
+                |api, base, head| api.contains(repo, base, head, judge),
+            )
+        }
+        // verus-boundary 1f59ba41c831924e5c57ca022570b72c98b38d837e20f8558835244842e40977 Collect GitHub comparisons and release responses for the configured promotion judge.
         fn complete(
             &mut self,
             repo: &str,
@@ -1826,15 +2040,21 @@ pub mod host {
             candidate: &str,
             judge: &mut impl PlanJudge,
         ) -> Result<Option<Plan>, String> {
-            if let Some((tag, commit)) = latest {
-                if judge.promotion(
-                    json!({"kind":"candidate","comparison":self.compare(repo,commit,candidate)?}),
-                )? == true
-                {
-                    return Ok(Some(Plan::complete(tag, commit)));
-                }
-            }
-            Ok(None)
+            let prior = latest.as_ref().map(|(t, c)| (t.as_str(), c.as_str()));
+            super::completed_release(prior, candidate, |base, head| {
+                let comparison = self.compare(repo, base, head)?;
+                judge
+                    .promotion(json!({"kind":"candidate","comparison":comparison}))
+                    .map(|covered| covered == true)
+            })
+            .map(|done| {
+                done.map(|(tag, commit)| {
+                    Plan(super::plan_fields(super::ReleaseOutput::Complete(
+                        commit.into(),
+                        tag.into(),
+                    )))
+                })
+            })
         }
         // verus-boundary d32e904cbec27258c85bcfae7f77997f9202f9e817700fb217db7eea8844a955 Project GitHub JSON and fixed file bytes for public_preview and forward all assets to the release judge.
         fn public_preview(
@@ -1901,7 +2121,7 @@ pub mod host {
         ) -> Result<Option<String>, String> {
             Err("the checked PR has not merged".into())
         }
-        // verus-boundary 73f12d9b2ca2b27180e251ec5c529db3034d1e66ac8ddc72136962d020832948 Request and decode GitHub data or pagination for the plan.
+        // verus-boundary d2c45ad7bca8dcbd99f692f2c7f1fc9d46ec2502f4005638a78cd455bedde8b4 Request and decode GitHub data or pagination for the plan.
         fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
             let mut result = Vec::new();
             let mut page = 1u64;
@@ -1909,10 +2129,10 @@ pub mod host {
                 let data = self.get(repo, &format!("{endpoint}?per_page=100&page={page}"))?;
                 let rows = data.as_array().ok_or("invalid response page")?;
                 result.extend_from_slice(rows);
-                if rows.len() < 100 {
+                let Some(next) = super::following_page(page, rows.len())? else {
                     return Ok(result);
-                }
-                page = page.checked_add(1).ok_or("release page limit")?;
+                };
+                page = next;
             }
         }
         // verus-boundary a599eba11de20bdfbc1d37ca5f166be3362533815963c7a53038f81d7eef3154 Request and decode GitHub data or pagination for the plan.
@@ -2168,7 +2388,7 @@ pub mod host {
             Ok(Some(Landing { receipt, evidence }))
         }
 
-        // verus-boundary 74af06aa7bedac8ed2921849ed6719bacefb0ea98fe847da296df4fa1159cb33 Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary 14fcf79142a8a71216563a9373641b2786165644f7e47fedf256b1d3104620c7 Bind GitHub merge, attempt, job and origin data to the workflow judges.
         fn preview_origin(
             &mut self,
             repo: &str,
@@ -2187,9 +2407,8 @@ pub mod host {
                     .ok_or("invalid landing preview notes")?
                     .as_bytes(),
             )?;
-            let id = integer(&stored, "id")?;
-            let attempt = integer(&stored, "attempt")?;
-            check(id > 0 && attempt > 0, "invalid preview attempt")?;
+            let (id, attempt) =
+                super::preview_attempt(stored["id"].as_u64(), stored["attempt"].as_u64())?;
             let run = self.attempts(repo, id, attempt)?;
             let landing = self
                 .landing(repo, &run)?
@@ -2213,18 +2432,6 @@ pub mod host {
             &self.0
         }
 
-        // verus-boundary eb1bd958955eebff13c443345e47bc54b8b51582f560aaaa0cc6e54ed92b3350 Expose the serialized workflow output fields.
-        fn complete(tag: &str, sha: &str) -> Self {
-            Self(vec![
-                ("mode", "complete".into()),
-                ("sha", sha.into()),
-                ("tag", tag.into()),
-            ])
-        }
-        // verus-boundary e6d9866271bc8853321af6768022fec67839fc217e75430a6ddc7a0cadc1f29c Expose the serialized workflow output fields.
-        fn ignored() -> Self {
-            Self(vec![("mode", "complete".into())])
-        }
         // verus-boundary 8fbdd223b4b85f3b48c413e0b7f50626d75a066d97de98bf890eb5fc4c0908b5 Render sorted plan JSON and workflow outputs.
         pub fn write(&self, stdout: impl Write, output: &Path) -> Result<(), String> {
             self.write_to(stdout, || Ok(output.to_owned()))
@@ -2342,7 +2549,7 @@ pub mod host {
             )
         }
 
-        // verus-boundary 0859e1454e1ff1acf3515fcd376dc16442600c859878bc73f562b8f583d1321d Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
+        // verus-boundary 6ac69b3e1810fca15775ae79764011f0e50390eaf977d39822caa86331efbe6e Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
         fn select(
             &mut self,
             repo: &str,
@@ -2388,7 +2595,7 @@ pub mod host {
                 Ok::<_, String>((tag, preview_id(tag)?))
             })?
             else {
-                return Ok(Plan::ignored());
+                return Ok(Plan(super::plan_fields(super::ReleaseOutput::Ignore)));
             };
             let landing = if super::needs_landing(
                 source == PlanSource::Template,
@@ -2417,7 +2624,7 @@ pub mod host {
                     "unexpected landing workflow",
                 )?;
                 let Some(receipt) = self.landing(repo, run)? else {
-                    return Ok(Plan::ignored());
+                    return Ok(Plan(super::plan_fields(super::ReleaseOutput::Ignore)));
                 };
                 Some(receipt)
             } else {
@@ -2499,24 +2706,25 @@ pub mod host {
                     if judge.promotion(json!({"kind":"explicit","release":release,"tag":tag}))?
                         == true
                     {
-                        let revision = self.reference(repo, &format!("tags/{tag}"))?;
-                        self.contains(repo, &revision, "main", judge)?;
-                        return Ok(Plan::complete(&tag, &revision));
+                        let revision = self.stable_revision(repo, &tag, judge)?;
+                        return Ok(Plan(super::plan_fields(super::ReleaseOutput::Complete(
+                            revision, tag,
+                        ))));
                     }
                 }
                 let check_run = evidence
                     .and_then(|item| item.get("pr_check"))
                     .unwrap_or(run);
                 let number = integer(check_run, "run_number")?;
-                let mut result = Plan(vec![
-                    ("mode", "preview".into()),
-                    ("sha", fixed.into()),
-                    ("tag", format!("{tag}-alpha.{number}")),
-                ]);
-                if let Some(binding) = landing {
-                    result.0.push(("landing", sorted_json(&binding.receipt)?));
-                }
-                return Ok(result);
+                let receipt = landing
+                    .as_ref()
+                    .map(|b| sorted_json(&b.receipt))
+                    .transpose()?;
+                return Ok(Plan(super::plan_fields(super::ReleaseOutput::Preview(
+                    fixed.into(),
+                    format!("{tag}-alpha.{number}"),
+                    receipt,
+                ))));
             }
             let (tag, (series, number)) =
                 preview.ok_or("expected a dev workflow or preview dispatch")?;
@@ -2558,12 +2766,11 @@ pub mod host {
             if let Some(done) = complete {
                 return Ok(done);
             }
-            Ok(Plan(vec![
-                ("mode", "stable".into()),
-                ("sha", selected),
-                ("tag", format!("v{version}")),
-                ("preview", tag.into()),
-            ]))
+            Ok(Plan(super::plan_fields(super::ReleaseOutput::Stable(
+                selected,
+                format!("v{version}"),
+                tag.into(),
+            ))))
         }
     }
     /// Execute the original workflow's event with an injectable GitHub boundary.
