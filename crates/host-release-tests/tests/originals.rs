@@ -10937,6 +10937,88 @@ mod dependency_landing {
     }
 
     #[test]
+    fn planning_checks_each_extra_asset_against_the_tag_commit_before_origin_lookup() {
+        use chrono_host_release::verified_recipe::template_plan::host::Github;
+        let workflow = "a".repeat(40);
+        let selected = "b".repeat(40);
+        let tag = "v1.2.3-alpha.15";
+        let event = json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev","inputs":{"preview":tag}});
+        let config = json!({"kind":"binary","binary":"tool","version":"1.2.3","check":{"file":"check.yml"},
+            "release_files":["docs/Z.txt",".legal/A"]});
+        let contents = json!({"content":super::encode_content(config.to_string().as_bytes())});
+        // SHA-256 for the raw bytes "abc" and the empty file, respectively.
+        let z = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let a = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let asset = |name: &str, digest: &str| json!({"name":name,"state":"uploaded","digest":format!("sha256:{digest}")});
+        for swapped in [false, true] {
+            let mut api = Replay::new();
+            let config_path =
+                |sha: &str| format!("contents/.chrono-harness/release.json?ref={sha}");
+            api.read(true, config_path(&workflow), &contents);
+            api.read(
+                true,
+                format!("git/ref/tags/{tag}"),
+                &json!({"object":{"type":"commit","sha":selected}}),
+            );
+            api.read(true, config_path(&selected), &contents);
+            api.read(true,format!("releases/tags/{tag}"),&json!({"tag_name":tag,"published_at":"now",
+                "prerelease":true,"draft":false,"assets":[asset("A",if swapped {z} else {a}),
+                    asset("tool-linux-x86_64",z),asset("SHA256SUMS",a),asset("tool-macos-aarch64",a),
+                    asset("Z.txt",if swapped {a} else {z})]}));
+            for (path, bytes) in [("docs/Z.txt", "abc"), (".legal/A", "")] {
+                api.raw(
+                    "gh",
+                    &[
+                        "api",
+                        "-H",
+                        "Accept: application/vnd.github.raw+json",
+                        &format!("repos/{REPO}/contents/{path}?ref={selected}"),
+                    ],
+                    0,
+                    bytes,
+                );
+            }
+            if !swapped {
+                let run = json!({"id":135,"run_attempt":1,"run_number":15,"repository":{"full_name":REPO},
+                    "head_repository":{"full_name":REPO},"path":".github/workflows/check.yml",
+                    "event":"push","status":"completed","conclusion":"success","head_sha":selected,"head_branch":"dev"});
+                api.raw("gh",&["api","--paginate","--slurp",
+                    &format!("repos/{REPO}/actions/workflows/check.yml/runs?event=push&branch=dev&head_sha={selected}&per_page=100")],
+                    0,&json!([{"workflow_runs":[run]}]).to_string());
+                api.read(
+                    true,
+                    format!("compare/{selected}...dev"),
+                    &json!({"status":"ahead"}),
+                );
+                api.read(
+                    true,
+                    format!("compare/main...{selected}"),
+                    &json!({"status":"ahead"}),
+                );
+            }
+            let plan =
+                Github { commands: &mut api }.plan(REPO, &event, "workflow_dispatch", &workflow);
+            if swapped {
+                assert_eq!(
+                    plan.unwrap_err(),
+                    "release assets differ in names, upload state or checksums"
+                );
+            } else {
+                assert_eq!(
+                    plan.unwrap().fields(),
+                    [
+                        ("mode", "stable".into()),
+                        ("sha", selected.clone()),
+                        ("tag", "v1.2.3".into()),
+                        ("preview", tag.into())
+                    ]
+                );
+            }
+            api.drained();
+        }
+    }
+
+    #[test]
     fn planning_binds_wrapper_jobs_and_selects_the_source_run_number() {
         use chrono_host_release::verified_recipe::template_plan::host::Github;
         let data = fixture();
@@ -11992,6 +12074,29 @@ fn both_release_scripts_report_the_fixed_config_readers_command_and_exit() {
             .unwrap_err()
             .to_string(),
         message
+    );
+    assert_eq!(gh.0, 2);
+
+    // Matching the length alone must not allow either entry to query GitHub.
+    let invalid = "g".repeat(40);
+    let mut env = env;
+    env.0.insert("SOURCE_SHA".into(), invalid.clone());
+    assert_eq!(
+        template_plan::host::Github { commands: &mut gh }
+            .plan(repo, &event, "workflow_dispatch", &invalid)
+            .unwrap_err(),
+        "release config requires a commit SHA"
+    );
+    assert_eq!(
+        template_publish::host::publish(
+            &mut template_publish::host::Github {
+                commands: &mut gh,
+                repo
+            },
+            &env
+        )
+        .unwrap_err(),
+        "release config requires a commit SHA"
     );
     assert_eq!(gh.0, 2);
 }
@@ -13193,6 +13298,31 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
             "duplicate release asset",
         ),
         (json!(["docs/SHA256SUMS"]), "duplicate release asset"),
+        (
+            json!(["nested/tool-linux-x86_64"]),
+            "invalid or duplicate release asset name",
+        ),
+        (
+            json!(["tool-macos-aarch64"]),
+            "invalid or duplicate release asset name",
+        ),
+        (
+            json!(["docs/.LICENSE"]),
+            "invalid or duplicate release asset name",
+        ),
+        (json!(["docs//LICENSE.txt"]), "invalid release file path"),
+        (json!(["docs/./LICENSE.txt"]), "invalid release file path"),
+        (json!(["docs/"]), "invalid release file path"),
+        (json!(["docs/space here"]), "invalid release file path"),
+        (
+            json!(["docs/MISSING.txt", "../later"]),
+            "cannot read release file",
+        ),
+        (json!([false]), "expected a release file path"),
+        (
+            Value::Null,
+            "release_files must be a list of repository paths",
+        ),
         (json!(["../LICENSE.txt"]), "invalid relative path"),
     ] {
         let dist = tempfile::tempdir().unwrap();
@@ -13222,6 +13352,20 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
         )
         .unwrap_err();
         assert!(result.contains(error), "{paths}: {result}");
+        if paths != json!(["docs/LICENSE.txt"]) {
+            let expected = match paths[0].as_str() {
+                Some("docs/LICENSE.txt") => vec![format!(
+                    "repos/org/tool/contents/docs/LICENSE.txt?ref={SHA}"
+                )],
+                Some("docs/MISSING.txt") => vec![format!(
+                    "repos/org/tool/contents/docs/MISSING.txt?ref={SHA}"
+                )],
+                _ => vec![],
+            };
+            assert_eq!(source.read, expected, "{paths}");
+            assert!(!license.try_exists().unwrap());
+            assert!(!dist.path().join("SHA256SUMS").try_exists().unwrap());
+        }
         if paths == json!(["docs/LICENSE.txt"]) {
             assert_eq!(
                 source.read,
