@@ -53,6 +53,163 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn binary_reads_keep_platform_order_and_the_complete_file_row(fault:u8) {
+    use policy::template_publish::checksum_files;
+    proof {
+        reveal_strlit("mac"); reveal_strlit("linux"); reveal_strlit("NOTICE");
+        assert("mac"@ != "linux"@ && "mac"@ != "NOTICE"@ && "linux"@ != "NOTICE"@);
+    }
+    let files = [("NOTICE", &[7u8] as &[u8])];
+    let read = |name:&str| -> (out:Result<String,String>)
+        ensures
+            if name@ == "mac"@ {
+                if fault == 0 { out matches Err(e) && e@ == "mac"@ }
+                else { out matches Ok(v) && v@ == "mac"@ }
+            } else if name@ == "linux"@ {
+                if fault <= 1 { out matches Err(e) && e@ == "linux"@ }
+                else { out matches Ok(v) && v@ == "linux"@ }
+            } else {
+                if fault <= 2 { out matches Err(e) && e@ == "file"@ }
+                else { out matches Ok(v) && v@ == "fixed"@ }
+            },
+    {
+        if policy::same_text(name,"mac") {
+            if fault == 0 { Err("mac".to_string()) } else { Ok("mac".to_string()) }
+        } else if policy::same_text(name,"linux") {
+            if fault <= 1 { Err("linux".to_string()) } else { Ok("linux".to_string()) }
+        } else {
+            if fault <= 2 { Err("file".to_string()) } else { Ok("fixed".to_string()) }
+        }
+    };
+    let rows = checksum_files(["mac","linux"], &files, read,
+        |_:&[u8]| -> (s:String) ensures s@=="fixed"@ { "fixed".to_string() });
+    match fault {
+        0 => assert(rows matches Err(e) && e@=="mac"@),
+        1 => assert(rows matches Err(e) && e@=="linux"@),
+        2 => {
+            assert(rows is Ok ==> rows.unwrap()@[2].0 == "NOTICE");
+            assert(rows matches Err(e) && e@=="file"@);
+        },
+        _ => assert(rows matches Ok(r) && r.len()==3
+            && r@[0].0=="mac" && r@[0].1@=="mac"@
+            && r@[1].0=="linux" && r@[1].1@=="linux"@
+            && r@[2].0=="NOTICE" && r@[2].1@=="fixed"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn platform_names_and_digest_rows_keep_the_exact_keys(bin:&str, a:&str,b:&str) {
+    use policy::template_publish::{binary_names,release_assets};
+    let pair=binary_names(bin);
+    assert(pair[0]@ == bin@ + "-macos-aarch64"@);
+    assert(pair[1]@ == bin@ + "-linux-x86_64"@);
+    let rows=release_assets(&[("NOTICE",a),("SHA256SUMS",b)]);
+    assert(rows.len()==2);
+    assert(rows@[0].0=="NOTICE" && rows@[0].1@ == "sha256:"@ + a@);
+    assert(rows@[1].0=="SHA256SUMS" && rows@[1].1@ == "sha256:"@ + b@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn preview_uses_the_first_matching_row_even_if_a_later_duplicate_has_a_pin() {
+    use policy::template_plan::preview_pin;
+    proof { reveal_strlit("missing"); reveal_strlit("tool"); }
+    let broken = [(None,None),(Some("tool"),None),(Some("tool"),Some("later"))];
+    let bad = preview_pin(&broken,"tool");
+    assert(broken@[1].0 == Some("tool"));
+    assert(bad matches Err(e) && e@=="missing digest"@);
+    let good = [(Some("tool"),Some("one")),(Some("tool"),None)];
+    let found = preview_pin(&good,"tool");
+    assert(good@[0].0 == Some("tool"));
+    assert(found == Ok("one"));
+    let absent=preview_pin(&[(Some("tool"),None)],"missing");
+    assert(absent matches Err(e) && e@=="missing preview asset "@+"missing"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn preview_files_wait_for_publication_and_both_platforms(bin:&str) {
+    use policy::template_plan::public_preview;
+    proof { reveal_strlit(""); reveal_strlit("now"); }
+    let never=|| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let private=public_preview(Some(""),false,None,None,never);
+    assert(private matches Err(e) && e@=="preview has not been published"@);
+    let plain=public_preview(Some("now"),false,None,None,never);
+    assert(plain==Ok(None));
+    let shape=public_preview(Some("now"),true,None,None,never);
+    assert(shape matches Err(e) && e@=="missing preview assets"@);
+    let no_tool=public_preview(Some("now"),true,Some(&[]),None,never);
+    assert(no_tool matches Err(e) && e@=="missing binary"@);
+    let no_mac=public_preview(Some("now"),true,Some(&[]),Some(bin),never);
+    assert(no_mac matches Err(e) && e@ == "missing preview asset "@ + (bin@ + "-macos-aarch64"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn preview_pairs_platforms_by_name_and_propagates_the_file_error(fail:bool) {
+    use policy::template_plan::public_preview;
+    proof {
+        reveal_strlit("x"); reveal_strlit("-macos-aarch64"); reveal_strlit("-linux-x86_64");
+        reveal_strlit("x-macos-aarch64"); reveal_strlit("x-linux-x86_64"); reveal_strlit("");
+        assert("x-macos-aarch64"@ =~= "x"@ + "-macos-aarch64"@);
+        assert("x-linux-x86_64"@ =~= "x"@ + "-linux-x86_64"@);
+        assert("x-macos-aarch64"@[2] != "x-linux-x86_64"@[2]);
+    }
+    let rows=[(Some("x-linux-x86_64"),Some("L")),(Some("x-macos-aarch64"),Some("M"))];
+    assert(rows@[0].0 == Some("x-linux-x86_64") && rows@[1].0 == Some("x-macos-aarch64"));
+    let out=public_preview(Some("x"),true,Some(&rows),Some("x"),
+        || -> (v:Result<u8,String>) ensures if fail {v matches Err(e) && e@=="read"@} else {v==Ok(8u8)}
+        { if fail {Err("read".to_string())} else {Ok(8)} });
+    if fail { assert(out matches Err(e) && e@=="read"@); }
+    else {
+        assert(out matches Ok(Some((pins,extra,sum))) && pins[0].1=="M" && pins[1].1=="L"
+            && extra==8 && sum==("SHA256SUMS",None));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn downloaded_bytes_must_match_before_later_errors() {
+    use policy::template_publish::{DigestRow, checked_prefix, checksum_files};
+    proof { reveal_strlit("X"); reveal_strlit("Y"); }
+    let files = [("B",&[1u8] as &[u8]),("A",&[2u8] as &[u8])];
+    let read = |_:&str| -> (v:Result<String,String>) ensures v matches Ok(s) && s@=="X"@
+        { Ok("X".to_string()) };
+    let hash = |_:&[u8]| -> (s:String) ensures s@=="Y"@ { "Y".to_string() };
+    let rows=checksum_files(["mac","linux"], &files, read, hash);
+    proof {
+        assert forall|checked:Seq<DigestRow>, i:int|
+            #[trigger] checked_prefix(files@,read,hash,checked,i) implies i == 0 by {
+            if i > 0 {
+                assert(checked[2].0 == files@[0].0);
+                assert(hash.ensures((files@[0].1,),checked[2].1));
+                assert("X"@[0] != "Y"@[0]);
+            }
+        }
+    }
+    assert(rows matches Err(e) && e@ == "release file differs from fixed source: "@ + "B"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn manifest_read_and_line_check_preserve_the_first_error(original:bool,fault:u8) {
+    use policy::template_publish::checksums;
+    let files:Result<u8,String> = if fault==0 { Err("files".to_string()) } else { Ok(3) };
+    let result=checksums(files,original,
+        |name:&'static str| -> (r:Result<(u8,u8),String>) requires fault>0, name=="SHA256SUMS",
+            ensures if fault==1 { r matches Err(e) && e@=="open"@ } else {r==Ok((4u8,5u8))}
+            {if fault==1 {Err("open".to_string())} else {Ok((4,5))}},
+        |t:u8,l:u8| -> (r:Result<(),String>) requires fault>1,original,t==3,l==4,
+            ensures if fault==2 {r matches Err(e) && e@=="script"@} else {r==Ok(())}
+            {if fault==2 {Err("script".to_string())} else {Ok(())}},
+        |t:u8,l:u8| -> (r:Result<(),String>) requires fault>1,!original,t==3,l==4,
+            ensures if fault==2 {r matches Err(e) && e@=="local"@} else {r==Ok(())}
+            {if fault==2 {Err("local".to_string())} else {Ok(())}},
+        |m:u8| -> (s:String) ensures m==5 ==> s@=="raw"@ {"raw".to_string()});
+    match fault {
+        0=>assert(result matches Err(e) && e@=="files"@),
+        1=>assert(result matches Err(e) && e@=="open"@),
+        2=>assert(result matches Err(e) && e@==(if original {"script"@} else {"local"@})),
+        _=>assert(result matches Ok((name,d)) && name=="SHA256SUMS" && d@=="raw"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn local_command_keeps_the_checkout_and_job() {
     use policy::local::{checkout_args,child_command,child_environment};
     let (clone,checkout) = checkout_args("git".to_string(),"a b".to_string(),"work dir".to_string(),"pin");

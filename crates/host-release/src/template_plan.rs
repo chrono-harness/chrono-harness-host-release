@@ -1360,6 +1360,96 @@ pub(crate) fn landing_records<C, S, X, J, M, E, A, B>(
     assert(commit.ensures((next, selected), found));
     Ok((rows, Some((detail, found?))))
 }
+/// GitHub order matters here. The final release judge receives the entire
+/// inventory (including duplicates), but the first matching row supplies a pin.
+pub(crate) type PreviewRow<'a> = (Option<&'a str>, Option<&'a str>);
+
+pub(crate) open spec fn selected_pin<'a>(rows:Seq<PreviewRow<'a>>, name:Seq<char>,
+    result:Result<&'a str,String>) -> bool {
+    (exists|i:int| 0 <= i < rows.len() && (#[trigger] rows[i].0 matches Some(n) && n@ == name)
+        && (forall|j:int| 0 <= j < i ==> !(#[trigger] rows[j].0 matches Some(s) && s@ == name))
+        && match rows[i].1 {
+            None => result matches Err(e) && e@ == "missing digest"@,
+            Some(pin) => result == Ok(pin),
+        })
+    || ((forall|i:int| 0 <= i < rows.len() ==> !(#[trigger] rows[i].0 matches Some(n) && n@ == name))
+        && (result matches Err(e) && e@ == "missing preview asset "@ + name))
+}
+
+pub(crate) fn preview_pin<'a>(rows:&[PreviewRow<'a>], name:&str) -> (out:Result<&'a str,String>)
+    ensures selected_pin(rows@,name@,out),
+{
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            forall|j:int| 0 <= j < i ==> !(#[trigger] rows@[j].0 matches Some(s) && s@ == name@),
+        decreases rows.len()-i,
+    {
+        if text_fields(&[(rows[i].0,name)]) {
+            let result = match rows[i].1 {
+                Some(pin) => Ok(pin),
+                None => Err("missing digest".to_string()),
+            };
+            assert(selected_pin(rows@,name@,result));
+            return result;
+        }
+        i+=1;
+    }
+    let mut message="missing preview asset ".to_string();
+    message.push_str(name);
+    Err(message)
+}
+
+pub(crate) type PreviewPins<'a,T> = ([(String,&'a str);2],T,(&'static str,Option<&'static str>));
+
+/// The two observed pins precede any fixed-file reads. Only the plan
+/// leaves the manifest unpinned. Publication checks its downloaded bytes.
+pub(crate) fn public_preview<'a,T,F>(published:Option<&str>, binary:bool,
+    assets:Option<&[PreviewRow<'a>]>, tool:Option<&str>, files:F)
+    -> (out:Result<Option<PreviewPins<'a,T>>,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires
+        forall|a:&str,b:&str| published is Some && published.unwrap()@ != ""@ && binary
+            && assets is Some && tool is Some
+            && #[trigger] selected_pin(assets.unwrap()@,tool.unwrap()@ + "-macos-aarch64"@,Ok(a))
+            && #[trigger] selected_pin(assets.unwrap()@,tool.unwrap()@ + "-linux-x86_64"@,Ok(b))
+            ==> files.requires(()),
+    ensures
+        if published is None || published.unwrap()@ == ""@ {
+            out matches Err(e) && e@ == "preview has not been published"@
+        } else if !binary { out == Ok(None) }
+        else if assets is None { out matches Err(e) && e@ == "missing preview assets"@ }
+        else if tool is None { out matches Err(e) && e@ == "missing binary"@ }
+        else {
+            let rows = assets.unwrap()@;
+            let mac = tool.unwrap()@ + "-macos-aarch64"@;
+            let linux = tool.unwrap()@ + "-linux-x86_64"@;
+            (out matches Err(e) && selected_pin(rows,mac,Err(e))) ||
+            (exists|a:&str| #[trigger] selected_pin(rows,mac,Ok(a)) && (
+                (out matches Err(e) && selected_pin(rows,linux,Err(e))) ||
+                (exists|b:&str| #[trigger] selected_pin(rows,linux,Ok(b)) && (
+                    (out matches Err(e) && files.ensures((),Err(e))) ||
+                    (out matches Ok(Some((pins,extra,sum))) && files.ensures((),Ok(extra))
+                        && pins[0].0@ == mac && pins[0].1 == a
+                        && pins[1].0@ == linux && pins[1].1 == b
+                        && sum == ("SHA256SUMS",None))
+                ))
+            ))
+        },
+{
+    if published.is_none() || super::same_text(published.unwrap(),"") {
+        return Err("preview has not been published".to_string());
+    }
+    if !binary { return Ok(None); }
+    let Some(rows) = assets else { return Err("missing preview assets".to_string()); };
+    let Some(bin) = tool else { return Err("missing binary".to_string()); };
+    let [mac,linux] = super::template_publish::binary_names(bin);
+    let a = preview_pin(rows,mac.as_str())?;
+    let b = preview_pin(rows,linux.as_str())?;
+    let extra = files()?;
+    Ok(Some(([(mac,a),(linux,b)],extra,("SHA256SUMS",None))))
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1558,7 +1648,7 @@ pub mod host {
     }
 
     /// Release files are read at the same immutable revision as the plan.
-    // verus-boundary 5dbbfe9a7d3cc8230a9c28749a81ebe3b3a535c888114003d805c72bef531d12 Project JSON, relative paths, platform and existing names, command bytes and ordered map entries for release_entries and read_release_file.
+    // verus-boundary 8c327662b3f432ddcbdf787498bbf757b0842fed92495b4eddb2e10200bcb870 Project JSON, relative paths, platform and existing names, command bytes and ordered map entries for release_entries and read_release_file.
     pub(crate) fn release_files(
         commands: &mut impl Commands,
         repo: &str,
@@ -1577,7 +1667,7 @@ pub mod host {
         else {
             return Ok(files);
         };
-        let names = super::super::template_publish::host::binary_names(binary);
+        let names = super::super::template_publish::binary_names(binary);
         for entry in entries {
             let path = entry.as_str().ok_or("expected a release file path")?;
             crate::files::relative_path(path)?;
@@ -1746,7 +1836,7 @@ pub mod host {
             }
             Ok(None)
         }
-        // verus-boundary d2e55996d559e31d00e897956f70c6a7d7b96c0a7feac7c9161900ce02210fa5 Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary d32e904cbec27258c85bcfae7f77997f9202f9e817700fb217db7eea8844a955 Project GitHub JSON and fixed file bytes for public_preview and forward all assets to the release judge.
         fn public_preview(
             &mut self,
             repo: &str,
@@ -1756,30 +1846,28 @@ pub mod host {
             judge: &mut impl PlanJudge,
         ) -> Result<Value, String> {
             let release = self.get(repo, &format!("releases/tags/{tag}"))?;
-            check(
-                release["published_at"]
-                    .as_str()
-                    .is_some_and(|date| !date.is_empty()),
-                "preview has not been published",
-            )?;
+            let rows = release["assets"].as_array().map(|rows| {
+                rows.iter()
+                    .map(|row| (row["name"].as_str(), row["digest"].as_str()))
+                    .collect::<Vec<_>>()
+            });
             let mut assets = json!({});
-            if config["kind"] == "binary" {
-                let published = release["assets"]
-                    .as_array()
-                    .ok_or("missing preview assets")?;
-                for name in
-                    super::super::template_publish::host::binary_names(field(config, "binary")?)
-                {
-                    let asset = published
-                        .iter()
-                        .find(|asset| asset["name"] == name)
-                        .ok_or_else(|| format!("missing preview asset {name}"))?;
-                    assets[&name] = json!(field(asset, "digest")?);
+            if let Some((pins, extra, (manifest, pin))) = super::public_preview(
+                release["published_at"].as_str(),
+                config["kind"] == "binary",
+                rows.as_deref(),
+                config["binary"].as_str(),
+                || release_files(self.commands, repo, revision, config),
+            )? {
+                for (name, digest) in pins {
+                    assets[&name] = json!(digest);
                 }
-                for (name, bytes) in release_files(self.commands, repo, revision, config)? {
-                    assets[&name] = json!(format!("sha256:{}", crate::files::sha256(&bytes)));
+                for (name, bytes) in extra {
+                    assets[&name] = json!(super::super::template_publish::sha_pin(
+                        &crate::files::sha256(&bytes)
+                    ));
                 }
-                assets["SHA256SUMS"] = Value::Null;
+                assets[manifest] = json!(pin);
             }
             judge.other("template-release-v1", json!({"release":release,"tag":tag,"prerelease":true,"draft":false,"assets":assets}))?;
             Ok(release)
