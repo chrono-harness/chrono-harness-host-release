@@ -2497,6 +2497,46 @@ fn archive_identity_precedes_copy_and_only_verified_permissions_reach_the_target
         ..packed.archive.clone()
     };
     reject(&archive, &short, "selected executable archive mismatch");
+
+    // Even a failing archive must not create a directory through a link.
+    // Checking only after create_dir_all would return the same error too late.
+    let physical = root.join("physical");
+    let redirect = root.join("redirect");
+    fs::create_dir(&physical).unwrap();
+    symlink(&physical, &redirect).unwrap();
+    assert_eq!(
+        transport::import(&archive, &short, expected, root, "redirect/new/tool").unwrap_err(),
+        format!("symlink path is not allowed: {}", redirect.display())
+    );
+    assert!(!physical.join("new").try_exists().unwrap());
+    assert_eq!(
+        transport::import(&archive, &short, expected, root, "physical").unwrap_err(),
+        format!("publication target is not a file: {}", physical.display())
+    );
+
+    // Creating a missing parent precedes archive verification. An existing
+    // regular file, even read-only, is replaceable via its writable parent.
+    let nested = physical.join("new/tool");
+    let import =
+        |identity| transport::import(&archive, identity, expected, root, "physical/new/tool");
+    let mismatch = "E_RELEASE_TRANSPORT: selected executable archive mismatch";
+    assert_eq!(import(&short).unwrap_err(), mismatch);
+    assert!(physical.join("new").is_dir());
+    assert!(!nested.try_exists().unwrap());
+    fs::write(&nested, b"previous").unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(import(&short).unwrap_err(), mismatch);
+    assert_eq!(fs::read(&nested).unwrap(), b"previous");
+    assert_eq!(
+        fs::metadata(&nested).unwrap().permissions().mode() & 0o7777,
+        0o444
+    );
+    assert_eq!(&import(&packed.archive).unwrap(), expected);
+    assert_eq!(fs::read(&nested).unwrap(), b"other");
+    assert_eq!(
+        fs::metadata(&nested).unwrap().permissions().mode() & 0o7777,
+        0o751
+    );
     symlink(&archive, &link).unwrap();
     reject(&link, &packed.archive, "archive is not a regular file");
     reject(&link, &short, "archive is not a regular file");
@@ -13146,6 +13186,7 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
     }
     for (paths, error) in [
         (json!(["docs/LICENSE.txt"]), "GITHUB_EVENT_PATH"),
+        (json!(["docs/LICENSE.txt"]), "symlink path is not allowed"),
         (json!(["docs/MISSING.txt"]), "cannot read release file"),
         (
             json!(["docs/LICENSE.txt", "other/LICENSE.txt"]),
@@ -13157,6 +13198,10 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
         let dist = tempfile::tempdir().unwrap();
         for arch in ["macos-aarch64", "linux-x86_64"] {
             std::fs::write(dist.path().join(format!("tool-{arch}")), b"program").unwrap();
+        }
+        let license = dist.path().join("LICENSE.txt");
+        if error == "symlink path is not allowed" {
+            std::os::unix::fs::symlink("missing", &license).unwrap();
         }
         let mut source = Source {
             plan: json!({"kind":"binary","binary":"tool","release_files":paths}),
@@ -13184,6 +13229,13 @@ fn binary_publisher_binds_legal_files_to_the_candidate_source() {
                     "repos/org/tool/contents/docs/LICENSE.txt?ref={SHA}"
                 )]
             );
+            if error == "symlink path is not allowed" {
+                assert_eq!(result, format!("{error}: {}", license.display()));
+                assert_eq!(fs::read_link(&license).unwrap(), Path::new("missing"));
+                assert!(!dist.path().join("missing").try_exists().unwrap());
+                assert!(!dist.path().join("SHA256SUMS").try_exists().unwrap());
+                continue;
+            }
             assert_eq!(
                 std::fs::read(dist.path().join("LICENSE.txt")).unwrap(),
                 b"license\r\n"

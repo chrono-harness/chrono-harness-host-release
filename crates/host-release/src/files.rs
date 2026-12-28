@@ -88,6 +88,54 @@ pub(crate) fn walk_components<S, E, F>(initial: S, count: usize, step: F)
     result
 }
 
+/// Complete the first walk before touching the destination. A missing
+/// file or a regular file admits parent creation, but neither authorizes
+/// publication until the second walk returns its own checked path.
+pub(crate) fn prepare_target<'a,R:Copy,P,W,M,N,A,C,V>(
+    root:R, relative:&'a str, walk:W, metadata:M, not_file:N, parent:A, create:C, recheck:V,
+) -> (out:Result<P,String>)
+    where W:FnOnce(R,&'a str)->Result<P,String>,
+        M:FnOnce(&P)->Result<Option<bool>,String>, N:FnOnce(P)->String,
+        A:FnOnce(P)->Option<P>, C:FnOnce(P)->Result<(),String>,
+        V:FnOnce(R,&'a str)->Result<P,String>,
+    requires
+        walk.requires((root,relative)),
+        forall|p:P| #[trigger] walk.ensures((root,relative),Ok(p)) ==> (
+            metadata.requires((&p,))
+            && (metadata.ensures((&p,),Ok(Some(false))) ==> not_file.requires((p,)))
+            && ((metadata.ensures((&p,),Ok(None)) || metadata.ensures((&p,),Ok(Some(true)))) ==> (
+                parent.requires((p,))
+                && forall|dir:P| #[trigger] parent.ensures((p,),Some(dir)) ==> (
+                    create.requires((dir,))
+                    && (create.ensures((dir,),Ok(())) ==> recheck.requires((root,relative)))
+                )
+            ))
+        ),
+    ensures
+        (out matches Err(e) && walk.ensures((root,relative),Err(e)))
+        || exists|p:P| #[trigger] walk.ensures((root,relative),Ok(p)) && (
+            (out matches Err(e) && metadata.ensures((&p,),Err(e)))
+            || (metadata.ensures((&p,),Ok(Some(false))) && (out matches Err(e) && not_file.ensures((p,),e)))
+            || ((metadata.ensures((&p,),Ok(None)) || metadata.ensures((&p,),Ok(Some(true)))) && (
+                (parent.ensures((p,),None) && (out matches Err(e) && e@ == "missing publication parent"@))
+                || exists|dir:P| #[trigger] parent.ensures((p,),Some(dir)) && (
+                    (out matches Err(e) && create.ensures((dir,),Err(e)))
+                    || (create.ensures((dir,),Ok(())) && recheck.ensures((root,relative),out))
+                )
+            ))
+        ),
+{
+    let target = walk(root,relative)?;
+    if let Some(false) = metadata(&target)? {
+        return Err(not_file(target));
+    }
+    let Some(dir) = parent(target) else {
+        return Err("missing publication parent".to_string());
+    };
+    create(dir)?;
+    recheck(root,relative)
+}
+
 pub open spec fn acceptable_at(p: Seq<u8>, i: int) -> bool {
     p[i] != 0 && p[i] != 10 && p[i] != 13 && p[i] != 92
     && !(p[i] == 46 && i + 1 < p.len() && p[i+1] == 46
@@ -272,20 +320,20 @@ pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String
 
 /// Prepare one release output, accepting only physical directories and regular destinations.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1cdbff31a374c003aeade29b70a4af1439f9014ab4842ea613aa983cd4d533b0 Prepare the destination on disk after the path and symlink checks.
+// verus-boundary b546a90dfbc1fa5fb896f55869b88a635ef5aa7a54d8bb68cb4ce08b13fa7ced Supply both native path walks, file type or NotFound, parent extraction, directory creation and OS diagnostics to prepare_target.
 pub fn prepare_publication(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let target = no_symlink_parents(root, relative)?;
-    match fs::symlink_metadata(&target) {
-        Ok(m) if !m.is_file() => {
-            return Err(format!(
-                "publication target is not a file: {}",
-                target.display()
-            ));
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
-    }
-    fs::create_dir_all(target.parent().ok_or("missing publication parent")?)
-        .map_err(|e| e.to_string())?;
-    no_symlink_parents(root, relative)
+    prepare_target(
+        root,
+        relative,
+        no_symlink_parents,
+        |target| match fs::symlink_metadata(target) {
+            Ok(m) => Ok(Some(m.is_file())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
+        |target| format!("publication target is not a file: {}", target.display()),
+        |mut target| target.pop().then_some(target),
+        |parent| fs::create_dir_all(parent).map_err(|e| e.to_string()),
+        no_symlink_parents,
+    )
 }

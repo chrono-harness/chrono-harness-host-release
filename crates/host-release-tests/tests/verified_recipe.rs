@@ -2891,6 +2891,49 @@ fn only_git_regular_files_are_admitted(line: &[u8]) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_stops_at_the_first_error_and_uses_the_second_walk(fault:u8, existing:bool)
+    requires fault <= 6,
+{
+    use policy::files::prepare_target;
+    let result = prepare_target(1u8,"bin/tool",
+        |root:u8, name:&str| -> (r:Result<u8,String>)
+            requires root == 1, name == "bin/tool",
+            ensures if fault == 0 { r matches Err(e) && e@ == "link"@ } else { r == Ok(2u8) }
+        { if fault == 0 { Err("link".to_string()) } else { Ok(2u8) } },
+        |p:&u8| -> (r:Result<Option<bool>,String>)
+            requires fault > 0, *p == 2,
+            ensures if fault == 1 { r matches Err(e) && e@ == "stat"@ }
+                else if fault == 2 { r == Ok(Some(false)) }
+                else if existing { r == Ok(Some(true)) } else { r == Ok(None) }
+        {
+            if fault == 1 { Err("stat".to_string()) }
+            else if fault == 2 { Ok(Some(false)) }
+            else if existing { Ok(Some(true)) } else { Ok(None) }
+        },
+        |p:u8| -> (e:String) requires fault == 2, p == 2, ensures e@ == "directory"@
+            { "directory".to_string() },
+        |p:u8| -> (r:Option<u8>) requires fault > 2, p == 2,
+            ensures r == (if fault == 3 { None } else { Some(3u8) })
+            { if fault == 3 { None } else { Some(3u8) } },
+        |dir:u8| -> (r:Result<(),String>) requires fault > 3, dir == 3,
+            ensures if fault == 4 { r matches Err(e) && e@ == "mkdir"@ } else { r == Ok(()) }
+            { if fault == 4 { Err("mkdir".to_string()) } else { Ok(()) } },
+        |root:u8, name:&str| -> (r:Result<u8,String>)
+            requires fault > 4, root == 1, name == "bin/tool",
+            ensures if fault == 5 { r matches Err(e) && e@ == "changed"@ } else { r == Ok(4u8) }
+            { if fault == 5 { Err("changed".to_string()) } else { Ok(4u8) } });
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "link"@),
+        1 => assert(result matches Err(e) && e@ == "stat"@),
+        2 => assert(result matches Err(e) && e@ == "directory"@),
+        3 => assert(result matches Err(e) && e@ == "missing publication parent"@),
+        4 => assert(result matches Err(e) && e@ == "mkdir"@),
+        5 => assert(result matches Err(e) && e@ == "changed"@),
+        _ => assert(result == Ok(4u8)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn capture_errors_preserve_the_reader_count_and_only_report_complete_paths(
     path: String, first: String, second: String, len: usize,
 ) {
