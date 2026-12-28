@@ -53,6 +53,198 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn platform_uses_last_job_and_original_upload(sha:&[u8], digest:&str, fault:u8)
+    requires delivery::release_oid(sha@), digest.spec_bytes().len()==64,
+        delivery::lower_hex(digest.spec_bytes()), digest@ != ""@,
+{
+    use policy::template_run::{BuildJob,BuildReceipt,Upload,OriginError,build_origin};
+    let r = BuildReceipt {
+        run:9, selected:if fault==0 { 7 } else { 9 }, current:3,
+        attempt:if fault==1 { 4 } else { 2 }, artifact:61, head:"H", archive:digest,
+        file:digest, downloaded:if fault <= 5 { "" } else { digest },
+    };
+    let upload = Upload { id:Some(if fault<=4 { 62 } else { 61 }), expired:Some(false),
+        size:Some(1), run:Some(9), texts:&[] };
+    let names = [Some("Build"),None,Some("Build")];
+    let read = |i:usize| -> (job:BuildJob<'static>)
+        ensures job.id==Some(31), job.run==Some(9), job.attempt==Some(2),
+            job.evidence.passes("Build","H","Build and exercise the release binary"),
+            job.evidence.passes("Build","H","Upload the exercised binary") == (i!=2 || fault>3),
+    {
+        let mut steps = Vec::new();
+        steps.push((Some("Build and exercise the release binary"),Some("success")));
+        if i!=2 || fault>3 {
+            steps.push((Some("Upload the exercised binary"),Some("success")));
+        }
+        proof {
+            assert(delivery::exercised_step(steps@,"Build and exercise the release binary"))
+                by { assert(steps@[0].1==Some("success")); }
+            if i!=2 || fault>3 {
+                assert(delivery::exercised_step(steps@,"Upload the exercised binary"))
+                    by { assert(steps@[1].1==Some("success")); }
+            } else {
+                reveal_strlit("Build and exercise the release binary");
+                reveal_strlit("Upload the exercised binary");
+            }
+        }
+        BuildJob { id:Some(31), run:Some(9), attempt:Some(2),
+            evidence:delivery::JobEvidence { name:Some("Build"), conclusion:Some("success"), head:Some("H"), steps } }
+    };
+    let result = build_origin(&r,Some(9),Some(if fault==2 { 3 } else { 2 }),&[],
+        Some("workflow_run"),Some(sha),&names,"Build",read,&upload);
+    assert(names@[2]==Some("Build"));
+    if fault<=1 { assert(result==Err(OriginError::Selection)); }
+    else if fault==2 { assert(result==Err(OriginError::Workflow)); }
+    else if fault==3 { assert(result==Err(OriginError::Job)); }
+    else if fault==4 { assert(result==Err(OriginError::Artifact)); }
+    else if fault==5 { assert(result==Err(OriginError::Download)); }
+    else { assert(result==Ok(2usize)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn check_precedes_macos_then_linux() {
+    use policy::template_run::origin_pair;
+    let never=|| -> (out:Result<u8,String>) requires false { Ok(0) };
+    let mismatch = origin_pair(5,2,Some(5),Some(1),never,never);
+    assert(mismatch matches Err(e) && e@=="different check attempt"@);
+    let mac_error = origin_pair(5,2,Some(5),Some(2),
+        || -> (out:Result<u8,String>) ensures out matches Err(e) && e@=="mac"@ { Err("mac".to_string()) },
+        never);
+    assert(mac_error matches Err(e) && e@=="mac"@);
+    let first=|| -> (out:Result<u8,String>) ensures out==Ok(21u8) { Ok(21) };
+    let linux_error=origin_pair(5,2,Some(5),Some(2),first,
+        || -> (out:Result<u8,String>) ensures out matches Err(e) && e@=="lin"@ { Err("lin".to_string()) });
+    assert(linux_error matches Err(e) && e@=="lin"@);
+    let ok=origin_pair(5,2,Some(5),Some(2),first,
+        || -> (out:Result<u8,String>) ensures out==Ok(42u8) { Ok(42) });
+    assert(ok matches Ok(rows) && rows@[0]==21 && rows@[1]==42);
+}
+
+#[cfg(verus_keep_ghost)]
+fn reuse_both_observations_only_for_the_same_run_and_attempt(other_run:bool,fault:u8) {
+    use policy::template_publish::attempt_records;
+    let cached = Some(((7u64,2u64),11u8,12u8));
+    let hit = attempt_records(0u8,7,2,cached,
+        |_:u8,_:u64,_:u64| -> (out:Result<(u8,u8),u8>) requires false { Err(1) },
+        |_:u8,_:u64,_:u64| -> (out:Result<u8,u8>) requires false { Err(2) });
+    assert(hit == Ok(((7u64,2u64),11u8,12u8)));
+    let id=if other_run { 8u64 } else { 7u64 };
+    let attempt=if other_run { 2u64 } else { 3u64 };
+    let fresh = attempt_records(1u8,id,attempt,cached,
+        |s:u8,r:u64,a:u64| -> (out:Result<(u8,u8),u8>)
+            requires s==1,r==id,a==attempt,
+            ensures out==if fault==0 {Err(4u8)} else {Ok((2u8,21u8))},
+        { if fault==0 {Err(4)} else {Ok((2,21))} },
+        |s:u8,r:u64,a:u64| -> (out:Result<u8,u8>)
+            requires fault!=0,s==2,r==id,a==attempt,
+            ensures out==if fault==1 {Err(5u8)} else {Ok(22u8)},
+        { if fault==1 {Err(5)} else {Ok(22)} });
+    if fault==0 { assert(fresh==Err(4u8)); }
+    else if fault==1 { assert(fresh==Err(5u8)); }
+    else { assert(fresh==Ok(((id,attempt),21u8,22u8))); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn preview_skips_other_serials_and_failed_runs(found:bool) {
+    use policy::template_plan::{first_preview,preview_attempt};
+    let numbers=
+        |i:usize| -> (n:Option<u64>) ensures n==if i==0 {Some(7u64)} else {Some(15u64)}
+            { if i==0 {Some(7)} else {Some(15)} };
+    let tested=|i:usize| -> (ok:bool) ensures ok==(i!=1 && found) { i!=1 && found };
+    let chosen=first_preview(4,15,numbers,tested);
+    assert(!tested.ensures((2usize,),false) || !found);
+    if found {
+        assert(chosen is Some && chosen.unwrap()<=2usize) by {
+            if chosen is None || chosen.unwrap()>2 {
+                assert((exists|n:Option<u64>| numbers.ensures((2usize,),n) && n!=Some(15u64)) || tested.ensures((2usize,),false));
+            }
+        }
+    }
+    if found { assert(chosen==Some(2usize)); } else { assert(chosen is None); }
+    let id=preview_attempt(None,None);
+    let missing=preview_attempt(Some(0),None);
+    let invalid=preview_attempt(Some(3),Some(0));
+    let good=preview_attempt(Some(3),Some(2));
+    assert(id==Err("invalid id") && missing==Err("invalid attempt"));
+    assert(invalid==Err("invalid preview attempt") && good==Ok((3u64,2u64)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn final_page_and_missing_publication_time(broken:bool) {
+    use policy::template_plan::{following_page,release_history};
+    let next=following_page(1,100);
+    let end=following_page(2,1);
+    let overflow=following_page(u64::MAX,100);
+    assert(next==Ok(Some(2u64)) && end==Ok(None) && overflow==Err("release page limit"));
+    let rows=release_history(101,|i:usize| -> (row:[Option<usize>;4])
+        ensures row@.len()==4, row@[0]==Some(i),row@[1]==Some(8usize),row@[2]==Some(9usize),
+            row@[3]==if broken && i==100 {None} else {Some(10usize)},
+    { [Some(i),Some(8),Some(9),if broken && i==100 {None} else {Some(10)}] });
+    if broken {
+        if let Ok(list)=rows { assert(list@[100]@[0]==100); }
+        assert(rows matches Err(e) && e@=="invalid release listing"@);
+    } else {
+        assert(rows is Ok);
+        if let Ok(list)=rows {
+            assert(list.len()==101 && list@[0]@[0]==0 && list@[100]@[0]==100 && list@[100]@[3]==10);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn stable_ref_must_precede_ancestry(fault:u8, sha:&str)
+    requires sha.spec_bytes().len()==40, delivery::lower_hex(sha.spec_bytes()),
+{
+    use policy::template_plan::{direct_commit,stable_revision};
+    let direct=direct_commit(Some("commit"),sha);
+    let missing=direct_commit(None,sha);
+    assert(direct && !missing);
+    let stable=stable_revision(1u8,"v1.0.0",
+        |s:u8,tag:&str| -> (out:Result<(u8,String),u8>)
+            requires s==1,tag@=="v1.0.0"@,
+            ensures if fault==0 {out==Err(8u8)} else {out matches Ok((n,c)) && n==2 && c@==sha@},
+        {if fault==0 {Err(8)} else {Ok((2,sha.to_string()))}},
+        |s:u8,base:&String,head:&str| -> (out:Result<(),u8>)
+            requires s==2,base@==sha@,head@=="main"@,fault!=0,
+            ensures out==if fault==1 {Err(9u8)} else {Ok(())},
+        {if fault==1 {Err(9)} else {Ok(())}});
+    if fault==0 {assert(stable==Err(8u8));}
+    else if fault==1 {assert(stable==Err(9u8));}
+    else {assert(stable matches Ok(s) && s@==sha@);}
+}
+
+#[cfg(verus_keep_ghost)]
+fn covered_candidates_finish_at_stable(fault:u8) {
+    use policy::template_plan::completed_release;
+    let none=completed_release(None,"new",
+        |_:&str,_:&str| -> (out:Result<bool,u8>) requires false { Ok(true) });
+    assert(none==Ok(None));
+    let action=completed_release(Some(("tag","old")),"new",
+        |base:&str,head:&str| -> (out:Result<bool,u8>)
+            requires base@=="old"@, head@=="new"@,
+            ensures out==if fault==0 {Err(1u8)} else {Ok(fault==1)},
+        { if fault==0 {Err(1)} else {Ok(fault==1)} });
+    if fault==0 {assert(action==Err(1u8));}
+    else if fault==1 {assert(action==Ok(Some(("tag","old"))));}
+    else {assert(action==Ok(None));}
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_stable_action_consumes_the_preview_tag() {
+    use policy::template_plan::{plan_fields,ReleaseOutput};
+    let skip=plan_fields(ReleaseOutput::Ignore);
+    assert(skip.len()==1 && skip@[0].1@=="complete"@);
+    let complete=plan_fields(ReleaseOutput::Complete("S".to_string(),"v1".to_string()));
+    assert(complete.len()==3 && complete@[0].1@=="complete"@ && complete@[1].1@=="S"@ && complete@[2].1@=="v1"@);
+    let plain=plan_fields(ReleaseOutput::Preview("D".to_string(),"alpha".to_string(),None));
+    assert(plain.len()==3 && plain@[0].1@=="preview"@);
+    let preview=plan_fields(ReleaseOutput::Preview("D".to_string(),"alpha".to_string(),Some("receipt".to_string())));
+    assert(preview.len()==4 && preview@[3].0=="landing" && preview@[3].1@=="receipt"@);
+    let stable=plan_fields(ReleaseOutput::Stable("D".to_string(),"v2".to_string(),"alpha".to_string()));
+    assert(stable.len()==4 && stable@[0].1@=="stable"@ && stable@[3].0=="preview" && stable@[3].1@=="alpha"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn binary_reads_keep_platform_order_and_the_complete_file_row(fault:u8) {
     use policy::template_publish::checksum_files;
     proof {

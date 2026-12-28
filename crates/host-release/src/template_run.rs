@@ -1,14 +1,152 @@
 //! Read the selected GitHub run and its expected identity from the publisher.
 #[cfg(verus_keep_ghost)]
-use super::same_text;
+use super::{delivery, same_text};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::same_text;
+use crate::verified_recipe::{delivery, same_text};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// The receipt chooses an upload. Keep its identifiers separate from both
+/// the current workflow and GitHub's observations.
+pub(crate) struct BuildReceipt<'a> {
+    pub run: u64,
+    pub selected: u64,
+    pub attempt: u64,
+    pub current: u64,
+    pub artifact: u64,
+    pub head: &'a str,
+    pub archive: &'a str,
+    pub file: &'a str,
+    pub downloaded: &'a str,
+}
+
+pub(crate) struct BuildJob<'a> {
+    pub id: Option<u64>,
+    pub run: Option<u64>,
+    pub attempt: Option<u64>,
+    pub evidence: delivery::JobEvidence<'a>,
+}
+
+pub(crate) struct Upload<'a> {
+    pub id: Option<u64>,
+    pub expired: Option<bool>,
+    pub size: Option<u64>,
+    pub run: Option<u64>,
+    pub texts: &'a [(Option<&'a str>, &'a str)],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OriginError { Selection, Workflow, Missing, Job, Artifact, Download }
+
+pub(crate) open spec fn job_passes(job:BuildJob, r:&BuildReceipt, name:&str) -> bool {
+    delivery::positive_spec(job.id) && job.run == Some(r.run) && job.attempt == Some(r.attempt)
+        && job.evidence.passes(name, r.head, "Build and exercise the release binary")
+        && job.evidence.passes(name, r.head, "Upload the exercised binary")
+}
+
+pub(crate) open spec fn original_upload(a:&Upload, r:&BuildReceipt) -> bool {
+    r.archive.spec_bytes().len() == 64 && delivery::lower_hex(r.archive.spec_bytes())
+        && r.artifact > 0 && a.id == Some(r.artifact) && a.expired == Some(false)
+        && delivery::positive_spec(a.size) && a.run == Some(r.run)
+        && forall|i:int| 0 <= i < a.texts.len() ==> delivery::text_pair(a.texts@[i])
+}
+
+/// The provider's final exact-name match wins, even when a previous job passed.
+pub(crate) fn build_origin<'a, F:Fn(usize)->BuildJob<'a>>(
+    r:&BuildReceipt, run:Option<u64>, attempt:Option<u64>, texts:&[(Option<&str>, &str)],
+    event:Option<&str>, head:Option<&[u8]>, names:&[Option<&str>], name:&str, read:F, a:&Upload,
+) -> (out:Result<usize,OriginError>)
+    requires forall|i:usize| i < names.len() ==> read.requires((i,)),
+    ensures
+        if r.run == 0 || r.selected != r.run || r.attempt == 0 || r.current < r.attempt || r.artifact == 0 {
+            out == Err::<usize,OriginError>(OriginError::Selection)
+        } else if run != Some(r.run) || attempt != Some(r.attempt)
+            || (exists|i:int| 0 <= i < texts.len() && !delivery::text_pair(texts@[i]))
+            || !(delivery::text_pair((event,"workflow_run")) || delivery::text_pair((event,"workflow_dispatch")))
+            || !(head matches Some(h) && delivery::release_oid(h@)) {
+            out == Err::<usize,OriginError>(OriginError::Workflow)
+        } else {
+            match out {
+                Err(OriginError::Missing) => forall|j:int| 0 <= j < names.len()
+                    ==> !delivery::text_pair((#[trigger] names@[j], name)),
+                _ => exists|i:usize, job:BuildJob<'a>| i < names.len()
+                    && delivery::text_pair((names@[i as int], name))
+                    && (forall|j:int| i < j < names.len() ==> !delivery::text_pair((#[trigger] names@[j], name)))
+                    && #[trigger] read.ensures((i,), job)
+                    && out == (if !job_passes(job,r,name) { Err(OriginError::Job) }
+                        else if !original_upload(a,r) { Err(OriginError::Artifact) }
+                        else if r.file.spec_bytes().len() != 64 || !delivery::lower_hex(r.file.spec_bytes())
+                            || r.file@ != r.downloaded@ { Err(OriginError::Download) }
+                        else { Ok(i) }),
+            }
+        },
+{
+    if !delivery::producing_attempt(r.run, r.selected, r.attempt, r.current) || r.artifact == 0 {
+        return Err(OriginError::Selection);
+    }
+    let fields = [(run,r.run), (attempt,r.attempt)];
+    if !delivery::promotion_run(&fields, texts, event, head) {
+        assert((forall|i:int| 0 <= i < fields.len() ==> fields@[i].0 == Some(fields@[i].1))
+            <==> (run == Some(r.run) && attempt == Some(r.attempt))) by {
+            if run == Some(r.run) && attempt == Some(r.attempt) {
+                assert forall|j:int| 0 <= j < fields.len() implies fields@[j].0 == Some(fields@[j].1)
+                    by { assert(j == 0 || j == 1); }
+            }
+        }
+        return Err(OriginError::Workflow);
+    }
+    let Some(index) = delivery::last_job_named(names, name) else { return Err(OriginError::Missing); };
+    let job = read(index);
+    assert(read.ensures((index,), job));
+    if !delivery::positive(job.id) || job.run != Some(r.run) || job.attempt != Some(r.attempt)
+        || !job.evidence.exercised(name, r.head, "Build and exercise the release binary")
+        || !job.evidence.exercised(name, r.head, "Upload the exercised binary") {
+        return Err(OriginError::Job);
+    }
+    let owner = [(a.run, r.run)];
+    assert((forall|i:int| 0 <= i < owner.len() ==> owner@[i].0 == Some(owner@[i].1))
+        == (a.run == Some(r.run)));
+    if !delivery::valid_digest(r.archive)
+        || !delivery::promotion_artifact(a.id, Some(r.artifact), a.expired, a.size, &owner, a.texts) {
+        return Err(OriginError::Artifact);
+    }
+    if !delivery::valid_digest(r.file) || !same_text(r.file, r.downloaded) {
+        return Err(OriginError::Download);
+    }
+    Ok(index)
+}
+
+/// Check identity precedes both builds. Preserve platform order and the first error.
+pub(crate) fn origin_pair<T, M, L>(id:u64, attempt:u64, actual:Option<u64>, observed:Option<u64>,
+    mac:M, linux:L) -> (out:Result<[T;2],String>)
+    where M:FnOnce()->Result<T,String>, L:FnOnce()->Result<T,String>,
+    requires
+        id > 0 && attempt > 0 && actual == Some(id) && observed == Some(attempt) ==> mac.requires(()),
+        id > 0 && attempt > 0 && actual == Some(id) && observed == Some(attempt)
+            && (exists|first:T| mac.ensures((),Ok(first))) ==> linux.requires(()),
+    ensures
+        if id == 0 || attempt == 0 || actual != Some(id) || observed != Some(attempt) {
+            out matches Err(e) && e@ == "different check attempt"@
+        } else {
+            match out {
+                Err(e) => mac.ensures((),Err(e)) ||
+                    ((exists|first:T| mac.ensures((),Ok(first))) && linux.ensures((),Err(e))),
+                Ok(rows) => mac.ensures((),Ok(rows@[0])) && linux.ensures((),Ok(rows@[1])),
+            }
+        },
+{
+    if id == 0 || attempt == 0 || actual != Some(id) || observed != Some(attempt) {
+        return Err("different check attempt".to_string());
+    }
+    let first = mac()?;
+    let second = linux()?;
+    Ok([first, second])
+}
 pub fn page_failure(status: u16, limited: bool) -> (out: Option<&'static str>)
     ensures
         out.is_none() == (status != 401 && status != 403 && status != 429),
@@ -88,7 +226,7 @@ pub fn merged_pr_head(head: &str, checked: &str, first: &str, second: &str) -> (
 
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::delivery::{
-    ConsumerAcceptance, JobEvidence, acceptance_job, consumer_acceptance, landed_run,
+    ConsumerAcceptance, JobEvidence, consumer_acceptance, landed_run,
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -1215,26 +1353,9 @@ struct PlatformOrigin {
 
 #[cfg(not(verus_keep_ghost))]
 impl OriginRequest {
-    // verus-boundary c9c97363d7252c11f0067c717995084adc912870224773eb352e1d195f6fe51e Read build jobs and archive metadata for producing_attempt, promotion_run and promotion_artifact.
+    // verus-boundary f05a3f4772ee37b0929a2af111651356a4c3921d44115d3090fbc3bbd1906251 Project the chosen receipt, workflow, last job and original upload for build_origin and serialize its result.
     fn platform(&self, platform: &str, row: &PlatformOrigin) -> Result<(String, Value), String> {
-        use crate::verified_recipe::delivery::{
-            number_fields, positive, producing_attempt, promotion_artifact, promotion_run,
-            text_fields, valid_digest,
-        };
-        if !producing_attempt(
-            self.run_id,
-            row.selected_run,
-            row.attempt,
-            self.current_attempt,
-        ) || !positive(Some(row.artifact_id))
-        {
-            return Err(format!("invalid producing run or attempt for {platform}"));
-        }
         let run = &row.run;
-        let run_numbers = [
-            (run["id"].as_u64(), self.run_id),
-            (run["run_attempt"].as_u64(), row.attempt),
-        ];
         let run_texts = [
             (
                 run["repository"]["full_name"].as_str(),
@@ -1249,74 +1370,65 @@ impl OriginRequest {
             (run["head_sha"].as_str(), self.workflow_sha.as_str()),
             (run["event"].as_str(), "workflow_run"),
         ];
-        if !promotion_run(
-            &run_numbers,
-            &run_texts,
-            run["event"].as_str(),
-            run["head_sha"].as_str().map(str::as_bytes),
-        ) {
-            return Err("different release workflow or producing attempt".into());
-        }
-        let name = format!("Build {platform}");
-        let index = crate::verified_recipe::delivery::last_job_named(&row_names(&row.jobs), &name)
-            .ok_or_else(|| format!("missing product build on {platform}"))?;
-        let job = &row.jobs[index];
-        let steps: Vec<_> = job["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|step| (step["name"].as_str(), step["conclusion"].as_str()))
-            .collect();
-        if !positive(job["id"].as_u64())
-            || !number_fields(&[
-                (job["run_id"].as_u64(), self.run_id),
-                (job["run_attempt"].as_u64(), row.attempt),
-            ])
-            || ![
-                "Build and exercise the release binary",
-                "Upload the exercised binary",
-            ]
-            .iter()
-            .all(|step| {
-                acceptance_job(
-                    job["name"].as_str(),
-                    &name,
-                    job["conclusion"].as_str(),
-                    job["head_sha"].as_str(),
-                    &self.workflow_sha,
-                    &steps,
-                    step,
-                )
-            })
-        {
-            return Err(format!(
-                "missing successful product build or upload for {platform}"
-            ));
-        }
         let a = &row.artifact;
         let archive = row.archive.strip_prefix("sha256:").unwrap_or(&row.archive);
         let digest = format!("sha256:{archive}");
         let artifact_name = format!("{platform}-{}-{}", self.source, row.attempt);
-        if !valid_digest(archive)
-            || !promotion_artifact(
-                a["id"].as_u64(),
-                Some(row.artifact_id),
-                a["expired"].as_bool(),
-                a["size_in_bytes"].as_u64(),
-                &[(a["workflow_run"]["id"].as_u64(), self.run_id)],
-                &[
-                    (a["name"].as_str(), &artifact_name),
-                    (a["workflow_run"]["head_sha"].as_str(), &self.workflow_sha),
-                    (a["digest"].as_str(), &digest),
-                ],
-            )
-        {
-            return Err(format!("different original build artifact for {platform}"));
-        }
+        let name = format!("Build {platform}");
         let filename = format!("{}-{platform}", self.binary);
-        if !valid_digest(&row.file) || !text_fields(&[(Some(&row.file), &row.downloaded)]) {
-            return Err(format!("downloaded bytes differ from build for {filename}"));
-        }
+        let receipt = BuildReceipt {
+            run: self.run_id,
+            selected: row.selected_run,
+            attempt: row.attempt,
+            current: self.current_attempt,
+            artifact: row.artifact_id,
+            head: &self.workflow_sha,
+            archive,
+            file: &row.file,
+            downloaded: &row.downloaded,
+        };
+        let upload = Upload {
+            id: a["id"].as_u64(),
+            expired: a["expired"].as_bool(),
+            size: a["size_in_bytes"].as_u64(),
+            run: a["workflow_run"]["id"].as_u64(),
+            texts: &[
+                (a["name"].as_str(), &artifact_name),
+                (a["workflow_run"]["head_sha"].as_str(), &self.workflow_sha),
+                (a["digest"].as_str(), &digest),
+            ],
+        };
+        let index = build_origin(
+            &receipt,
+            run["id"].as_u64(),
+            run["run_attempt"].as_u64(),
+            &run_texts,
+            run["event"].as_str(),
+            run["head_sha"].as_str().map(str::as_bytes),
+            &row_names(&row.jobs),
+            &name,
+            |i| {
+                let job = &row.jobs[i];
+                BuildJob {
+                    id: job["id"].as_u64(),
+                    run: job["run_id"].as_u64(),
+                    attempt: job["run_attempt"].as_u64(),
+                    evidence: job_evidence(job),
+                }
+            },
+            &upload,
+        )
+        .map_err(|error| match error {
+            OriginError::Selection => format!("invalid producing run or attempt for {platform}"),
+            OriginError::Workflow => "different release workflow or producing attempt".into(),
+            OriginError::Missing => format!("missing product build on {platform}"),
+            OriginError::Job => {
+                format!("missing successful product build or upload for {platform}")
+            }
+            OriginError::Artifact => format!("different original build artifact for {platform}"),
+            OriginError::Download => format!("downloaded bytes differ from build for {filename}"),
+        })?;
+        let job = &row.jobs[index];
         let record = serde_json::json!({"run": self.run_id, "attempt": row.attempt, "job": job["id"],
               "artifact": row.artifact_id, "archive_sha256": a["digest"], "file_sha256": row.downloaded});
         Ok((filename, record))
@@ -1324,9 +1436,8 @@ impl OriginRequest {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 37eb0346f7af3975b23402fc59e1bdef7d3bd5ce5bf2bd3dce7a60d267295cf7 Project GitHub jobs and refs into the origin and reference predicates.
+// verus-boundary a64defd5b5208e66f4f1af49a958c01ee5ddacb45096eea822989560ade4f250 Project GitHub jobs and refs into the origin and reference predicates.
 pub fn binary_origins(input: impl Read) -> Result<Value, String> {
-    use crate::verified_recipe::delivery::{number_fields, positive};
     let request: OriginRequest = read(input)?;
     verify_check(
         &request.check,
@@ -1336,19 +1447,14 @@ pub fn binary_origins(input: impl Read) -> Result<Value, String> {
         &request.source,
         None,
     )?;
-    if !positive(Some(request.check_id))
-        || !positive(Some(request.check_attempt))
-        || !number_fields(&[
-            (request.check["id"].as_u64(), request.check_id),
-            (request.check["run_attempt"].as_u64(), request.check_attempt),
-        ])
-    {
-        return Err("different check attempt".into());
-    }
-    let builds = [
-        request.platform("macos-aarch64", &request.macos)?,
-        request.platform("linux-x86_64", &request.linux)?,
-    ]
+    let builds = origin_pair(
+        request.check_id,
+        request.check_attempt,
+        request.check["id"].as_u64(),
+        request.check["run_attempt"].as_u64(),
+        || request.platform("macos-aarch64", &request.macos),
+        || request.platform("linux-x86_64", &request.linux),
+    )?
     .into_iter()
     .collect::<serde_json::Map<_, _>>();
     Ok(serde_json::json!({"source":request.source,

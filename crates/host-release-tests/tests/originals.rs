@@ -9520,11 +9520,111 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
             .unwrap_err()
             .contains("different original build artifact")
     );
+    // A reused earlier attempt has one run and one job listing, but two distinct
+    // immutable artifacts. Neither the job nor the downloaded digest is shared.
+    let mut same = valid.clone();
+    same["macos"] = build("macos-aarch64", 1, 21);
+    same["macos"]["file"] = json!("e".repeat(64));
+    same["macos"]["downloaded"] = same["macos"]["file"].clone();
+    let accepted = origins_from_workflow_metadata(&same, &sha, &workflow_sha).unwrap();
+    assert_eq!(
+        accepted,
+        json!({
+            "source":sha, "check":{"run":3,"attempt":2},
+            "builds":{
+                "product-macos-aarch64":{"run":5,"attempt":1,"job":121,"artifact":21,
+                    "archive_sha256":format!("sha256:{}", "d".repeat(64)), "file_sha256":"e".repeat(64)},
+                "product-linux-x86_64":{"run":5,"attempt":1,"job":120,"artifact":20,
+                    "archive_sha256":format!("sha256:{}", "d".repeat(64)), "file_sha256":"c".repeat(64)}
+            }
+        })
+    );
+    let mut swapped = valid.clone();
+    swapped["macos"] = build("macos-aarch64", 1, 21);
+    swapped["linux"] = build("linux-x86_64", 2, 20);
+    let accepted = origins_from_workflow_metadata(&swapped, &sha, &workflow_sha).unwrap();
+    assert_eq!(accepted["builds"]["product-macos-aarch64"]["attempt"], 1);
+    assert_eq!(accepted["builds"]["product-linux-x86_64"]["attempt"], 2);
+    for (path, bad, error) in [
+        (
+            "/macos/selected_run",
+            json!(6),
+            "invalid producing run or attempt for macos-aarch64",
+        ),
+        (
+            "/linux/artifact/id",
+            json!(21),
+            "different original build artifact for linux-x86_64",
+        ),
+        (
+            "/linux/artifact/workflow_run/id",
+            json!(6),
+            "different original build artifact for linux-x86_64",
+        ),
+        (
+            "/linux/artifact/name",
+            json!("wrong"),
+            "different original build artifact for linux-x86_64",
+        ),
+        (
+            "/linux/downloaded",
+            json!("e".repeat(64)),
+            "downloaded bytes differ from build for product-linux-x86_64",
+        ),
+        (
+            "/linux/jobs/0/run_attempt",
+            json!(2),
+            "missing successful product build or upload for linux-x86_64",
+        ),
+        (
+            "/macos/jobs/0/steps/0/conclusion",
+            json!("failure"),
+            "missing successful product build or upload for macos-aarch64",
+        ),
+        (
+            "/linux/jobs/0/steps/1/conclusion",
+            json!("skipped"),
+            "missing successful product build or upload for linux-x86_64",
+        ),
+        (
+            "/macos/run/run_attempt",
+            json!(1),
+            "different release workflow or producing attempt",
+        ),
+        ("/check/run_attempt", json!(1), "different check attempt"),
+    ] {
+        let mut broken = valid.clone();
+        *broken.pointer_mut(path).unwrap() = bad;
+        assert_eq!(
+            origins_from_workflow_metadata(&broken, &sha, &workflow_sha).unwrap_err(),
+            error,
+            "{path}"
+        );
+    }
+    let mut failed = valid.clone();
+    let mut newer = failed["macos"]["jobs"][0].clone();
+    newer["conclusion"] = json!("failure");
+    failed["macos"]["jobs"].as_array_mut().unwrap().push(newer);
+    failed["linux"]["selected_run"] = json!(6);
+    assert_eq!(
+        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        "missing successful product build or upload for macos-aarch64"
+    );
+    failed["check"]["id"] = json!(9);
+    assert_eq!(
+        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        "different check attempt"
+    );
+    failed["check"]["conclusion"] = json!("failure");
+    assert_eq!(
+        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        format!("unexpected GitHub run for .github/workflows/check.yml on dev at {sha}")
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
 /// Exercise the same provenance data through the workflow adapter. The selected jobs are
-/// on the second page and the two platform artifacts originate from different attempts.
+/// on the second page. Shared attempts may be read only once.
 fn origins_from_workflow_metadata(
     fixture: &serde_json::Value,
     source: &str,
@@ -9533,8 +9633,8 @@ fn origins_from_workflow_metadata(
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
-    struct Originals(BTreeMap<String, Value>);
+    use std::collections::{BTreeMap, VecDeque};
+    struct Originals(VecDeque<(String, Value)>);
     impl Commands for Originals {
         fn body(&mut self, _: &Value) -> Result<String, String> {
             panic!("unexpected write")
@@ -9551,10 +9651,9 @@ fn origins_from_workflow_metadata(
                 &args[3]
             };
             let path = endpoint.strip_prefix("repos/owner/release/").unwrap();
-            let response = self
-                .0
-                .remove(path)
-                .unwrap_or_else(|| panic!("unexpected or repeated {path}"));
+            let (expected, response) = self.0.pop_front().expect("unexpected request");
+            assert_eq!(path, expected);
+            assert_eq!(pages, path.ends_with("/jobs?per_page=100"));
             let mut stdout = if pages {
                 Vec::new()
             } else {
@@ -9564,29 +9663,35 @@ fn origins_from_workflow_metadata(
             Ok(Reply { exit: 0, stdout })
         }
     }
-    let mut data = BTreeMap::new();
-    data.insert(
+    let mut data = VecDeque::from([(
         "actions/runs/3/attempts/2".to_string(),
         fixture["check"].clone(),
-    );
+    )]);
     let mut receipts = json!({});
     let mut digests = BTreeMap::new();
     for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
         let row = &fixture[key];
         let attempt = row["attempt"].as_u64().unwrap();
         let id = row["artifact_id"].as_u64().unwrap();
-        let run = format!("actions/runs/5/attempts/{attempt}");
-        data.insert(run.clone(), row["run"].clone());
-        let initial = vec![json!({"name":"unrelated"}); 100];
-        data.insert(
-            format!("{run}/jobs?per_page=100"),
-            json!([{"jobs":initial},{"jobs":row["jobs"]}]),
-        );
-        data.insert(format!("actions/artifacts/{id}"), row["artifact"].clone());
-        receipts[key]=json!(json!({"run":"5","attempt":attempt.to_string(),"id":id.to_string(),"file":row["file"],"archive":row["archive"]}).to_string());
+        let shared = fixture["macos"]["attempt"] == fixture["linux"]["attempt"];
+        if key == "macos" || !shared {
+            let run = format!("actions/runs/5/attempts/{attempt}");
+            data.push_back((run.clone(), row["run"].clone()));
+            let initial = vec![json!({"name":"unrelated"}); 100];
+            let mut jobs = row["jobs"].as_array().unwrap().clone();
+            if shared {
+                jobs.extend_from_slice(fixture["linux"]["jobs"].as_array().unwrap());
+            }
+            data.push_back((
+                format!("{run}/jobs?per_page=100"),
+                json!([{"jobs":initial},{"jobs":jobs}]),
+            ));
+        }
+        data.push_back((format!("actions/artifacts/{id}"), row["artifact"].clone()));
+        receipts[key]=json!(json!({"run":row["selected_run"].to_string(),"attempt":attempt.to_string(),"id":id.to_string(),"file":row["file"],"archive":row["archive"]}).to_string());
         digests.insert(
             format!("product-{platform}"),
-            row["file"].as_str().unwrap().to_owned(),
+            row["downloaded"].as_str().unwrap().to_owned(),
         );
     }
     let temp = tempfile::tempdir().unwrap();
@@ -9864,6 +9969,8 @@ fn release_plan_selects_only_the_producers_published_preview() {
         producer: Producer,
         calls: Vec<String>,
         covered: &'static str,
+        last_page: bool,
+        comparison: &'static str,
     }
     impl Commands for Rolling {
         fn body(&mut self, _: &Value) -> Result<String, String> {
@@ -9885,14 +9992,23 @@ fn release_plan_selects_only_the_producers_published_preview() {
             let data = if path == format!("contents/.chrono-harness/release.json?ref={SHA}") {
                 let config = json!({"kind":"copier","version":"0.1.0","version_policy":"next_patch","check":{"file":"check.yml"}});
                 json!({"content":encode_content(config.to_string().as_bytes())})
-            } else if path == "releases?per_page=100&page=1" {
+            } else if self.last_page && path == "releases?per_page=100&page=1" {
+                json!(vec![
+                    json!({"tag_name":"v8.9.0","draft":true,"prerelease":false,"published_at":null});
+                    100
+                ])
+            } else if path == "releases?per_page=100&page=1"
+                || (self.last_page && path == "releases?per_page=100&page=2")
+            {
                 json!([{"tag_name":"v0.1.1","draft":false,"prerelease":false,"published_at":"2026-12-02T00:00:00Z"}])
             } else if path == "git/ref/tags/v0.1.1" {
                 json!({"object":{"type":"commit","sha":LATEST}})
             } else if path == format!("compare/{LATEST}...main") {
                 json!({"status":"identical"})
             } else if path == format!("compare/{LATEST}...{SHA}") {
-                json!({"status":"behind"})
+                json!({"status":self.comparison})
+            } else if path == "git/matching-refs/tags/v0.1.2" {
+                json!([])
             } else if path == format!("compare/{SHA}...main") {
                 json!({"status":self.covered})
             } else {
@@ -9912,6 +10028,8 @@ fn release_plan_selects_only_the_producers_published_preview() {
         },
         calls: Vec::new(),
         covered: "ahead",
+        last_page: false,
+        comparison: "behind",
     };
     let config = format!("contents/.chrono-harness/release.json?ref={SHA}");
     let history = [
@@ -9942,6 +10060,60 @@ fn release_plan_selects_only_the_producers_published_preview() {
             ("tag", "v0.1.1".into())
         ]
     );
+    // A full page of drafts must not hide a public version on the final page.
+    replay.last_page = true;
+    let mut paged = history.to_vec();
+    paged.insert(2, "releases?per_page=100&page=2".into());
+    replay.calls.clear();
+    let again = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SHA)
+    .unwrap();
+    assert_eq!(replay.calls, paged);
+    assert_eq!(
+        again.fields(),
+        [
+            ("mode", "complete".into()),
+            ("sha", LATEST.into()),
+            ("tag", "v0.1.1".into())
+        ]
+    );
+    replay.comparison = "ahead";
+    replay.calls.clear();
+    let next = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &auto, "workflow_run", SHA)
+    .unwrap();
+    let mut fresh = paged[..5].to_vec();
+    fresh.extend([
+        format!("compare/{LATEST}...{SHA}"),
+        format!("compare/{SHA}...dev"),
+        "git/matching-refs/tags/v0.1.2".into(),
+    ]);
+    assert_eq!(replay.calls, fresh);
+    assert_eq!(
+        next.fields(),
+        [
+            ("mode", "preview".into()),
+            ("sha", SHA.into()),
+            ("tag", "v0.1.2-alpha.15".into())
+        ]
+    );
+    replay.comparison = "diverged";
+    replay.calls.clear();
+    let bad = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &auto, "workflow_run", SHA);
+    assert_eq!(
+        bad.unwrap_err(),
+        "candidate diverges from stable or has an unknown ancestry"
+    );
+    assert_eq!(replay.calls, &fresh[..6]);
+    replay.comparison = "behind";
+    replay.last_page = false;
     replay.covered = "behind";
     replay.calls.clear();
     let failure = Github {

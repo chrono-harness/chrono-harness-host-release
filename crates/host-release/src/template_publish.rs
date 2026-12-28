@@ -5,6 +5,40 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Only the previous platform can share an attempt. A cache hit retains
+/// both observations, never the artifact or a digest from that platform.
+pub(crate) fn attempt_records<C, R, J, E, A, B>(
+    session:C, run:u64, attempt:u64, previous:Option<((u64,u64), R, J)>, fetch:A, jobs:B,
+) -> (out:Result<((u64,u64),R,J),E>)
+    where A:FnOnce(C,u64,u64)->Result<(C,R),E>, B:FnOnce(C,u64,u64)->Result<J,E>,
+    requires
+        !(previous matches Some((key,_,_)) && key == (run,attempt)) ==> fetch.requires((session,run,attempt)),
+        forall|next:C, r:R| !(previous matches Some((key,_,_)) && key == (run,attempt))
+            && #[trigger] fetch.ensures((session,run,attempt),Ok((next,r)))
+            ==> jobs.requires((next,run,attempt)),
+    ensures
+        if previous matches Some((prior,_,_)) && prior == (run,attempt) {
+            out == Ok::<((u64,u64),R,J),E>(previous.unwrap())
+        } else {
+            (out matches Err(e) && fetch.ensures((session,run,attempt),Err(e)))
+            || exists|next:C, r:R| #[trigger] fetch.ensures((session,run,attempt),Ok((next,r)))
+                && match out {
+                    Err(e) => jobs.ensures((next,run,attempt),Err(e)),
+                    Ok((n,record,rows)) => n == (run,attempt) && record == r && jobs.ensures((next,run,attempt),Ok(rows)),
+                }
+        },
+{
+    if let Some((prior,record,rows)) = previous {
+        if prior.0 == run && prior.1 == attempt { return Ok((prior,record,rows)); }
+    }
+    let response = fetch(session,run,attempt);
+    assert(fetch.ensures((session,run,attempt),response));
+    let (next,record) = response?;
+    assert(fetch.ensures((session,run,attempt),Ok((next,record))));
+    let listing = jobs(next,run,attempt);
+    assert(jobs.ensures((next,run,attempt),listing));
+    Ok(((run,attempt),record,listing?))
+}
 pub fn stable_mode(mode: &str) -> (decision: Option<bool>)
     ensures decision == if mode@ == "stable"@ { Some(true) }
         else if mode@ == "preview"@ { Some(false) } else { None },
@@ -832,7 +866,7 @@ pub mod host {
             .map_err(Failure::native)
     }
 
-    // verus-boundary 8e4502343a8c4e97f5ce0066f07efb25cedd766ba7686084cc9857d23ea70e98 Supply build observations or notes to the external judge and decode the reply.
+    // verus-boundary b32dc574206e41dae18d57545149078d4796260f7195af89f360f2e63fb5a467 Read provider JSON through attempt_records and submit the two platform receipts for judgment.
     fn origins_component<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -851,21 +885,27 @@ pub mod host {
             "check_id":check_id,"check_attempt":check_attempt,"check":gh.get(&format!("actions/runs/{check_id}/attempts/{check_attempt}"))?,
             "run_id":run_id,"current_attempt":env.integer("GITHUB_RUN_ATTEMPT")?,"workflow_sha":env.read("GITHUB_SHA")?});
         let outputs = env.value("BUILD_RECEIPTS")?;
-        let mut attempts = BTreeMap::new();
+        let mut previous = None;
         for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
             let selected = codec::json(field(&outputs, key)?.as_bytes())?;
             let attempt = number(&selected, "attempt")?;
             let artifact = number(&selected, "id")?;
-            if let std::collections::btree_map::Entry::Vacant(entry) = attempts.entry(attempt) {
-                entry.insert((
-                    gh.get(&format!("actions/runs/{run_id}/attempts/{attempt}"))?,
-                    gh.jobs(run_id, attempt)?,
-                ));
-            }
-            let (run, jobs) = &attempts[&attempt];
+            let records = super::attempt_records(
+                &mut *gh,
+                run_id,
+                attempt,
+                previous,
+                |gh, id, n| {
+                    let run = gh.get(&format!("actions/runs/{id}/attempts/{n}"))?;
+                    Ok((gh, run))
+                },
+                |gh, id, n| gh.jobs(id, n).map_err(Failure::from),
+            )?;
+            let (_, run, jobs) = &records;
             query[key] = json!({"selected_run":number(&selected,"run")?,"attempt":attempt,"artifact_id":artifact,
                 "archive":selected["archive"],"file":selected["file"],"downloaded":digests.get(&format!("{binary}-{platform}")).ok_or("missing build digest")?,
                 "run":run,"jobs":jobs,"artifact":gh.get(&format!("actions/artifacts/{artifact}"))?});
+            previous = Some(records);
         }
         Ok(judge.judge("template-binary-origins-v1", query)?)
     }
