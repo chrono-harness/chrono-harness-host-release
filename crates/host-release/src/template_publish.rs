@@ -455,7 +455,7 @@ pub mod host {
             )
         }
 
-        // verus-boundary d8410670e2235259bb5f7a6e1db8fa04885db4163a142822a258bbf6b52a6268 Execute the GitHub transport and return the original response.
+        // verus-boundary f356eb8b9a06ba16278ab45b8afaf683ae1271e33d12d3ca00f2b066576dc5fa Supply the build attempt command and typed JSON decoder to decode_reply and workflow_rows.
         fn jobs(&mut self, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             let argv = vec![
                 "api".into(),
@@ -465,15 +465,17 @@ pub mod host {
                     "actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
                 )),
             ];
-            let reply = self.commands.execute("gh", &argv)?;
-            require(reply.exit == 0, "cannot read build attempt jobs")?;
-            let pages: Vec<Value> =
-                serde_json::from_slice(&reply.stdout).map_err(|e| e.to_string())?;
-            let mut jobs = Vec::new();
-            for page in pages {
-                jobs.extend_from_slice(page["jobs"].as_array().ok_or("missing jobs")?);
-            }
-            Ok(jobs)
+            use super::super::template_plan::{
+                PageSource, decode_reply, host::take_page, workflow_rows,
+            };
+            let pages: Vec<Value> = decode_reply(
+                self.commands
+                    .execute("gh", &argv)
+                    .map(|r| (r.exit, r.stdout)),
+                |_| "cannot read build attempt jobs".to_owned(),
+                |bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            )?;
+            workflow_rows(Some(pages), PageSource::BuildJobs, take_page).map_err(String::from)
         }
         // verus-boundary 6f86d5f5cc68d72036a975004f34caee54b273dcd5c3fd4ae957eeec39651945 Read paginated release records through next_page and return the requested tag.
         fn tagged(&mut self, tag: &str) -> Result<Value, Failure> {

@@ -1513,6 +1513,86 @@ fn wrapper_attempt_and_selected_commit_survive_the_evidence_reads() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn api_exit_precedes_decode_and_keeps_the_transport_error(code:i32) {
+    use policy::template_plan::decode_reply;
+    let failed = decode_reply(Err::<(i32,u8),u8>(1),
+        |_:i32| -> (e:u8) requires false { 2 },
+        |_:u8| -> (r:Result<u8,u8>) requires false { Ok(4) });
+    assert(failed == Err(1u8));
+    let decoded = decode_reply(Ok((code,7u8)),
+        |c:i32| -> (e:u8) requires c==code, c!=0, ensures e==2 { 2 },
+        |body:u8| -> (r:Result<u8,u8>) requires code==0, body==7, ensures r==Err(3u8) { Err(3) });
+    if code==0 { assert(decoded==Err(3u8)); }
+    else { assert(decoded==Err(2u8)); }
+    let ok = decode_reply(Ok((0i32,8u8)),
+        |_:i32| -> (e:u8) requires false { 2 },
+        |body:u8| -> (r:Result<u8,u8>) requires body==8, ensures r==Ok(9u8) { Ok(9) });
+    assert(ok==Ok(9u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn missing_counts_and_envelopes_do_not_project_rows() {
+    use policy::template_plan::{PageSource, workflow_rows};
+    let absent = workflow_rows(None, PageSource::Recovery(None),
+        |_:u8,_:&'static str| -> (r:Option<Vec<u8>>) requires false { None });
+    assert(absent == Err("invalid total_count"));
+    let bad = workflow_rows(None, PageSource::LandingJobs,
+        |_:u8,_:&'static str| -> (r:Option<Vec<u8>>) requires false { None });
+    assert(bad == Err("invalid paginated response"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn job_decoders_stop_at_the_first_bad_page(build:bool) {
+    use policy::template_plan::{PageSource, workflow_rows, readable_pages, projected_pages};
+    let pages = vec![1u8,2u8,3u8];
+    let read = |i:u8,key:&'static str| -> (r:Option<Vec<u8>>)
+        requires key=="jobs", i==1 || i==2,
+        ensures (r is Some) == (i==1),
+        { if i==1 { Some(vec![9u8]) } else { None } };
+    assert forall|prefix:Seq<Vec<u8>>| #[trigger] projected_pages(pages@,"jobs",read,prefix)
+        && prefix.len() < pages.len() implies read.requires((pages@[prefix.len() as int],"jobs")) by {
+        if prefix.len() > 1 { assert(read.ensures((2u8,"jobs"),Some(prefix[1]))); }
+    }
+    assert(readable_pages(pages@,"jobs",read));
+    let out = workflow_rows(Some(pages),
+        if build { PageSource::BuildJobs } else { PageSource::LandingJobs }, read);
+    proof {
+        assert forall|g:Seq<Vec<u8>>| #[trigger] projected_pages(pages@,"jobs",read,g)
+            implies g.len() <= 1 by {
+            if g.len() > 1 { assert(read.ensures((2u8,"jobs"),Some(g[1]))); }
+        }
+        if build { assert(out == Err("missing jobs")); }
+        else { assert(out == Err("invalid response page")); }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn workflow_pages_preserve_duplicates_empty_pages_and_recovery_lower_bound() {
+    use policy::template_plan::{PageSource, workflow_rows};
+    use policy::roadmap::client::page_rows;
+    let pages = vec![1u8,0u8,2u8];
+    let rows = workflow_rows(Some(pages), PageSource::PreviewRuns,
+        |i:u8,key:&'static str| -> (r:Option<Vec<u8>>)
+            requires key=="workflow_runs",
+            ensures r matches Some(group) && group@ == (if i==0 { seq![] } else { seq![i,i] }),
+            { Some(if i==0 { vec![] } else { vec![i,i] }) });
+    proof {
+        reveal_with_fuel(page_rows, 4);
+        assert(rows matches Ok(v) && v@ =~= seq![1u8,1u8,2u8,2u8]);
+    }
+    let exact = workflow_rows(Some(vec![]), PageSource::Recovery(Some(0)),
+        |_:u8,_:&'static str| -> (r:Option<Vec<u8>>) requires false { None });
+    assert(exact matches Ok(v) && v.len()==0);
+    let short = workflow_rows(Some(vec![]), PageSource::Recovery(Some(1)),
+        |_:u8,_:&'static str| -> (r:Option<Vec<u8>>) requires false { None });
+    assert(short == Err("GitHub returned an incomplete run list"));
+    let malformed = workflow_rows(Some(vec![1u8]), PageSource::Recovery(Some(2)),
+        |_:u8,key:&'static str| -> (r:Option<Vec<u8>>) requires key=="workflow_runs",
+            ensures r==None { None });
+    assert(malformed == Err("invalid response page"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn config_reads_only_the_selected_commit_and_decodes_only_success(revision:&str, fault:u8)
     requires revision.spec_bytes().len() == 40, delivery::lower_hex(revision.spec_bytes()),
 {
