@@ -256,6 +256,141 @@ pub fn token_at_landing(stable: bool, has_landing: bool) -> (first_landing: bool
 pub fn next_page(found: usize) -> (more: bool)
     ensures more == (found >= 100),
 { found >= 100 }
+/// Order determines the first missing platform both in the plan and on disk.
+pub(crate) fn binary_names(binary:&str) -> (names:[String;2])
+    ensures names[0]@ == binary@ + "-macos-aarch64"@,
+        names[1]@ == binary@ + "-linux-x86_64"@,
+{
+    let mut mac = binary.to_string();
+    mac.push_str("-macos-aarch64");
+    let mut linux = binary.to_string();
+    linux.push_str("-linux-x86_64");
+    [mac,linux]
+}
+
+pub(crate) fn sha_pin(raw:&str) -> (pin:String)
+    ensures pin@ == "sha256:"@ + raw@,
+{
+    let mut pin = "sha256:".to_string();
+    pin.push_str(raw);
+    pin
+}
+
+/// Keep the keys and every row, including the hash of the manifest itself.
+pub(crate) fn release_assets<'a>(rows:&[(&'a str,&str)]) -> (out:Vec<(&'a str,String)>)
+    ensures out.len() == rows.len(),
+        forall|i:int| 0 <= i < out.len() ==> #[trigger] out@[i].0 == rows@[i].0
+            && out@[i].1@ == "sha256:"@ + rows@[i].1@,
+{
+    let mut pins:Vec<(&str,String)> = Vec::new();
+    while pins.len() < rows.len()
+        invariant pins.len() <= rows.len(),
+            forall|j:int| 0 <= j < pins.len() ==> #[trigger] pins@[j].0 == rows@[j].0
+                && pins@[j].1@ == "sha256:"@ + rows@[j].1@,
+        decreases rows.len()-pins.len(),
+    {
+        let (name,raw) = rows[pins.len()];
+        pins.push((name,sha_pin(raw)));
+    }
+    pins
+}
+
+pub(crate) type SourceFile<'a> = (&'a str,&'a [u8]);
+pub(crate) type DigestRow<'a> = (&'a str,String);
+
+#[verifier::prophetic]
+pub(crate) open spec fn checked_prefix<'a,F:Fn(&'a str)->Result<String,String>,H:Fn(&'a [u8])->String>(
+    files:Seq<SourceFile<'a>>, read:F, hash:H, rows:Seq<DigestRow<'a>>, count:int) -> bool {
+    &&& 0 <= count <= files.len()
+    &&& rows.len() == count + 2
+    &&& forall|i:int| 2 <= i < count + 2 ==> (
+        #[trigger] rows[i].0 == files[i-2].0
+        && hash.ensures((files[i-2].1,),rows[i].1)
+        && exists|v:String| #[trigger] read.ensures((files[i-2].0,),Ok(v)) && v@ == rows[i].1@)
+}
+
+/// Never substitute a digest from the downloaded manifest for the fixed file.
+pub(crate) fn checksum_files<'a,F,H>(names:[&'a str;2], files:&[SourceFile<'a>], read:F, hash:H)
+    -> (out:Result<Vec<DigestRow<'a>>,String>)
+    where F:Fn(&'a str)->Result<String,String>, H:Fn(&'a [u8])->String,
+    requires read.requires((names[0],)),
+        (exists|d:String| #[trigger] read.ensures((names[0],),Ok(d))) ==> read.requires((names[1],)),
+        forall|i:int| 0 <= i < files.len() ==> #[trigger] read.requires((files@[i].0,)),
+        forall|i:int| 0 <= i < files.len() ==> #[trigger] hash.requires((files@[i].1,)),
+    ensures
+        (out matches Err(e) && read.ensures((names[0],),Err(e))) ||
+        (exists|a:String| #[trigger] read.ensures((names[0],),Ok(a)) && (
+            (out matches Err(e) && read.ensures((names[1],),Err(e))) ||
+            (exists|b:String| #[trigger] read.ensures((names[1],),Ok(b)) && match out {
+                Ok(rows) => rows@[0] == (names[0],a) && rows@[1] == (names[1],b)
+                    && checked_prefix(files@,read,hash,rows@,files.len() as int),
+                Err(e) => exists|i:int,prefix:Seq<DigestRow<'a>>| i < files.len()
+                    && #[trigger] checked_prefix(files@,read,hash,prefix,i)
+                    && prefix[0] == (names[0],a) && prefix[1] == (names[1],b)
+                    && (read.ensures((files@[i].0,),Err(e))
+                        || exists|expected:String,seen:String|
+                            #[trigger] hash.ensures((files@[i].1,),expected)
+                            && #[trigger] read.ensures((files@[i].0,),Ok(seen)) && expected@ != seen@
+                            && e@ == "release file differs from fixed source: "@ + files@[i].0@),
+            })
+        )),
+{
+    let a = read(names[0])?;
+    let b = read(names[1])?;
+    let mut rows = vec![(names[0],a),(names[1],b)];
+    let mut i = 0usize;
+    while i < files.len()
+        invariant
+            checked_prefix(files@,read,hash,rows@,i as int),
+            rows@[0].0 == names[0], rows@[1].0 == names[1],
+            read.ensures((names[0],),Ok(rows@[0].1)), read.ensures((names[1],),Ok(rows@[1].1)),
+            forall|j:int| 0 <= j < files.len() ==> #[trigger] read.requires((files@[j].0,)),
+            forall|j:int| 0 <= j < files.len() ==> #[trigger] hash.requires((files@[j].1,)),
+        decreases files.len()-i,
+    {
+        let (name,bytes) = files[i];
+        let expected = hash(bytes);
+        let seen = read(name)?;
+        if !super::same_text(seen.as_str(),expected.as_str()) {
+            let mut error = "release file differs from fixed source: ".to_string();
+            error.push_str(name);
+            return Err(error);
+        }
+        rows.push((name,expected));
+        i+=1;
+    }
+    Ok(rows)
+}
+
+/// Only a complete inventory may open the manifest. Check its lines with
+/// the selected interface, then bind the original bytes, not the sorted lines.
+pub(crate) fn checksums<T:Copy,L,M,R,S,V,H>(inventory:Result<T,String>, original:bool,
+    read:R, script:S, local:V, hash:H) -> (out:Result<(&'static str,String),String>)
+    where R:FnOnce(&'static str)->Result<(L,M),String>,
+        S:FnOnce(T,L)->Result<(),String>, V:FnOnce(T,L)->Result<(),String>, H:FnOnce(M)->String,
+    requires
+        inventory is Ok ==> read.requires(("SHA256SUMS",)),
+        forall|l:L,m:M| inventory is Ok && #[trigger] read.ensures(("SHA256SUMS",),Ok((l,m)))
+            ==> if original { script.requires((inventory.unwrap(),l)) } else { local.requires((inventory.unwrap(),l)) },
+        forall|m:M| #[trigger] hash.requires((m,)),
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(t) => (out matches Err(e) && read.ensures(("SHA256SUMS",),Err(e))) ||
+            exists|l:L,m:M| #[trigger] read.ensures(("SHA256SUMS",),Ok((l,m))) &&
+                match out {
+                    Err(e) => if original { script.ensures((t,l),Err(e)) } else { local.ensures((t,l),Err(e)) },
+                    Ok((name,digest)) => name == "SHA256SUMS" && hash.ensures((m,),digest)
+                        && if original { script.ensures((t,l),Ok(())) } else { local.ensures((t,l),Ok(())) },
+                },
+    },
+{
+    let rows = inventory?;
+    let (lines,bytes) = read("SHA256SUMS")?;
+    assert(read.ensures(("SHA256SUMS",),Ok((lines,bytes))));
+    if original { script(rows,lines)?; } else { local(rows,lines)?; }
+    Ok(("SHA256SUMS",hash(bytes)))
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -572,14 +707,7 @@ pub mod host {
         }
     }
 
-    // verus-boundary d017eeb24ddb49f1d7732baf5ced2acc9889ec807434a51de00452d256b6f181 Render the configured platform binary filenames.
-    pub(crate) fn binary_names(binary: &str) -> [String; 2] {
-        [
-            format!("{binary}-macos-aarch64"),
-            format!("{binary}-linux-x86_64"),
-        ]
-    }
-    // verus-boundary 2512bad7d532e2cbf7481f04be566c9ed2be2c7057a1ab45da132f1c3cbd1760 Read checksums and serialize asset or release note data.
+    // verus-boundary dd3b5d1b3f5d338f6e6d7de159858f58a37cfe5b08416bc03a059cf37669d30e Supply file identities, raw manifest and the two line verification interfaces to checksum_files and checksums.
     fn checksums(
         dir: &Path,
         binary: &str,
@@ -587,47 +715,57 @@ pub mod host {
         judge: &mut impl PublishJudge,
         original: bool,
     ) -> Result<BTreeMap<String, String>, String> {
-        let mut expected = BTreeMap::new();
-        for name in binary_names(binary) {
-            let (digest, _) = files::file_identity(&dir.join(&name))?;
-            expected.insert(name, digest);
-        }
-        for (name, bytes) in source_files {
-            let digest = files::sha256(bytes);
-            let (actual, _) = files::file_identity(&dir.join(name))?;
-            require(
-                actual == digest,
-                &format!("release file differs from fixed source: {name}"),
-            )?;
-            expected.insert(name.clone(), digest);
-        }
-        let path = dir.join("SHA256SUMS");
-        let manifest = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let lines: Vec<String> = manifest.lines().map(str::to_owned).collect();
-        if original {
-            let rows: Vec<_> = binary_names(binary)
-                .iter()
-                .map(|name| format!("{}  {name}", expected[name]))
-                .collect();
-            judge.judge(
-                "template-publication-v1",
-                json!({"kind":"checksums","lines":lines,"expected":rows}),
-            )?;
-        } else {
-            let rows = expected
-                .iter()
+        let names = super::binary_names(binary);
+        let files: Vec<_> = source_files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let observed = super::checksum_files(
+            [&names[0], &names[1]],
+            &files,
+            |name| files::file_identity(&dir.join(name)).map(|(hash, _)| hash),
+            files::sha256,
+        );
+        let lines_for = |rows: &[super::DigestRow<'_>]| -> Vec<String> {
+            rows.iter()
                 .map(|(name, digest)| format!("{digest}  {name}"))
-                .collect();
-            template_run::verify_manifest_lines(rows, lines)?;
-        }
-        expected.insert("SHA256SUMS".into(), files::sha256(manifest.as_bytes()));
+                .collect()
+        };
+        let (name, digest) = super::checksums(
+            observed.as_deref().map_err(Clone::clone),
+            original,
+            |name| {
+                let text = fs::read_to_string(dir.join(name)).map_err(|e| e.to_string())?;
+                let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+                Ok((lines, text))
+            },
+            |rows, lines| {
+                judge.judge(
+                    "template-publication-v1",
+                    json!({"kind":"checksums","lines":lines,"expected":lines_for(rows)}),
+                )?;
+                Ok(())
+            },
+            |rows, lines| template_run::verify_manifest_lines(lines_for(rows), lines),
+            |text| files::sha256(text.as_bytes()),
+        )?;
+        let mut expected: BTreeMap<_, _> = observed?
+            .into_iter()
+            .map(|(n, d)| (n.to_owned(), d))
+            .collect();
+        expected.insert(name.to_owned(), digest);
         Ok(expected)
     }
-    // verus-boundary 611cef75b7d412e839a0061ebd3c6650678136a134c932898ad2bfbacdbb9d9e Read checksums and serialize asset or release note data.
+
+    // verus-boundary 9b1d51d1ab01161db2feb2d15fe8434ee3de4583e92ffb975ae32ac2a592e210 Project the ordered digest map and collect the verified release_assets rows into the judge request.
     fn release_assets(digests: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        digests
+        let rows: Vec<_> = digests
             .iter()
-            .map(|(key, digest)| (key.clone(), format!("sha256:{digest}")))
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        super::release_assets(&rows)
+            .into_iter()
+            .map(|(name, pin)| (name.to_owned(), pin))
             .collect()
     }
     // verus-boundary 345902638ca0ef15eabab11987041a43d3d5454dd7fcf411692e8cf852436bc4 Read checksums and serialize asset or release note data.
@@ -780,7 +918,7 @@ pub mod host {
         publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
     }
 
-    // verus-boundary bf1d6b9f2a787afec7819c13d414ad3f8ac0490384548da45a90d1dd097e0967 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and the ordered draft, upload, ref and reply checks.
+    // verus-boundary 90aca3f29bbdea0c5e776d51fca1e49c41388dba18e0480885adc750b963e796 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and the ordered draft, upload, ref and reply checks.
     fn publish_from<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -839,7 +977,7 @@ pub mod host {
         };
         if let Some(bin) = binary.filter(|_| !stable) {
             let mut lines = String::new();
-            for name in binary_names(bin) {
+            for name in super::binary_names(bin) {
                 let (digest, _) = files::file_identity(&dist.join(&name))?;
                 lines.push_str(&format!("{digest}  {name}\n"));
             }

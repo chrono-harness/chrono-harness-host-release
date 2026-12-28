@@ -11119,6 +11119,58 @@ mod dependency_landing {
     }
 
     #[test]
+    fn preview_checks_publication_before_platforms_and_fixed_files() {
+        use chrono_host_release::verified_recipe::template_plan::host::Github;
+        let workflow = "a".repeat(40);
+        let selected = "b".repeat(40);
+        let tag = "v1.2.3-alpha.15";
+        let event = json!({"repository":{"full_name":REPO},"ref":"refs/heads/dev","inputs":{"preview":tag}});
+        let config = json!({"kind":"binary","binary":"tool","version":"1.2.3","check":{"file":"check.yml"},
+            "release_files":["docs/NOTICE"]});
+        let contents = json!({"content":super::encode_content(config.to_string().as_bytes())});
+        let mac = json!({"name":"tool-macos-aarch64","digest":"sha256:ignored"});
+        let broken = json!({"name":"tool-macos-aarch64"});
+        for (date, rows, error) in [
+            (json!(""), Value::Null, "preview has not been published"),
+            (Value::Null, json!([]), "preview has not been published"),
+            (json!("now"), Value::Null, "missing preview assets"),
+            (
+                json!("now"),
+                json!([]),
+                "missing preview asset tool-macos-aarch64",
+            ),
+            (json!("now"), json!([broken, mac]), "missing digest"),
+            (
+                json!("now"),
+                json!([mac, broken]),
+                "missing preview asset tool-linux-x86_64",
+            ),
+        ] {
+            let mut api = Replay::new();
+            let path = |sha: &str| format!("contents/.chrono-harness/release.json?ref={sha}");
+            api.read(true, path(&workflow), &contents);
+            api.read(
+                true,
+                format!("git/ref/tags/{tag}"),
+                &json!({"object":{"type":"commit","sha":selected}}),
+            );
+            api.read(true, path(&selected), &contents);
+            api.read(
+                true,
+                format!("releases/tags/{tag}"),
+                &json!({"published_at":date,"assets":rows}),
+            );
+            assert_eq!(
+                Github { commands: &mut api }
+                    .plan(REPO, &event, "workflow_dispatch", &workflow)
+                    .unwrap_err(),
+                error
+            );
+            api.drained();
+        }
+    }
+
+    #[test]
     fn planning_binds_wrapper_jobs_and_selects_the_source_run_number() {
         use chrono_host_release::verified_recipe::template_plan::host::Github;
         let data = fixture();
@@ -13356,6 +13408,206 @@ fn component_release_keeps_partial_checksums_and_forwards_exact_commands() {
         );
     }
     assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn stable_binary_rechecks_fixed_files_and_the_manifest_on_both_downloads() {
+    use chrono_host_release::publication::{Commands, Reply};
+    use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+    use sha2::{Digest, Sha256};
+    const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PREVIEW: &str = "v1.2.3-alpha.15";
+    const TAG: &str = "v1.2.3";
+    const REPO: &str = "org/tool";
+    const LINUX: &str = "tool-linux-x86_64";
+    const MAC: &str = "tool-macos-aarch64";
+    const SUMS: &str = "SHA256SUMS";
+    fn hash(b: &[u8]) -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
+    }
+    fn manifest() -> String {
+        format!(
+            "{}  {LINUX}\n{}  NOTICE\n{}  {MAC}\n",
+            hash(b"linux"),
+            hash(b"legal"),
+            hash(b"mac")
+        )
+    }
+    fn release(tag: &str, missing: bool) -> Value {
+        let asset = |name: &str, bytes: &[u8]| json!({"name":name,"state":"uploaded","digest":format!("sha256:{}",hash(bytes))});
+        let mut rows = vec![
+            asset("NOTICE", b"legal"),
+            asset(MAC, b"mac"),
+            asset(LINUX, b"linux"),
+        ];
+        if !missing {
+            rows.push(asset(SUMS, manifest().as_bytes()));
+        }
+        json!({"tag_name":tag,"draft":false,"prerelease":tag==PREVIEW,"assets":rows,"id":9})
+    }
+    struct Downloads<'a> {
+        dist: &'a Path,
+        fault: &'a str,
+        step: usize,
+    }
+    impl Commands for Downloads<'_> {
+        fn body(&mut self, _: &Value) -> Result<String, String> {
+            panic!("replay must not write")
+        }
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
+            self.step += 1;
+            assert_eq!(program, "gh");
+            let ok = |stdout: Vec<u8>| Ok(Reply { exit: 0, stdout });
+            let reference = |name: &str| json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":SHA}});
+            let (path, data) = match self.step {
+                1 => {
+                    assert_eq!(
+                        args,
+                        [
+                            "api",
+                            &format!(
+                                "repos/{REPO}/contents/.chrono-harness/release.json?ref={SHA}"
+                            )
+                        ]
+                    );
+                    let plan =
+                        json!({"kind":"binary","binary":"tool","release_files":["docs/NOTICE"]});
+                    return ok(
+                        json!({"content":encode_content(plan.to_string().as_bytes())})
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
+                2 => (format!("releases/tags/{TAG}"), release(TAG, false)),
+                3 => {
+                    assert_eq!(
+                        args,
+                        [
+                            "api",
+                            "-H",
+                            "Accept: application/vnd.github.raw+json",
+                            &format!("repos/{REPO}/contents/docs/NOTICE?ref={SHA}")
+                        ]
+                    );
+                    return ok(b"legal".to_vec());
+                }
+                4 => (
+                    format!("git/ref/tags/{PREVIEW}"),
+                    reference(&format!("tags/{PREVIEW}")),
+                ),
+                5 | 8 => {
+                    let first = self.step == 5;
+                    let path = Path::new(&args[4]);
+                    assert_eq!(
+                        args,
+                        [
+                            "release",
+                            "download",
+                            if first { PREVIEW } else { TAG },
+                            "--dir",
+                            path.to_str().unwrap(),
+                            "--repo",
+                            REPO
+                        ]
+                    );
+                    assert_eq!(path == self.dist, first);
+                    if first && self.fault == "transfer" {
+                        return Ok(Reply {
+                            exit: 17,
+                            stdout: vec![],
+                        });
+                    }
+                    fs::write(path.join(MAC), b"mac").unwrap();
+                    fs::write(path.join(LINUX), b"linux").unwrap();
+                    let changed = if first { "preview" } else { "replay" };
+                    if self.fault == changed {
+                        // Equal length, wrong bytes. A missing manifest must not mask this error.
+                        fs::write(path.join("NOTICE"), b"other").unwrap();
+                    } else {
+                        fs::write(path.join("NOTICE"), b"legal").unwrap();
+                        let mut text = manifest();
+                        if self.fault == "lines" {
+                            text.push_str("unexpected\n");
+                        }
+                        if !first && self.fault == "bytes" {
+                            text.pop();
+                        }
+                        fs::write(path.join(SUMS), text).unwrap();
+                    }
+                    return ok(vec![]);
+                }
+                6 => (
+                    format!("releases/tags/{PREVIEW}"),
+                    release(PREVIEW, self.fault == "missing"),
+                ),
+                7 => (
+                    format!("git/ref/tags/{TAG}"),
+                    reference(&format!("tags/{TAG}")),
+                ),
+                9 => ("git/ref/heads/main".into(), reference("heads/main")),
+                _ => panic!("unexpected command {args:?}"),
+            };
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    &format!("repos/{REPO}/{path}"),
+                    "--include"
+                ]
+            );
+            ok(format!("HTTP/2 200 OK\r\n\r\n{data}").into_bytes())
+        }
+    }
+    let fixed = "release file differs from fixed source: NOTICE";
+    let assets = "release assets differ in names, upload state or checksums";
+    for (fault, step, error) in [
+        ("transfer", 5, Some("gh release exited 17")),
+        ("preview", 5, Some(fixed)),
+        ("lines", 5, Some("asset checksums differ from SHA256SUMS")),
+        ("missing", 6, Some(assets)),
+        ("replay", 8, Some(fixed)),
+        ("bytes", 8, Some(assets)),
+        ("complete", 9, None),
+    ] {
+        let dist = tempfile::tempdir().unwrap();
+        let env = Env([
+            ("MODE", "stable"),
+            ("SOURCE_SHA", SHA),
+            ("TAG", TAG),
+            ("PREVIEW", PREVIEW),
+            ("DIST", dist.path().to_str().unwrap()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect());
+        let mut api = Downloads {
+            dist: dist.path(),
+            fault,
+            step: 0,
+        };
+        let result = publish(
+            &mut Github {
+                commands: &mut api,
+                repo: REPO,
+            },
+            &env,
+        );
+        assert_eq!(
+            result,
+            match error {
+                Some(message) => Err(message.to_owned()),
+                None => Ok(None),
+            },
+            "{fault}"
+        );
+        assert_eq!(api.step, step, "{fault}");
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
