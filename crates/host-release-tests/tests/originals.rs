@@ -10451,6 +10451,106 @@ mod dependency_landing {
     }
 
     #[test]
+    fn recovery_checks_the_total_before_the_pages_and_the_pages_before_the_count() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        for (body, expected) in [
+            (json!([]), "invalid total_count"),
+            (json!([{"jobs":[]}]), "invalid total_count"),
+            (
+                json!([{"total_count":8,"workflow_runs":[]},{"workflow_runs":{}}]),
+                "invalid response page",
+            ),
+            (
+                json!([{"total_count":8,"workflow_runs":[]},{"workflow_runs":[]}]),
+                "GitHub returned an incomplete run list",
+            ),
+        ] {
+            let mut r = recovery_history(0, &[], &[]);
+            r.calls.back_mut().unwrap().2.stdout = body.to_string().into_bytes();
+            let mut notices = Vec::new();
+            assert_eq!(
+                recover(&mut r, REPO, 108, Some("landing.yaml"), &mut notices),
+                Err(expected.into())
+            );
+            assert!(notices.is_empty());
+            r.drained();
+        }
+    }
+
+    #[test]
+    fn publication_rejects_a_failed_or_incomplete_jobs_read_before_the_artifact() {
+        use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
+        use std::collections::BTreeMap;
+        let temp = tempfile::tempdir().unwrap();
+        let event = temp.path().join("event.json");
+        std::fs::write(&event, br#"{"workflow_run":{"id":3,"run_attempt":2}}"#).unwrap();
+        let sha = "a".repeat(40);
+        let mac = json!({"run":5,"attempt":1,"id":21});
+        let env = Env(BTreeMap::from([
+            ("GITHUB_EVENT_PATH".into(), event.to_str().unwrap().into()),
+            ("GITHUB_RUN_ID".into(), "5".into()),
+            ("GITHUB_RUN_ATTEMPT".into(), "2".into()),
+            ("GITHUB_SHA".into(), sha.clone()),
+            (
+                "BUILD_RECEIPTS".into(),
+                json!({"macos":mac.to_string()}).to_string(),
+            ),
+        ]));
+        for (exit, body, expected) in [
+            (9, "{", "cannot read build attempt jobs"),
+            (1, r#"[{"jobs":[]}]"#, "cannot read build attempt jobs"),
+            (
+                0,
+                r#"[{"jobs":[{"id":7}]},{"workflow_runs":[]}]"#,
+                "missing jobs",
+            ),
+            (0, r#"[{"jobs":null}]"#, "missing jobs"),
+            (0, r#"[{"jobs":{}}]"#, "missing jobs"),
+            (0, r#"[{"jobs":[]},{"jobs":[]}]"#, "missing build digest"),
+        ] {
+            let mut r = Replay::new();
+            for path in ["actions/runs/3/attempts/2", "actions/runs/5/attempts/1"] {
+                r.raw(
+                    "gh",
+                    &[
+                        "api",
+                        "--method",
+                        "GET",
+                        &format!("repos/{REPO}/{path}"),
+                        "--include",
+                    ],
+                    0,
+                    "HTTP/2 200 OK\r\n\r\n{}",
+                );
+            }
+            r.raw(
+                "gh",
+                &[
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    &format!("repos/{REPO}/actions/runs/5/attempts/1/jobs?per_page=100"),
+                ],
+                exit,
+                body,
+            );
+            let result = origins(
+                &mut Github {
+                    commands: &mut r,
+                    repo: REPO,
+                },
+                &env,
+                &json!({"check":{"file":"check.yml"}}),
+                &sha,
+                "product",
+                &BTreeMap::new(),
+            );
+            assert_eq!(result, Err(expected.into()), "exit {exit}, body {body}");
+            r.drained();
+        }
+    }
+
+    #[test]
     fn recovery_keeps_both_pages_in_order_and_never_dispatches_on_incomplete_history() {
         use chrono_host_release::verified_recipe::template_plan::host::recover;
         let first = json!({"display_title":"CodeQL 45895050659/2","event":"workflow_run",
@@ -11041,9 +11141,13 @@ mod dependency_landing {
             {"jobs":[job(&format!("Check landed {merge}"),"Check the landed commit")]}
         ]);
         for case in [
-            "PR", "CodeQL", "closed", "open", "unlinked", "manual", "stale",
+            "PR", "CodeQL", "closed", "open", "unlinked", "manual", "stale", "bad page", "exit",
+            "envelope",
         ] {
-            let pr = matches!(case, "PR" | "closed" | "open" | "stale");
+            let pr = matches!(
+                case,
+                "PR" | "closed" | "open" | "stale" | "bad page" | "exit" | "envelope"
+            );
             let event = if case == "manual" {
                 "workflow_dispatch"
             } else {
@@ -11106,19 +11210,42 @@ mod dependency_landing {
                     replay.read(true, "pulls/108".into(), &data["pull"]);
                 }
             }
-            if matches!(case, "PR" | "CodeQL" | "stale") {
+            if matches!(
+                case,
+                "PR" | "CodeQL" | "stale" | "bad page" | "exit" | "envelope"
+            ) {
                 replay.read(true, format!("git/commits/{merge}"), &data["commit"]);
+                let endpoint =
+                    format!("repos/{REPO}/actions/runs/912/attempts/3/jobs?per_page=100");
+                let (exit, body, failure) = match case {
+                    "exit" => (
+                        7,
+                        "{".into(),
+                        Some(format!("gh api --paginate --slurp {endpoint} exited 7")),
+                    ),
+                    "envelope" => (0, "{}".into(), Some("invalid paginated response".into())),
+                    "bad page" => (
+                        0,
+                        json!([rows[0],{"workflow_runs":[]},rows[1]]).to_string(),
+                        Some("invalid response page".into()),
+                    ),
+                    _ => (0, rows.to_string(), None),
+                };
                 replay.raw(
                     "gh",
-                    &[
-                        "api",
-                        "--paginate",
-                        "--slurp",
-                        &format!("repos/{REPO}/actions/runs/912/attempts/3/jobs?per_page=100"),
-                    ],
-                    0,
-                    &rows.to_string(),
+                    &["api", "--paginate", "--slurp", &endpoint],
+                    exit,
+                    &body,
                 );
+                if let Some(expected) = failure {
+                    let result = Github {
+                        commands: &mut replay,
+                    }
+                    .plan(REPO, &message, "workflow_run", &wrapper);
+                    assert_eq!(result.unwrap_err(), expected);
+                    replay.drained();
+                    continue;
+                }
                 if pr {
                     let mut commit = data["commit"].clone();
                     if case == "stale" {

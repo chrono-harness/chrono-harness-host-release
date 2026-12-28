@@ -1,12 +1,18 @@
 //! Select a producer release from its public preview and original source checks.
 #[cfg(verus_keep_ghost)]
+use super::native_delivery::command_output;
+#[cfg(verus_keep_ghost)]
 use super::workflow_identity::matches_at;
+#[cfg(not(verus_keep_ghost))]
+use crate::delivery::command_output;
 #[cfg(not(verus_keep_ghost))]
 use crate::identity::matches_at;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -336,6 +342,136 @@ pub(crate) fn dispatch_recovery<C, T, E, W, F, D>(writer: C, write: W, flush: F,
 pub fn recovery_complete(observed: usize, total: u64) -> (complete: bool)
     ensures complete == (observed as int >= total as int),
 { (observed as u128) >= (total as u128) }
+
+/// The command may return a JSON error body. Only successful bytes can
+/// reach the endpoint's decoder, which owns its original diagnostic.
+pub(crate) fn decode_reply<T,V,E,F,D>(reply:Result<(i32,T),E>, failed:F, decode:D)
+    -> (out:Result<V,E>)
+    where F:FnOnce(i32)->E, D:FnOnce(T)->Result<V,E>,
+    requires match reply {
+        Err(_) => true,
+        Ok((code,body)) => if code == 0 { decode.requires((body,)) } else { failed.requires((code,)) },
+    },
+    ensures match reply {
+        Err(e) => out == Err(e),
+        Ok((code,body)) => if code == 0 { decode.ensures((body,),out) }
+            else { out matches Err(e) && failed.ensures((code,),e) },
+    },
+{
+    let body = command_output(reply, failed)?;
+    decode(body)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageSource { LandingJobs, BuildJobs, PreviewRuns, Recovery(Option<u64>) }
+
+/// Only recovery asks for a lower bound. Its missing count takes
+/// precedence even when the top-level response is not an array.
+pub(crate) fn page_rules(source: PageSource)
+    -> (rules: Result<(&'static str, &'static str, u64), &'static str>)
+    ensures rules == match source {
+        PageSource::LandingJobs => Ok(("jobs","invalid response page",0u64)),
+        PageSource::BuildJobs => Ok(("jobs","missing jobs",0u64)),
+        PageSource::PreviewRuns => Ok(("workflow_runs","invalid response page",0u64)),
+        PageSource::Recovery(Some(n)) => Ok(("workflow_runs","invalid response page",n)),
+        PageSource::Recovery(None) => Err("invalid total_count"),
+    },
+{
+    let invalid = "invalid response page";
+    match source {
+        PageSource::LandingJobs => Ok(("jobs",invalid,0)),
+        PageSource::BuildJobs => Ok(("jobs","missing jobs",0)),
+        PageSource::PreviewRuns => Ok(("workflow_runs",invalid,0)),
+        PageSource::Recovery(count) => Ok(("workflow_runs",invalid,count.ok_or("invalid total_count")?)),
+    }
+}
+
+pub(crate) open spec fn page_key(source:PageSource) -> &'static str {
+    if source is LandingJobs || source is BuildJobs { "jobs" } else { "workflow_runs" }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn projected_pages<P,T,F>(input:Seq<P>, key:&'static str,
+    read:F, groups:Seq<Vec<T>>) -> bool
+    where F:Fn(P,&'static str)->Option<Vec<T>>,
+{
+    groups.len() <= input.len() && forall|i:int| 0 <= i < groups.len() ==>
+        read.ensures((input[i],key),Some(#[trigger] groups[i]))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn readable_pages<P,T,F>(input:Seq<P>, key:&'static str, read:F) -> bool
+    where F:Fn(P,&'static str)->Option<Vec<T>>,
+{
+    forall|prefix:Seq<Vec<T>>| #[trigger] projected_pages(input,key,read,prefix)
+        && prefix.len() < input.len() ==> read.requires((input[prefix.len() as int],key))
+}
+
+/// Slurped pages are complete only after every page has supplied its
+/// array. An empty page is valid and cannot hide later rows or failures.
+pub(crate) fn workflow_rows<P,T,F>(pages:Option<Vec<P>>, source:PageSource, read:F)
+    -> (out:Result<Vec<T>, &'static str>)
+    where F:Fn(P,&'static str)->Option<Vec<T>>,
+    requires match (source, pages) {
+        (PageSource::Recovery(None), _) | (_, None) => true,
+        (_, Some(input)) => readable_pages(input@,
+            page_key(source), read),
+    },
+    ensures match (source, pages) {
+        (PageSource::Recovery(None), _) => out == Err("invalid total_count"),
+        (_, None) => out == Err("invalid paginated response"),
+        (_, Some(input)) => {
+            let key = page_key(source);
+            let bad = if source is BuildJobs { "missing jobs" } else { "invalid response page" };
+            exists|groups:Seq<Vec<T>>| #[trigger] projected_pages(input@,key,read,groups)
+                && if groups.len() < input.len() {
+                    out == Err(bad) && read.ensures((input@[groups.len() as int],key),None)
+                } else {
+                    let rows = super::roadmap::client::page_rows(groups);
+                    if source matches PageSource::Recovery(Some(n)) && rows.len() < n {
+                        out == Err("GitHub returned an incomplete run list")
+                    } else { out matches Ok(v) && v@ == rows }
+                }
+        },
+    },
+{
+    let (key, bad, minimum) = page_rules(source)?;
+    let input = pages.ok_or("invalid paginated response")?;
+    let count = input.len();
+    let mut iter = input.into_iter();
+    let mut groups = Vec::new();
+    loop
+        invariant_except_break
+            groups.len() + iter.remaining().len() == input.len(),
+            projected_pages(input@,key,read,groups@),
+            iter.remaining() == input@.skip(groups.len() as int),
+            readable_pages(input@,key,read),
+        ensures
+            projected_pages(input@,key,read,groups@),
+            groups.len() < input.len() ==> read.ensures((input@[groups.len() as int],key),None),
+        decreases iter.remaining().len(),
+    {
+        let ghost before = iter.remaining();
+        let Some(page) = iter.next() else { break; };
+        let ghost prior = groups@;
+        assert(page == input@[prior.len() as int]);
+        let item = read(page,key);
+        assert(read.ensures((page,key),item));
+        let Some(rows) = item else { break; };
+        groups.push(rows);
+        assert forall|j:int| 0 <= j < groups.len() implies
+            read.ensures((input@[j],key),Some(#[trigger] groups@[j])) by {
+            if j < prior.len() { assert(read.ensures((input@[j],key),Some(prior[j]))); }
+        }
+        assert(before.drop_first() =~= input@.skip(groups.len() as int));
+    }
+    if groups.len() != count { return Err(bad); }
+    let rows = super::roadmap::client::flatten_pages(groups);
+    if !recovery_complete(rows.len(), minimum) {
+        return Err("GitHub returned an incomplete run list");
+    }
+    Ok(rows)
+}
 
 pub fn checkout_allowed(valid: bool, ancestor: bool, first_parent: bool) -> (allowed: bool)
     ensures allowed == (valid && ancestor && first_parent),
@@ -1471,36 +1607,44 @@ pub mod host {
         Ok(files)
     }
 
+    // verus-boundary 91140b13ccf9b9af04d4fdf734db7d6a6f69f2aad171fa8058e3faf4bb023980 Move the selected serde_json array out of a GitHub page for workflow_rows.
+    pub(crate) fn take_page(mut page: Value, key: &str) -> Option<Vec<Value>> {
+        page.get_mut(key)?.as_array_mut().map(std::mem::take)
+    }
+
     pub struct Github<'a, C> {
         pub commands: &'a mut C,
     }
     impl<C: Commands> Github<'_, C> {
-        // verus-boundary d5d47bdd6bd74bc88fcb370518a74b4bd49f3a667e525bed0d685e57ca2c70cc Request and decode GitHub data or pagination for the plan.
+        // verus-boundary 30aa6ce1d34a434d55f1b601b2399fa8d51befd37d94af7cb7065e23262076a6 Supply gh output, its diagnostic and the plan JSON decoder to decode_reply.
         fn call(&mut self, args: &[String]) -> Result<Value, String> {
-            let reply = self.commands.execute("gh", args)?;
-            check(
-                reply.exit == 0,
-                &format!("gh {} exited {}", args.join(" "), reply.exit),
-            )?;
-            codec::json(&reply.stdout)
+            super::decode_reply(
+                self.commands
+                    .execute("gh", args)
+                    .map(|r| (r.exit, r.stdout)),
+                |code| format!("gh {} exited {code}", args.join(" ")),
+                |bytes| codec::json(&bytes),
+            )
         }
         // verus-boundary d7788aaa653202937f73ec6f5cf646cf9e2ed41ce2e961b94897ecacbdba1905 Request and decode GitHub data or pagination for the plan.
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String> {
             self.call(&["api".into(), format!("repos/{repo}/{path}")])
         }
-        // verus-boundary cef9f3d18b307924d0dfcfbcf70ddb827cbe0ae9ef98cf970182efd6b5f53775 Request and decode GitHub data or pagination for the plan.
-        fn rows(&mut self, repo: &str, path: &str, key: &str) -> Result<Vec<Value>, String> {
-            let pages = self.call(&[
+        // verus-boundary 2f6685cef8c34984e26cd50c083e0b33b631d264c1db87874dccef0edbed4372 Project the slurped GitHub array for workflow_rows.
+        fn rows(
+            &mut self,
+            repo: &str,
+            path: &str,
+            source: super::PageSource,
+        ) -> Result<Vec<Value>, String> {
+            let mut pages = self.call(&[
                 "api".into(),
                 "--paginate".into(),
                 "--slurp".into(),
                 format!("repos/{repo}/{path}"),
             ])?;
-            let mut rows = Vec::new();
-            for page in pages.as_array().ok_or("invalid paginated response")? {
-                rows.extend_from_slice(page[key].as_array().ok_or("invalid response page")?);
-            }
-            Ok(rows)
+            super::workflow_rows(pages.as_array_mut().map(std::mem::take), source, take_page)
+                .map_err(String::from)
         }
         // verus-boundary 51397d38b0c5658cdbb807fa421c2b6963389f6d2402eead65cb8b9828a10f0a Request and decode GitHub data or pagination for the plan.
         fn config(&mut self, repo: &str, revision: &str) -> Result<Value, Failure> {
@@ -1533,15 +1677,15 @@ pub mod host {
                 .promotion(json!({"kind":"contains","comparison":self.compare(repo,base,head)?}))?;
             Ok(())
         }
-        // verus-boundary 84bd1d92689a08f99cd69decf3c38d170c8be94bfb93aa5b65e2a0123b1bb037 Request and decode GitHub data or pagination for the plan.
+        // verus-boundary bd3ab09c299e506e06cbcb17e07cc8232d4fbf86bc8ae3d2d170d769fac693f3 Request and decode GitHub data or pagination for the plan.
         fn jobs(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
             self.rows(
                 repo,
                 &format!("actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"),
-                "jobs",
+                super::PageSource::LandingJobs,
             )
         }
-        // verus-boundary d23c6a735db3f10c53847bd683435a3dba1271f70b685a94ff3f4d9cf3a813d6 Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary 5fb10ced893d11d0587bab8ee0c00754b90695650a01f62587df24e366d15ac6 Collect GitHub comparisons and release responses for the configured promotion judge.
         fn preview_push(
             &mut self,
             repo: &str,
@@ -1551,7 +1695,7 @@ pub mod host {
         ) -> Result<Value, String> {
             let runs = self.rows(repo,
                 &format!("actions/workflows/{workflow}/runs?event=push&branch=dev&head_sha={revision}&per_page=100"),
-                "workflow_runs")?;
+                super::PageSource::PreviewRuns)?;
             runs.into_iter()
                 .find(|run| {
                     run["run_number"] == number
@@ -2519,32 +2663,21 @@ pub mod host {
         )
     }
 
-    // verus-boundary 549596fcd777df426a436696a31593ba9566d1dd693915013507b78d9a8134e4 Collect command output and workflow history from the host.
+    // verus-boundary dc748300df2599b6bc7715d55da0dacf76546cd70c61371e2a686cbaa1372126 Supply GitHub pages and the first total_count to workflow_rows.
     fn recovery_runs(
         api: &mut Github<'_, impl Commands>,
         repo: &str,
         path: &str,
     ) -> Result<Vec<Value>, String> {
-        let pages = api.call(&[
+        let mut pages = api.call(&[
             "api".into(),
             "--paginate".into(),
             "--slurp".into(),
             format!("repos/{repo}/{path}&per_page=100"),
         ])?;
-        let total = integer(&pages[0], "total_count")?;
-        let mut rows = Vec::new();
-        for page in pages.as_array().ok_or("invalid paginated response")? {
-            rows.extend_from_slice(
-                page["workflow_runs"]
-                    .as_array()
-                    .ok_or("invalid response page")?,
-            );
-        }
-        check(
-            super::recovery_complete(rows.len(), total),
-            "GitHub returned an incomplete run list",
-        )?;
-        Ok(rows)
+        let source = super::PageSource::Recovery(pages[0]["total_count"].as_u64());
+        super::workflow_rows(pages.as_array_mut().map(std::mem::take), source, take_page)
+            .map_err(String::from)
     }
 
     // The CLI prints Python's insertion order. Serialize all field values through the
