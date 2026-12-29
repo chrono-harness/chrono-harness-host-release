@@ -23,7 +23,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d'
 dependencies:
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
@@ -118,8 +118,8 @@ dependencies:
         repo_id: 1467653678
         uses:
             - 'carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad'
-    'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28':
-        ref: 'v5.7.0'
-        commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
+    'jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d':
+        ref: 'v5.7.1'
+        commit: 'sha1-a5ec3d509d64a7ab52a24d42140b1d69468bb72d'
         owner_id: 216188
         repo_id: 738284564
