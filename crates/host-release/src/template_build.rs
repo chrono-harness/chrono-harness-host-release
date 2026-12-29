@@ -300,7 +300,7 @@ pub mod host {
         ))
     }
 
-    // verus-boundary e0b4345cd4913457dfcbdb7b0e19a90fbcbe88a67f1e5f4376cb2bb13b688ed1 Execute the build process with its arguments and capture native output.
+    // verus-boundary 847f80a93ec7cc358ef739b2bd380c8fc83a64653db67eceeef0511e5cda1ab3 Execute the build process with its arguments and capture native output.
     fn execute(
         invoke: &mut Invoke<'_>,
         program: &str,
@@ -312,11 +312,7 @@ pub mod host {
             Err(error) => {
                 eprintln!("{program}: {error}");
                 (
-                    if error.kind() == io::ErrorKind::NotFound {
-                        127
-                    } else {
-                        126
-                    },
+                    super::launch_error_status(error.kind() == io::ErrorKind::NotFound),
                     Vec::new(),
                 )
             }
