@@ -1182,6 +1182,38 @@ pub(crate) fn bound_parents<'a>(ids: &[&'a str], commit: Option<&str>, revision:
     Ok((ids[0],ids[1]))
 }
 
+/// The publisher supplies a fixed failure. Only the planner renders the
+/// command, and only after a nonzero child status.
+pub(crate) fn config_message<F>(fixed: Option<&str>, command: F) -> (out: String)
+    where F: FnOnce() -> String,
+    requires fixed is None ==> command.requires(()),
+    ensures match fixed {
+        Some(text) => out@ == text@,
+        None => command.ensures((), out),
+    },
+{
+    match fixed { Some(text) => text.to_string(), None => command() }
+}
+
+/// Each input is the observed non-object type. A missing workflow_run
+/// is allowed; JSON null is a present value of type NoneType.
+pub(crate) fn event_mappings<F>(event: Option<&'static str>, run: F)
+    -> (out: Result<(), (&'static str, &'static str)>)
+    where F: FnOnce() -> Option<&'static str>,
+    requires event is None ==> run.requires(()),
+    ensures match event {
+        Some(kind) => out == Err((kind, "route.repository_get")),
+        None => match out {
+            Ok(()) => out == Ok(()) && run.ensures((), None),
+            Err((kind, frame)) => frame == "route.branch_get" && run.ensures((), Some(kind)),
+        },
+    },
+{
+    if let Some(kind) = event { return Err((kind, "route.repository_get")); }
+    if let Some(kind) = run() { return Err((kind, "route.branch_get")); }
+    Ok(())
+}
+
 /// Plan and publication both require a fixed commit. Preserve transport
 /// failures and decode only a successful response, never its error body.
 pub(crate) fn read_fixed_config<'a,T,V,E,I,R,F,D>(
@@ -1795,7 +1827,7 @@ pub mod host {
     }
 
     /// Read the pinned configuration for both planning and publication.
-    // verus-boundary f7a5135598029f1875b37177448b56c42d8560499056621e084ff851cd014a9c Supply the GitHub process, error frames and JSON decoding to read_fixed_config.
+    // verus-boundary 5ab62e176fce1b50eab3a0a4941a9c404ae011b7e24c7d5d81f9410d34f168b6 Supply the GitHub process, error frames and JSON decoding to read_fixed_config.
     pub(crate) fn fixed_config(
         commands: &mut impl Commands,
         repo: &str,
@@ -1816,10 +1848,10 @@ pub mod host {
                 Ok((reply.exit, (args, reply.stdout)))
             },
             |exit, (args, _)| {
-                let native = native_failure
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("gh {} exited {}", args.join(" "), exit));
-                Failure::gh_exit(&args, exit, Some(native))
+                let native = super::config_message(native_failure, || {
+                    format!("gh {} exited {}", args.join(" "), exit)
+                });
+                Failure::gh_exit(args.into(), exit, Some(native))
                     .at("api.check_output")
                     .at("config.api")
             },
@@ -2549,7 +2581,7 @@ pub mod host {
             )
         }
 
-        // verus-boundary 6ac69b3e1810fca15775ae79764011f0e50390eaf977d39822caa86331efbe6e Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
+        // verus-boundary 8dbee9da709a7daad7008f93757d1d2dd8a830346b914f316000bed660389bc6 Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
         fn select(
             &mut self,
             repo: &str,
@@ -2561,27 +2593,27 @@ pub mod host {
             source: PlanSource,
         ) -> Result<Plan, Failure> {
             // The original event_route reads both mappings before invoking the judge.
-            // verus-boundary 1a46127bd241eb82768a01c3866e1053fe30b8adaff02dc0fca83e8a22a33542 Decode the typed event fields and preserve the source error location.
-            fn require_mapping(value: &Value, frame: &'static str) -> Result<(), Failure> {
-                let kind = match value {
-                    Value::Object(_) => return Ok(()),
+            // verus-boundary 897a635920b9d85e036a44e315e255bf03235b9d5b2feb9dedbd6af36837464d Decode the typed event fields and preserve the source error location.
+            fn non_mapping(value: &Value) -> Option<&'static str> {
+                Some(match value {
+                    Value::Object(_) => return None,
                     Value::Array(_) => "list",
                     Value::Bool(_) => "bool",
                     Value::Null => "NoneType",
                     Value::String(_) => "str",
                     Value::Number(n) if n.is_f64() => "float",
                     Value::Number(_) => "int",
-                };
-                Err(Failure::typed(
+                })
+            }
+            if let Err((kind, frame)) = super::event_mappings(non_mapping(event), || {
+                event.get("workflow_run").and_then(non_mapping)
+            }) {
+                return Err(Failure::typed(
                     "AttributeError",
                     format!("'{kind}' object has no attribute 'get'"),
                 )
                 .at(frame)
-                .at("event.route"))
-            }
-            require_mapping(event, "route.repository_get")?;
-            if let Some(run) = event.get("workflow_run") {
-                require_mapping(run, "route.branch_get")?;
+                .at("event.route"));
             }
             let run = &event["workflow_run"];
             let route = judge.promotion(

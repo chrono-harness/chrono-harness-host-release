@@ -1942,6 +1942,72 @@ fn workflow_pages_preserve_duplicates_empty_pages_and_recovery_lower_bound() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn fixed_errors_keep_the_first_bad_mapping_and_the_selected_native_reason() {
+    use policy::template_plan::{config_message, event_mappings};
+    let top = event_mappings(Some("list"),
+        || -> (r: Option<&'static str>) requires false { None });
+    assert(top == Err(("list", "route.repository_get")));
+    let run = event_mappings(None,
+        || -> (r: Option<&'static str>) ensures r == Some("NoneType") { Some("NoneType") });
+    assert(run == Err(("NoneType", "route.branch_get")));
+    let absent = event_mappings(None,
+        || -> (r: Option<&'static str>) ensures r is None { None });
+    assert(absent == Ok(()));
+
+    let publish = config_message(Some("cannot read release config at fixed source"),
+        || -> (s: String) requires false { String::new() });
+    assert(publish@ == "cannot read release config at fixed source"@);
+    let plan = config_message(None,
+        || -> (s: String) ensures s@ == "gh api path exited 13"@ { "gh api path exited 13".to_string() });
+    assert(plan@ == "gh api path exited 13"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn child_errors_bind_status_argv_native_and_outer_to_inner_frames() {
+    use policy::component_cli::diagnostic::Failure;
+    let args = vec!["api".to_string(), "path".to_string()];
+    let error = Failure::child(args, 13, Some("native".to_string()), "description".to_string())
+        .at("api.check_output").at("config.api").at("main.config").at("publish.call");
+    let frames = error.outer_first();
+    assert(frames@ == seq!["publish.call", "main.config", "config.api", "api.check_output"]);
+    assert(error.class == "subprocess.CalledProcessError" && error.reason@ == "description"@);
+    assert(error.json_source is None && error.undecodable is None && error.http_reason is None);
+    assert(error.child matches Some((code, argv)) && code == 13 && argv.len() == 3
+        && argv@[0]@ == "gh"@ && argv@[1]@ == "api"@ && argv@[2]@ == "path"@);
+    let message = error.native();
+    assert(message@ == "native"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn event_input_uses_the_original_source_and_never_turns_bytes_into_text() {
+    use policy::component_cli::{diagnostic::Failure, utf8_error};
+    let key = Failure::key("MODE");
+    assert(key.class == "KeyError" && key.reason@ == "'"@ + "MODE"@ + "'"@);
+    let missing = key.native();
+    assert(missing@ == "missing "@ + "MODE"@);
+    let mut bytes = Failure::plain("UnicodeDecodeError", "truncated".to_string());
+    bytes.undecodable = Some(vec![0xe2u8, 0x98u8]);
+    let read = bytes.event_input();
+    assert(read.frames@ == seq!["plan.read_event"] && read.json_source is None
+        && read.child is None && (read.undecodable matches Some(v) && v@ == seq![0xe2u8, 0x98u8]));
+    let native = read.native();
+    assert(native@ == "truncated"@);
+    let mut text = Failure::plain("json.decoder.JSONDecodeError", "malformed".to_string());
+    text.json_source = Some("[".to_string());
+    let decoded = text.event_input();
+    assert(decoded.frames@ == seq!["plan.decode_event"] && decoded.undecodable is None
+        && decoded.child is None && (decoded.json_source matches Some(s) && s@ == "["@));
+    let end = utf8_error(0xe2, None, 2);
+    let continuation = utf8_error(0xc2, Some(1), 2);
+    let high = utf8_error(0xf4, Some(2), 4);
+    let lead = utf8_error(0xf5, Some(1), 4);
+    assert(end == (2usize, "unexpected end of data"));
+    assert(continuation == (1usize, "invalid continuation byte"));
+    assert(high == (2usize, "invalid continuation byte"));
+    assert(lead == (1usize, "invalid start byte"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn config_reads_only_the_selected_commit_and_decodes_only_success(revision:&str, fault:u8)
     requires revision.spec_bytes().len() == 40, delivery::lower_hex(revision.spec_bytes()),
 {
@@ -2782,7 +2848,9 @@ fn dispatch_requires_a_whole_separator(cmd: String, file: String, sep: String)
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_precedes_publication() {
-    use policy::template_build::{publication_args, publish_checked};
+    use policy::template_build::{launch_error_status, publication_args, publish_checked};
+    expect_recipe(launch_error_status(true) == 127);
+    expect_recipe(launch_error_status(false) == 126);
     let names = ["first", "second"];
     let failure = publication_args("org/repo", "v1", false, &names, 73);
     expect_recipe(matches!(failure, Err(73)));

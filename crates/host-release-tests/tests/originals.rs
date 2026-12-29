@@ -12372,6 +12372,190 @@ fn declared_cargo_build_runs_help_before_copy_and_preserves_the_first_exit() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn fixed_config_keeps_native_reasons_and_delivers_the_same_child_to_both_adapters() {
+    const SHA: &str = "0000000000000000000000000000000000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let event = json!({"repository":{"full_name":"owner/repo"},"ref":"refs/heads/dev","inputs":{"preview":"v1.2.3-alpha.1"}});
+    fs::write(root.join("event"), event.to_string()).unwrap();
+    let path = format!("repos/owner/repo/contents/.chrono-harness/release.json?ref={SHA}");
+    let check = |sha: &str, reply: Option<Value>, class: &str, message: &str, inner: &[&str]| {
+        let vars = [
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("GITHUB_EVENT_PATH", "event"),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_SHA", sha),
+            ("MODE", "preview"),
+            ("TAG", "v1.2.3"),
+            ("SOURCE_SHA", sha),
+        ];
+        let calls = reply.as_slice();
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        for (command, outer, native) in [
+            (
+                "plan-template-release",
+                ["plan.call", "event.source_config"],
+                format!("gh api {path} exited 13"),
+            ),
+            (
+                "publish-template-release",
+                ["publish.call", "main.config"],
+                "cannot read release config at fixed source".to_owned(),
+            ),
+        ] {
+            let frames = [outer.as_slice(), inner].concat();
+            let mut expected = json!({"class":class, "message":message, "frames":frames});
+            let native = if reply.is_some() {
+                expected["child"] = json!([13, ["gh", "api", path]]);
+                native.as_str()
+            } else {
+                message
+            };
+            for (args, code, stderr) in [
+                (&[][..], 2, format!("{native}\n")),
+                (&["--copier-cli"][..], 1, format!("{class}: {message}\n")),
+                (&["--copier-diagnostic", "report"][..], 1, String::new()),
+            ] {
+                fs::write(root.join("calls"), "0").unwrap();
+                fs::write(root.join("report"), "old".repeat(256)).unwrap();
+                let out = run_cli(root, command, args, b"", &vars);
+                assert_eq!(out.status.code(), Some(code), "{command} {args:?}: {out:?}");
+                assert!(out.stdout.is_empty());
+                assert_eq!(out.stderr, stderr.as_bytes(), "{command} {args:?}");
+                assert_eq!(
+                    fs::read_to_string(root.join("calls")).unwrap(),
+                    calls.len().to_string()
+                );
+                if args.len() == 2 {
+                    let report: Value =
+                        serde_json::from_slice(&fs::read(root.join("report")).unwrap()).unwrap();
+                    assert_eq!(report, expected);
+                }
+            }
+        }
+    };
+
+    // A non-executable stand-in fails during spawn, before any child can return a status.
+    fs::write(root.join("gh"), b"").unwrap();
+    let denied = std::io::Error::from_raw_os_error(13);
+    check(
+        SHA,
+        None,
+        "ValueError",
+        &format!("E_RELEASE_PUBLICATION: {denied}"),
+        &[],
+    );
+    mock(root, "gh");
+    check(
+        &"g".repeat(40),
+        None,
+        "ValueError",
+        "release config requires a commit SHA",
+        &["config.require", "require.raise"],
+    );
+    check(
+        SHA,
+        Some(json!({"program":"gh","args":["api",path],"exit":13,"stdout":"invalid JSON"})),
+        "subprocess.CalledProcessError",
+        &format!("Command '['gh', 'api', '{path}']' returned non-zero exit status 13."),
+        &["config.api", "api.check_output"],
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn plan_event_failure_keeps_the_first_input_and_its_original_bytes_or_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(root.join("mock.json"), "[]").unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let report = |path: &str, route: bool| {
+        fs::write(root.join("report"), "old".repeat(256)).unwrap();
+        let vars = [
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("GITHUB_EVENT_PATH", path),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_SHA", "bad"),
+        ];
+        let out = run_cli(
+            root,
+            "plan-template-release",
+            &["--copier-diagnostic", "report"],
+            b"",
+            if route { &vars } else { &vars[..2] },
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        serde_json::from_slice::<Value>(&fs::read(root.join("report")).unwrap()).unwrap()
+    };
+    for (bytes, detail) in [
+        (
+            &b"x\xe2\x98"[..],
+            "bytes in position 1-2: unexpected end of data",
+        ),
+        (
+            &b"x\xe2\x98!"[..],
+            "bytes in position 1-2: invalid continuation byte",
+        ),
+        (&b"x\xff"[..], "byte 0xff in position 1: invalid start byte"),
+    ] {
+        fs::write(root.join("event"), bytes).unwrap();
+        assert_eq!(
+            report("event", false),
+            json!({
+                "class":"UnicodeDecodeError", "message":format!("'utf-8' codec can't decode {detail}"),
+                "frames":["plan.read_event"], "undecodable":bytes
+            })
+        );
+    }
+    for (text, message) in [
+        ("[\n\"é\",", "Expecting value: line 2 column 5 (char 6)"),
+        ("\"🍎\" x", "Extra data: line 1 column 5 (char 4)"),
+    ] {
+        fs::write(root.join("event"), text).unwrap();
+        assert_eq!(
+            report("event", false),
+            json!({
+                "class":"json.decoder.JSONDecodeError","message":message,
+                "frames":["plan.decode_event"], "json_source":text
+            })
+        );
+    }
+    for (event, kind, frame) in [
+        (json!([]), "list", "route.repository_get"),
+        (json!({"workflow_run":null}), "NoneType", "route.branch_get"),
+        (json!({"workflow_run":1.5}), "float", "route.branch_get"),
+        (json!({"workflow_run":1}), "int", "route.branch_get"),
+        (json!({"workflow_run":false}), "bool", "route.branch_get"),
+        (json!({"workflow_run":""}), "str", "route.branch_get"),
+    ] {
+        fs::write(root.join("event"), event.to_string()).unwrap();
+        assert_eq!(
+            report("event", true),
+            json!({
+                "class":"AttributeError", "message":format!("'{kind}' object has no attribute 'get'"),
+                "frames":["plan.call","event.route",frame]
+            })
+        );
+    }
+    for (path, shown) in [
+        ("a'b", "\"a'b\""),
+        ("a'\"\\\t\n\r", "'a\\'\"\\\\\\t\\n\\r'"),
+    ] {
+        assert_eq!(
+            report(path, false),
+            json!({
+                "class":"FileNotFoundError", "message":format!("[Errno 2] No such file or directory: {shown}"),
+                "frames":["plan.read_event"]
+            })
+        );
+    }
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "0");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn both_release_scripts_report_the_fixed_config_readers_command_and_exit() {
     use chrono_host_release::publication::{Commands, Reply};
     use chrono_host_release::verified_recipe::{template_plan, template_publish};
@@ -12482,6 +12666,10 @@ fn release_script_adapters_keep_environment_failure_type_streams_and_order() {
     };
     for command in ["plan-template-release", "publish-template-release"] {
         assert_eq!(invoke(command, &[]), "KeyError: 'GITHUB_REPOSITORY'\n");
+        let native = run_cli(directory.path(), command, &[], b"", &[]);
+        assert_eq!(native.status.code(), Some(2));
+        assert!(native.stdout.is_empty());
+        assert_eq!(native.stderr, b"missing GITHUB_REPOSITORY\n");
     }
     for (command, site) in [
         ("plan-template-release", "plan.repository"),
@@ -12629,11 +12817,14 @@ fn copier_failure_reports_the_python_class_and_reason_before_any_write() {
         api.request("GET", "repos/x/y".into(), None, true).unwrap(),
         None
     );
+    let failure = api.required("GET", "repos/x/y".into(), None).unwrap_err();
     assert_eq!(
-        api.required("GET", "repos/x/y".into(), None)
-            .unwrap_err()
-            .to_string(),
+        failure.to_string(),
         "RuntimeError: GitHub rejected repos/x/y: gh: Not Found (HTTP 404)"
+    );
+    assert_eq!(
+        failure.diagnostic(),
+        json!({"class":"RuntimeError","message":"GitHub rejected repos/x/y: gh: Not Found (HTTP 404)","frames":[]})
     );
     let mut api = CopierApi(|args: &[String], body: Option<&Value>, patch: bool| {
         assert!(patch && body.is_none());
@@ -13417,6 +13608,19 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     assert_eq!(out.stdout, b"created\n");
     assert!(out.stderr.is_empty());
     assert_eq!(fs::read(&manifest).unwrap(), b"manifest\n");
+    // The checksum ran successfully. Only the subsequent gh spawn fails.
+    fs::rename(root.join("gh"), root.join("unused-gh")).unwrap();
+    for (errno, code) in [(2, 127), (13, 126)] {
+        if errno == 13 {
+            fs::write(root.join("gh"), b"").unwrap();
+        }
+        let out = run(&["chrono-Tool--x_1"], true);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert_eq!(out.stderr, format!("gh: {error}\n").as_bytes());
+        assert_eq!(fs::read(&manifest).unwrap(), b"manifest\n");
+    }
     replies(
         root,
         &[(

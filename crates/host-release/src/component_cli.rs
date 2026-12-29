@@ -485,6 +485,134 @@ pub fn help_indent(width: usize) -> (indent: usize)
 {
     if width <= 24 { 4 } else if width >= 44 { 24 } else { width - 20 }
 }
+
+/// The UTF-8 decoder supplies the valid prefix and the invalid span.
+/// A truncated sequence consumes the rest even if its lead byte looks valid.
+pub(crate) fn utf8_error(lead: u8, length: Option<usize>, remaining: usize)
+    -> (out: (usize, &'static str))
+    ensures out.0 == match length { None => remaining, Some(n) => n },
+        out.1 == if length is None { "unexpected end of data" }
+            else if 0xc2 <= lead <= 0xf4 { "invalid continuation byte" }
+            else { "invalid start byte" },
+{
+    match length {
+        None => (remaining, "unexpected end of data"),
+        Some(n) if 0xc2 <= lead && lead <= 0xf4 => (n, "invalid continuation byte"),
+        Some(n) => (n, "invalid start byte"),
+    }
+}
+}
+
+pub(crate) mod diagnostic {
+    use super::*;
+
+    verus! {
+    /// Preserve the native error, the adapter message and any original input
+    /// together while callers append context from the failing site outwards.
+    #[derive(Debug)]
+    pub struct Failure {
+        pub(crate) class: &'static str,
+        pub(crate) reason: String,
+        pub(crate) http_reason: Option<String>,
+        pub(crate) native: Option<String>,
+        pub(crate) frames: Vec<&'static str>,
+        pub(crate) json_source: Option<String>,
+        pub(crate) child: Option<(i32, Vec<String>)>,
+        pub(crate) undecodable: Option<Vec<u8>>,
+    }
+
+    impl Failure {
+        pub(crate) fn plain(class: &'static str, reason: String) -> (out: Self)
+            ensures out.class == class, out.reason == reason, out.frames@ == Seq::<&str>::empty(),
+                out.native is None, out.http_reason is None, out.json_source is None,
+                out.child is None, out.undecodable is None,
+        {
+            Self { class, reason, frames: Vec::new(), native: None, http_reason: None,
+                json_source: None, child: None, undecodable: None }
+        }
+
+        pub(crate) fn key(key: &str) -> (out: Self)
+            ensures out.class == "KeyError", out.reason@ == "'"@ + key@ + "'"@,
+                out.native matches Some(s) && s@ == "missing "@ + key@,
+                out.frames.len() == 0, out.child is None, out.http_reason is None,
+                out.json_source is None, out.undecodable is None,
+        {
+            let mut reason = "'".to_string();
+            reason.push_str(key);
+            reason.push_str("'");
+            let mut native = "missing ".to_string();
+            native.push_str(key);
+            let mut out = Self::plain("KeyError", reason);
+            out.native = Some(native);
+            out
+        }
+
+        pub(crate) fn child(args: Vec<String>, exit: i32, native: Option<String>, reason: String)
+            -> (out: Self)
+            ensures out.class == "subprocess.CalledProcessError", out.native == native,
+                out.reason == reason, out.frames.len() == 0, out.http_reason is None,
+                out.json_source is None, out.undecodable is None,
+                out.child matches Some((code, argv)) && code == exit && argv.len() == args.len() + 1
+                    && argv@[0]@ == "gh"@ && argv@.skip(1) == args@,
+        {
+            let mut argv = args;
+            argv.insert(0, "gh".to_string());
+            assert(argv@.skip(1) =~= args@);
+            let mut out = Self::plain("subprocess.CalledProcessError", reason);
+            out.native = native;
+            out.child = Some((exit, argv));
+            out
+        }
+
+        pub(crate) open spec fn framed(self, frame: &'static str, out: Self) -> bool {
+            out.frames@ == self.frames@.push(frame) && out.class == self.class
+                && out.reason == self.reason && out.native == self.native
+                && out.http_reason == self.http_reason && out.json_source == self.json_source
+                && out.child == self.child && out.undecodable == self.undecodable
+        }
+
+        pub(crate) fn at(self, frame: &'static str) -> (out: Self)
+            ensures self.framed(frame, out),
+        {
+            let mut out = self;
+            out.frames.push(frame);
+            out
+        }
+
+        pub(crate) fn event_input(self) -> (out: Self)
+            ensures self.framed(if self.json_source is Some { "plan.decode_event" }
+                else { "plan.read_event" }, out),
+        {
+            if self.json_source.is_some() { self.at("plan.decode_event") }
+            else { self.at("plan.read_event") }
+        }
+
+        pub(crate) fn native(self) -> (message: String)
+            ensures message == match self.native { Some(s) => s, None => self.reason },
+        {
+            match self.native { Some(s) => s, None => self.reason }
+        }
+
+        pub(crate) fn outer_first(&self) -> (frames: Vec<&'static str>)
+            ensures frames.len() == self.frames.len(),
+                forall|i:int| 0 <= i < frames.len() ==>
+                    #[trigger] frames@[i] == self.frames@[self.frames.len() - 1 - i],
+        {
+            let mut frames = Vec::with_capacity(self.frames.len());
+            let mut n = self.frames.len();
+            while n > 0
+                invariant n + frames.len() == self.frames.len(),
+                    forall|i:int| 0 <= i < frames.len() ==>
+                        #[trigger] frames@[i] == self.frames@[self.frames.len() - 1 - i],
+                decreases n,
+            {
+                n -= 1;
+                frames.push(self.frames[n]);
+            }
+            frames
+        }
+    }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -500,31 +628,12 @@ pub mod host {
         time::Duration,
     };
 
-    #[derive(Debug)]
-    pub struct Failure {
-        class: &'static str,
-        reason: String,
-        http_reason: Option<String>,
-        native: Option<String>,
-        frames: Vec<&'static str>,
-        json_source: Option<String>,
-        child: Option<(i32, Vec<String>)>,
-        undecodable: Option<Vec<u8>>,
-    }
+    pub use super::diagnostic::Failure;
 
     impl Failure {
-        // verus-boundary d5dc05f405bb934bb6c489cb9cfee9ed81e8cf789c042d4c7e2022f2a4419f01 Represent native process, HTTP and input failures in the CLI error format.
+        // verus-boundary 7f8b1713ef8cac53c754da01cb8d24b9a7febb171515a90ef921d2d70d49cf04 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn typed(class: &'static str, reason: impl Into<String>) -> Self {
-            Self {
-                class,
-                reason: reason.into(),
-                native: None,
-                frames: Vec::new(),
-                http_reason: None,
-                json_source: None,
-                child: None,
-                undecodable: None,
-            }
+            Self::plain(class, reason.into())
         }
 
         // verus-boundary 58321aebe8d6b27a8f37c0aade2d7f3434cf892e949dab265324ad67d2c3ebe7 Represent native process, HTTP and input failures in the CLI error format.
@@ -551,26 +660,13 @@ pub mod host {
             }
         }
 
-        // verus-boundary 975ed8db1066ff10ef67d76fafff6fe361e790766ee853309cf8fa136cffde37 Represent native process, HTTP and input failures in the CLI error format.
-        pub(crate) fn gh_exit(args: &[String], exit: i32, native: Option<String>) -> Self {
-            Self {
-                class: "subprocess.CalledProcessError",
-                reason: format!(
-                    "Command '{}' returned non-zero exit status {exit}.",
-                    command_text(args)
-                ),
-                native,
-                frames: Vec::new(),
-                http_reason: None,
-                json_source: None,
-                undecodable: None,
-                child: Some((
-                    exit,
-                    std::iter::once("gh".to_owned())
-                        .chain(args.iter().cloned())
-                        .collect(),
-                )),
-            }
+        // verus-boundary 4bf8272e355fb826e310d7d2cef3041113a8be32e18c3a44a430c17e66a4a343 Represent native process, HTTP and input failures in the CLI error format.
+        pub(crate) fn gh_exit(args: Vec<String>, exit: i32, native: Option<String>) -> Self {
+            let reason = format!(
+                "Command '{}' returned non-zero exit status {exit}.",
+                command_text(&args)
+            );
+            Self::child(args, exit, native, reason)
         }
 
         // verus-boundary 7f0e72c4761023d667c8bfca8e2eaecaed781b66af0ffb2f7c6ca44c0294e8fc Represent native process, HTTP and input failures in the CLI error format.
@@ -578,21 +674,7 @@ pub mod host {
             Self::typed("RuntimeError", reason)
         }
 
-        // verus-boundary 2b1947ad5a84b15247aafe54c3853b06c3711aff65c0398d91aca6b99afe8296 Represent native process, HTTP and input failures in the CLI error format.
-        pub(crate) fn key(key: &str) -> Self {
-            Self {
-                class: "KeyError",
-                reason: format!("'{key}'"),
-                native: Some(format!("missing {key}")),
-                frames: Vec::new(),
-                http_reason: None,
-                json_source: None,
-                child: None,
-                undecodable: None,
-            }
-        }
-
-        // verus-boundary b49a834e281e2498c2da4c4189c2765ce3fece20dba67a9ccfd04c969c54aa67 Represent native process, HTTP and input failures in the CLI error format.
+        // verus-boundary de4a5182a9c5ac7530175cdf8d85851e7a95408b63561b0b125b1286763ff1e1 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn io(error: io::Error, path: &Path) -> Self {
             let class = match error.kind() {
                 io::ErrorKind::NotFound => "FileNotFoundError",
@@ -614,23 +696,8 @@ pub mod host {
                 None => native.clone(),
             };
             Self {
-                class,
-                reason,
                 native: Some(native),
-                frames: Vec::new(),
-                http_reason: None,
-                json_source: None,
-                child: None,
-                undecodable: None,
-            }
-        }
-
-        // verus-boundary ed2cf36b1657e5af3ddd61a336def64af4e673da5f9083219a900edd26fbb970 Obtain the caller's environment or serialized event input.
-        pub(crate) fn event_input(self) -> Self {
-            if self.json_source.is_some() {
-                self.at("plan.decode_event")
-            } else {
-                self.at("plan.read_event")
+                ..Self::plain(class, reason)
             }
         }
 
@@ -642,17 +709,11 @@ pub mod host {
             self
         }
 
-        // verus-boundary 5dd670bfe2bd764b45be612a94adb6e07135aaab3fd57fad8df0631aa0a6f04c Represent native process, HTTP and input failures in the CLI error format.
-        pub(crate) fn at(mut self, frame: &'static str) -> Self {
-            self.frames.push(frame);
-            self
-        }
-
         /// Structured receipt shared by the process CLI and in-process command adapters.
-        // verus-boundary 7dbbf1dec5ed9d6f44d2e9058503ef64ea463649bc251ccdf4303eb09dd73143 Emit the CLI diagnostic and translate process completion.
+        // verus-boundary 04ea26e4e2cb5a71504585fc34d4c1e16742142a9718a30656b1c0fc69762b4a Emit the CLI diagnostic and translate process completion.
         pub fn diagnostic(&self) -> serde_json::Value {
             let mut report = serde_json::json!({"class": self.class, "message": self.reason,
-                "frames": self.frames.iter().rev().collect::<Vec<_>>()});
+                "frames": self.outer_first()});
             if let Some(text) = &self.json_source {
                 report["json_source"] = serde_json::Value::String(text.clone());
             }
@@ -663,11 +724,6 @@ pub mod host {
                 report["child"] = serde_json::json!(child);
             }
             report
-        }
-
-        // verus-boundary fd0e38c7f76f8f55856ae6f01d2652dd79cd89013d36d13bdf7d8228dfb5c6dc Emit the CLI diagnostic and translate process completion.
-        pub(crate) fn native(self) -> String {
-            self.native.unwrap_or(self.reason)
         }
     }
     impl From<Failure> for String {
@@ -682,14 +738,16 @@ pub mod host {
         std::env::var(key).map_err(|_| Failure::key(key))
     }
 
-    // verus-boundary 16978ac4b33ffbc8de3295728cfdd81aab06247e47e92d086b57264800db8e74 Obtain the caller's environment or serialized event input.
+    // verus-boundary 99e46a0a2bdd3cfba166c30d0fafd8f42c42877301733f73c839e735884cea2d Obtain the caller's environment or serialized event input.
     pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
         let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
-        let text = utf8(&bytes).map_err(|mut failure| {
-            failure.undecodable = Some(bytes.clone());
-            failure
-        })?;
-        json_input(text)
+        match utf8(&bytes) {
+            Ok(text) => json_input(text),
+            Err(mut failure) => {
+                failure.undecodable = Some(bytes);
+                Err(failure)
+            }
+        }
     }
 
     /// The caller owns the private output file. Business stdout and subprocess diagnostics
@@ -724,9 +782,9 @@ pub mod host {
         }
     }
     impl From<&str> for Failure {
-        // verus-boundary 887c9cbde73a269dd1d8758cc52e08f71d1e45955bf6c73c7ebabe7aeb06c689 Represent native process, HTTP and input failures in the CLI error format.
+        // verus-boundary cadbfb301fdf9bed4252b336955125bc8a7735a4473c7e84bb2ede8e9229f3f3 Represent native process, HTTP and input failures in the CLI error format.
         fn from(reason: &str) -> Self {
-            Self::typed("ValueError", reason)
+            Self::from(reason.to_owned())
         }
     }
     impl std::fmt::Display for Failure {
@@ -736,18 +794,12 @@ pub mod host {
         }
     }
 
-    // verus-boundary ae4eeec23c15763f8645a611fa5a2f27ecfbe8571f319282b12c6dfa5987ca47 Decode CLI bytes and preserve quoting and JSON error locations.
+    // verus-boundary b131b5a16a5610dfd82836e61ccbb8905ce8f21a4f8ac992b5439afe6a74e1fe Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Failure> {
         std::str::from_utf8(bytes).map_err(|error| {
             let start = error.valid_up_to();
-            let len = error.error_len().unwrap_or(bytes.len() - start);
-            let reason = if error.error_len().is_none() {
-                "unexpected end of data"
-            } else if (0xc2..=0xf4).contains(&bytes[start]) {
-                "invalid continuation byte"
-            } else {
-                "invalid start byte"
-            };
+            let (len, reason) =
+                super::utf8_error(bytes[start], error.error_len(), bytes.len() - start);
             let range = if len == 1 {
                 format!("byte 0x{:02x} in position {start}", bytes[start])
             } else {
@@ -760,7 +812,7 @@ pub mod host {
         })
     }
 
-    // verus-boundary c9cd4393e03981060eb6e94778fe5548ce93150c9328f0014c075eeb563bb7bb Decode CLI bytes and preserve quoting and JSON error locations.
+    // verus-boundary 3635025fd129b8262161a5956999eb1986eda4d3804b7cf61ce9f91523e30f53 Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn json_input(text: &str) -> Result<Value, Failure> {
         serde_json::from_str(text).map_err(|error| {
             // serde_json columns count bytes. Python reports a character column and offset.
@@ -797,18 +849,14 @@ pub mod host {
                 "trailing characters" => "Extra data",
                 _ => diagnostic,
             };
+            let reason = format!(
+                "{reason}: line {line} column {col} (char {})",
+                prefix.chars().count()
+            );
             Failure {
-                class: "json.decoder.JSONDecodeError",
-                native: Some(native.clone()),
-                frames: Vec::new(),
-                http_reason: None,
+                native: Some(native),
                 json_source: Some(text.to_owned()),
-                child: None,
-                undecodable: None,
-                reason: format!(
-                    "{reason}: line {line} column {col} (char {})",
-                    prefix.chars().count()
-                ),
+                ..Failure::plain("json.decoder.JSONDecodeError", reason)
             }
         })
     }
@@ -859,7 +907,7 @@ pub mod host {
     where
         F: FnMut(&[String], Option<&Value>, bool) -> Result<Output, Failure>,
     {
-        // verus-boundary e92ab8fedad5b0e538a42bd635a68574a7b790660ee3599cbf16b4ba2671320a Exchange serialized requests and exit details with the requested component.
+        // verus-boundary 44894102268f9cbce8b812d436d6280a754e3fc04df1cdc85ffdaa5ea2a2dda6 Exchange serialized requests and exit details with the requested component.
         fn request(
             &mut self,
             method: &str,
@@ -908,7 +956,7 @@ pub mod host {
                 ApiOutcome::Json => json_input(stdout).map(Some),
                 ApiOutcome::Patched => Ok(Some(Value::Null)),
                 ApiOutcome::Absent => Ok(None),
-                ApiOutcome::Rejected if patch => Err(Failure::gh_exit(&args, out.exit, None)),
+                ApiOutcome::Rejected if patch => Err(Failure::gh_exit(args, out.exit, None)),
                 ApiOutcome::Rejected => Err(Failure::runtime(format!(
                     "GitHub rejected {endpoint}: {}",
                     stderr.trim()
