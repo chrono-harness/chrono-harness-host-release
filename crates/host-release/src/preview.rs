@@ -1064,14 +1064,18 @@ pub(crate) trait Names {
 
 /// A snapshot's frontend applies to every unit. Otherwise only the
 /// relevant registry key is queried. A verifier needs a test binding
-/// even if its owner is already in the reachability closure.
-pub(crate) fn source_affected<'a,B,V>(frontend:Option<bool>, unit:&'a super::Unit,
-    build:B, verify:V) -> (out:Result<bool,String>)
-    where B:FnOnce(&'a String)->Option<bool>, V:FnOnce(&'a String)->Option<(bool,Option<bool>)>,
+/// even if its owner is already reached. Only an owner miss needs the
+/// intersection with the selected tests.
+pub(crate) fn source_affected<'a,B,V,T,S>(frontend:Option<bool>, unit:&'a super::Unit,
+    build:B, verify:V, selected:S) -> (out:Result<bool,String>)
+    where B:FnOnce(&'a String)->Option<bool>, V:FnOnce(&'a String)->Option<(bool,Option<T>)>,
+        S:FnOnce(T)->bool,
     requires
         frontend == Some(false) ==> match unit {
             super::Unit::Build { manifest, .. } => build.requires((manifest,)),
-            super::Unit::Verify { operation, .. } => verify.requires((operation,)),
+            super::Unit::Verify { operation, .. } => verify.requires((operation,))
+                && forall|targets:T| #[trigger] verify.ensures((operation,),Some((false,Some(targets))))
+                    ==> selected.requires((targets,)),
         },
     ensures
         match frontend {
@@ -1086,9 +1090,9 @@ pub(crate) fn source_affected<'a,B,V>(frontend:Option<bool>, unit:&'a super::Uni
                 super::Unit::Verify { operation, .. } => {
                     let key = (operation,);
                     match out {
-                        Ok(hit) => exists|owner:bool, selected:bool|
-                            #[trigger] verify.ensures(key, Some((owner,Some(selected))))
-                                && hit == (owner || selected),
+                        Ok(hit) => exists|owner:bool, targets:T|
+                            #[trigger] verify.ensures(key, Some((owner,Some(targets))))
+                                && (if owner { hit } else { selected.ensures((targets,),hit) }),
                         Err(e) => (verify.ensures(key,None) && e@ == "missing verification action"@)
                             || (e@ == "missing verification test binding"@
                                 && exists|owner:bool| #[trigger] verify.ensures(key,Some((owner,None)))),
@@ -1116,13 +1120,13 @@ pub(crate) fn source_affected<'a,B,V>(frontend:Option<bool>, unit:&'a super::Uni
         super::Unit::Verify { operation, .. } => {
             let binding = verify(operation);
             assert(verify.ensures((operation,),binding));
-            let Some((owner,selected)) = binding else {
+            let Some((owner,targets)) = binding else {
                 return Err("missing verification action".to_string());
             };
-            let Some(selected) = selected else {
+            let Some(targets) = targets else {
                 return Err("missing verification test binding".to_string());
             };
-            Ok(owner || selected)
+            Ok(owner || selected(targets))
         },
     }
 }
@@ -1911,7 +1915,7 @@ mod native {
             })
         }
 
-        // verus-boundary bc7f2ddda4e4b2aa4f2a4c16aab702ff8462ec706d5a24137b7877e2d54c7cfa Supply ordered map lookups and set intersections to source_affected.
+        // verus-boundary b728689eac55e712db7e45b3ef6603c088bde0b009cdc9b4ef892b7a0a758bb6 Supply ordered map lookups and set intersections to source_affected.
         fn source_affected(
             &self,
             platform: &str,
@@ -1933,12 +1937,10 @@ mod native {
                 },
                 |operation| {
                     let method = self.loaded.actions.get(operation)?;
-                    let targets = self
-                        .test_targets
-                        .get(&method.owner)
-                        .map(|set| !set.is_disjoint(&evidence.global_selected));
+                    let targets = self.test_targets.get(&method.owner);
                     Some((reached.contains(&method.owner), targets))
                 },
+                |targets| !targets.is_disjoint(&evidence.global_selected),
             )
         }
 

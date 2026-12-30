@@ -7527,13 +7527,14 @@ fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
         rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
     let skip_build = |_:&String| -> (v:Option<bool>) requires false { None };
     let skip_verify = |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None };
-    let absent = source_affected(None,&build,skip_build,skip_verify);
+    let skip_targets = |_:bool| -> (v:bool) requires false { false };
+    let absent = source_affected(None,&build,skip_build,skip_verify,skip_targets);
     assert(absent matches Err(e) && e@ == "missing frontend owners"@);
-    let all = source_affected(Some(true),&verify,skip_build,skip_verify);
+    let all = source_affected(Some(true),&verify,skip_build,skip_verify,skip_targets);
     assert(all == Ok(true));
     let unknown = source_affected(Some(false),&build,
         |key:&String| -> (v:Option<bool>) requires key@ == "Cargo.toml"@ ensures v == None { None },
-        skip_verify);
+        skip_verify,skip_targets);
     proof {
         reveal_strlit("unregistered release manifest: ");
         reveal_strlit("Cargo.toml");
@@ -7543,12 +7544,16 @@ fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
     assert(unknown matches Err(e) && e@ == "unregistered release manifest: Cargo.toml"@);
     let missing = source_affected(Some(false),&verify,skip_build,
         |key:&String| -> (v:Option<(bool,Option<bool>)>)
-            requires key@ == "check"@ ensures v == None { None });
+            requires key@ == "check"@ ensures v == None { None },skip_targets);
     assert(missing matches Err(e) && e@ == "missing verification action"@);
     let unbound = source_affected(Some(false),&verify,skip_build,
         |_:&String| -> (v:Option<(bool,Option<bool>)>)
-            ensures v == Some((true,None)) { Some((true,None)) });
+            ensures v == Some((true,None)) { Some((true,None)) },skip_targets);
     assert(unbound matches Err(e) && e@ == "missing verification test binding"@);
+    let reached = source_affected(Some(false),&verify,skip_build,
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((true,Some(false))) { Some((true,Some(false))) },skip_targets);
+    assert(reached == Ok(true));
 }
 
 fn preview_accepts_either_bound_verification_hit(owner:bool, selected:bool) {
@@ -7557,14 +7562,16 @@ fn preview_accepts_either_bound_verification_hit(owner:bool, selected:bool) {
         asset:"binary".to_string(), needs:Vec::new(), handoff:String::new() };
     let built = source_affected(Some(false),&build,
         |_:&String| -> (v:Option<bool>) ensures v == Some(owner) { Some(owner) },
-        |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None });
+        |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None },
+        |_:bool| -> (v:bool) requires false { false });
     assert(built == Ok(owner));
     let unit = Unit::Verify { id:"smoke".to_string(), operation:"check".to_string(),
         rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
     let result = source_affected(Some(false),&unit,
         |_:&String| -> (v:Option<bool>) requires false { None },
         |_:&String| -> (v:Option<(bool,Option<bool>)>)
-            ensures v == Some((owner,Some(selected))) { Some((owner,Some(selected))) });
+            ensures v == Some((owner,Some(selected))) { Some((owner,Some(selected))) },
+        |value:bool| -> (v:bool) ensures v == value { value });
     assert(result == Ok(owner || selected));
 }
 
