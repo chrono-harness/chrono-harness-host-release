@@ -3875,6 +3875,30 @@ fn stream_boundaries_select_the_captured_stream(limit: usize, out: &str, err: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn receipt_clock_rejects_overflow_and_preserves_the_original_error() {
+    use policy::execution::receipt_timestamp;
+    let zero = receipt_timestamp(Ok(0));
+    let last = receipt_timestamp(Ok(18446744073709551615u128));
+    let overflow = receipt_timestamp(Ok(18446744073709551616u128));
+    let clock = receipt_timestamp(Err("before epoch".to_string()));
+    assert(zero == Ok(0) && last == Ok(u64::MAX));
+    assert(overflow matches Err(e)
+        && e@ == "E_RELEASE_EXECUTION: out of range integral type conversion attempted"@);
+    assert(clock matches Err(e) && e@ == "before epoch"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_stream_status_distinguishes_retention_from_incomplete_capture() {
+    use policy::process::stream_status;
+    let saved = stream_status(true, true);
+    let lost = stream_status(true, false);
+    let short = stream_status(false, false);
+    let short_with_path = stream_status(false, true);
+    assert(saved == None && lost == Some("unavailable"));
+    assert(short == Some("incomplete") && short_with_path == Some("incomplete"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn release_unit_keeps_real_exit_and_requires_complete_streams(signal: i32, code: i32)
     requires 1 <= signal <= 127, 0 <= code <= 255,
 {

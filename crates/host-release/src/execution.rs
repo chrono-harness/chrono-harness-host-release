@@ -1836,6 +1836,22 @@ pub fn unit_completion(
     UnitCompletion { failure, platform_span }
 }
 
+/// An observation error takes precedence over conversion to the receipt width.
+pub(crate) fn receipt_timestamp(observed: Result<u128, String>) -> (out: Result<u64, String>)
+    ensures match observed {
+        Err(e) => out == Err(e),
+        Ok(ns) if ns <= u64::MAX as u128 => out == Ok(ns as u64),
+        Ok(_) => out matches Err(e)
+            && e@ == "E_RELEASE_EXECUTION: out of range integral type conversion attempted"@,
+    },
+{
+    let ns = observed?;
+    if ns > u64::MAX as u128 {
+        return Err("E_RELEASE_EXECUTION: out of range integral type conversion attempted".to_string());
+    }
+    Ok(ns as u64)
+}
+
 /// A missing endpoint omits the field. A backwards pair emits an explicit
 /// null. An earlier operation error never suppresses an observed span.
 pub(crate) fn receipt_completion(child:bool, operation:bool, finished:Option<u64>,
@@ -1897,14 +1913,13 @@ fn error(message: impl std::fmt::Display) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c2ec496678f5bfb635a99fc364c1fd5800038c0d57615c00375036fd8f9fad6c Read the system clock for the original receipt.
+// verus-boundary ff2bba5d16c35c3633b550e488b470e2dca576621831667e3853f621f856c005 Supply the clock observation and native diagnostic to receipt_timestamp.
 fn timestamp() -> Result<u64, String> {
-    SystemTime::now()
+    let observed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(error)?
-        .as_nanos()
-        .try_into()
-        .map_err(error)
+        .map(|duration| duration.as_nanos())
+        .map_err(error);
+    receipt_timestamp(observed)
 }
 
 #[cfg(not(verus_keep_ghost))]
