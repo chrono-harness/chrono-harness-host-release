@@ -121,6 +121,47 @@ fn check_precedes_macos_then_linux() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn note_separators_follow_escaped_quotes_and_backslash_pairs() {
+    use policy::template_publish::{NoteWrite, note_step};
+    let open = note_step('"', false, false, false);
+    assert(open == (NoteWrite::Copy, true, false));
+    let one = note_step('\\', false, open.1, open.2);
+    let two = note_step('\\', false, one.1, one.2);
+    assert(one == (NoteWrite::Copy, true, true));
+    assert(two == (NoteWrite::Copy, true, false));
+
+    let end = note_step('"', false, two.1, two.2);
+    assert(end == (NoteWrite::Copy, false, false));
+    let comma = note_step(',', false, end.1, end.2);
+    assert(comma == (NoteWrite::CopySpace, false, false));
+    let nested = note_step('{', false, comma.1, comma.2);
+    assert(nested == (NoteWrite::Copy, false, false));
+    let colon = note_step(':', false, false, false);
+    let indent = note_step(':', true, false, false);
+    let newline = note_step(',', true, false, false);
+    assert(colon == (NoteWrite::CopySpace, false, false));
+    assert(indent == (NoteWrite::Copy, false, false));
+    assert(newline == (NoteWrite::Copy, false, false));
+
+    let three = note_step('\\', false, two.1, two.2);
+    let quote = note_step('"', false, three.1, three.2);
+    assert(three == (NoteWrite::Copy, true, true));
+    assert(quote == (NoteWrite::Copy, true, false));
+    let inner = note_step(',', false, quote.1, quote.2);
+    let value = note_step(':', false, inner.1, inner.2);
+    assert(inner == (NoteWrite::Copy, true, false));
+    assert(value == (NoteWrite::Copy, true, false));
+
+    // The transition preserves even a pending escape for DEL and non-ASCII.
+    let del = note_step('\x7f', false, true, true);
+    let wide = note_step('\u{1f600}', true, true, true);
+    let tilde = note_step('~', false, true, false);
+    assert(del == (NoteWrite::Utf16, true, true));
+    assert(wide == (NoteWrite::Utf16, true, true));
+    assert(tilde == (NoteWrite::Copy, true, false));
+}
+
+#[cfg(verus_keep_ghost)]
 fn reuse_both_observations_only_for_the_same_run_and_attempt(other_run:bool,fault:u8) {
     use policy::template_publish::attempt_records;
     let cached = Some(((7u64,2u64),11u8,12u8));

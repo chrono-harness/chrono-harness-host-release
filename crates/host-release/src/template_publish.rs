@@ -85,6 +85,31 @@ pub fn resume_draft<T, E, F>(action: &str, invalid: E, resume: F) -> (out: Resul
         _ => Err(invalid),
     }
 }
+pub(crate) enum NoteWrite { Utf16, Copy, CopySpace }
+
+/// Advance the quote and escape state for one character of the serialized notes.
+pub(crate) fn note_step(ch: char, pretty: bool, in_string: bool, escaped: bool)
+    -> (out: (NoteWrite, bool, bool))
+    ensures
+        out.0 == if ch as u32 >= 127 { NoteWrite::Utf16 }
+            else if !pretty && !in_string && (ch == ',' || ch == ':') { NoteWrite::CopySpace }
+            else { NoteWrite::Copy },
+        out.1 == if ch == '"' && !escaped { !in_string } else { in_string },
+        out.2 == if ch as u32 >= 127 { escaped }
+            else { in_string && ch == '\\' && !escaped },
+{
+    if ch as u32 > 126 {
+        return (NoteWrite::Utf16, in_string, escaped);
+    }
+    let write = if !in_string && !pretty && matches!(ch, ',' | ':') {
+        NoteWrite::CopySpace
+    } else {
+        NoteWrite::Copy
+    };
+    let inside = if ch == '"' && !escaped { !in_string } else { in_string };
+    (write, inside, inside && ch == '\\' && !escaped)
+}
+
 /// A draft with no provenance obligations needs no body lookup or edit.
 pub(crate) fn update_notes<E, R, W>(origins: bool, inspect: R, write: W)
     -> (out: Result<(), E>)
@@ -802,8 +827,9 @@ pub mod host {
             .map(|(name, pin)| (name.to_owned(), pin))
             .collect()
     }
-    // verus-boundary 345902638ca0ef15eabab11987041a43d3d5454dd7fcf411692e8cf852436bc4 Read checksums and serialize asset or release note data.
+    // verus-boundary 5fa68c470d5baa793d9f3f3409e4ba565de9be7af8522bb60b67423062c96fa7 Serialize with Serde and append literal or UTF-16 output selected by note_step.
     pub fn notes_json(value: &Value, pretty: bool) -> Result<String, String> {
+        use super::NoteWrite;
         let raw = if pretty {
             serde_json::to_string_pretty(value)
         } else {
@@ -814,21 +840,22 @@ pub mod host {
         let mut in_string = false;
         let mut escaped = false;
         for ch in raw.chars() {
-            if !ch.is_ascii() || ch == '\x7f' {
-                use std::fmt::Write;
-                for word in ch.encode_utf16(&mut [0; 2]) {
-                    write!(text, "\\u{word:04x}").unwrap();
+            let (write, inside, pending) = super::note_step(ch, pretty, in_string, escaped);
+            match write {
+                NoteWrite::Utf16 => {
+                    use std::fmt::Write;
+                    for word in ch.encode_utf16(&mut [0; 2]) {
+                        write!(text, "\\u{word:04x}").unwrap();
+                    }
                 }
-            } else {
-                text.push(ch);
-                if !in_string && !pretty && matches!(ch, ',' | ':') {
+                NoteWrite::Copy => text.push(ch),
+                NoteWrite::CopySpace => {
+                    text.push(ch);
                     text.push(' ');
                 }
-                if ch == '"' && !escaped {
-                    in_string = !in_string;
-                }
-                escaped = in_string && ch == '\\' && !escaped;
             }
+            in_string = inside;
+            escaped = pending;
         }
         Ok(text)
     }
