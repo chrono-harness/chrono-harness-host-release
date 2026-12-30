@@ -5,6 +5,16 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn workflow_text_distinguishes_missing_keys_from_invalid_encoding() {
+    use policy::workflow_identity::environment_text;
+    let missing = environment_text(None);
+    let empty = environment_text(Some(Some("")));
+    let bad = environment_text(Some(None));
+    let present = environment_text(Some(Some("repo")));
+    assert(missing == Some("") && empty == Some(""));
+    assert(bad == None && present == Some("repo"));
+}
+
 fn ci_numbers_distinguish_invalid_decimals_from_overflow() {
     use policy::workflow_identity::{ci_number, CiNumberFailure};
     use policy::native_delivery::decimal_value;
@@ -737,6 +747,53 @@ fn workflow_rejects_the_first_invalid_input_before_reading_a_git_blob() {
         "E_RELEASE_IDENTITY: missing or mismatched GitHub workflow identity"
     );
     assert!(commands.calls.is_empty());
+}
+
+#[test]
+fn missing_workflow_text_still_allows_a_later_encoding_error_to_surface() {
+    use chrono_host_release::identity::verify_workflow;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let mut commands = WorkflowCommands::default();
+    let mut env = workflow_environment(WORKFLOW_COMMIT);
+    env.remove(std::ffi::OsStr::new("GITHUB_REPOSITORY"));
+    env.insert("GITHUB_WORKFLOW_SHA".into(), OsString::from_vec(vec![0xff]));
+    assert_eq!(
+        verify_workflow(WORKFLOW, SOURCE, &env, &mut commands).unwrap_err(),
+        "E_RELEASE_IDENTITY: non UTF-8 GITHUB_WORKFLOW_SHA"
+    );
+    assert!(commands.calls.is_empty());
+    env.insert("GITHUB_WORKFLOW_SHA".into(), WORKFLOW_COMMIT.into());
+    assert_eq!(
+        verify_workflow(WORKFLOW, SOURCE, &env, &mut commands).unwrap_err(),
+        "E_RELEASE_IDENTITY: missing or mismatched GitHub workflow identity"
+    );
+    assert!(commands.calls.is_empty());
+}
+
+#[test]
+fn pushed_tag_wrapper_preserves_the_original_git_failure() {
+    use chrono_host_release::identity::check_pushed_tag;
+    let mut calls = 0;
+    let result = check_pushed_tag("v1.2.3", |args| {
+        calls += 1;
+        assert_eq!(args, ["rev-parse", "HEAD"]);
+        Err("git source unavailable".into())
+    });
+    assert_eq!(result.unwrap_err(), "git source unavailable");
+    assert_eq!(calls, 1);
+    let result = check_pushed_tag("v1.2.3-", |_| panic!("invalid tag reached Git"));
+    assert_eq!(result.unwrap_err(), "Unsupported release tag: v1.2.3-");
+    let mut replies = [
+        ["rev-parse", "HEAD"],
+        ["rev-parse", "refs/remotes/origin/main"],
+    ]
+    .into_iter();
+    check_pushed_tag("v1.2.3", |args| {
+        assert_eq!(args, replies.next().unwrap());
+        Ok((0, SOURCE.into()))
+    })
+    .unwrap();
+    assert!(replies.next().is_none());
 }
 
 #[test]

@@ -15,6 +15,17 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// A missing variable supplies empty text. A present value that failed UTF-8
+/// conversion must stop the caller before it can use that text.
+pub(crate) fn environment_text(value: Option<Option<&str>>) -> (text: Option<&str>)
+    ensures text == match value { None => Some(""), Some(decoded) => decoded },
+{
+    match value {
+        None => Some(""),
+        Some(decoded) => decoded,
+    }
+}
+
 pub(crate) enum CiNumberFailure {
     Invalid,
     Overflow,
@@ -291,12 +302,10 @@ fn error(message: impl std::fmt::Display) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0aa2b74fa11b70bd78bf55230c067352f1d127374394c22a9473cc38c32c3279 Decode the required workflow variable as text.
+// verus-boundary 1f21e2e98f888bdd7289a3e1a242004ef2444250878ea67c3236a96b11d5f8f3 Observe the environment and UTF-8 conversion for environment_text.
 fn text<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
-    environment
-        .get(OsStr::new(name))
-        .map(|v| v.to_str().ok_or_else(|| error(format!("non UTF-8 {name}"))))
-        .unwrap_or(Ok(""))
+    let observed = environment.get(OsStr::new(name)).map(|v| v.to_str());
+    environment_text(observed).ok_or_else(|| error(format!("non UTF-8 {name}")))
 }
 
 /// GitHub 的工作流修订可以前移；只有同一路径的完整字节相同才可消费本候选。
