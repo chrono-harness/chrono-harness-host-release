@@ -103,8 +103,12 @@
       "requirement": "host-release/publish-from-landing",
       "tag": "v0.2.5",
       "change": "fixed",
-      "state": "planned",
-      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-release/issues/487"]
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-release/issues/487",
+        "https://github.com/chrono-harness/chrono-harness-host-release/pull/488",
+        "https://github.com/chrono-harness/chrono-harness-host-release/actions/runs/52714584469"
+      ]
     }
   ]
 }
