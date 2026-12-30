@@ -53,6 +53,50 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn publication_inputs_keep_provider_spelling_and_key_errors(key: &str) {
+    use policy::template_publish::{required_number, required_text};
+    let missing = required_text(None, key);
+    let empty = required_text(Some(""), key);
+    assert(missing.unwrap_err()@ == "missing "@ + key@ && empty == Ok(""));
+    let native = required_number(Some(0), Some("1"), key);
+    let invalid = required_number(None, None, key);
+    assert(native == Ok(0) && invalid.unwrap_err()@ == "invalid "@ + key@);
+    let padded = required_number(None, Some("+003"), key);
+    let signed = required_number(None, Some("-3"), key);
+    let bare = required_number(None, Some("+"), key);
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("+003"); reveal_strlit("-3"); reveal_strlit("+");
+        assert(vstd::string::is_ascii("+003") && vstd::string::is_ascii("-3") && vstd::string::is_ascii("+"));
+        reveal_with_fuel(policy::native_delivery::decimal_value, 4);
+        assert("+003".spec_bytes() =~= seq![43u8, 48, 48, 51]);
+        assert("-3".spec_bytes() =~= seq![45u8, 51]);
+        assert("+".spec_bytes() =~= seq![43u8]);
+    }
+    assert(padded == Ok(3));
+    assert(signed.unwrap_err()@ == "invalid "@ + key@ && bare.unwrap_err()@ == "invalid "@ + key@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_judges_require_the_exact_command() {
+    use policy::template_publish::{Judge, select_judge};
+    let publication = select_judge("template-publication-v1");
+    let release = select_judge("template-release-v1");
+    let origins = select_judge("template-binary-origins-v1");
+    let wrong = select_judge("template-release-v1 ");
+    assert(publication == Ok(Judge::Publication) && release == Ok(Judge::Release));
+    assert(origins == Ok(Judge::Origins));
+    proof {
+        reveal_strlit("template-release-v1 "); reveal_strlit("template-release-v1");
+        reveal_strlit("template-publication-v1"); reveal_strlit("template-binary-origins-v1");
+        assert("template-release-v1 "@ != "template-release-v1"@);
+        assert("template-release-v1 "@ != "template-publication-v1"@);
+        assert("template-release-v1 "@ != "template-binary-origins-v1"@);
+    }
+    assert(wrong is Err && wrong->Err_0@ == "unknown publication judge "@ + "template-release-v1 "@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn platform_uses_last_job_and_original_upload(sha:&[u8], digest:&str, fault:u8)
     requires delivery::release_oid(sha@), digest.spec_bytes().len()==64,
         delivery::lower_hex(digest.spec_bytes()), digest@ != ""@,

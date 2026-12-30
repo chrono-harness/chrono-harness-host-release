@@ -44,19 +44,27 @@ pub(crate) open spec fn promotion_number(bytes: Seq<u8>) -> Option<u64> {
     if policy::decimal(bytes,false) && n <= u64::MAX { Some(n as u64) } else { None }
 }
 
-/// Delivery and promotion IDs use the same positive decimal spelling. Widen before
-/// multiplying so neither a long run nor a long attempt can wrap into range.
-pub(crate) fn parse_promotion_number(bytes: &[u8]) -> (out: Option<u64>)
-    ensures out == promotion_number(bytes@),
+/// Accumulate decimal digits without imposing the caller's spelling rules.
+pub(crate) open spec fn unsigned_value(bytes: Seq<u8>) -> Option<u64> {
+    let n = decimal_value(bytes, bytes.len());
+    if bytes.len() > 0 && n <= u64::MAX
+        && (forall|i: int| 0 <= i < bytes.len() ==> 48 <= #[trigger] bytes[i] <= 57)
+    { Some(n as u64) } else { None }
+}
+
+pub(crate) fn parse_unsigned(bytes: &[u8]) -> (out: Option<u64>)
+    ensures out == unsigned_value(bytes@),
 {
-    if !policy::decimal_text(bytes,false) { return None; }
+    if bytes.len() == 0 { return None; }
     let mut n = 0u64;
     let mut i = 0;
     while i < bytes.len()
-        invariant i <= bytes.len(), policy::decimal(bytes@,false),
+        invariant i <= bytes.len(), bytes.len() > 0,
+            forall|j: int| 0 <= j < i ==> 48 <= #[trigger] bytes[j] <= 57,
             n == decimal_value(bytes@,i as nat),
         decreases bytes.len()-i,
     {
+        if bytes[i] < 48 || bytes[i] > 57 { return None; }
         let wide = n as u128 * 10 + (bytes[i] - 48) as u128;
         i += 1;
         assert(wide == decimal_value(bytes@,i as nat));
@@ -67,6 +75,14 @@ pub(crate) fn parse_promotion_number(bytes: &[u8]) -> (out: Option<u64>)
         n = wide as u64;
     }
     Some(n)
+}
+
+/// Delivery and promotion IDs require the canonical positive spelling.
+pub(crate) fn parse_promotion_number(bytes: &[u8]) -> (out: Option<u64>)
+    ensures out == promotion_number(bytes@),
+{
+    if !policy::decimal_text(bytes,false) { return None; }
+    parse_unsigned(bytes)
 }
 
 /// Run, attempt and pinned artifact IDs share the original diagnostic.
