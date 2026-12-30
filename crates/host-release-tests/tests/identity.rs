@@ -5,6 +5,29 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn ci_numbers_distinguish_invalid_decimals_from_overflow() {
+    use policy::workflow_identity::{ci_number, CiNumberFailure};
+    use policy::native_delivery::decimal_value;
+    let one = [49u8];
+    let zero = [48u8];
+    let padded = [48u8, 49];
+    let overflow = [49u8, 56, 52, 52, 54, 55, 52, 52, 48, 55, 51, 55, 48, 57, 53, 53, 49, 54, 49, 54];
+    proof {
+        reveal_with_fuel(decimal_value, 21);
+        assert(decimal_value(one@, 1) == 1);
+        assert(decimal_value(overflow@, 20) == 18446744073709551616);
+        assert forall|i: int| 0 <= i < 20 implies 48 <= #[trigger] overflow@[i] <= 57 by {}
+    }
+    let valid = ci_number(&one);
+    let invalid = ci_number(&zero);
+    let leading_zero = ci_number(&padded);
+    let too_large = ci_number(&overflow);
+    assert(valid == Ok(1));
+    assert(invalid == Err(CiNumberFailure::Invalid));
+    assert(leading_zero == Err(CiNumberFailure::Invalid));
+    assert(too_large == Err(CiNumberFailure::Overflow));
+}
+
 fn pushed_tags_separate_stable_main_from_dev_and_refuse_empty_suffixes() {
     use policy::workflow_identity::{tag_branch, tag_probe, TagProbe, pushed_dev, pushed_tag_output};
     let major=[118u8,48,49]; let minor=[50u8]; let patch=[51u8]; let suffix=[45u8,46,65];
@@ -127,6 +150,63 @@ fn stable_requires_an_explicit_matching_final_version() {
     assert!(resolve("v1.2.3", SOURCE, TREE, &environment).is_err());
     environment.insert("CHRONO_RELEASE_VERSION".into(), "v1.2.3-beta.1".into());
     assert!(resolve("v1.2.3-beta.1", SOURCE, TREE, &environment).is_err());
+}
+
+#[test]
+fn release_identity_preserves_ci_numbers_and_the_first_diagnostic() {
+    const RUN: &str = "CHRONO_RELEASE_CI_RUN_ID";
+    const ATTEMPT: &str = "CHRONO_RELEASE_CI_ATTEMPT";
+    const MAX: &str = "18446744073709551615";
+    const OVERFLOW: &str = "18446744073709551616";
+    let mut env = delivery("preview");
+    env.insert(RUN.into(), MAX.into());
+    env.insert(ATTEMPT.into(), "1".into());
+    let preview = resolve("v1.2.3", SOURCE, TREE, &env).unwrap();
+    assert_eq!(
+        preview.verified_ci,
+        Some(VerifiedCi {
+            run_id: u64::MAX,
+            attempt: 1
+        })
+    );
+    assert_eq!(preview.version, format!("v1.2.3-dev.{MAX}.1.g{SOURCE}"));
+
+    env.insert("CHRONO_RELEASE_CHANNEL".into(), "stable".into());
+    env.insert("CHRONO_RELEASE_VERSION".into(), "v1.2.3".into());
+    env.insert(RUN.into(), "1".into());
+    env.insert(ATTEMPT.into(), MAX.into());
+    let stable = resolve("v1.2.3", SOURCE, TREE, &env).unwrap();
+    assert_eq!(
+        stable.verified_ci,
+        Some(VerifiedCi {
+            run_id: 1,
+            attempt: u64::MAX
+        })
+    );
+    assert_eq!(stable.version, "v1.2.3");
+
+    for key in [RUN, ATTEMPT] {
+        for invalid in ["0", "01", "+1", "1x", "18446744073709551616x"] {
+            let mut bad = env.clone();
+            bad.insert(key.into(), invalid.into());
+            assert_eq!(
+                resolve("v1.2.3", SOURCE, TREE, &bad).unwrap_err(),
+                format!("E_RELEASE_IDENTITY: {key} must be a positive decimal identity")
+            );
+        }
+        let mut bad = env.clone();
+        bad.insert(key.into(), OVERFLOW.into());
+        assert_eq!(
+            resolve("v1.2.3", SOURCE, TREE, &bad).unwrap_err(),
+            "E_RELEASE_IDENTITY: number too large to fit in target type"
+        );
+    }
+    env.insert(RUN.into(), "0".into());
+    env.insert(ATTEMPT.into(), OVERFLOW.into());
+    assert_eq!(
+        resolve("v1.2.3", SOURCE, TREE, &env).unwrap_err(),
+        "E_RELEASE_IDENTITY: CHRONO_RELEASE_CI_RUN_ID must be a positive decimal identity"
+    );
 }
 
 #[test]
