@@ -192,6 +192,22 @@ fn final_page_and_missing_publication_time(broken:bool) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn branch_comparison_precedes_the_judge(repo: &str, base: &str, head: &str, sample: u8, fault: u8) {
+    let result = policy::template_plan::require_branch(repo, base, head,
+        |repository: &str, from: &str, to: &str| -> (r: Result<u8, u8>)
+            requires repository@ == repo@, from@ == base@, to@ == head@,
+            ensures r == if fault == 0 { Err(7u8) } else { Ok(sample) },
+        { if fault == 0 { Err(7) } else { Ok(sample) } },
+        |kind: &str, seen: u8| -> (r: Result<(), u8>)
+            requires fault != 0, kind@ == "contains"@, seen == sample,
+            ensures r == if fault == 1 { Err(13u8) } else { Ok(()) },
+        { if fault == 1 { Err(13) } else { Ok(()) } });
+    if fault == 0 { assert(result == Err(7u8)); }
+    else if fault == 1 { assert(result == Err(13u8)); }
+    else { assert(result == Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn stable_ref_must_precede_ancestry(fault:u8, sha:&str)
     requires sha.spec_bytes().len()==40, delivery::lower_hex(sha.spec_bytes()),
 {
