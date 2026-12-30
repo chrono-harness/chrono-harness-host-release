@@ -8,6 +8,66 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Distinguish read failures from invalid JSON without reinterpreting
+/// either diagnostic. A failed read never reaches the decoder.
+pub(crate) fn read_config<T,D>(raw:Result<Vec<u8>,String>, decode:D)
+    -> (out:Result<T,(i32,String)>)
+    where D:FnOnce(Vec<u8>)->Result<T,String>,
+    requires raw matches Ok(bytes) ==> decode.requires((bytes,)),
+    ensures match raw {
+        Err(e) => out == Err((2,e)),
+        Ok(bytes) => match out {
+            Ok(value) => decode.ensures((bytes,),Ok(value)),
+            Err((code,e)) => code == 5 && decode.ensures((bytes,),Err(e)),
+        },
+    },
+{
+    let bytes = match raw {
+        Err(e) => return Err((2,e)),
+        Ok(bytes) => bytes,
+    };
+    match decode(bytes) {
+        Ok(value) => Ok(value),
+        Err(e) => Err((5,e)),
+    }
+}
+
+pub(crate) enum ConfigField<'a> {
+    Missing,
+    Text(&'a str),
+    Json,
+}
+
+/// Only literal strings lose trailing LF bytes. The cut is always a UTF-8
+/// boundary since every byte after it is an ASCII line feed.
+pub(crate) fn field<'a>(value:ConfigField<'a>) -> (out:Result<Option<(&'a str,usize)>,(i32,String)>)
+    ensures match value {
+        ConfigField::Missing => out matches Err((code,e)) && code == 1 && e@.len() == 0,
+        ConfigField::Json => out == Ok(None),
+        ConfigField::Text(text) => out matches Ok(Some((original,end))) && original == text
+            && end <= text.spec_bytes().len()
+            && (end == 0 || text.spec_bytes()[end-1] != 10)
+            && forall|i:int| end <= i < text.spec_bytes().len() ==> text.spec_bytes()[i] == 10,
+    },
+{
+    match value {
+        ConfigField::Missing => Err((1,String::new())),
+        ConfigField::Json => Ok(None),
+        ConfigField::Text(text) => {
+            let bytes = text.as_bytes();
+            let mut end = bytes.len();
+            while end > 0 && bytes[end-1] == 10
+                invariant end <= bytes.len(),
+                    forall|i:int| end <= i < bytes.len() ==> bytes@[i] == 10,
+                decreases end,
+            {
+                end -= 1;
+            }
+            Ok(Some((text,end)))
+        },
+    }
+}
+
 pub enum Builder { Script, Cargo, InvalidManifest, InvalidBinary }
 
 pub fn builder(declared: bool, manifest: bool, binary: bool) -> (choice: Builder)
@@ -483,18 +543,25 @@ pub mod host {
         super::bound_status(head == source.as_bytes())
     }
 
-    // verus-boundary 58bd42e96d832c7e9f9f39baaca5ff2112d66504916f90a1069fa27348bd2f35 Read the template build configuration from disk.
+    // verus-boundary 0318af1baf5035752ea47a9726e8a87954e12d3e066bd05d6f25948622faf434 Supply filesystem bytes and JSON decoding to read_config.
     fn read_config(config: &Path) -> Result<Value, (i32, String)> {
-        let bytes = fs::read(config).map_err(|e| (2, e.to_string()))?;
-        codec::json(&bytes).map_err(|e| (5, e))
+        super::read_config(fs::read(config).map_err(|e| e.to_string()), |bytes| {
+            codec::json(&bytes)
+        })
     }
 
-    // verus-boundary 3ca8a9c709106999e476a503f491e38108205e341221e648a13f83e5456f5220 Extract build text or join the configured filesystem path.
+    // verus-boundary a3ea315a82510633c9b5d23e843afb49e9ee97744f93a3cee3799558da88407f Project JSON types and materialize the selected text or JSON rendering.
     fn field(value: &Value, name: &str) -> Result<String, (i32, String)> {
-        match &value[name] {
-            Value::Null | Value::Bool(false) => Err((1, String::new())),
-            Value::String(text) => Ok(text.trim_end_matches('\n').to_owned()),
-            other => Ok(other.to_string()),
+        use super::ConfigField;
+        let value = &value[name];
+        let observed = match value {
+            Value::Null | Value::Bool(false) => ConfigField::Missing,
+            Value::String(text) => ConfigField::Text(text),
+            _ => ConfigField::Json,
+        };
+        match super::field(observed)? {
+            Some((text, end)) => Ok(text[..end].to_owned()),
+            None => Ok(value.to_string()),
         }
     }
 

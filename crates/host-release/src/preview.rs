@@ -1062,6 +1062,75 @@ pub(crate) trait Names {
         ensures found == self.keys().contains(key@);
 }
 
+/// A snapshot's frontend applies to every unit. Otherwise only the
+/// relevant registry key is queried. A verifier needs a test binding
+/// even if its owner is already reached. Only an owner miss needs the
+/// intersection with the selected tests.
+pub(crate) fn source_affected<'a,B,V,T,S>(frontend:Option<bool>, unit:&'a super::Unit,
+    build:B, verify:V, selected:S) -> (out:Result<bool,String>)
+    where B:FnOnce(&'a String)->Option<bool>, V:FnOnce(&'a String)->Option<(bool,Option<T>)>,
+        S:FnOnce(T)->bool,
+    requires
+        frontend == Some(false) ==> match unit {
+            super::Unit::Build { manifest, .. } => build.requires((manifest,)),
+            super::Unit::Verify { operation, .. } => verify.requires((operation,))
+                && forall|targets:T| #[trigger] verify.ensures((operation,),Some((false,Some(targets))))
+                    ==> selected.requires((targets,)),
+        },
+    ensures
+        match frontend {
+            None => out matches Err(e) && e@ == "missing frontend owners"@,
+            Some(true) => out == Ok(true),
+            Some(false) => match unit {
+                super::Unit::Build { manifest, .. } => match out {
+                    Ok(hit) => build.ensures((manifest,), Some(hit)),
+                    Err(e) => build.ensures((manifest,), None)
+                        && e@ == "unregistered release manifest: "@ + manifest@,
+                },
+                super::Unit::Verify { operation, .. } => {
+                    let key = (operation,);
+                    match out {
+                        Ok(hit) => exists|owner:bool, targets:T|
+                            #[trigger] verify.ensures(key, Some((owner,Some(targets))))
+                                && (if owner { hit } else { selected.ensures((targets,),hit) }),
+                        Err(e) => (verify.ensures(key,None) && e@ == "missing verification action"@)
+                            || (e@ == "missing verification test binding"@
+                                && exists|owner:bool| #[trigger] verify.ensures(key,Some((owner,None)))),
+                    }
+                },
+            },
+        },
+{
+    match frontend {
+        None => return Err("missing frontend owners".to_string()),
+        Some(true) => return Ok(true),
+        Some(false) => (),
+    }
+    match unit {
+        super::Unit::Build { manifest, .. } => {
+            let hit = build(manifest);
+            assert(build.ensures((manifest,),hit));
+            let Some(hit) = hit else {
+                let mut msg = "unregistered release manifest: ".to_string();
+                msg.push_str(manifest.as_str());
+                return Err(msg);
+            };
+            Ok(hit)
+        },
+        super::Unit::Verify { operation, .. } => {
+            let binding = verify(operation);
+            assert(verify.ensures((operation,),binding));
+            let Some((owner,targets)) = binding else {
+                return Err("missing verification action".to_string());
+            };
+            let Some(targets) = targets else {
+                return Err("missing verification test binding".to_string());
+            };
+            Ok(owner || selected(targets))
+        },
+    }
+}
+
 /// Compare the two source views in order. Once either side is affected,
 /// comparing contracts would add a fallible read without changing the job.
 pub(crate) fn compare<C, P, S>(bound: bool, current: C, previous: P, same: S)
@@ -1846,7 +1915,7 @@ mod native {
             })
         }
 
-        // verus-boundary 2bc5964db80c97bd587e3ddb6e0442ded8acc501c9ad6fdb61a89909a5dfa03b Obtain the operation inputs and unit contract from the snapshot registry.
+        // verus-boundary b728689eac55e712db7e45b3ef6603c088bde0b009cdc9b4ef892b7a0a758bb6 Supply ordered map lookups and set intersections to source_affected.
         fn source_affected(
             &self,
             platform: &str,
@@ -1854,35 +1923,25 @@ mod native {
             evidence: &Evidence,
         ) -> Result<bool, String> {
             let reached = &evidence.selection_explanation.closure.reached;
-            if !reached.is_disjoint(
-                self.frontend_owners
-                    .get(platform)
-                    .ok_or("missing frontend owners")?,
-            ) {
-                return Ok(true);
-            }
-            match unit {
-                Unit::Build { manifest, .. } => {
-                    let owner = self
-                        .build_owners
+            let frontend = self
+                .frontend_owners
+                .get(platform)
+                .map(|owners| !reached.is_disjoint(owners));
+            super::source_affected(
+                frontend,
+                unit,
+                |manifest| {
+                    self.build_owners
                         .get(manifest)
-                        .ok_or_else(|| format!("unregistered release manifest: {manifest}"))?;
-                    Ok(reached.contains(owner))
-                }
-                Unit::Verify { operation, .. } => {
-                    let method = self
-                        .loaded
-                        .actions
-                        .get(operation)
-                        .ok_or("missing verification action")?;
-                    let targets = self
-                        .test_targets
-                        .get(&method.owner)
-                        .ok_or("missing verification test binding")?;
-                    Ok(reached.contains(&method.owner)
-                        || !targets.is_disjoint(&evidence.global_selected))
-                }
-            }
+                        .map(|owner| reached.contains(owner))
+                },
+                |operation| {
+                    let method = self.loaded.actions.get(operation)?;
+                    let targets = self.test_targets.get(&method.owner);
+                    Some((reached.contains(&method.owner), targets))
+                },
+                |targets| !targets.is_disjoint(&evidence.global_selected),
+            )
         }
 
         // verus-boundary b8867ed12dc18ec8e3decd35ab1547175c23ee73cc5b37d24aa6ad1af3ede180 Obtain the operation inputs and unit contract from the snapshot registry.

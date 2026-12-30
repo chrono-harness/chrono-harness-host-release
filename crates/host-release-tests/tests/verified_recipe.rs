@@ -2109,6 +2109,53 @@ fn event_input_uses_the_original_source_and_never_turns_bytes_into_text() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn build_config_preserves_the_read_error_before_decoding() {
+    use policy::template_build::read_config;
+    let failed = read_config(Err("read".to_string()),
+        |_:Vec<u8>| -> (v:Result<u8,String>) requires false { Ok(0) });
+    assert(failed matches Err((code,e)) && code == 2 && e@ == "read"@);
+    let mut bad = Vec::new();
+    bad.push(123u8);
+    assert(bad@ =~= seq![123u8]);
+    let invalid = read_config(Ok(bad),
+        |bytes:Vec<u8>| -> (v:Result<u8,String>)
+            requires bytes@ == seq![123u8],
+            ensures v matches Err(e) && e@ == "decode"@
+            { Err("decode".to_string()) });
+    assert(invalid matches Err((code,e)) && code == 5 && e@ == "decode"@);
+    let mut good = Vec::new();
+    good.push(123u8);
+    good.push(125u8);
+    assert(good@ =~= seq![123u8,125u8]);
+    let valid = read_config(Ok(good),
+        |bytes:Vec<u8>| -> (v:Result<u8,String>)
+            requires bytes@ == seq![123u8,125u8], ensures v == Ok(7u8)
+            { Ok(7) });
+    assert(valid == Ok(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn build_config_distinguishes_absent_json_and_literal_text() {
+    use policy::template_build::{ConfigField,field};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("a\n \r\n\n");
+        reveal_strlit("\n\n");
+        assert(vstd::string::is_ascii("a\n \r\n\n") && vstd::string::is_ascii("\n\n"));
+        assert("a\n \r\n\n".spec_bytes() =~= seq![97u8,10,32,13,10,10]);
+        assert("\n\n".spec_bytes() =~= seq![10u8,10]);
+    }
+    let missing = field(ConfigField::Missing);
+    assert(missing matches Err((code,e)) && code == 1 && e@.len() == 0);
+    let rendered = field(ConfigField::Json);
+    assert(rendered == Ok(None));
+    let literal = field(ConfigField::Text("a\n \r\n\n"));
+    assert(literal == Ok(Some(("a\n \r\n\n",4usize))));
+    let only_lf = field(ConfigField::Text("\n\n"));
+    assert(only_lf == Ok(Some(("\n\n",0usize))));
+}
+
+#[cfg(verus_keep_ghost)]
 fn config_reads_only_the_selected_commit_and_decodes_only_success(revision:&str, fault:u8)
     requires revision.spec_bytes().len() == 40, delivery::lower_hex(revision.spec_bytes()),
 {
@@ -7519,6 +7566,62 @@ fn workflow_reference_boundaries(repo: &[u8], path: &[u8], reference: &[u8], com
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
+    use policy::recipe::{Unit,preview::source_affected};
+    let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),
+        asset:"binary".to_string(), needs:Vec::new(), handoff:String::new() };
+    let verify = Unit::Verify { id:"smoke".to_string(), operation:"check".to_string(),
+        rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
+    let skip_build = |_:&String| -> (v:Option<bool>) requires false { None };
+    let skip_verify = |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None };
+    let skip_targets = |_:bool| -> (v:bool) requires false { false };
+    let absent = source_affected(None,&build,skip_build,skip_verify,skip_targets);
+    assert(absent matches Err(e) && e@ == "missing frontend owners"@);
+    let all = source_affected(Some(true),&verify,skip_build,skip_verify,skip_targets);
+    assert(all == Ok(true));
+    let unknown = source_affected(Some(false),&build,
+        |key:&String| -> (v:Option<bool>) requires key@ == "Cargo.toml"@ ensures v == None { None },
+        skip_verify,skip_targets);
+    proof {
+        reveal_strlit("unregistered release manifest: ");
+        reveal_strlit("Cargo.toml");
+        reveal_strlit("unregistered release manifest: Cargo.toml");
+        assert("unregistered release manifest: Cargo.toml"@ =~= "unregistered release manifest: "@ + "Cargo.toml"@);
+    }
+    assert(unknown matches Err(e) && e@ == "unregistered release manifest: Cargo.toml"@);
+    let missing = source_affected(Some(false),&verify,skip_build,
+        |key:&String| -> (v:Option<(bool,Option<bool>)>)
+            requires key@ == "check"@ ensures v == None { None },skip_targets);
+    assert(missing matches Err(e) && e@ == "missing verification action"@);
+    let unbound = source_affected(Some(false),&verify,skip_build,
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((true,None)) { Some((true,None)) },skip_targets);
+    assert(unbound matches Err(e) && e@ == "missing verification test binding"@);
+    let reached = source_affected(Some(false),&verify,skip_build,
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((true,Some(false))) { Some((true,Some(false))) },skip_targets);
+    assert(reached == Ok(true));
+}
+
+fn preview_accepts_either_bound_verification_hit(owner:bool, selected:bool) {
+    use policy::recipe::{Unit,preview::source_affected};
+    let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),
+        asset:"binary".to_string(), needs:Vec::new(), handoff:String::new() };
+    let built = source_affected(Some(false),&build,
+        |_:&String| -> (v:Option<bool>) ensures v == Some(owner) { Some(owner) },
+        |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None },
+        |_:bool| -> (v:bool) requires false { false });
+    assert(built == Ok(owner));
+    let unit = Unit::Verify { id:"smoke".to_string(), operation:"check".to_string(),
+        rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
+    let result = source_affected(Some(false),&unit,
+        |_:&String| -> (v:Option<bool>) requires false { None },
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((owner,Some(selected))) { Some((owner,Some(selected))) },
+        |value:bool| -> (v:bool) ensures v == value { value });
+    assert(result == Ok(owner || selected));
+}
+
 fn preview_unbound_or_changed_inputs_skip_later_reads() {
     use policy::recipe::preview::compare;
     let missing = compare(false,

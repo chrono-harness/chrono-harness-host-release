@@ -12668,6 +12668,104 @@ fn binary_template_build_and_receipt_use_the_original_artifact() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn binary_template_configuration_failures_precede_commands_and_receipt_writes() {
+    use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
+    use std::fs;
+    for (input, code, diagnostic) in [
+        (None, 2, std::io::Error::from_raw_os_error(2).to_string()),
+        (
+            Some("{"),
+            5,
+            "EOF while parsing an object at line 1 column 1".into(),
+        ),
+        (Some("{}"), 1, String::new()),
+        (Some(r#"{"build":null,"binary":null}"#), 1, String::new()),
+        (Some(r#"{"build":false,"binary":false}"#), 1, String::new()),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("release.json");
+        let dist = root.path().join("dist");
+        let output = root.path().join("out");
+        if let Some(input) = input {
+            fs::write(&config, input).unwrap();
+        }
+        let mut invoke = |_: &str, _: &[&str], _: bool| panic!("unexpected command");
+        let expected = (code, diagnostic);
+        assert_eq!(
+            build(&config, &dist, "linux", None, &mut invoke),
+            Err(expected.clone())
+        );
+        assert!(dist.is_dir());
+        assert_eq!(
+            build(&config, &dist, "linux", None, &mut invoke),
+            Err((1, std::io::Error::from_raw_os_error(17).to_string()))
+        );
+        fs::write(&output, "previous\n").unwrap();
+        let source = Producer {
+            platform: "linux",
+            key: "linux",
+            id: "12",
+            archive: "hash",
+            run: "5",
+            attempt: "2",
+        };
+        assert_eq!(receipt(&config, &dist, &output, source), Err(expected));
+        assert_eq!(fs::read_to_string(output).unwrap(), "previous\n");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn binary_template_fields_trim_only_terminal_lf_in_each_consumer() {
+    use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
+    use std::fs;
+    for (input, expected) in [
+        (json!("工具\nname \r\n\n"), "工具\nname \r"),
+        (json!("tool \n"), "tool "),
+        (json!("\n\n"), ""),
+        (json!("plain"), "plain"),
+        (json!(true), "true"),
+        (json!(17), "17"),
+        (json!(["a", 2]), r#"["a",2]"#),
+        (json!({"key":"v"}), r#"{"key":"v"}"#),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("release.json");
+        let dist = root.path().join("dist");
+        let output = root.path().join("out");
+        fs::write(&config, json!({"build":input,"binary":input}).to_string()).unwrap();
+        let mut calls = 0;
+        let result = build(&config, &dist, "linux", None, &mut |cmd, args, capture| {
+            calls += 1;
+            assert_eq!(cmd, format!("./{expected}"));
+            assert_eq!(args, ["linux", dist.to_str().unwrap()]);
+            assert!(!capture);
+            Ok((41, vec![]))
+        });
+        assert_eq!(result, Ok(41));
+        assert_eq!(calls, 1);
+        fs::write(dist.join(format!("{expected}-linux")), b"abc").unwrap();
+        let source = Producer {
+            platform: "linux",
+            key: "linux",
+            id: "12",
+            archive: "hash",
+            run: "5",
+            attempt: "2",
+        };
+        receipt(&config, &dist, &output, source).unwrap();
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            concat!(
+                "linux={\"id\":\"12\",\"archive\":\"hash\",",
+                "\"file\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"run\":\"5\",\"attempt\":\"2\"}\n"
+            )
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn script_build_leaves_destination_to_cp_and_preserves_raw_arguments() {
     use chrono_host_release::verified_recipe::template_build::host::script_build;
     use std::ffi::OsStr;
@@ -15266,8 +15364,12 @@ mod preview_native {
         let root = temp.path().canonicalize().unwrap();
         let request = inputs(&root, node, OLD, "file:notes");
         snapshots(&root, platform, runner, reverse);
-        let out = invoke(&root, &request);
-        assert_eq!(out.status.code(), Some(0), "{node}: {out:?}");
+        assert_jobs(&root, &request, required, originals);
+    }
+
+    fn assert_jobs(root: &Path, request: &Value, required: &[&str], originals: &[&str]) {
+        let out = invoke(root, request);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
         let report: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
@@ -15280,8 +15382,55 @@ mod preview_native {
                 "jobs":{"required":required,"needs_original":originals},
                 "validated_originals":{}
             }),
-            "{node}, previous platform {platform}, previous verify runner {runner}"
+            "{request}"
         );
+    }
+
+    #[test]
+    fn preview_checks_each_snapshot_binding_before_accepting_an_owner_hit() {
+        let other = r#"{"script:check":["test:other"]}"#;
+        let missing = "{}";
+        for (node, old, current, error) in [
+            ("file:notes", other, "", false),
+            ("file:notes", "", other, false),
+            ("file:notes", missing, "", false),
+            ("script:check", missing, other, false),
+            ("script:check", missing, missing, true),
+            ("script:check", "", missing, true),
+            ("file:notes", missing, other, true),
+            ("script:frontend", missing, missing, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let request = inputs(&root, node, OLD, "file:notes");
+            landing(
+                &root,
+                "head",
+                33,
+                CURRENT,
+                MIDDLE,
+                node,
+                (&["test:lint"], &sha(br#"["test:lint"]"#)),
+            );
+            snapshots(&root, "test", "ubuntu-latest", false);
+            let path = root.join("mock.json");
+            let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for (index, replacement) in [(1, old), (4, current)] {
+                let reply = &mut script["sequence"][index];
+                assert_eq!(reply["args"], json!(["test-owners"]));
+                if !replacement.is_empty() {
+                    reply["stdout"] = json!(replacement);
+                }
+            }
+            fs::write(path, script.to_string()).unwrap();
+            if error {
+                rejected(&root, &request, "missing verification test binding", "6");
+            } else if node == "script:frontend" {
+                assert_jobs(&root, &request, &["compile", "verify_job"], &[]);
+            } else {
+                assert_jobs(&root, &request, &["verify_job"], &["compile"]);
+            }
+        }
     }
 
     #[test]
