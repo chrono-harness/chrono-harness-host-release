@@ -1,10 +1,85 @@
 //! Publish an accepted Copier template or binary release from the GitHub workflow.
+#[cfg(verus_keep_ghost)]
+use super::native_delivery as numbers;
+#[cfg(not(verus_keep_ghost))]
+use crate::delivery as numbers;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) enum Judge {
+    Publication,
+    Release,
+    Origins,
+}
+
+pub(crate) fn select_judge(command: &str) -> (out: Result<Judge, String>)
+    ensures
+        (out == Ok(Judge::Publication)) == (command@ == "template-publication-v1"@),
+        (out == Ok(Judge::Release)) == (command@ == "template-release-v1"@),
+        (out == Ok(Judge::Origins)) == (command@ == "template-binary-origins-v1"@),
+        (out is Err) == (command@ != "template-publication-v1"@
+            && command@ != "template-release-v1"@ && command@ != "template-binary-origins-v1"@),
+        out is Err ==> out->Err_0@ == "unknown publication judge "@ + command@,
+{
+    if super::same_text(command, "template-publication-v1") { return Ok(Judge::Publication); }
+    if super::same_text(command, "template-release-v1") { return Ok(Judge::Release); }
+    if super::same_text(command, "template-binary-origins-v1") { return Ok(Judge::Origins); }
+    let mut message = "unknown publication judge ".to_string();
+    message.push_str(command);
+    Err(message)
+}
+
+pub(crate) fn required_text<'a>(value: Option<&'a str>, key: &str) -> (out: Result<&'a str, String>)
+    ensures match value {
+        Some(text) => out == Ok(text),
+        None => out is Err && out.unwrap_err()@ == "missing "@ + key@,
+    },
+{
+    if let Some(text) = value { return Ok(text); }
+    let mut message = "missing ".to_string();
+    message.push_str(key);
+    Err(message)
+}
+
+/// The provider also accepts numeric strings in Rust's unsigned spelling.
+pub(crate) open spec fn provider_number(value: Option<u64>, text: Option<&str>) -> Option<u64> {
+    match (value, text) {
+        (Some(n), _) => Some(n),
+        (None, None) => None,
+        (None, Some(raw)) => {
+            let bytes = raw.spec_bytes();
+            numbers::unsigned_value(if bytes.len() > 0 && bytes[0] == 43 {
+                bytes.subrange(1, bytes.len() as int)
+            } else { bytes })
+        },
+    }
+}
+
+pub(crate) fn required_number(value: Option<u64>, text: Option<&str>, key: &str)
+    -> (out: Result<u64, String>)
+    ensures match provider_number(value, text) {
+        Some(n) => out == Ok(n),
+        None => out is Err && out.unwrap_err()@ == "invalid "@ + key@,
+    },
+{
+    if let Some(n) = value { return Ok(n); }
+    if let Some(raw) = text {
+        let bytes = raw.as_bytes();
+        let digits = if bytes.len() > 0 && bytes[0] == 43 {
+            vstd::slice::slice_subrange(bytes, 1, bytes.len())
+        } else { bytes };
+        if let Some(n) = numbers::parse_unsigned(digits) { return Ok(n); }
+    }
+    let mut message = "invalid ".to_string();
+    message.push_str(key);
+    Err(message)
+}
+
 /// Only the previous platform can share an attempt. A cache hit retains
 /// both observations, never the artifact or a digest from that platform.
 pub(crate) fn attempt_records<C, R, J, E, A, B>(
@@ -465,16 +540,14 @@ pub mod host {
         path::{Path, PathBuf},
     };
 
-    // verus-boundary 12fb954c970115de01dc4573a88bb39d1d9a922c5f9bffe5d9498a04acb4e70c Decode a typed field from the GitHub response.
+    // verus-boundary 3380acdd8e5c0b28147375f66aa78d408144fc1f49e50856dd15e7f4895707f0 Decode a typed field from the GitHub response.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
-        row[key].as_str().ok_or_else(|| format!("missing {key}"))
+        super::required_text(row[key].as_str(), key)
     }
-    // verus-boundary 2903b31c42902be84e7409e6ebef54c3aaae0965591925d6f322d2dea69aa6a5 Decode a typed field from the GitHub response.
+    // verus-boundary d4bad9638ce3669bdaec2f47970e9e04dcae6963f1cce0a7cb5c97171bb37a50 Decode a typed field from the GitHub response.
     fn number(row: &Value, key: &str) -> Result<u64, String> {
-        row[key]
-            .as_u64()
-            .or_else(|| row[key].as_str()?.parse().ok())
-            .ok_or_else(|| format!("invalid {key}"))
+        let value = &row[key];
+        super::required_number(value.as_u64(), value.as_str(), key)
     }
     use super::super::require;
     /// The original source command invokes these release judges through the caller's PATH.
@@ -485,16 +558,14 @@ pub mod host {
     struct TemplateJudge;
 
     impl PublishJudge for TemplateJudge {
-        // verus-boundary b1fd0e6a7355dcd30a2f7634a71c9ad8419a4f4c31b690f80ffe94b98533fd65 Encode release or ref evidence for the publication judge.
+        // verus-boundary e680248666ad3ab1e898378133a7a1656aabe5c730eaed70d844754fc48d8463 Encode release or ref evidence for the publication judge.
         fn judge(&mut self, command: &str, request: Value) -> Result<Value, String> {
+            use super::Judge;
             let text = request.to_string();
-            match command {
-                "template-publication-v1" => template_run::publication(text.as_bytes()),
-                "template-release-v1" => {
-                    template_run::release(text.as_bytes()).map(|()| Value::Null)
-                }
-                "template-binary-origins-v1" => template_run::binary_origins(text.as_bytes()),
-                _ => Err(format!("unknown publication judge {command}")),
+            match super::select_judge(command)? {
+                Judge::Publication => template_run::publication(text.as_bytes()),
+                Judge::Release => template_run::release(text.as_bytes()).map(|()| Value::Null),
+                Judge::Origins => template_run::binary_origins(text.as_bytes()),
             }
         }
     }
@@ -873,11 +944,9 @@ pub mod host {
         fn value(&self, key: &str) -> Result<Value, Failure> {
             json_input(self.read(key)?)
         }
-        // verus-boundary b6b28fa04354337f72c2df4888d7fed98f128487a5b05cd49e266133b9db869c Read workflow environment values with the required wire type.
+        // verus-boundary ca8dbd2d2c9c93aadece1c280bf9a3762ac1e69889d9d873d28c419039572a2e Read workflow environment values with the required wire type.
         fn integer(&self, key: &str) -> Result<u64, String> {
-            self.read(key)?
-                .parse()
-                .map_err(|_| format!("invalid {key}"))
+            super::required_number(None, Some(self.read(key)?), key)
         }
     }
     // verus-boundary 9dea08293120b5dcc8dc25f5f1f2a0a41e6f64ceb64c80a6fa51aaef1a607042 Supply build observations or notes to the external judge and decode the reply.

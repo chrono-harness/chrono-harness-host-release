@@ -10811,6 +10811,143 @@ mod dependency_landing {
     }
 
     #[test]
+    fn publication_inputs_preserve_numeric_spelling_and_stop_at_the_first_error() {
+        use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
+        use std::collections::BTreeMap;
+        let temp = tempfile::tempdir().unwrap();
+        let event = temp.path().join("event.json");
+        let check = json!({"check":{"file":"check.yml"}});
+        let mut env = Env(BTreeMap::from([
+            ("GITHUB_EVENT_PATH".into(), event.to_str().unwrap().into()),
+            ("GITHUB_RUN_ID".into(), "+005".into()),
+            ("GITHUB_RUN_ATTEMPT".into(), "02".into()),
+            ("GITHUB_SHA".into(), "sha".into()),
+            ("BUILD_RECEIPTS".into(), "{}".into()),
+        ]));
+        let verify = |id: Value,
+                      attempt: Value,
+                      env: &Env,
+                      config: &Value,
+                      path: Option<&str>,
+                      expected: &str| {
+            std::fs::write(
+                &event,
+                json!({"workflow_run":{"id":id,"run_attempt":attempt}}).to_string(),
+            )
+            .unwrap();
+            let mut r = Replay::new();
+            if let Some(path) = path {
+                r.raw(
+                    "gh",
+                    &[
+                        "api",
+                        "--method",
+                        "GET",
+                        &format!("repos/{REPO}/{path}"),
+                        "--include",
+                    ],
+                    0,
+                    "HTTP/2 200 OK\r\n\r\n{}",
+                );
+            }
+            let result = origins(
+                &mut Github {
+                    commands: &mut r,
+                    repo: REPO,
+                },
+                env,
+                config,
+                "sha",
+                "product",
+                &BTreeMap::new(),
+            );
+            assert_eq!(result.unwrap_err(), expected);
+            r.drained();
+        };
+        for bad in [
+            json!(true),
+            json!(null),
+            json!(-1),
+            json!(1.0),
+            json!("+"),
+            json!(" 2"),
+            json!("１２"),
+            json!("18446744073709551616"),
+        ] {
+            verify(bad, json!(false), &env, &check, None, "invalid id");
+        }
+        verify(
+            json!(3),
+            json!(""),
+            &env,
+            &check,
+            None,
+            "invalid run_attempt",
+        );
+        let missing = json!({"check":{"file":false}});
+        env.0.remove("GITHUB_RUN_ID");
+        verify(
+            json!(3),
+            json!(2),
+            &env,
+            &missing,
+            None,
+            "missing GITHUB_RUN_ID",
+        );
+        env.0.insert("GITHUB_RUN_ID".into(), "-1".into());
+        verify(
+            json!(3),
+            json!(2),
+            &env,
+            &missing,
+            None,
+            "invalid GITHUB_RUN_ID",
+        );
+        env.0.insert("GITHUB_RUN_ID".into(), "+005".into());
+        verify(json!(3), json!(2), &env, &missing, None, "missing file");
+        let path = Some("actions/runs/3/attempts/2");
+        env.0
+            .insert("GITHUB_RUN_ATTEMPT".into(), "18446744073709551616".into());
+        verify(
+            json!("+003"),
+            json!("02"),
+            &env,
+            &check,
+            path,
+            "invalid GITHUB_RUN_ATTEMPT",
+        );
+        env.0.insert("GITHUB_RUN_ATTEMPT".into(), "02".into());
+        env.0.remove("BUILD_RECEIPTS");
+        verify(
+            json!(3),
+            json!(2),
+            &env,
+            &check,
+            path,
+            "missing BUILD_RECEIPTS",
+        );
+        env.0.insert("BUILD_RECEIPTS".into(), "{".into());
+        verify(
+            json!(3),
+            json!(2),
+            &env,
+            &check,
+            path,
+            "EOF while parsing an object at line 1 column 1",
+        );
+        env.0
+            .insert("BUILD_RECEIPTS".into(), r#"{"macos":false}"#.into());
+        verify(
+            json!(0),
+            json!("+18446744073709551615"),
+            &env,
+            &check,
+            Some("actions/runs/0/attempts/18446744073709551615"),
+            "missing macos",
+        );
+    }
+
+    #[test]
     fn publication_rejects_a_failed_or_incomplete_jobs_read_before_the_artifact() {
         use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
         use std::collections::BTreeMap;
