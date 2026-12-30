@@ -9727,13 +9727,13 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
     use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
     use std::collections::VecDeque;
 
-    struct Replay(VecDeque<(&'static str, Value, Value)>);
+    struct Replay(VecDeque<(&'static str, Value, Result<Value, String>)>);
     impl Replay {
         fn reply(&mut self, command: &str, body: Value) -> Result<Value, String> {
             let (expected, input, result) = self.0.pop_front().expect("unexpected judge request");
             assert_eq!(command, expected);
             assert_eq!(body, input);
-            Ok(result)
+            result
         }
     }
     impl PlanJudge for Replay {
@@ -9744,7 +9744,7 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
             self.reply("template-run-v1", body).map(|_| ())
         }
     }
-    struct Api(VecDeque<(String, Value)>);
+    struct Api(VecDeque<(String, Result<Value, String>)>);
     impl Commands for Api {
         fn body(&mut self, _: &Value) -> Result<String, String> {
             panic!("unexpected write")
@@ -9755,7 +9755,7 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
             assert_eq!(args, ["api", &path]);
             Ok(Reply {
                 exit: 0,
-                stdout: serde_json::to_vec(&row).unwrap(),
+                stdout: serde_json::to_vec(&row?).unwrap(),
             })
         }
     }
@@ -9769,11 +9769,11 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
     let mut api = Api(VecDeque::from([
         (
             format!("repos/{repo}/compare/{sha}...dev"),
-            comparison.clone(),
+            Ok(comparison.clone()),
         ),
         (
             format!("repos/{repo}/git/matching-refs/tags/{stable}"),
-            json!([]),
+            Ok(json!([])),
         ),
     ]));
     let mut judge = Replay(VecDeque::from([
@@ -9781,39 +9781,56 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
             "template-promotion-v1",
             json!({"kind":"event","repository":repo,"event_name":"workflow_run",
             "event":{"repository":event["repository"],"ref":null,"workflow_run":{"head_branch":"dev"}}}),
-            json!("dev"),
+            Ok(json!("dev")),
         ),
         (
             "template-promotion-v1",
             json!({"kind":"version-policy","config":config}),
-            json!(false),
+            Ok(json!(false)),
         ),
         (
             "template-run-v1",
             json!({"run":run,"repository":repo,"branch":"dev","workflow":"check.yml","sha":sha}),
-            json!(null),
+            Ok(json!(null)),
         ),
         (
             "template-promotion-v1",
             json!({"kind":"contains","comparison":comparison}),
-            json!(null),
+            Ok(json!(null)),
         ),
         (
             "template-promotion-v1",
             json!({"kind":"tag","tag":stable,"refs":[]}),
-            json!(false),
+            Ok(json!(false)),
         ),
     ]));
-    let plan = Github { commands: &mut api }
-        .plan_with_judge(
+    let run_plan = |api: &mut Api, judge: &mut Replay| {
+        let result = Github { commands: api }.plan_with_judge(
             repo,
             &event,
             "workflow_run",
             &sha,
             Some(&config),
-            &mut judge,
-        )
-        .unwrap();
+            judge,
+        );
+        assert!(api.0.is_empty() && judge.0.is_empty());
+        result
+    };
+    // Only a successful read may reach the fourth request. A judge can
+    // reject even an identical comparison. Neither failure may read tags.
+    let mut unread = Api(VecDeque::from([(
+        api.0[0].0.clone(),
+        Err("read failed".into()),
+    )]));
+    let mut before = Replay(judge.0.iter().take(3).cloned().collect());
+    let error = run_plan(&mut unread, &mut before).unwrap_err();
+    assert_eq!(error.to_string(), "ValueError: read failed");
+    let mut read = Api(VecDeque::from([api.0[0].clone()]));
+    let mut refused = Replay(judge.0.iter().take(4).cloned().collect());
+    refused.0[3].2 = Err("judge refused".into());
+    let error = run_plan(&mut read, &mut refused).unwrap_err();
+    assert_eq!(error.to_string(), "ValueError: judge refused");
+    let plan = run_plan(&mut api, &mut judge).unwrap();
     assert_eq!(
         plan.fields(),
         [
@@ -9822,7 +9839,6 @@ fn supplied_host_plan_passes_the_original_five_judge_requests_in_order() {
             ("tag", "v1.2.3-alpha.15".to_owned()),
         ]
     );
-    assert!(api.0.is_empty() && judge.0.is_empty());
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -9968,6 +9984,7 @@ fn release_plan_selects_only_the_producers_published_preview() {
     struct Rolling {
         producer: Producer,
         calls: Vec<String>,
+        ancestry: &'static str,
         covered: &'static str,
         last_page: bool,
         comparison: &'static str,
@@ -10004,7 +10021,7 @@ fn release_plan_selects_only_the_producers_published_preview() {
             } else if path == "git/ref/tags/v0.1.1" {
                 json!({"object":{"type":"commit","sha":LATEST}})
             } else if path == format!("compare/{LATEST}...main") {
-                json!({"status":"identical"})
+                json!({"status":self.ancestry})
             } else if path == format!("compare/{LATEST}...{SHA}") {
                 json!({"status":self.comparison})
             } else if path == "git/matching-refs/tags/v0.1.2" {
@@ -10027,6 +10044,7 @@ fn release_plan_selects_only_the_producers_published_preview() {
             comparison: "behind",
         },
         calls: Vec::new(),
+        ancestry: "identical",
         covered: "ahead",
         last_page: false,
         comparison: "behind",
@@ -10060,6 +10078,18 @@ fn release_plan_selects_only_the_producers_published_preview() {
             ("tag", "v0.1.1".into())
         ]
     );
+    replay.ancestry = "behind";
+    replay.calls.clear();
+    let rejected = Github {
+        commands: &mut replay,
+    }
+    .plan(REPO, &event, "workflow_dispatch", SHA);
+    assert_eq!(
+        rejected.unwrap_err(),
+        "branch does not contain the selected commit"
+    );
+    assert_eq!(replay.calls, &history[..4]);
+    replay.ancestry = "identical";
     // A full page of drafts must not hide a public version on the final page.
     replay.last_page = true;
     let mut paged = history.to_vec();
@@ -11365,13 +11395,24 @@ mod dependency_landing {
             {"jobs":[job(&format!("Check landed {merge}"),"Check the landed commit")]}
         ]);
         for case in [
-            "PR", "CodeQL", "closed", "open", "unlinked", "manual", "stale", "bad page", "exit",
+            "PR",
+            "CodeQL",
+            "closed",
+            "open",
+            "unlinked",
+            "manual",
+            "stale",
+            "bad page",
+            "exit",
             "envelope",
+            "wrapper behind",
+            "wrapper exit",
+            "merge behind",
+            "merge exit",
+            "wrong run",
+            "wrong attempt",
         ] {
-            let pr = matches!(
-                case,
-                "PR" | "closed" | "open" | "stale" | "bad page" | "exit" | "envelope"
-            );
+            let pr = !matches!(case, "CodeQL" | "unlinked" | "manual");
             let event = if case == "manual" {
                 "workflow_dispatch"
             } else {
@@ -11386,8 +11427,32 @@ mod dependency_landing {
                 "repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
                 "display_title":title,"path":path,"event":event,"head_sha":wrapper,"head_branch":"dev",
                 "status":"completed","conclusion":"success","id":912,"run_number":15,"run_attempt":3}});
+            let plan = |api: &mut Replay| {
+                let result =
+                    Github { commands: api }.plan(REPO, &message, "workflow_run", &wrapper);
+                api.drained();
+                result
+            };
+            let reject = |api: &mut Replay, sha: &str, failed_read: bool| {
+                let path = format!("repos/{REPO}/compare/{sha}...dev");
+                let (exit, body, error) = if failed_read {
+                    (7, "{", format!("gh api {path} exited 7"))
+                } else {
+                    (
+                        0,
+                        r#"{"status":"behind"}"#,
+                        "branch does not contain the selected commit".to_owned(),
+                    )
+                };
+                api.raw("gh", &["api", &path], exit, body);
+                assert_eq!(plan(api).unwrap_err(), error);
+            };
             let mut replay = Replay::new();
             replay.read(true, file(&wrapper), &contents);
+            if matches!(case, "wrapper behind" | "wrapper exit") {
+                reject(&mut replay, &wrapper, case == "wrapper exit");
+                continue;
+            }
             replay.read(
                 true,
                 format!("compare/{wrapper}...dev"),
@@ -11403,11 +11468,20 @@ mod dependency_landing {
                     pull["state"] = json!(case);
                     pull["auto_merge"]["merge_method"] = json!("merge");
                 }
-                let check = json!({"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
+                let mut check = json!({"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
                     "event":"pull_request","id":771,"run_attempt":2,"run_number":37,
                     "head_sha":head,"head_branch":branch,"actor":{"login":"dependabot[bot]"},
                     "path":".github/workflows/copier.yml","status":"completed","conclusion":"success"});
+                if case == "wrong run" {
+                    check["id"] = json!(772);
+                } else if case == "wrong attempt" {
+                    check["run_attempt"] = json!(3);
+                }
                 replay.read(true, "actions/runs/771/attempts/2".into(), &check);
+                if matches!(case, "wrong run" | "wrong attempt") {
+                    assert_eq!(plan(&mut replay).unwrap_err(), "different run or attempt");
+                    continue;
+                }
                 replay.read(
                     true,
                     format!("commits/{head}/pulls?per_page=100&page=1"),
@@ -11436,7 +11510,13 @@ mod dependency_landing {
             }
             if matches!(
                 case,
-                "PR" | "CodeQL" | "stale" | "bad page" | "exit" | "envelope"
+                "PR" | "CodeQL"
+                    | "stale"
+                    | "bad page"
+                    | "exit"
+                    | "envelope"
+                    | "merge behind"
+                    | "merge exit"
             ) {
                 replay.read(true, format!("git/commits/{merge}"), &data["commit"]);
                 let endpoint =
@@ -11462,12 +11542,7 @@ mod dependency_landing {
                     &body,
                 );
                 if let Some(expected) = failure {
-                    let result = Github {
-                        commands: &mut replay,
-                    }
-                    .plan(REPO, &message, "workflow_run", &wrapper);
-                    assert_eq!(result.unwrap_err(), expected);
-                    replay.drained();
+                    assert_eq!(plan(&mut replay).unwrap_err(), expected);
                     continue;
                 }
                 if pr {
@@ -11478,6 +11553,10 @@ mod dependency_landing {
                     replay.read(true, format!("commits/{merge}"), &commit);
                 }
                 replay.read(true, file(merge), &contents);
+                if matches!(case, "merge behind" | "merge exit") {
+                    reject(&mut replay, merge, case == "merge exit");
+                    continue;
+                }
                 if case != "stale" {
                     replay.read(
                         true,
@@ -11487,11 +11566,7 @@ mod dependency_landing {
                     replay.read(true, "git/matching-refs/tags/v0.1.0".into(), &json!([]));
                 }
             }
-            let result = Github {
-                commands: &mut replay,
-            }
-            .plan(REPO, &message, "workflow_run", &wrapper);
-            replay.drained();
+            let result = plan(&mut replay);
             match case {
                 "manual" => assert_eq!(
                     result.unwrap_err(),

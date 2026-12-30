@@ -21,6 +21,28 @@ use super::delivery::text_fields;
 use super::delivery::text_pair;
 
 verus! {
+/// Compare base...head once. Only this response can reach the containment judge.
+pub(crate) fn require_branch<T, E, R, J>(
+    repo: &str, base: &str, head: &str, compare: R, judge: J,
+) -> (out: Result<(), E>)
+    where R: FnOnce(&str, &str, &str) -> Result<T, E>,
+          J: FnOnce(&str, T) -> Result<(), E>,
+    requires
+        compare.requires((repo, base, head)),
+        forall|v: T| compare.ensures((repo, base, head), Ok(v))
+            ==> #[trigger] judge.requires(("contains", v)),
+    ensures
+        (out matches Err(e) && compare.ensures((repo, base, head), Err(e)))
+        || exists|v: T| #[trigger] compare.ensures((repo, base, head), Ok(v))
+            && judge.ensures(("contains", v), out),
+{
+    let reply = compare(repo, base, head);
+    assert(compare.ensures((repo, base, head), reply));
+    let comparison = reply?;
+    assert(compare.ensures((repo, base, head), Ok(comparison)));
+    judge("contains", comparison)
+}
+
 /// The selected stable tag must point to a commit already on main.
 /// Explicit releases and rolling releases use the same comparison direction.
 pub(crate) fn stable_revision<C, E, R, A>(session:C, tag:&str, read:R, contains:A)
@@ -1974,7 +1996,7 @@ pub mod host {
         fn compare(&mut self, repo: &str, base: &str, head: &str) -> Result<Value, String> {
             self.get(repo, &format!("compare/{base}...{head}"))
         }
-        // verus-boundary a6a71266f5f3aa547fcdb8847c8cb77647cec726fc66a992312775b200b118ed Collect GitHub comparisons and release responses for the configured promotion judge.
+        // verus-boundary 18495dae83c7f5c5a716e3aeaf0413c9af271e1c24a37555b8ced36d614886e0 Bind the GitHub comparison and JSON promotion judge to require_branch.
         fn contains(
             &mut self,
             repo: &str,
@@ -1982,9 +2004,17 @@ pub mod host {
             head: &str,
             judge: &mut impl PlanJudge,
         ) -> Result<(), String> {
-            judge
-                .promotion(json!({"kind":"contains","comparison":self.compare(repo,base,head)?}))?;
-            Ok(())
+            super::require_branch(
+                repo,
+                base,
+                head,
+                |repo, base, head| self.compare(repo, base, head),
+                |kind, comparison| {
+                    judge
+                        .promotion(json!({"kind":kind,"comparison":comparison}))
+                        .map(|_| ())
+                },
+            )
         }
         // verus-boundary bd3ab09c299e506e06cbcb17e07cc8232d4fbf86bc8ae3d2d170d769fac693f3 Request and decode GitHub data or pagination for the plan.
         fn jobs(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Vec<Value>, String> {
@@ -2581,7 +2611,7 @@ pub mod host {
             )
         }
 
-        // verus-boundary 8dbee9da709a7daad7008f93757d1d2dd8a830346b914f316000bed660389bc6 Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
+        // verus-boundary dcf6376278d69c042d21bcca1754c769a6406b568f678db3f401867810aefa67 Fetch the workflow, promotion responses and Git objects selected by trigger and landing_workflow and serialize the resulting plan.
         fn select(
             &mut self,
             repo: &str,
@@ -2729,8 +2759,7 @@ pub mod host {
                     return Ok(done);
                 }
                 check(sha(fixed), "invalid source commit")?;
-                let comparison = self.compare(repo, fixed, "dev")?;
-                judge.promotion(json!({"kind":"contains", "comparison":comparison}))?;
+                self.contains(repo, fixed, "dev", judge)?;
                 let tag = format!("v{version}");
                 let refs = self.get(repo, &format!("git/matching-refs/tags/{tag}"))?;
                 if judge.promotion(json!({"kind":"tag","tag":tag,"refs":refs}))? == true {
