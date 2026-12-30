@@ -1,6 +1,10 @@
 //! 同一次发布的版本、固定源码及原 CI 身份；不读取会漂移的分支。
 #[cfg(verus_keep_ghost)]
 use super::delivery as policy;
+#[cfg(verus_keep_ghost)]
+use super::native_delivery as numbers;
+#[cfg(not(verus_keep_ghost))]
+use crate::delivery as numbers;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::delivery as policy;
 #[cfg(not(verus_keep_ghost))]
@@ -11,6 +15,27 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) enum CiNumberFailure {
+    Invalid,
+    Overflow,
+}
+
+/// Match delivery's accepted values while preserving the two identity diagnostics.
+pub(crate) fn ci_number(bytes: &[u8]) -> (out: Result<u64, CiNumberFailure>)
+    ensures
+        out == match numbers::promotion_number(bytes@) {
+            Some(n) => Ok(n),
+            None if policy::decimal(bytes@, false) => Err(CiNumberFailure::Overflow),
+            None => Err(CiNumberFailure::Invalid),
+        },
+{
+    match numbers::parse_promotion_number(bytes) {
+        Some(n) => Ok(n),
+        None if policy::decimal_text(bytes, false) => Err(CiNumberFailure::Overflow),
+        None => Err(CiNumberFailure::Invalid),
+    }
+}
+
 /// GitHub's existing pushed tag grammar accepts leading zeros and an ASCII
 /// prerelease suffix made of letters, digits, dots or hyphens.
 pub enum TagBranch { Main, Dev, Invalid }
@@ -360,13 +385,16 @@ pub(crate) fn verify_workflow_commits(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4760bdc28e4a2eef0d23173ee0c9b5b2db9bdc8147d9fa9f2b4fdd005ffc813b Convert workflow run and version fields to their native representation.
+// verus-boundary 72183f5242136967193167c7ac526a19c3463c09d26887497bb35d2580b58e8c Read the environment text and render the diagnostic selected by ci_number.
 fn positive(environment: &Environment, name: &str) -> Result<u64, String> {
     let value = text(environment, name)?;
-    if !policy::decimal_text(value.as_bytes(), false) {
-        return Err(error(format!("{name} must be a positive decimal identity")));
+    match ci_number(value.as_bytes()) {
+        Ok(n) => Ok(n),
+        Err(CiNumberFailure::Invalid) => {
+            Err(error(format!("{name} must be a positive decimal identity")))
+        }
+        Err(CiNumberFailure::Overflow) => Err(error("number too large to fit in target type")),
     }
-    value.parse().map_err(error)
 }
 
 #[cfg(not(verus_keep_ghost))]
