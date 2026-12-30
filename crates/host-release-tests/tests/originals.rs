@@ -11374,6 +11374,55 @@ mod dependency_landing {
 
     #[test]
     fn planning_binds_wrapper_jobs_and_selects_the_source_run_number() {
+        landing_plans(
+            &[
+                "PR",
+                "CodeQL",
+                "closed",
+                "open",
+                "unlinked",
+                "manual",
+                "stale",
+                "bad page",
+                "exit",
+                "envelope",
+                "wrapper behind",
+                "wrapper exit",
+                "merge behind",
+                "merge exit",
+                "wrong run",
+                "wrong attempt",
+            ],
+            None,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum PreviewRead {
+        Exact,
+        WrongRun,
+        WrongAttempt,
+        Exit,
+        TrailingSpace,
+    }
+
+    #[test]
+    fn preview_checks_the_wrapper_attempt_before_reading_the_landing() {
+        use PreviewRead::*;
+        for probe in [WrongRun, WrongAttempt, Exit] {
+            landing_plans(&["PR"], Some(probe));
+        }
+    }
+
+    #[test]
+    fn promotion_rebuilds_the_exact_landing_notes_for_both_sources() {
+        for probe in [PreviewRead::Exact, PreviewRead::TrailingSpace] {
+            landing_plans(&["PR", "CodeQL"], Some(probe));
+        }
+    }
+
+    fn landing_plans(cases: &[&str], promotion: Option<PreviewRead>) {
+        use PreviewRead::*;
         use chrono_host_release::verified_recipe::template_plan::host::Github;
         let data = fixture();
         let merge = data["commit"]["sha"].as_str().unwrap();
@@ -11394,24 +11443,7 @@ mod dependency_landing {
             {"jobs":[job("Select landed dependency","Select the landed commit")]},
             {"jobs":[job(&format!("Check landed {merge}"),"Check the landed commit")]}
         ]);
-        for case in [
-            "PR",
-            "CodeQL",
-            "closed",
-            "open",
-            "unlinked",
-            "manual",
-            "stale",
-            "bad page",
-            "exit",
-            "envelope",
-            "wrapper behind",
-            "wrapper exit",
-            "merge behind",
-            "merge exit",
-            "wrong run",
-            "wrong attempt",
-        ] {
+        for &case in cases {
             let pr = !matches!(case, "CodeQL" | "unlinked" | "manual");
             let event = if case == "manual" {
                 "workflow_dispatch"
@@ -11427,9 +11459,27 @@ mod dependency_landing {
                 "repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
                 "display_title":title,"path":path,"event":event,"head_sha":wrapper,"head_branch":"dev",
                 "status":"completed","conclusion":"success","id":912,"run_number":15,"run_attempt":3}});
+            // The dispatch input is independent of the plan and of both renderers.
+            let (tag, receipt_text) = if pr {
+                (
+                    "v0.1.0-alpha.37",
+                    r#"{"attempt": 3, "base": "16ad34c8a6a733f10878dad8bb3d6591edaccf8c", "event": "workflow_run", "head": "792d8e34eafcbfa0a2d404a5386ae876b51a0f16", "id": 912, "pr": 108, "pr_check_attempt": 2, "pr_check_run": 771, "sha": "9798705dd5eb436307b5c84b56e9b086fdfedc3d"}"#,
+                )
+            } else {
+                (
+                    "v0.1.0-alpha.15",
+                    r#"{"attempt": 3, "base": "16ad34c8a6a733f10878dad8bb3d6591edaccf8c", "codeql_attempt": 1, "codeql_run": 45895050659, "event": "workflow_run", "head": "792d8e34eafcbfa0a2d404a5386ae876b51a0f16", "id": 912, "pr": 108, "sha": "9798705dd5eb436307b5c84b56e9b086fdfedc3d"}"#,
+                )
+            };
             let plan = |api: &mut Replay| {
-                let result =
-                    Github { commands: api }.plan(REPO, &message, "workflow_run", &wrapper);
+                let mut github = Github { commands: api };
+                let result = if promotion.is_some() {
+                    let dispatch = json!({"repository":{"full_name":REPO},
+                        "ref":"refs/heads/dev","inputs":{"preview":tag}});
+                    github.plan(REPO, &dispatch, "workflow_dispatch", &wrapper)
+                } else {
+                    github.plan(REPO, &message, "workflow_run", &wrapper)
+                };
                 api.drained();
                 result
             };
@@ -11449,6 +11499,45 @@ mod dependency_landing {
             };
             let mut replay = Replay::new();
             replay.read(true, file(&wrapper), &contents);
+            if let Some(probe) = promotion {
+                replay.read(
+                    true,
+                    format!("git/ref/tags/{tag}"),
+                    &json!({"object":{"type":"commit","sha":merge}}),
+                );
+                replay.read(true, file(merge), &contents);
+                let mut body = format!("Preview of {merge}\n\nDependency landing\n{receipt_text}");
+                if matches!(probe, TrailingSpace) {
+                    body.push(' ');
+                }
+                replay.read(
+                    true,
+                    format!("releases/tags/{tag}"),
+                    &json!({"tag_name":tag,"prerelease":true,"draft":false,
+                        "published_at":"2026-12-01T00:00:00Z","assets":[],"body":body}),
+                );
+                let path = "actions/runs/912/attempts/3";
+                if matches!(probe, Exit) {
+                    let url = format!("repos/{REPO}/{path}");
+                    replay.raw("gh", &["api", &url], 7, "{");
+                    assert_eq!(
+                        plan(&mut replay).unwrap_err(),
+                        format!("gh api {url} exited 7")
+                    );
+                    continue;
+                }
+                let mut run = message["workflow_run"].clone();
+                match probe {
+                    WrongRun => run["id"] = json!(913),
+                    WrongAttempt => run["run_attempt"] = json!(4),
+                    _ => {}
+                }
+                replay.read(true, path.into(), &run);
+                if matches!(probe, WrongRun | WrongAttempt) {
+                    assert_eq!(plan(&mut replay).unwrap_err(), "different run or attempt");
+                    continue;
+                }
+            }
             if matches!(case, "wrapper behind" | "wrapper exit") {
                 reject(&mut replay, &wrapper, case == "wrapper exit");
                 continue;
@@ -11552,6 +11641,32 @@ mod dependency_landing {
                     }
                     replay.read(true, format!("commits/{merge}"), &commit);
                 }
+                if let Some(probe) = promotion {
+                    if matches!(probe, TrailingSpace) {
+                        assert_eq!(
+                            plan(&mut replay).unwrap_err(),
+                            "preview notes disagree with dependency landing"
+                        );
+                        continue;
+                    }
+                    for comparison in [format!("{merge}...dev"), format!("main...{merge}")] {
+                        replay.read(
+                            true,
+                            format!("compare/{comparison}"),
+                            &json!({"status":"ahead"}),
+                        );
+                    }
+                    assert_eq!(
+                        plan(&mut replay).unwrap().fields(),
+                        [
+                            ("mode", "stable".into()),
+                            ("sha", merge.into()),
+                            ("tag", "v0.1.0".into()),
+                            ("preview", tag.into())
+                        ]
+                    );
+                    continue;
+                }
                 replay.read(true, file(merge), &contents);
                 if matches!(case, "merge behind" | "merge exit") {
                     reject(&mut replay, merge, case == "merge exit");
@@ -11582,11 +11697,6 @@ mod dependency_landing {
                 ),
                 _ => {
                     let plan = result.unwrap();
-                    let tag = if pr {
-                        "v0.1.0-alpha.37"
-                    } else {
-                        "v0.1.0-alpha.15"
-                    };
                     assert_eq!(
                         &plan.fields()[..3],
                         [
@@ -11605,6 +11715,7 @@ mod dependency_landing {
                     }
                     assert_eq!(plan.fields().len(), 4);
                     assert_eq!(plan.fields()[3].0, "landing");
+                    assert_eq!(plan.fields()[3].1, receipt_text);
                     assert_eq!(
                         serde_json::from_str::<Value>(&plan.fields()[3].1).unwrap(),
                         receipt
