@@ -54,7 +54,7 @@
         "When dispatching stable promotion from dev, template producers submit only their own public preview tag. Verify the repository’s preview, matching commit and successful CI, version, asset digests and fast-forward to main. Replays reuse the verified version. Consumers decide when to upgrade.",
         "The actual release exposes the matching tag, source and assets and passes a real installation. Reuse public versions only if source, version and assets match exactly. Report conflicts as failures."
       ],
-      "details": "This platform’s deadline includes time spent on recovery, checks, building, verification and assembly in this run. Reused executions retain their original start, end and exit status and are evaluated against their original time limits.",
+      "details": "This platform’s deadline includes time spent on recovery, checks, building, verification and assembly in this run. Reused executions retain their original start, end and exit status and are evaluated against their original time limits. The template planner prints the plan before appending workflow outputs. Its diagnostic receipt identifies a missing GITHUB_OUTPUT as plan.output_variable and only an open failure as plan.open_output. The error, streams and exit status stay the same. Clients can still use the plain message. To display the restored location, use the fixed binary and map the existing site in any custom source table.",
       "requires": []
     },
     {
@@ -98,6 +98,13 @@
         "https://github.com/chrono-harness/chrono-harness-host-release/pull/466",
         "https://github.com/chrono-harness/chrono-harness-host-release/actions/runs/52097177531"
       ]
+    },
+    {
+      "requirement": "host-release/publish-from-landing",
+      "tag": "v0.2.5",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-release/issues/487"]
     }
   ]
 }

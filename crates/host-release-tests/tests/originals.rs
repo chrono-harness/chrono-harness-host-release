@@ -12539,6 +12539,65 @@ fn fixed_config_keeps_native_reasons_and_delivers_the_same_child_to_both_adapter
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn plan_output_preserves_stdout_and_distinguishes_lookup_from_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(root.join("mock.json"), "[]").unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let event =
+        json!({"repository":{"full_name":"owner/repo"},"workflow_run":{"head_branch":"main"}});
+    fs::write(root.join("event"), event.to_string()).unwrap();
+    let run = |extra: &[(&str, &str)], code| {
+        let mut vars = vec![
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("GITHUB_EVENT_PATH", "event"),
+            ("GITHUB_EVENT_NAME", "workflow_run"),
+            ("GITHUB_SHA", "0000000000000000000000000000000000000000"),
+        ];
+        vars.extend_from_slice(extra);
+        fs::write(root.join("report"), b"prior receipt").unwrap();
+        let out = run_cli(
+            root,
+            "plan-template-release",
+            &["--copier-diagnostic", "report"],
+            b"",
+            &vars,
+        );
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout, b"{\"mode\": \"complete\"}\n");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"0");
+        fs::read(root.join("report")).unwrap()
+    };
+
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run(&[], 1)).unwrap(),
+        json!({"class":"KeyError","message":"'GITHUB_OUTPUT'","frames":["plan.output_variable"]})
+    );
+    fs::write(root.join("output"), b"prior=value\n").unwrap();
+    assert_eq!(run(&[("GITHUB_OUTPUT", "output")], 0), b"prior receipt");
+    assert_eq!(
+        fs::read(root.join("output")).unwrap(),
+        b"prior=value\nmode=complete\n"
+    );
+
+    // Use the original empty command directory for the failing open.
+    fs::create_dir(root.join("empty-bin")).unwrap();
+    fs::create_dir(root.join("out-dir")).unwrap();
+    let report = run(&[("GITHUB_OUTPUT", "out-dir"), ("PATH", "empty-bin")], 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&report).unwrap(),
+        json!({
+            "class":"IsADirectoryError",
+            "message":"[Errno 21] Is a directory: 'out-dir'",
+            "frames":["plan.open_output"]
+        })
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn plan_event_failure_keeps_the_first_input_and_its_original_bytes_or_text() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
