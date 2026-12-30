@@ -564,6 +564,78 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recipe_path_errors_precede_json_and_incremental_requires_a_present_boolean() {
+    use chrono_host_release::recipe::{CONFIG, Loaded, Recipe, read_json};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let target = root.join("real");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("bad.json"), b"{").unwrap();
+    std::os::unix::fs::symlink(&target, root.join("alias")).unwrap();
+    assert_eq!(
+        read_json(root, "alias/bad.json").unwrap_err(),
+        format!(
+            "symlink path is not allowed: {}",
+            root.join("alias").display()
+        )
+    );
+    let malformed = read_json(root, "real/bad.json").unwrap_err();
+    assert!(malformed.contains("EOF"), "{malformed}");
+    let missing = read_json(root, "real/missing.json").unwrap_err();
+    assert!(missing.starts_with(&format!(
+        "E_RELEASE_RECIPE: {}: ",
+        root.join("real/missing.json").display()
+    )));
+
+    let mut recipe = serde_json::to_value(release_inputs().recipe).unwrap();
+    assert!(recipe.get("rust_incremental").is_none());
+    assert_eq!(
+        serde_json::from_value::<Recipe>(recipe.clone())
+            .unwrap()
+            .rust_incremental,
+        None
+    );
+    for value in [false, true] {
+        recipe["rust_incremental"] = json!(value);
+        assert_eq!(
+            serde_json::from_value::<Recipe>(recipe.clone())
+                .unwrap()
+                .rust_incremental,
+            Some(value)
+        );
+    }
+    let path = root.join(CONFIG);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for bad in [Value::Null, json!(0), json!("false")] {
+        recipe["rust_incremental"] = bad;
+        fs::write(&path, recipe.to_string()).unwrap();
+        let error = Loaded::load(root).unwrap_err();
+        assert!(
+            error.starts_with("E_RELEASE_RECIPE: invalid type:")
+                && error.ends_with("expected a boolean"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recipe_overlap_uses_components_in_both_directions() {
+    use chrono_host_release::recipe::overlaps;
+    for (left, right, expected) in [
+        ("bin", "bin/tool", true),
+        ("bin/", "bin//./tool", true),
+        ("bin/tool", "bin/tool", true),
+        ("bin", "binary", false),
+        ("bin/tool", "bin/tools", false),
+    ] {
+        assert_eq!(overlaps(left, right), expected);
+        assert_eq!(overlaps(right, left), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recipe_checks_destination_owners_before_reading_projects() {
     use chrono_host_release::recipe::{CONFIG, Loaded};
     let temp = tempfile::tempdir().unwrap();
@@ -914,8 +986,16 @@ fn receipt_recomputes_mixed_dependencies_before_reading_frontend_metadata() {
     let rows = json!({"compile":{"result":"skipped","outputs":{"artifact_id":""}},
         "compile2":{"result":"success","outputs":{"run_id":"50","attempt":"1","artifact_id":"11"}},
         "tool":{"result":"success","outputs":{"run_id":"50","attempt":"1","artifact_id":"12"}}});
+    let expected_unit = json!({"kind":"verify","id":"verify","needs":["build","second"],
+        "operation":"check","rust_toolchain":false,"handoff":"verify-out"});
+    assert_eq!(unit.value(), expected_unit);
+    assert_eq!(
+        loaded.recipe.units[0].value(),
+        json!({"kind":"build","id":"build",
+        "manifest":"Cargo.toml","asset":"tool","needs":[],"handoff":"build-out"})
+    );
     let receipt = json!({"schema":"chrono-release-unit/v1","status":"passed","failure":null,
-        "context":{},"unit":unit.value(),"lineage":{"kind":"github","job":"test","run_id":"50","attempt":"2"},
+        "context":{},"unit":expected_unit,"lineage":{"kind":"github","job":"test","run_id":"50","attempt":"2"},
         "started_ns":1,"finished_ns":2,"processes":[{"exit_code":0,
             "stdout":original("stdout",b""),"stderr":original("stderr",b"")}],
         "retained_selections":{"compile":old},"selected":{"build":old,"second":current},
@@ -937,6 +1017,9 @@ fn receipt_recomputes_mixed_dependencies_before_reading_frontend_metadata() {
         );
     };
     // Deliberately omit the next input. No frontend command should be reached.
+    let mut changed = receipt.clone();
+    changed["unit"]["rust_toolchain"] = json!(true);
+    check(&rows, changed, "incompatible or failed selected receipt");
     check(
         &rows,
         receipt.clone(),
@@ -14417,7 +14500,15 @@ mod preview_native {
             .collect()
     }
 
-    fn landing(root: &Path, name: &str, run: u64, head: &str, base: &str, node: &str) {
+    fn landing(
+        root: &Path,
+        name: &str,
+        run: u64,
+        head: &str,
+        base: &str,
+        node: &str,
+        selection: (&[&str], &str),
+    ) {
         let dir = root.join(name);
         fs::create_dir_all(dir.join("collection")).unwrap();
         let original = |file: &str, value: Value| {
@@ -14431,7 +14522,7 @@ mod preview_native {
             "stdout",
             json!({
                 "protocol":"chrono-ci-judge/v2","status":"passed","request_id":id,
-                "evidence":{"base":base,"candidate":head,"global_selected":[],
+                "evidence":{"base":base,"candidate":head,"global_selected":selection.0,
                     "selection_explanation":{"closure":{
                         "schema":"chrono-ci-reachability/v1","reached":[node]}}}
             }),
@@ -14453,7 +14544,7 @@ mod preview_native {
             "native_run":{"job":"aggregate","repository":"x/y","run_id":run,"run_attempt":1},
             "detection":{"schema":"chrono-ci-detection/v2","event":"push",
                 "repository":"x/y","run_id":run,"run_attempt":1,"initial":false,
-                "event_head":head,"candidate":head,"base":base,"selection_sha256":sha(b"[]")}
+                "event_head":head,"candidate":head,"base":base,"selection_sha256":selection.1}
         });
         fs::write(dir.join("collection/context.json"), context.to_string()).unwrap();
     }
@@ -14472,8 +14563,17 @@ mod preview_native {
             "promotion":{"workflow_id":2,"workflow_config":"workflow.json"}
         });
         fs::write(root.join("config"), config.to_string()).unwrap();
-        landing(root, "head", 33, CURRENT, MIDDLE, node);
-        landing(root, "bridge", 22, MIDDLE, bridge_base, bridge_node);
+        let empty = sha(b"[]");
+        landing(root, "head", 33, CURRENT, MIDDLE, node, (&[], &empty));
+        landing(
+            root,
+            "bridge",
+            22,
+            MIDDLE,
+            bridge_base,
+            bridge_node,
+            (&[], &empty),
+        );
         let identity = |commit: &str, tree: &str, run: u64| {
             json!({"channel":"preview","version":format!("v1.0.0-dev.{run}.1.g{commit}"),
                 "source_commit":commit,"source_tree":tree,"verified_ci":{"run_id":run,"attempt":1}})
@@ -14563,7 +14663,7 @@ mod preview_native {
                 "tool":"check","argv":[]}]);
             let projects = json!({"projects":[{"id":owner,"manifest":"Cargo.toml"}],
                 "scripts":[{"id":"check"},{"id":"frontend"}]});
-            let targets = json!({"script:check":["test:smoke"]});
+            let targets = json!({"script:check":["test:smoke","test:lint"]});
             for (view, reply) in [
                 ("execution-methods", &methods),
                 ("test-owners", &targets),
@@ -14896,7 +14996,15 @@ mod preview_native {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         inputs(&root, "file:notes", OLD, "file:notes");
-        landing(&root, "direct", 33, CURRENT, OLD, "file:notes");
+        landing(
+            &root,
+            "direct",
+            33,
+            CURRENT,
+            OLD,
+            "file:notes",
+            (&[], &sha(b"[]")),
+        );
         snapshots(&root, "test", "ubuntu-latest", false);
         mock(&root, "gh");
         let read = |name: &str| -> Value {
@@ -16775,6 +16883,47 @@ mod preview_native {
     }
 
     #[test]
+    fn landing_binds_the_sorted_target_set_before_selecting_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = inputs(&root, "file:notes", OLD, "file:notes");
+        let targets = ["test:smoke", "test:lint"];
+        let sorted = sha(br#"["test:lint","test:smoke"]"#);
+        let received = sha(br#"["test:smoke","test:lint"]"#);
+        for wrong in [&received, &sha(b"[]")] {
+            landing(
+                &root,
+                "head",
+                33,
+                CURRENT,
+                MIDDLE,
+                "file:notes",
+                (&targets, wrong),
+            );
+            rejected(&root, &request, "landing judge decision differs", "0");
+        }
+        landing(
+            &root,
+            "head",
+            33,
+            CURRENT,
+            MIDDLE,
+            "file:notes",
+            (&targets, &sorted),
+        );
+        snapshots(&root, "test", "ubuntu-latest", false);
+        let out = invoke(&root, &request);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        let report: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
+        assert_eq!(
+            report["jobs"],
+            json!({"required":["verify_job"],"needs_original":["compile"]})
+        );
+    }
+
+    #[test]
     fn repeated_predecessor_stops_before_the_next_collection() {
         for (node, first) in [
             ("file:notes", "repeated intermediate landing"),
@@ -16794,6 +16943,23 @@ mod preview_native {
                 .push(json!({"collection":"head","run_id":99,"attempt":1}));
             rejected(&root, &request, first, "0");
         }
+    }
+
+    #[test]
+    fn registration_observation_failure_precedes_the_child_exit_and_both_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = inputs(&root, "file:notes", OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let call = &mut script["sequence"][0];
+        call["exit"] = json!(7);
+        call["stdout"] = json!("{}");
+        call["stderr"] = json!("child diagnostic\n");
+        call["failure"] = json!("observation timed out");
+        fs::write(path, script.to_string()).unwrap();
+        rejected(&root, &request, "observation timed out", "1");
     }
 
     #[test]
