@@ -15266,8 +15266,12 @@ mod preview_native {
         let root = temp.path().canonicalize().unwrap();
         let request = inputs(&root, node, OLD, "file:notes");
         snapshots(&root, platform, runner, reverse);
-        let out = invoke(&root, &request);
-        assert_eq!(out.status.code(), Some(0), "{node}: {out:?}");
+        assert_jobs(&root, &request, required, originals);
+    }
+
+    fn assert_jobs(root: &Path, request: &Value, required: &[&str], originals: &[&str]) {
+        let out = invoke(root, request);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
         let report: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
@@ -15280,8 +15284,55 @@ mod preview_native {
                 "jobs":{"required":required,"needs_original":originals},
                 "validated_originals":{}
             }),
-            "{node}, previous platform {platform}, previous verify runner {runner}"
+            "{request}"
         );
+    }
+
+    #[test]
+    fn preview_checks_each_snapshot_binding_before_accepting_an_owner_hit() {
+        let other = r#"{"script:check":["test:other"]}"#;
+        let missing = "{}";
+        for (node, old, current, error) in [
+            ("file:notes", other, "", false),
+            ("file:notes", "", other, false),
+            ("file:notes", missing, "", false),
+            ("script:check", missing, other, false),
+            ("script:check", missing, missing, true),
+            ("script:check", "", missing, true),
+            ("file:notes", missing, other, true),
+            ("script:frontend", missing, missing, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let request = inputs(&root, node, OLD, "file:notes");
+            landing(
+                &root,
+                "head",
+                33,
+                CURRENT,
+                MIDDLE,
+                node,
+                (&["test:lint"], &sha(br#"["test:lint"]"#)),
+            );
+            snapshots(&root, "test", "ubuntu-latest", false);
+            let path = root.join("mock.json");
+            let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for (index, replacement) in [(1, old), (4, current)] {
+                let reply = &mut script["sequence"][index];
+                assert_eq!(reply["args"], json!(["test-owners"]));
+                if !replacement.is_empty() {
+                    reply["stdout"] = json!(replacement);
+                }
+            }
+            fs::write(path, script.to_string()).unwrap();
+            if error {
+                rejected(&root, &request, "missing verification test binding", "6");
+            } else if node == "script:frontend" {
+                assert_jobs(&root, &request, &["compile", "verify_job"], &[]);
+            } else {
+                assert_jobs(&root, &request, &["verify_job"], &["compile"]);
+            }
+        }
     }
 
     #[test]

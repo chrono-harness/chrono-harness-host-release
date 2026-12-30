@@ -7519,6 +7519,55 @@ fn workflow_reference_boundaries(repo: &[u8], path: &[u8], reference: &[u8], com
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
+    use policy::recipe::{Unit,preview::source_affected};
+    let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),
+        asset:"binary".to_string(), needs:Vec::new(), handoff:String::new() };
+    let verify = Unit::Verify { id:"smoke".to_string(), operation:"check".to_string(),
+        rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
+    let skip_build = |_:&String| -> (v:Option<bool>) requires false { None };
+    let skip_verify = |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None };
+    let absent = source_affected(None,&build,skip_build,skip_verify);
+    assert(absent matches Err(e) && e@ == "missing frontend owners"@);
+    let all = source_affected(Some(true),&verify,skip_build,skip_verify);
+    assert(all == Ok(true));
+    let unknown = source_affected(Some(false),&build,
+        |key:&String| -> (v:Option<bool>) requires key@ == "Cargo.toml"@ ensures v == None { None },
+        skip_verify);
+    proof {
+        reveal_strlit("unregistered release manifest: ");
+        reveal_strlit("Cargo.toml");
+        reveal_strlit("unregistered release manifest: Cargo.toml");
+        assert("unregistered release manifest: Cargo.toml"@ =~= "unregistered release manifest: "@ + "Cargo.toml"@);
+    }
+    assert(unknown matches Err(e) && e@ == "unregistered release manifest: Cargo.toml"@);
+    let missing = source_affected(Some(false),&verify,skip_build,
+        |key:&String| -> (v:Option<(bool,Option<bool>)>)
+            requires key@ == "check"@ ensures v == None { None });
+    assert(missing matches Err(e) && e@ == "missing verification action"@);
+    let unbound = source_affected(Some(false),&verify,skip_build,
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((true,None)) { Some((true,None)) });
+    assert(unbound matches Err(e) && e@ == "missing verification test binding"@);
+}
+
+fn preview_accepts_either_bound_verification_hit(owner:bool, selected:bool) {
+    use policy::recipe::{Unit,preview::source_affected};
+    let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),
+        asset:"binary".to_string(), needs:Vec::new(), handoff:String::new() };
+    let built = source_affected(Some(false),&build,
+        |_:&String| -> (v:Option<bool>) ensures v == Some(owner) { Some(owner) },
+        |_:&String| -> (v:Option<(bool,Option<bool>)>) requires false { None });
+    assert(built == Ok(owner));
+    let unit = Unit::Verify { id:"smoke".to_string(), operation:"check".to_string(),
+        rust_toolchain:false, needs:Vec::new(), handoff:String::new() };
+    let result = source_affected(Some(false),&unit,
+        |_:&String| -> (v:Option<bool>) requires false { None },
+        |_:&String| -> (v:Option<(bool,Option<bool>)>)
+            ensures v == Some((owner,Some(selected))) { Some((owner,Some(selected))) });
+    assert(result == Ok(owner || selected));
+}
+
 fn preview_unbound_or_changed_inputs_skip_later_reads() {
     use policy::recipe::preview::compare;
     let missing = compare(false,
