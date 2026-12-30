@@ -2109,6 +2109,53 @@ fn event_input_uses_the_original_source_and_never_turns_bytes_into_text() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn build_config_preserves_the_read_error_before_decoding() {
+    use policy::template_build::read_config;
+    let failed = read_config(Err("read".to_string()),
+        |_:Vec<u8>| -> (v:Result<u8,String>) requires false { Ok(0) });
+    assert(failed matches Err((code,e)) && code == 2 && e@ == "read"@);
+    let mut bad = Vec::new();
+    bad.push(123u8);
+    assert(bad@ =~= seq![123u8]);
+    let invalid = read_config(Ok(bad),
+        |bytes:Vec<u8>| -> (v:Result<u8,String>)
+            requires bytes@ == seq![123u8],
+            ensures v matches Err(e) && e@ == "decode"@
+            { Err("decode".to_string()) });
+    assert(invalid matches Err((code,e)) && code == 5 && e@ == "decode"@);
+    let mut good = Vec::new();
+    good.push(123u8);
+    good.push(125u8);
+    assert(good@ =~= seq![123u8,125u8]);
+    let valid = read_config(Ok(good),
+        |bytes:Vec<u8>| -> (v:Result<u8,String>)
+            requires bytes@ == seq![123u8,125u8], ensures v == Ok(7u8)
+            { Ok(7) });
+    assert(valid == Ok(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn build_config_distinguishes_absent_json_and_literal_text() {
+    use policy::template_build::{ConfigField,field};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("a\n \r\n\n");
+        reveal_strlit("\n\n");
+        assert(vstd::string::is_ascii("a\n \r\n\n") && vstd::string::is_ascii("\n\n"));
+        assert("a\n \r\n\n".spec_bytes() =~= seq![97u8,10,32,13,10,10]);
+        assert("\n\n".spec_bytes() =~= seq![10u8,10]);
+    }
+    let missing = field(ConfigField::Missing);
+    assert(missing matches Err((code,e)) && code == 1 && e@.len() == 0);
+    let rendered = field(ConfigField::Json);
+    assert(rendered == Ok(None));
+    let literal = field(ConfigField::Text("a\n \r\n\n"));
+    assert(literal == Ok(Some(("a\n \r\n\n",4usize))));
+    let only_lf = field(ConfigField::Text("\n\n"));
+    assert(only_lf == Ok(Some(("\n\n",0usize))));
+}
+
+#[cfg(verus_keep_ghost)]
 fn config_reads_only_the_selected_commit_and_decodes_only_success(revision:&str, fault:u8)
     requires revision.spec_bytes().len() == 40, delivery::lower_hex(revision.spec_bytes()),
 {

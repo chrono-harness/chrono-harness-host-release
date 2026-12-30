@@ -12668,6 +12668,104 @@ fn binary_template_build_and_receipt_use_the_original_artifact() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn binary_template_configuration_failures_precede_commands_and_receipt_writes() {
+    use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
+    use std::fs;
+    for (input, code, diagnostic) in [
+        (None, 2, std::io::Error::from_raw_os_error(2).to_string()),
+        (
+            Some("{"),
+            5,
+            "EOF while parsing an object at line 1 column 1".into(),
+        ),
+        (Some("{}"), 1, String::new()),
+        (Some(r#"{"build":null,"binary":null}"#), 1, String::new()),
+        (Some(r#"{"build":false,"binary":false}"#), 1, String::new()),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("release.json");
+        let dist = root.path().join("dist");
+        let output = root.path().join("out");
+        if let Some(input) = input {
+            fs::write(&config, input).unwrap();
+        }
+        let mut invoke = |_: &str, _: &[&str], _: bool| panic!("unexpected command");
+        let expected = (code, diagnostic);
+        assert_eq!(
+            build(&config, &dist, "linux", None, &mut invoke),
+            Err(expected.clone())
+        );
+        assert!(dist.is_dir());
+        assert_eq!(
+            build(&config, &dist, "linux", None, &mut invoke),
+            Err((1, std::io::Error::from_raw_os_error(17).to_string()))
+        );
+        fs::write(&output, "previous\n").unwrap();
+        let source = Producer {
+            platform: "linux",
+            key: "linux",
+            id: "12",
+            archive: "hash",
+            run: "5",
+            attempt: "2",
+        };
+        assert_eq!(receipt(&config, &dist, &output, source), Err(expected));
+        assert_eq!(fs::read_to_string(output).unwrap(), "previous\n");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn binary_template_fields_trim_only_terminal_lf_in_each_consumer() {
+    use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
+    use std::fs;
+    for (input, expected) in [
+        (json!("工具\nname \r\n\n"), "工具\nname \r"),
+        (json!("tool \n"), "tool "),
+        (json!("\n\n"), ""),
+        (json!("plain"), "plain"),
+        (json!(true), "true"),
+        (json!(17), "17"),
+        (json!(["a", 2]), r#"["a",2]"#),
+        (json!({"key":"v"}), r#"{"key":"v"}"#),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("release.json");
+        let dist = root.path().join("dist");
+        let output = root.path().join("out");
+        fs::write(&config, json!({"build":input,"binary":input}).to_string()).unwrap();
+        let mut calls = 0;
+        let result = build(&config, &dist, "linux", None, &mut |cmd, args, capture| {
+            calls += 1;
+            assert_eq!(cmd, format!("./{expected}"));
+            assert_eq!(args, ["linux", dist.to_str().unwrap()]);
+            assert!(!capture);
+            Ok((41, vec![]))
+        });
+        assert_eq!(result, Ok(41));
+        assert_eq!(calls, 1);
+        fs::write(dist.join(format!("{expected}-linux")), b"abc").unwrap();
+        let source = Producer {
+            platform: "linux",
+            key: "linux",
+            id: "12",
+            archive: "hash",
+            run: "5",
+            attempt: "2",
+        };
+        receipt(&config, &dist, &output, source).unwrap();
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            concat!(
+                "linux={\"id\":\"12\",\"archive\":\"hash\",",
+                "\"file\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"run\":\"5\",\"attempt\":\"2\"}\n"
+            )
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn script_build_leaves_destination_to_cp_and_preserves_raw_arguments() {
     use chrono_host_release::verified_recipe::template_build::host::script_build;
     use std::ffi::OsStr;
