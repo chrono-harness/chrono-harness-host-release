@@ -6556,6 +6556,33 @@ fn deadline_uses_the_tighter_limit_and_original_fraction() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn command_text_preserves_the_first_failure_and_decodes_only_success() {
+    use policy::execution::{command_text, execution_path, required_binding};
+    let failed = command_text(Err("spawn failed".to_string()),
+        |_:Vec<u8>| -> (r:Result<String,String>) requires false { Ok(String::new()) });
+    assert(failed matches Err(e) && e@ == "spawn failed"@);
+    let bytes = vec![255u8];
+    assert(bytes@ =~= seq![255u8]);
+    let invalid = command_text(Ok(bytes),
+        |v:Vec<u8>| -> (r:Result<String,String>)
+            requires v@ == seq![255u8],
+            ensures r matches Err(e) && e@ == "invalid UTF-8"@,
+        { Err("invalid UTF-8".to_string()) });
+    assert(invalid matches Err(e) && e@ == "invalid UTF-8"@);
+    let missing = required_binding(None, "RUN");
+    let empty = required_binding(Some(""), "RUN");
+    let spaces = required_binding(Some(" "), "RUN");
+    proof { reveal_strlit(""); reveal_strlit(" "); }
+    assert(missing is Err && empty is Err && missing.unwrap_err()@ == empty.unwrap_err()@);
+    assert(spaces == Ok(" "));
+    assert(missing matches Err(e) && e@ == "E_RELEASE_EXECUTION: missing original "@ + "RUN"@ + " binding"@);
+    let path = execution_path(Some(""));
+    let bad = execution_path(None);
+    assert(path matches Ok(s) && s@ == ""@);
+    assert(bad matches Err(e) && e@ == "E_RELEASE_EXECUTION: non UTF-8 execution path"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn no_launch_after_expiry_or_preparation_failure() {
     use policy::execution::{launch,Budget};
     let args = ["tool".to_string(),"flag".to_string(),"two words".to_string()];

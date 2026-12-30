@@ -1836,6 +1836,46 @@ pub fn unit_completion(
     UnitCompletion { failure, platform_span }
 }
 
+/// Only successful commands supply bytes for decoding. Transport errors and
+/// child diagnostics retain their original text.
+pub fn command_text<F>(output: Result<Vec<u8>, String>, decode: F) -> (out: Result<String, String>)
+    where F: FnOnce(Vec<u8>) -> Result<String, String>,
+    requires output is Ok ==> decode.requires((output.unwrap(),)),
+    ensures match output {
+        Err(e) => out == Err(e),
+        Ok(bytes) => decode.ensures((bytes,), out),
+    },
+{
+    decode(output?)
+}
+
+pub(crate) fn required_binding<'a>(value: Option<&'a str>, name: &str) -> (out: Result<&'a str, String>)
+    ensures match value {
+        Some(text) if text@.len() > 0 => out == Ok(text),
+        _ => out is Err && out.unwrap_err()@ == "E_RELEASE_EXECUTION: missing original "@ + name@ + " binding"@,
+    },
+{
+    if let Some(text) = value {
+        if !text.is_empty() { return Ok(text); }
+    }
+    let mut message = "E_RELEASE_EXECUTION: missing original ".to_string();
+    message.push_str(name);
+    message.push_str(" binding");
+    Err(message)
+}
+
+pub(crate) fn execution_path(value: Option<&str>) -> (out: Result<String, String>)
+    ensures match value {
+        Some(text) => out is Ok && out.unwrap()@ == text@,
+        None => out is Err && out.unwrap_err()@ == "E_RELEASE_EXECUTION: non UTF-8 execution path"@,
+    },
+{
+    match value {
+        Some(text) => Ok(text.to_string()),
+        None => Err("E_RELEASE_EXECUTION: non UTF-8 execution path".to_string()),
+    }
+}
+
 /// An observation error takes precedence over conversion to the receipt width.
 pub(crate) fn receipt_timestamp(observed: Result<u128, String>) -> (out: Result<u64, String>)
     ensures match observed {
@@ -1923,21 +1963,18 @@ fn timestamp() -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 178716992687262180dc3414aa40e0fb0de81e11cd35b63d4145f50989663c15 Convert OS environment and path values to receipt text.
+// verus-boundary beeb03dc8f797b3269aa16c3220298bf302e2f85db4d2f31fc55435eda123bfd Convert OS environment and path values to receipt text.
 fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
-    environment
+    let value = environment
         .get(std::ffi::OsStr::new(name))
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| error(format!("missing original {name} binding")))
+        .and_then(|s| s.to_str());
+    required_binding(value, name)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4965e9c16156f59594c7a8c4dcc0b0d193753bd3559b68191734ce70ecff8714 Convert OS environment and path values to receipt text.
+// verus-boundary 971d12c06fffb0ccfefb0ed135d64764d5a0fb11758d01b28ef96157b7933f29 Convert OS environment and path values to receipt text.
 fn path_text(path: &Path) -> Result<String, String> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| error("non UTF-8 execution path"))
+    execution_path(path.to_str())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2267,11 +2304,13 @@ impl<'a> Execution<'a> {
         self.run(phase, argv, None)
     }
 
-    // verus-boundary 0dcd3e380befa45b29bb4993fa8afcbc9b959c7b1e4bcb53bcaefd8922bbfe6f Run the configured process and retain the actual command, streams and exit.
+    // verus-boundary 7126d77a5ff837806a8576118e10ce120f752e1ff51cde6fe35c0292ece7bffa Run the configured process and retain the actual command, streams and exit.
     fn text_run(&mut self, phase: &str, argv: Vec<String>) -> Result<String, String> {
-        String::from_utf8(self.run(phase, argv, None)?)
-            .map(|s| s.trim().to_owned())
-            .map_err(error)
+        command_text(self.run(phase, argv, None), |bytes| {
+            String::from_utf8(bytes)
+                .map(|s| s.trim().to_owned())
+                .map_err(error)
+        })
     }
 
     // verus-boundary 17952c165909eddc9924e54345052594771e3e53f9e4168310d779fb903574cc Obtain the actual Git, host, compiler and workflow observations for the receipt.
