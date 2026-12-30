@@ -78,3 +78,23 @@ fn release_receipt_write_failure_preserves_the_original_exit_or_fails_success() 
 #[cfg(verus_keep_ghost)]
 #[path = "failure_case.rs"]
 pub(crate) mod failure_case;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn failed_commands_skip_decoding_and_success_keeps_invalid_bytes_until_decode() {
+    use chrono_host_release::execution::command_text;
+    for message in ["spawn failed", "exit 9", "signal 15"] {
+        let result = command_text(Err(message.into()), |_| panic!("decoded a failed command"));
+        assert_eq!(result.unwrap_err(), message);
+    }
+    let result = command_text(Ok(vec![0xff]), |bytes| {
+        assert_eq!(bytes, [0xff]);
+        Err("invalid UTF-8".into())
+    });
+    assert_eq!(result.unwrap_err(), "invalid UTF-8");
+    let result = command_text(Ok(b"\t rustc 1.100.1 \n".to_vec()), |bytes| {
+        assert_eq!(bytes, b"\t rustc 1.100.1 \n");
+        Ok("rustc 1.100.1".into())
+    });
+    assert_eq!(result.unwrap(), "rustc 1.100.1");
+}
