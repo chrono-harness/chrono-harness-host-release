@@ -3010,6 +3010,54 @@ fn template_landing_binds_both_jobs_to_the_wrapper_attempt_and_the_selected_sha(
 }
 
 #[test]
+fn process_receipt_binds_each_stream_and_preserves_the_original_signal() {
+    use chrono_host_release::process::{CapturedProcess, CapturedStream};
+    let mut child = CapturedProcess {
+        pid: 41,
+        argv: vec!["tool".into(), "two words".into()],
+        cwd: "/fixed/root".into(),
+        started_ns: 51,
+        finished_ns: Some(72),
+        duration_seconds: 0.25,
+        child_exit: Some(-9),
+        stdout: CapturedStream {
+            bytes: b"abc".to_vec(),
+            path: None,
+            failures: vec!["retention: first".into(), "retention: second".into()],
+            complete: true,
+        },
+        stderr: CapturedStream {
+            bytes: vec![],
+            path: Some("processes/4.stderr".into()),
+            failures: vec![],
+            complete: true,
+        },
+        failures: vec![],
+        observation: json!({"launcher_pid":30,"exit_signal":9,"engine_exit_code":137}),
+    };
+    let mut expected = json!({
+        "phase":"verify","operation":"lint","argv":["tool","two words"],"cwd":"/fixed/root",
+        "pid":41,"started_ns":51,"finished_ns":72,"exit_code":-9,
+        "stdout":{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "status":"unavailable","error":"retention: first; retention: second","bytes":[97,98,99]},
+        "stderr":{"size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "path":"processes/4.stderr"},
+        "observation":{"launcher_pid":30,"exit_signal":9,"engine_exit_code":137}
+    });
+    assert_eq!(child.receipt("verify", Some("lint")), expected);
+    assert_eq!(child.exit_code(), 137);
+    child.stdout.complete = false;
+    child.finished_ns = None;
+    child.child_exit = None;
+    expected["stdout"]["status"] = json!("incomplete");
+    expected["finished_ns"] = Value::Null;
+    expected["exit_code"] = Value::Null;
+    expected["operation"] = Value::Null;
+    assert_eq!(child.receipt("verify", None), expected);
+    assert_eq!(child.exit_code(), 2);
+}
+
+#[test]
 fn incomplete_output_keeps_observed_bytes_and_prevents_a_successful_unit() {
     use chrono_host_release::process::{CapturedProcess, CapturedStream};
     let incomplete = CapturedStream {

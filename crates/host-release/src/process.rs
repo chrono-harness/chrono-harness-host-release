@@ -89,6 +89,16 @@ pub fn stream_failed(complete: bool, failures: usize) -> (failed: bool)
     ensures failed == (!complete || failures > 0),
 { !complete || failures > 0 }
 
+/// Incomplete reads take precedence over a failed attempt to retain the bytes.
+pub(crate) fn stream_status(complete: bool, retained: bool) -> (status: Option<&'static str>)
+    ensures status == if !complete { Some("incomplete") }
+        else if !retained { Some("unavailable") } else { None },
+{
+    if !complete { Some("incomplete") }
+    else if !retained { Some("unavailable") }
+    else { None }
+}
+
 }
 
 #[cfg(verus_keep_ghost)]
@@ -116,7 +126,7 @@ pub struct CapturedStream {
 #[cfg(not(verus_keep_ghost))]
 impl CapturedStream {
     /// 路径只引用实际写成的文件；保留失败时继续提供已观察的原字节。
-    // verus-boundary a6c668157eba11368d9263b84f086c3126a71a216a71f15cfd4d7809e1e6186c Serialize the captured command and streams into receipt JSON.
+    // verus-boundary 126fdd62dde783771792751e6e9f081c6cc19b5db2d2b954c4deaaadf8290549 Serialize the retained path or original bytes, diagnostics and verified stream status.
     pub fn receipt(&self) -> Value {
         let mut value = json!({
             "size": self.bytes.len(),
@@ -125,12 +135,11 @@ impl CapturedStream {
         if let Some(path) = &self.path {
             value["path"] = json!(path);
         } else {
-            value["status"] = json!("unavailable");
             value["error"] = json!(self.failures.join("; "));
             value["bytes"] = json!(self.bytes);
         }
-        if !self.complete {
-            value["status"] = json!("incomplete");
+        if let Some(status) = stream_status(self.complete, self.path.is_some()) {
+            value["status"] = json!(status);
         }
         value
     }
