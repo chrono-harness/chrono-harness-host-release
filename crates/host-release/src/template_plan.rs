@@ -2500,7 +2500,7 @@ pub mod host {
                 .map_err(Failure::native)
         }
 
-        // verus-boundary 5f1f8bc62554322770d89bed9e4fa7b2233219933939a4e19abf717d7cf82b13 Render sorted plan JSON and workflow outputs.
+        // verus-boundary 799c3d045031ff93375485982983b7da26a6e5a382d2efb00ed36423b6c3dfdb Render sorted plan JSON and workflow outputs.
         fn write_to(
             &self,
             mut stdout: impl Write,
@@ -2524,7 +2524,7 @@ pub mod host {
                     .create(true)
                     .append(true)
                     .open(&path)
-                    .map_err(|e| Failure::io(e, &path))?,
+                    .map_err(|e| Failure::io(e, &path).at("plan.open_output"))?,
             );
             for (key, value) in &self.0 {
                 writeln!(output, "{key}={value}").map_err(|e| e.to_string())?;

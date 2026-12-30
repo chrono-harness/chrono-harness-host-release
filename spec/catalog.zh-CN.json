@@ -54,7 +54,7 @@
         "模板生产者从 dev 派发正式晋升时只提交自己的公开预览标签。发布器核对本仓预览、同源提交及成功 CI、版本、资产摘要和 main 快进，重放沿用已核验版本。使用方自行决定是否升级。",
         "实际 Release 可查到对应标签、源码及资产，并通过真实安装。已有公开版本只有源码、版本和资产全部一致时方可复用，冲突明确失败。"
       ],
-      "details": "当前平台期限计入本轮恢复、核验、构建、验证与组包的实际时间。沿用的原执行保留原起止和退出状态，按其原运行时限验收。",
+      "details": "当前平台期限计入本轮恢复、核验、构建、验证与组包的实际时间。沿用的原执行保留原起止和退出状态，按其原运行时限验收。 模板计划器先打印计划，再追加工作流输出。诊断回执以 plan.output_variable 标识缺少 GITHUB_OUTPUT，仅在打开文件失败时标记 plan.open_output。错误内容、双流和退出码保持原样。使用方仍可读取原错误消息。需要显示恢复的位置时，采用修复版并确保自定义源码表包含这一既有位置。",
       "requires": []
     },
     {
@@ -98,6 +98,13 @@
         "https://github.com/chrono-harness/chrono-harness-host-release/pull/466",
         "https://github.com/chrono-harness/chrono-harness-host-release/actions/runs/52097177531"
       ]
+    },
+    {
+      "requirement": "host-release/publish-from-landing",
+      "tag": "v0.2.5",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-release/issues/487"]
     }
   ]
 }
