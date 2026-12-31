@@ -366,6 +366,10 @@ pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, p
     publish(values.0, values.1, values.2, names)
 }
 
+pub(crate) open spec fn self_release_publishing(operation: &str) -> bool {
+    operation@ == "publish-self-release"@
+}
+
 /// Select the actual self-release continuation before reading its inputs.
 pub(crate) fn self_release_from_environment<R, S, P>(
     operation: &str, read: R, stage: S, publish: P,
@@ -374,20 +378,20 @@ pub(crate) fn self_release_from_environment<R, S, P>(
         S: FnOnce(String, String, String) -> Result<i32, String>,
         P: FnOnce(String, String, String) -> Result<i32, String>,
     requires
-        release_environment_ready(release_keys(operation@ == "publish-self-release"@), read),
+        release_environment_ready(release_keys(self_release_publishing(operation)), read),
         forall|values: ReleaseValues| #[trigger]
-            release_environment_values(release_keys(operation@ == "publish-self-release"@), read, values)
-            ==> if operation@ == "publish-self-release"@ {
+            release_environment_values(release_keys(self_release_publishing(operation)), read, values)
+            ==> if self_release_publishing(operation) {
                 publish.requires((values.0, values.1, values.2))
             } else {
                 stage.requires((values.0, values.1, values.2))
             },
     ensures
         (out matches Err(e) && release_environment_error(
-            release_keys(operation@ == "publish-self-release"@), read, e))
+            release_keys(self_release_publishing(operation)), read, e))
         || exists|values: ReleaseValues| #[trigger]
-            release_environment_values(release_keys(operation@ == "publish-self-release"@), read, values)
-            && if operation@ == "publish-self-release"@ {
+            release_environment_values(release_keys(self_release_publishing(operation)), read, values)
+            && if self_release_publishing(operation) {
                 publish.ensures((values.0, values.1, values.2), out)
             } else {
                 stage.ensures((values.0, values.1, values.2), out)
