@@ -12773,6 +12773,50 @@ fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
         17
     );
     assert_eq!(bind(&sha, &mut |_, _, _| Ok((0, b"wrong\n".to_vec()))), 1);
+
+    // Exercise the real adapter. Only rev-parse stdout is captured.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "git");
+    let run = |calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(
+            root,
+            "bind-template-source",
+            &[],
+            b"",
+            &[("SOURCE_SHA", &sha)],
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        out
+    };
+    let ancestor = json!({
+        "program":"git","args":["merge-base","--is-ancestor",sha,"HEAD"],
+        "stdout":"ancestor\n","stderr":"ancestor diagnostic\n"
+    });
+    let out = run(&[
+        ancestor.clone(),
+        json!({"program":"git","args":["checkout","--detach",sha],
+            "stdout":"checkout\n","stderr":"checkout diagnostic\n"}),
+        json!({"program":"git","args":["rev-parse","HEAD"],
+            "stdout":format!("{sha}\n\n"),"stderr":"head diagnostic\n","exit":73}),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"ancestor\ncheckout\n");
+    assert_eq!(
+        out.stderr,
+        b"ancestor diagnostic\ncheckout diagnostic\nhead diagnostic\n"
+    );
+    let mut interrupted = ancestor;
+    interrupted["abort"] = json!(true);
+    let out = run(&[interrupted]);
+    assert_eq!(out.status.code(), Some(134), "{out:?}");
+    assert_eq!(out.stdout, b"ancestor\n");
+    assert_eq!(out.stderr, b"ancestor diagnostic\n");
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -14489,6 +14533,40 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     assert_eq!(out.stdout, b"published\n");
     assert_eq!(out.stderr, b"checked\n");
     assert_eq!(fs::read(&manifest).unwrap(), b"ordered\n");
+
+    // The substitutes terminate themselves after writing the original streams.
+    let interrupted = |calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = command(&["chrono-tool"])
+            .envs(env)
+            .env("PRERELEASE", "false")
+            .output()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        assert_eq!(out.status.code(), Some(134), "{out:?}");
+        out
+    };
+    let out = interrupted(&[
+        json!({"program":"sha256sum","args":["chrono-tool"],"abort":true,
+        "stdout":"partial\n","stderr":"checksum interrupted\n"}),
+    ]);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"checksum interrupted\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+    let out = interrupted(&[
+        json!({"program":"sha256sum","args":["chrono-tool"],"stdout":"complete\n"}),
+        json!({"program":"gh","args":["release","create","v2","--repo","org/project",
+            "--verify-tag","--title","v2","--generate-notes","--prerelease=false",
+            "chrono-tool","SHA256SUMS"],"abort":true,
+            "stdout":"release output\n","stderr":"release interrupted\n"}),
+    ]);
+    assert_eq!(out.stdout, b"release output\n");
+    assert_eq!(out.stderr, b"release interrupted\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"complete\n");
 }
 
 #[cfg(not(verus_keep_ghost))]

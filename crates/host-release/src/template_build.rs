@@ -1,5 +1,9 @@
 //! Build steps shared by binary release workflows. GitHub supplies the job environment.
 use super::delivery;
+#[cfg(verus_keep_ghost)]
+use super::process::child_status;
+#[cfg(not(verus_keep_ghost))]
+use crate::process::child_status;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -151,6 +155,71 @@ pub fn launch_error_status(missing: bool) -> (status: i32)
     ensures status == if missing { 127i32 } else { 126i32 },
 {
     if missing { 127 } else { 126 }
+}
+
+/// Unix reports a normal exit or a signal. Preserve the original fallback
+/// when neither is available, and give an explicit status precedence.
+pub(crate) open spec fn build_exit(code: Option<i32>, signal: Option<i32>) -> i32 {
+    if code is Some { code.unwrap() }
+    else if signal is Some { (128 + signal.unwrap()) as i32 }
+    else { 128 }
+}
+
+pub(crate) open spec fn valid_exit(code: Option<i32>, signal: Option<i32>) -> bool {
+    (code matches Some(n) ==> 0 <= n <= 255)
+        && (signal matches Some(s) ==> 1 <= s <= 127)
+}
+
+pub(crate) fn build_status(code: Option<i32>, signal: Option<i32>) -> (out: i32)
+    requires valid_exit(code, signal),
+    ensures out == build_exit(code, signal), 0 <= out <= 255,
+{
+    let child = match code {
+        Some(n) => child_status(None, n),
+        None => match signal {
+            Some(s) => child_status(Some(s), -1),
+            None => return 128,
+        },
+    };
+    super::result_exit(child, false)
+}
+
+/// Pass the same prepared command to exactly one operation. Inherited
+/// stdout stays live and contributes no captured bytes to the caller.
+pub(crate) fn invoke_command<T, E, C, I>(command: T, capture: bool, collect: C, inherit: I)
+    -> (out: Result<(i32, Vec<u8>), E>)
+    where C: FnOnce(T) -> Result<(Option<i32>, Option<i32>, Vec<u8>), E>,
+          I: FnOnce(T) -> Result<(Option<i32>, Option<i32>), E>,
+    requires
+        capture ==> collect.requires((command,)),
+        !capture ==> inherit.requires((command,)),
+        forall|code: Option<i32>, signal: Option<i32>, bytes: Vec<u8>| capture
+            && #[trigger] collect.ensures((command,), Ok((code, signal, bytes)))
+            ==> valid_exit(code, signal),
+        forall|code: Option<i32>, signal: Option<i32>| !capture
+            && #[trigger] inherit.ensures((command,), Ok((code, signal)))
+            ==> valid_exit(code, signal),
+    ensures
+        if capture {
+            (out matches Err(e) && collect.ensures((command,), Err(e)))
+            || exists|code: Option<i32>, signal: Option<i32>, bytes: Vec<u8>|
+                #[trigger] collect.ensures((command,), Ok((code, signal, bytes)))
+                && out == Ok((build_exit(code, signal), bytes))
+        } else {
+            (out matches Err(e) && inherit.ensures((command,), Err(e)))
+            || exists|code: Option<i32>, signal: Option<i32>|
+                #[trigger] inherit.ensures((command,), Ok((code, signal)))
+                && out matches Ok((status, bytes)) && status == build_exit(code, signal)
+                && bytes@.len() == 0
+        },
+{
+    if capture {
+        let (code, signal, bytes) = collect(command)?;
+        Ok((build_status(code, signal), bytes))
+    } else {
+        let (code, signal) = inherit(command)?;
+        Ok((build_status(code, signal), Vec::new()))
+    }
 }
 
 /// Read the workflow inputs in order. Only the complete prefix can dispatch
@@ -377,25 +446,25 @@ pub mod host {
     /// Only rev-parse stdout is captured. Both output streams of the host build remain live.
     pub type Invoke<'a> = dyn FnMut(&str, &[&str], bool) -> io::Result<(i32, Vec<u8>)> + 'a;
 
-    // verus-boundary 0bfd199b786350e3871b08682230ef44944ee7c25b30ff097c2ec6727b303719 Execute the build process with its arguments and capture native output.
+    // verus-boundary afe40bf220d2dd6c30f36fd06356b845a4f60ae7f103cb676ea4dffb257547e5 Supply the prepared process and raw exit, signal and captured stdout observations to invoke_command.
     fn invoke(program: &str, args: &[&str], capture: bool) -> io::Result<(i32, Vec<u8>)> {
         let mut command = Command::new(program);
         command.args(args);
-        let (status, stdout) = if capture {
-            let output = command
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .output()?;
-            (output.status, output.stdout)
-        } else {
-            (command.status()?, Vec::new())
-        };
-        Ok((
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-            stdout,
-        ))
+        super::invoke_command(
+            command,
+            capture,
+            |mut command| {
+                let output = command
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .output()?;
+                Ok((output.status.code(), output.status.signal(), output.stdout))
+            },
+            |mut command| {
+                let status = command.status()?;
+                Ok((status.code(), status.signal()))
+            },
+        )
     }
 
     // verus-boundary 847f80a93ec7cc358ef739b2bd380c8fc83a64653db67eceeef0511e5cda1ab3 Execute the build process with its arguments and capture native output.
@@ -512,7 +581,7 @@ pub mod host {
         })
     }
 
-    // verus-boundary 5aa44ab72b92d7a296c4ed02efa7d7ba3dc3a1d20c38d6805c4dfe89031dd9e8 Supply workflow values and native checksum and release commands to publish_from_environment.
+    // verus-boundary 7596f6ba8d62e909a27d5a8aa4792bb03b01d19288724e356e09546949726fb1 Supply workflow values and native checksum and release commands to publish_from_environment.
     pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
         super::publish_from_environment(names, env, |repo, tag, preview, names| {
@@ -524,9 +593,7 @@ pub mod host {
                 Path::new("."),
                 &mut |args, file| {
                     let status = Command::new("sha256sum").args(args).stdout(file).status()?;
-                    Ok(status
-                        .code()
-                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+                    Ok(super::build_status(status.code(), status.signal()))
                 },
                 &mut invoke,
             )

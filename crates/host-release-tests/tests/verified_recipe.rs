@@ -4125,6 +4125,37 @@ fn receipt_stream_status_distinguishes_retention_from_incomplete_capture() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn build_command_preserves_the_selected_observation(capture: bool, failed: bool, signal: i32, code: i32)
+    requires 1 <= signal <= 127, 0 <= code <= 255,
+{
+    use policy::template_build::{build_status, invoke_command};
+    assert(build_status(Some(code), None) == code);
+    assert(build_status(None, Some(signal)) == 128 + signal);
+    assert(build_status(None, None) == 128);
+    let reply = invoke_command(7u8, capture,
+        |command: u8| -> (r: Result<(Option<i32>, Option<i32>, Vec<u8>), u8>)
+            requires capture, command == 7,
+            ensures if failed { r == Err(11u8) } else {
+                r matches Ok((exit, sig, bytes)) && exit == None && sig == Some(signal)
+                    && bytes@ == seq![65u8]
+            }
+        {
+            if failed { Err(11) } else { Ok((None, Some(signal), vec![65u8])) }
+        },
+        |command: u8| -> (r: Result<(Option<i32>, Option<i32>), u8>)
+            requires !capture, command == 7,
+            ensures r == if failed { Err(12u8) } else { Ok((Some(code), None)) }
+        { if failed { Err(12) } else { Ok((Some(code), None)) } });
+    if failed {
+        assert(reply == Err(if capture { 11u8 } else { 12u8 }));
+    } else if capture {
+        assert(reply matches Ok((status, bytes)) && status == 128 + signal && bytes@ == seq![65u8]);
+    } else {
+        assert(reply matches Ok((status, bytes)) && status == code && bytes@.len() == 0);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn release_unit_keeps_real_exit_and_requires_complete_streams(signal: i32, code: i32)
     requires 1 <= signal <= 127, 0 <= code <= 255,
 {

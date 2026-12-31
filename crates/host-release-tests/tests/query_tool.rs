@@ -42,7 +42,7 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     assert!(input.is_empty());
     let program = env::current_exe().unwrap();
     let program = program.file_name().unwrap().to_str().unwrap();
-    assert!(matches!(program, "git" | "gh"));
+    assert!(matches!(program, "git" | "gh" | "sha256sum"));
     let directory = if args.first().is_some_and(|arg| arg == "-C") {
         let dir = Path::new(&args[1]).canonicalize().unwrap();
         assert!(dir.is_dir());
@@ -66,6 +66,12 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     }
     print!("{}", reply["stdout"].as_str().unwrap());
     eprint!("{}", reply["stderr"].as_str().unwrap_or_default());
+    if reply["abort"] == true {
+        assert!(reply["exit"].is_null());
+        std::io::stdout().flush().unwrap();
+        std::io::stderr().flush().unwrap();
+        std::process::abort();
+    }
     ExitCode::from(reply["exit"].as_u64().unwrap_or(0) as u8)
 }
 
