@@ -1078,6 +1078,19 @@ pub(crate) fn merge_method(method: Option<&str>) -> (ok: bool)
         && matches!(bytes[4], b'e' | b'E')
 }
 
+/// The planner may lack permission to write, and the default API has no writer.
+pub(crate) fn merge_permission<T>(grant: Option<T>) -> (out: Result<T, &'static str>)
+    ensures out == match grant {
+        Some(value) => Ok(value),
+        None => Err("the checked PR has not merged"),
+    },
+{
+    match grant {
+        Some(value) => Ok(value),
+        None => Err("the checked PR has not merged"),
+    }
+}
+
 /// Closed PRs are ignored even for the read-only planner. A merged PR never needs a write.
 pub(crate) fn checked_pr_action(number: Option<u64>, expected: u64, identity: bool,
     merged: Option<bool>, state: Option<&str>, may_merge: bool, draft: Option<bool>,
@@ -1097,10 +1110,10 @@ pub(crate) fn checked_pr_action(number: Option<u64>, expected: u64, identity: bo
     }
     if merged == Some(true) { return Ok(CheckedPr::Read); }
     if text_fields(&[(state, "closed")]) { return Ok(CheckedPr::Ignore); }
-    if !may_merge { return Err("the checked PR has not merged"); }
+    let action = merge_permission(if may_merge { Some(CheckedPr::Merge) } else { None })?;
     if merge_allowed(text_fields(&[(state, "open")]), draft == Some(true), fork == Some(true),
         text_fields(&[(enabled, "github-actions[bot]")]), merge_method(method)) {
-        Ok(CheckedPr::Merge)
+        Ok(action)
     } else {
         Err("checked PR has no authorized native auto-merge; inspect and rerun this check")
     }
@@ -1228,6 +1241,28 @@ pub(crate) fn requested_attempt<'a>(id: Option<u64>, attempt: Option<u64>, run: 
             assert(i == 0 || i == 1);
         }
         Err(mismatch)
+    }
+}
+
+/// Read one attempt and return the same response only when both observed keys match.
+pub(crate) fn read_checked_attempt<'a, T, F>(
+    repo: &'a str, run: u64, attempt: u64, mismatch: &str, read: F,
+) -> (out: Result<T, String>)
+    where F: FnOnce(&'a str, u64, u64) -> Result<(T, Option<u64>, Option<u64>), String>,
+    requires read.requires((repo, run, attempt)),
+    ensures
+        (out matches Err(e) && read.ensures((repo, run, attempt), Err(e)))
+        || exists|row: (T, Option<u64>, Option<u64>)|
+            #[trigger] read.ensures((repo, run, attempt), Ok(row)) &&
+            if row.1 == Some(run) && row.2 == Some(attempt) { out == Ok(row.0) }
+            else { out matches Err(e) && e@ == mismatch@ },
+{
+    let response = read(repo, run, attempt);
+    assert(read.ensures((repo, run, attempt), response));
+    let (value, id, number) = response?;
+    match requested_attempt(id, number, run, attempt, mismatch) {
+        Ok(()) => Ok(value),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -2211,14 +2246,14 @@ pub mod host {
 
     pub trait LandingApi {
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String>;
-        // verus-boundary ef707f363adc5b3bbdae2bb95004a00bb76250579dbff3a90c5eb813ddb5ad0f Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary e978fd2a1ea78ad892712c2867f9a1241b9fb5e814fb5b61bb143144ead7dc76 Bridge the verified read-only refusal to the public GitHub merge reply type.
         fn merge(
             &mut self,
             _repo: &str,
             _number: u64,
             _head: &str,
         ) -> Result<Option<String>, String> {
-            Err("the checked PR has not merged".into())
+            super::merge_permission(None).map_err(str::to_owned)
         }
         // verus-boundary d2c45ad7bca8dcbd99f692f2c7f1fc9d46ec2502f4005638a78cd455bedde8b4 Request and decode GitHub data or pagination for the plan.
         fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
@@ -2238,7 +2273,7 @@ pub mod host {
         fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
             self.checked_attempt(repo, run, attempt, "different run or attempt")
         }
-        // verus-boundary b97055d74639bf2396670f84d4e623a7430184f5b990075997de3ac632766155 Read the requested GitHub attempt and pass both observed identifiers to requested_attempt.
+        // verus-boundary 34baf5ac7dda7b783b9be3d605db47b4d14d6ce3cf2c63b02e10f7fb01ac4340 Supply one GitHub reply and project its two identifiers for read_checked_attempt.
         fn checked_attempt(
             &mut self,
             repo: &str,
@@ -2246,15 +2281,12 @@ pub mod host {
             attempt: u64,
             mismatch: &str,
         ) -> Result<Value, String> {
-            let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
-            super::requested_attempt(
-                result["id"].as_u64(),
-                result["run_attempt"].as_u64(),
-                run,
-                attempt,
-                mismatch,
-            )?;
-            Ok(result)
+            super::read_checked_attempt(repo, run, attempt, mismatch, |repo, run, attempt| {
+                let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
+                let id = result["id"].as_u64();
+                let number = result["run_attempt"].as_u64();
+                Ok((result, id, number))
+            })
         }
         // verus-boundary dbf16bf052cd0a978a03c479ecbd44f3929e399e704dfc3ea6ec5db96b08a49e Supply PR and commit fields to merge_detail and bound_parents and serialize the selected parents.
         fn verified_merge(

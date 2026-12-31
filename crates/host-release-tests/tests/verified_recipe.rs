@@ -3363,6 +3363,15 @@ fn checked_pr_binds_the_workflow_branch_and_head(sha: &[u8], branch: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_missing_merge_grant_rejects_without_a_commit() {
+    use policy::template_plan::merge_permission;
+    let denied = merge_permission::<Option<String>>(None);
+    let granted = merge_permission(Some(7u64));
+    assert(denied == Err("the checked PR has not merged"));
+    assert(granted == Ok(7u64));
+}
+
+#[cfg(verus_keep_ghost)]
 fn checked_pr_respects_read_only_and_closed_before_write() {
     use policy::template_plan::{checked_pr_action, CheckedPr};
     broadcast use vstd::string::is_ascii_spec_bytes;
@@ -3415,6 +3424,35 @@ fn codeql_association_is_unique_even_for_a_late_match() {
     assert(!tail.ensures((99usize,), false));
     assert(!tail.ensures((100usize,), false));
     assert(two matches Err(e) && e@ == "ambiguous landed dependency pull request"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn attempt_read_preserves_the_first_error_and_the_original_value() {
+    use policy::template_plan::read_checked_attempt;
+    let failed = read_checked_attempt("repo", 771, 2, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 771, attempt == 2,
+            ensures r matches Err(e) && e@ == "read failed"@
+        { Err("read failed".to_string()) });
+    assert(failed matches Err(e) && e@ == "read failed"@);
+    let exact = read_checked_attempt("repo", 912, 3, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 912, attempt == 3,
+            ensures r == Ok((7u8, Some(912u64), Some(3u64)))
+        { Ok((7u8, Some(912), Some(3))) });
+    assert(exact == Ok(7u8));
+    let missing = read_checked_attempt("repo", 771, 2, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 771, attempt == 2,
+            ensures r == Ok((7u8, None, Some(2u64)))
+        { Ok((7u8, None, Some(2))) });
+    assert(missing matches Err(e) && e@ == "different run or attempt"@);
+    let changed = read_checked_attempt("repo", 2, 1, "unexpected CodeQL run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 2, attempt == 1,
+            ensures r == Ok((7u8, Some(2u64), Some(3u64)))
+        { Ok((7u8, Some(2), Some(3))) });
+    assert(changed matches Err(e) && e@ == "unexpected CodeQL run or attempt"@);
 }
 
 #[cfg(verus_keep_ghost)]
