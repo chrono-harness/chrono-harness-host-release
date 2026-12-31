@@ -3427,6 +3427,35 @@ fn codeql_association_is_unique_even_for_a_late_match() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn attempt_read_preserves_the_first_error_and_the_original_value() {
+    use policy::template_plan::read_checked_attempt;
+    let failed = read_checked_attempt("repo", 771, 2, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 771, attempt == 2,
+            ensures r matches Err(e) && e@ == "read failed"@
+        { Err("read failed".to_string()) });
+    assert(failed matches Err(e) && e@ == "read failed"@);
+    let exact = read_checked_attempt("repo", 912, 3, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 912, attempt == 3,
+            ensures r == Ok((7u8, Some(912u64), Some(3u64)))
+        { Ok((7u8, Some(912), Some(3))) });
+    assert(exact == Ok(7u8));
+    let missing = read_checked_attempt("repo", 771, 2, "different run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 771, attempt == 2,
+            ensures r == Ok((7u8, None, Some(2u64)))
+        { Ok((7u8, None, Some(2))) });
+    assert(missing matches Err(e) && e@ == "different run or attempt"@);
+    let changed = read_checked_attempt("repo", 2, 1, "unexpected CodeQL run or attempt",
+        |repo: &str, run: u64, attempt: u64| -> (r: Result<(u8, Option<u64>, Option<u64>), String>)
+            requires repo == "repo", run == 2, attempt == 1,
+            ensures r == Ok((7u8, Some(2u64), Some(3u64)))
+        { Ok((7u8, Some(2), Some(3))) });
+    assert(changed matches Err(e) && e@ == "unexpected CodeQL run or attempt"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn codeql_run_and_pr_detail_keep_the_same_landing(sha: &[u8])
     requires sha.len() == 40 && delivery::lower_hex(sha@),
 {

@@ -1244,6 +1244,28 @@ pub(crate) fn requested_attempt<'a>(id: Option<u64>, attempt: Option<u64>, run: 
     }
 }
 
+/// Read one attempt and return the same response only when both observed keys match.
+pub(crate) fn read_checked_attempt<'a, T, F>(
+    repo: &'a str, run: u64, attempt: u64, mismatch: &str, read: F,
+) -> (out: Result<T, String>)
+    where F: FnOnce(&'a str, u64, u64) -> Result<(T, Option<u64>, Option<u64>), String>,
+    requires read.requires((repo, run, attempt)),
+    ensures
+        (out matches Err(e) && read.ensures((repo, run, attempt), Err(e)))
+        || exists|row: (T, Option<u64>, Option<u64>)|
+            #[trigger] read.ensures((repo, run, attempt), Ok(row)) &&
+            if row.1 == Some(run) && row.2 == Some(attempt) { out == Ok(row.0) }
+            else { out matches Err(e) && e@ == mismatch@ },
+{
+    let response = read(repo, run, attempt);
+    assert(read.ensures((repo, run, attempt), response));
+    let (value, id, number) = response?;
+    match requested_attempt(id, number, run, attempt, mismatch) {
+        Ok(()) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn merge_parent_matches(same_commit: bool, two_parents: bool, valid_ids: bool, same_repo: bool, head: bool) -> (valid: bool)
     ensures valid == (same_commit && two_parents && valid_ids && same_repo && head),
 { same_commit && two_parents && valid_ids && same_repo && head }
@@ -2251,7 +2273,7 @@ pub mod host {
         fn attempts(&mut self, repo: &str, run: u64, attempt: u64) -> Result<Value, String> {
             self.checked_attempt(repo, run, attempt, "different run or attempt")
         }
-        // verus-boundary b97055d74639bf2396670f84d4e623a7430184f5b990075997de3ac632766155 Read the requested GitHub attempt and pass both observed identifiers to requested_attempt.
+        // verus-boundary 34baf5ac7dda7b783b9be3d605db47b4d14d6ce3cf2c63b02e10f7fb01ac4340 Supply one GitHub reply and project its two identifiers for read_checked_attempt.
         fn checked_attempt(
             &mut self,
             repo: &str,
@@ -2259,15 +2281,12 @@ pub mod host {
             attempt: u64,
             mismatch: &str,
         ) -> Result<Value, String> {
-            let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
-            super::requested_attempt(
-                result["id"].as_u64(),
-                result["run_attempt"].as_u64(),
-                run,
-                attempt,
-                mismatch,
-            )?;
-            Ok(result)
+            super::read_checked_attempt(repo, run, attempt, mismatch, |repo, run, attempt| {
+                let result = self.get(repo, &format!("actions/runs/{run}/attempts/{attempt}"))?;
+                let id = result["id"].as_u64();
+                let number = result["run_attempt"].as_u64();
+                Ok((result, id, number))
+            })
         }
         // verus-boundary dbf16bf052cd0a978a03c479ecbd44f3929e399e704dfc3ea6ec5db96b08a49e Supply PR and commit fields to merge_detail and bound_parents and serialize the selected parents.
         fn verified_merge(

@@ -11703,6 +11703,8 @@ mod dependency_landing {
                 "merge exit",
                 "wrong run",
                 "wrong attempt",
+                "missing upstream id",
+                "upstream exit",
             ],
             None,
         );
@@ -11715,6 +11717,33 @@ mod dependency_landing {
         WrongAttempt,
         Exit,
         TrailingSpace,
+    }
+
+    #[test]
+    fn attempts_preserves_the_checked_attempt_override_and_its_arguments() {
+        use chrono_host_release::verified_recipe::template_plan::host::LandingApi;
+        struct Override;
+        impl LandingApi for Override {
+            fn get(&mut self, _: &str, _: &str) -> Result<Value, String> {
+                panic!("the override must own the read")
+            }
+
+            fn checked_attempt(
+                &mut self,
+                repo: &str,
+                run: u64,
+                attempt: u64,
+                mismatch: &str,
+            ) -> Result<Value, String> {
+                assert_eq!((repo, run, attempt), (REPO, 912, 3));
+                assert_eq!(mismatch, "different run or attempt");
+                Ok(json!({"id":912,"run_attempt":3,"extra":"original"}))
+            }
+        }
+        assert_eq!(
+            Override.attempts(REPO, 912, 3).unwrap(),
+            json!({"id":912,"run_attempt":3,"extra":"original"})
+        );
     }
 
     #[test]
@@ -11872,13 +11901,24 @@ mod dependency_landing {
                     "event":"pull_request","id":771,"run_attempt":2,"run_number":37,
                     "head_sha":head,"head_branch":branch,"actor":{"login":"dependabot[bot]"},
                     "path":".github/workflows/copier.yml","status":"completed","conclusion":"success"});
+                if case == "upstream exit" {
+                    let url = format!("repos/{REPO}/actions/runs/771/attempts/2");
+                    replay.raw("gh", &["api", &url], 7, "{");
+                    assert_eq!(
+                        plan(&mut replay).unwrap_err(),
+                        format!("gh api {url} exited 7")
+                    );
+                    continue;
+                }
                 if case == "wrong run" {
                     check["id"] = json!(772);
                 } else if case == "wrong attempt" {
                     check["run_attempt"] = json!(3);
+                } else if case == "missing upstream id" {
+                    check.as_object_mut().unwrap().remove("id");
                 }
                 replay.read(true, "actions/runs/771/attempts/2".into(), &check);
-                if matches!(case, "wrong run" | "wrong attempt") {
+                if matches!(case, "wrong run" | "wrong attempt" | "missing upstream id") {
                     assert_eq!(plan(&mut replay).unwrap_err(), "different run or attempt");
                     continue;
                 }
