@@ -268,37 +268,139 @@ pub(crate) fn probe_with_files<C, P, F, E, O, D, R>(
     Ok(build_status(code, signal))
 }
 
-/// Read the workflow inputs in order. Only the complete prefix can dispatch
-/// the original component names, and the first failure is returned unchanged.
+type ReleaseKeys = (&'static str, &'static str, &'static str);
+type ReleaseValues = (String, String, String);
+
+pub(crate) open spec fn release_keys(publishing: bool) -> ReleaseKeys {
+    if publishing { ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE") }
+    else { ("PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP") }
+}
+
+fn release_environment_keys(publishing: bool) -> (keys: ReleaseKeys)
+    ensures keys == release_keys(publishing),
+{
+    if publishing { ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE") }
+    else { ("PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP") }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_ready<R>(
+    keys: ReleaseKeys, read: R,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.requires((keys.0,))
+    && (forall|first: String| #[trigger] read.ensures((keys.0,), Ok(first))
+        ==> read.requires((keys.1,)))
+    && (forall|first: String, second: String|
+        #[trigger] read.ensures((keys.0,), Ok(first))
+        && #[trigger] read.ensures((keys.1,), Ok(second))
+        ==> read.requires((keys.2,)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_values<R>(
+    keys: ReleaseKeys, read: R, values: ReleaseValues,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.ensures((keys.0,), Ok(values.0))
+        && read.ensures((keys.1,), Ok(values.1))
+        && read.ensures((keys.2,), Ok(values.2))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_error<R>(
+    keys: ReleaseKeys, read: R, error: String,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.ensures((keys.0,), Err(error))
+        || exists|first: String| #[trigger] read.ensures((keys.0,), Ok(first)) && (
+            read.ensures((keys.1,), Err(error))
+            || exists|second: String| #[trigger] read.ensures((keys.1,), Ok(second))
+                && read.ensures((keys.2,), Err(error)))
+}
+
+/// The two release entry points share the ordered reads and the original error.
+fn read_release_environment<R>(keys: ReleaseKeys, read: R)
+    -> (out: Result<ReleaseValues, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+    requires release_environment_ready(keys, read),
+    ensures match out {
+        Err(e) => release_environment_error(keys, read, e),
+        Ok(values) => release_environment_values(keys, read, values),
+    },
+{
+    let reply = read(keys.0);
+    assert(read.ensures((keys.0,), reply));
+    let first = reply?;
+    assert(read.ensures((keys.0,), Ok(first)));
+    let reply = read(keys.1);
+    assert(read.ensures((keys.1,), reply));
+    let second = reply?;
+    assert(read.ensures((keys.1,), Ok(second)));
+    let reply = read(keys.2);
+    assert(read.ensures((keys.2,), reply));
+    let third = reply?;
+    assert(read.ensures((keys.2,), Ok(third)));
+    Ok((first, second, third))
+}
+
+/// Only the complete publication inputs can dispatch the original names.
 pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, publish: P)
     -> (out: Result<i32, String>)
     where R: Fn(&'static str) -> Result<String, String>,
           P: FnOnce(String, String, String, &'a [String]) -> Result<i32, String>,
     requires
-        read.requires(("GITHUB_REPOSITORY",)),
-        forall|repo: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
-            ==> read.requires(("GITHUB_REF_NAME",)),
-        forall|repo: String, tag: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
-            && #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag))
-            ==> read.requires(("PRERELEASE",)),
-        forall|repo: String, tag: String, preview: String|
-            #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
-            && #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag))
-            && #[trigger] read.ensures(("PRERELEASE",), Ok(preview))
-            ==> publish.requires((repo, tag, preview, names)),
+        release_environment_ready(release_keys(true), read),
+        forall|values: ReleaseValues| #[trigger] release_environment_values(release_keys(true), read, values)
+            ==> publish.requires((values.0, values.1, values.2, names)),
     ensures
-        (out matches Err(e) && read.ensures(("GITHUB_REPOSITORY",), Err(e)))
-        || exists|repo: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo)) && (
-            (out matches Err(e) && read.ensures(("GITHUB_REF_NAME",), Err(e)))
-            || exists|tag: String| #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag)) && (
-                (out matches Err(e) && read.ensures(("PRERELEASE",), Err(e)))
-                || exists|preview: String| #[trigger] read.ensures(("PRERELEASE",), Ok(preview))
-                    && publish.ensures((repo, tag, preview, names), out))),
+        (out matches Err(e) && release_environment_error(release_keys(true), read, e))
+        || exists|values: ReleaseValues| #[trigger] release_environment_values(release_keys(true), read, values)
+            && publish.ensures((values.0, values.1, values.2, names), out),
 {
-    let repo = read("GITHUB_REPOSITORY")?;
-    let tag = read("GITHUB_REF_NAME")?;
-    let preview = read("PRERELEASE")?;
-    publish(repo, tag, preview, names)
+    let values = read_release_environment(release_environment_keys(true), read)?;
+    assert(release_environment_values(release_keys(true), read, values));
+    publish(values.0, values.1, values.2, names)
+}
+
+/// Select the actual self-release continuation before reading its inputs.
+pub(crate) fn self_release_from_environment<R, S, P>(
+    operation: &str, read: R, stage: S, publish: P,
+) -> (out: Result<i32, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+        S: FnOnce(String, String, String) -> Result<i32, String>,
+        P: FnOnce(String, String, String) -> Result<i32, String>,
+    requires
+        release_environment_ready(release_keys(operation@ == "publish-self-release"@), read),
+        forall|values: ReleaseValues| #[trigger]
+            release_environment_values(release_keys(operation@ == "publish-self-release"@), read, values)
+            ==> if operation@ == "publish-self-release"@ {
+                publish.requires((values.0, values.1, values.2))
+            } else {
+                stage.requires((values.0, values.1, values.2))
+            },
+    ensures
+        (out matches Err(e) && release_environment_error(
+            release_keys(operation@ == "publish-self-release"@), read, e))
+        || exists|values: ReleaseValues| #[trigger]
+            release_environment_values(release_keys(operation@ == "publish-self-release"@), read, values)
+            && if operation@ == "publish-self-release"@ {
+                publish.ensures((values.0, values.1, values.2), out)
+            } else {
+                stage.ensures((values.0, values.1, values.2), out)
+            },
+{
+    let publishing = super::same_text(operation, "publish-self-release");
+    let values = read_release_environment(release_environment_keys(publishing), read)?;
+    assert(release_environment_values(release_keys(publishing), read, values));
+    if publishing {
+        publish(values.0, values.1, values.2)
+    } else {
+        stage(values.0, values.1, values.2)
+    }
 }
 
 /// Only admitted requests may truncate SHA256SUMS. An open error or
@@ -646,36 +748,36 @@ pub mod host {
         })
     }
 
-    // verus-boundary 3d230bf524c0c66f7939348fbddb8e95e9ea19f7e302c445ad3b8c6e03b0efac Read native self-build arguments and pass the prepared command, files and raw child status to the probe.
+    // verus-boundary c8c2112447f707bd9d64052071b0888bd41553dd2d5e8613a92294be86296ef8 Supply native environment reads, staging, and self-publication to the selected release route.
     pub fn run_self_release(operation: &str) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
-        if operation == "publish-self-release" {
-            return publish_self_release(
-                &env("GITHUB_REPOSITORY")?,
-                &env("GITHUB_REF_NAME")?,
-                &env("PRERELEASE")?,
-                Path::new("."),
-                &mut invoke,
-            );
-        }
-        stage_self_binary(
-            &env("PLATFORM")?,
-            Path::new(&env("CARGO_TARGET_DIR")?),
-            Path::new(&env("RUNNER_TEMP")?),
-            &mut |binary, stdout, stderr| {
-                super::probe_with_files(
-                    Command::new(binary),
-                    stdout,
-                    stderr,
-                    fs::File::create,
-                    fs::File::create,
-                    |mut command, stdout, stderr| {
-                        let status = command.stdout(stdout).stderr(stderr).status()?;
-                        Ok((status.code(), status.signal()))
+        super::self_release_from_environment(
+            operation,
+            env,
+            |platform, target, temp| {
+                stage_self_binary(
+                    &platform,
+                    Path::new(&target),
+                    Path::new(&temp),
+                    &mut |binary, stdout, stderr| {
+                        super::probe_with_files(
+                            Command::new(binary),
+                            stdout,
+                            stderr,
+                            fs::File::create,
+                            fs::File::create,
+                            |mut command, stdout, stderr| {
+                                let status = command.stdout(stdout).stderr(stderr).status()?;
+                                Ok((status.code(), status.signal()))
+                            },
+                        )
                     },
+                    &mut invoke,
                 )
             },
-            &mut invoke,
+            |repo, tag, preview| {
+                publish_self_release(&repo, &tag, &preview, Path::new("."), &mut invoke)
+            },
         )
     }
 

@@ -3038,6 +3038,67 @@ fn component_publication_requires_the_exact_environment_prefix(names: &[String],
     }
 }
 
+#[cfg(verus_keep_ghost)]
+fn self_release_reads_only_the_selected_environment_and_dispatches(publishing: bool, fault: u8) {
+    use policy::template_build::self_release_from_environment;
+    let (operation, first, second, third) = if publishing {
+        ("publish-self-release", "GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE")
+    } else {
+        ("stage-self-release", "PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP")
+    };
+    proof {
+        reveal_strlit("publish-self-release");
+        reveal_strlit("stage-self-release");
+        assert("publish-self-release"@.len() == 20);
+        assert("stage-self-release"@.len() == 18);
+    }
+    let result = self_release_from_environment(
+        operation,
+        |key: &'static str| -> (r: Result<String, String>)
+            requires key == first || (fault > 0 && key == second) || (fault > 1 && key == third),
+            ensures
+                if key == first {
+                    if fault == 0 { r matches Err(e) && e@ == "first read"@ }
+                    else { r matches Ok(s) && s@ == "first value"@ }
+                } else if key == second {
+                    if fault == 1 { r matches Err(e) && e@ == "second read"@ }
+                    else { r matches Ok(s) && s@ == "second value"@ }
+                } else {
+                    if fault == 2 { r matches Err(e) && e@ == "third read"@ }
+                    else { r matches Ok(s) && s@ == "third value"@ }
+                },
+        {
+            if key == first {
+                if fault == 0 { Err("first read".to_string()) } else { Ok("first value".to_string()) }
+            } else if key == second {
+                if fault == 1 { Err("second read".to_string()) } else { Ok("second value".to_string()) }
+            } else if fault == 2 { Err("third read".to_string()) }
+            else { Ok("third value".to_string()) }
+        },
+        |platform: String, target: String, temp: String| -> (r: Result<i32, String>)
+            requires !publishing, fault > 2,
+                platform@ == "first value"@, target@ == "second value"@, temp@ == "third value"@,
+            ensures if fault == 3 { r matches Err(e) && e@ == "stage error"@ } else { r == Ok(17i32) }
+        { if fault == 3 { Err("stage error".to_string()) } else { Ok(17) } },
+        |repo: String, tag: String, preview: String| -> (r: Result<i32, String>)
+            requires publishing, fault > 2,
+                repo@ == "first value"@, tag@ == "second value"@, preview@ == "third value"@,
+            ensures if fault == 3 { r matches Err(e) && e@ == "publish error"@ } else { r == Ok(19i32) }
+        { if fault == 3 { Err("publish error".to_string()) } else { Ok(19) } },
+    );
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "first read"@),
+        1 => assert(result matches Err(e) && e@ == "second read"@),
+        2 => assert(result matches Err(e) && e@ == "third read"@),
+        3 => if publishing {
+            assert(result matches Err(e) && e@ == "publish error"@);
+        } else {
+            assert(result matches Err(e) && e@ == "stage error"@);
+        },
+        _ => assert(result == Ok(if publishing { 19i32 } else { 17i32 })),
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_rejects_before_open() {
     use policy::template_build::publish_components;
