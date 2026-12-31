@@ -14269,6 +14269,46 @@ fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn self_release_probe_truncates_stdout_before_failing_to_open_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path();
+    let target = work.join("target");
+    fs::create_dir_all(target.join("release")).unwrap();
+    mock(work, "target/release/chrono-host-release");
+    replies(
+        work,
+        &[(
+            &[],
+            json!({"program":"chrono-host-release","stdout":"probe ran\n",
+                "stderr":"probe diagnostic\n","exit":2}),
+        )],
+    );
+    let stdout = work.join("out");
+    let stderr = work.join("error");
+    fs::write(&stdout, b"old stdout\n").unwrap();
+    fs::create_dir(&stderr).unwrap();
+    let out = run_cli(
+        work,
+        "stage-self-release",
+        &[],
+        b"",
+        &[
+            ("PLATFORM", "linux-x86_64"),
+            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ("RUNNER_TEMP", work.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let error = std::io::Error::from_raw_os_error(21);
+    assert_eq!(out.stderr, format!("{error}\n").as_bytes());
+    assert_eq!(fs::read(&stdout).unwrap(), b"");
+    assert!(stderr.is_dir());
+    assert!(!work.join("dist").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate() {
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();

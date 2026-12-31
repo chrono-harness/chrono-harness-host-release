@@ -222,6 +222,52 @@ pub(crate) fn invoke_command<T, E, C, I>(command: T, capture: bool, collect: C, 
     }
 }
 
+/// Open the probe streams in order and start the prepared command only
+/// with both files. Keep the first native error and the observed child status.
+pub(crate) fn probe_with_files<C, P, F, E, O, D, R>(
+    command: C, stdout_path: P, stderr_path: P, open_stdout: O, open_stderr: D, start: R,
+) -> (out: Result<i32, E>)
+    where O: FnOnce(P) -> Result<F, E>, D: FnOnce(P) -> Result<F, E>,
+        R: FnOnce(C, F, F) -> Result<(Option<i32>, Option<i32>), E>,
+    requires
+        open_stdout.requires((stdout_path,)),
+        forall|stdout: F| #[trigger] open_stdout.ensures((stdout_path,), Ok(stdout))
+            ==> open_stderr.requires((stderr_path,)),
+        forall|stdout: F, stderr: F| open_stdout.ensures((stdout_path,), Ok(stdout))
+            && open_stderr.ensures((stderr_path,), Ok(stderr))
+            ==> #[trigger] start.requires((command, stdout, stderr)),
+        forall|stdout: F, stderr: F, code: Option<i32>, signal: Option<i32>|
+            open_stdout.ensures((stdout_path,), Ok(stdout))
+            && open_stderr.ensures((stderr_path,), Ok(stderr))
+            && #[trigger] start.ensures((command, stdout, stderr), Ok((code, signal)))
+            ==> valid_exit(code, signal),
+    ensures
+        (out matches Err(e) && open_stdout.ensures((stdout_path,), Err(e)))
+        || exists|stdout: F| #[trigger] open_stdout.ensures((stdout_path,), Ok(stdout)) && (
+            (out matches Err(e) && open_stderr.ensures((stderr_path,), Err(e)))
+            || exists|stderr: F| #[trigger] open_stderr.ensures((stderr_path,), Ok(stderr)) && (
+                (out matches Err(e) && start.ensures((command, stdout, stderr), Err(e)))
+                || exists|code: Option<i32>, signal: Option<i32>|
+                    #[trigger] start.ensures((command, stdout, stderr), Ok((code, signal)))
+                    && out == Ok(build_exit(code, signal))
+            )
+        ),
+{
+    let opened = open_stdout(stdout_path);
+    assert(open_stdout.ensures((stdout_path,), opened));
+    let stdout = opened?;
+    assert(open_stdout.ensures((stdout_path,), Ok(stdout)));
+    let opened = open_stderr(stderr_path);
+    assert(open_stderr.ensures((stderr_path,), opened));
+    let stderr = opened?;
+    assert(open_stderr.ensures((stderr_path,), Ok(stderr)));
+    let observation = start(command, stdout, stderr);
+    assert(start.ensures((command, stdout, stderr), observation));
+    let (code, signal) = observation?;
+    assert(start.ensures((command, stdout, stderr), Ok((code, signal))));
+    Ok(build_status(code, signal))
+}
+
 /// Read the workflow inputs in order. Only the complete prefix can dispatch
 /// the original component names, and the first failure is returned unchanged.
 pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, publish: P)
@@ -600,7 +646,7 @@ pub mod host {
         })
     }
 
-    // verus-boundary fd25aa362d977a093244f263a4f8933584cf675355aef3378efb02c6f38d297c Read native self-build arguments and connect the command executor.
+    // verus-boundary 3d230bf524c0c66f7939348fbddb8e95e9ea19f7e302c445ad3b8c6e03b0efac Read native self-build arguments and pass the prepared command, files and raw child status to the probe.
     pub fn run_self_release(operation: &str) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
         if operation == "publish-self-release" {
@@ -617,13 +663,17 @@ pub mod host {
             Path::new(&env("CARGO_TARGET_DIR")?),
             Path::new(&env("RUNNER_TEMP")?),
             &mut |binary, stdout, stderr| {
-                let result = Command::new(binary)
-                    .stdout(fs::File::create(stdout)?)
-                    .stderr(fs::File::create(stderr)?)
-                    .status()?;
-                Ok(result
-                    .code()
-                    .unwrap_or_else(|| 128 + result.signal().unwrap_or(0)))
+                super::probe_with_files(
+                    Command::new(binary),
+                    stdout,
+                    stderr,
+                    fs::File::create,
+                    fs::File::create,
+                    |mut command, stdout, stderr| {
+                        let status = command.stdout(stdout).stderr(stderr).status()?;
+                        Ok((status.code(), status.signal()))
+                    },
+                )
             },
             &mut invoke,
         )

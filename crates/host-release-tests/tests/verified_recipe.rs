@@ -4163,6 +4163,39 @@ fn build_command_preserves_the_selected_observation(capture: bool, failed: bool,
 }
 
 #[cfg(verus_keep_ghost)]
+fn self_probe_opens_stdout_then_stderr_before_starting(fault: u8) {
+    use policy::template_build::probe_with_files;
+    let observed = probe_with_files(
+        7u8, 3u8, 4u8,
+        |path: u8| -> (r: Result<u8, u8>)
+            requires path == 3,
+            ensures r == if fault == 0 { Err(11u8) } else { Ok(21u8) }
+        { if fault == 0 { Err(11) } else { Ok(21) } },
+        |path: u8| -> (r: Result<u8, u8>)
+            requires fault > 0, path == 4,
+            ensures r == if fault == 1 { Err(12u8) } else { Ok(22u8) }
+        { if fault == 1 { Err(12) } else { Ok(22) } },
+        |cmd: u8, stdout: u8, stderr: u8| -> (r: Result<(Option<i32>, Option<i32>), u8>)
+            requires fault > 1, cmd == 7, stdout == 21, stderr == 22,
+            ensures r == if fault == 2 { Err(13u8) }
+                else if fault == 3 { Ok((Some(2i32), None)) }
+                else { Ok((None, Some(6i32))) }
+        {
+            if fault == 2 { Err(13) }
+            else if fault == 3 { Ok((Some(2), None)) }
+            else { Ok((None, Some(6))) }
+        },
+    );
+    match fault {
+        0 => assert(observed == Err(11u8)),
+        1 => assert(observed == Err(12u8)),
+        2 => assert(observed == Err(13u8)),
+        3 => assert(observed == Ok(2i32)),
+        _ => assert(observed == Ok(134i32)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn release_unit_keeps_real_exit_and_requires_complete_streams(signal: i32, code: i32)
     requires 1 <= signal <= 127, 0 <= code <= 255,
 {
