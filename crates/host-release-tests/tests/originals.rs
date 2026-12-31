@@ -12895,6 +12895,7 @@ fn binary_template_fields_trim_only_terminal_lf_in_each_consumer() {
         (json!("\n\n"), ""),
         (json!("plain"), "plain"),
         (json!(true), "true"),
+        (json!(0), "0"),
         (json!(17), "17"),
         (json!(["a", 2]), r#"["a",2]"#),
         (json!({"key":"v"}), r#"{"key":"v"}"#),

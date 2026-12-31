@@ -33,17 +33,22 @@ pub(crate) fn read_config<T,D>(raw:Result<Vec<u8>,String>, decode:D)
 }
 
 pub(crate) enum ConfigField<'a> {
-    Missing,
+    Null,
+    Bool(bool),
     Text(&'a str),
-    Json,
+    Other,
 }
 
+/// Null (including an absent key) and false fail without a diagnostic.
+/// True and other non-string values retain their JSON spelling.
 /// Only literal strings lose trailing LF bytes. The cut is always a UTF-8
 /// boundary since every byte after it is an ASCII line feed.
 pub(crate) fn field<'a>(value:ConfigField<'a>) -> (out:Result<Option<(&'a str,usize)>,(i32,String)>)
     ensures match value {
-        ConfigField::Missing => out matches Err((code,e)) && code == 1 && e@.len() == 0,
-        ConfigField::Json => out == Ok(None),
+        ConfigField::Null => out matches Err((code,e)) && code == 1 && e@.len() == 0,
+        ConfigField::Bool(enabled) => if enabled { out == Ok(None) }
+            else { out matches Err((code,e)) && code == 1 && e@.len() == 0 },
+        ConfigField::Other => out == Ok(None),
         ConfigField::Text(text) => out matches Ok(Some((original,end))) && original == text
             && end <= text.spec_bytes().len()
             && (end == 0 || text.spec_bytes()[end-1] != 10)
@@ -51,8 +56,8 @@ pub(crate) fn field<'a>(value:ConfigField<'a>) -> (out:Result<Option<(&'a str,us
     },
 {
     match value {
-        ConfigField::Missing => Err((1,String::new())),
-        ConfigField::Json => Ok(None),
+        ConfigField::Null | ConfigField::Bool(false) => Err((1,String::new())),
+        ConfigField::Bool(true) | ConfigField::Other => Ok(None),
         ConfigField::Text(text) => {
             let bytes = text.as_bytes();
             let mut end = bytes.len();
@@ -550,14 +555,15 @@ pub mod host {
         })
     }
 
-    // verus-boundary a3ea315a82510633c9b5d23e843afb49e9ee97744f93a3cee3799558da88407f Project JSON types and materialize the selected text or JSON rendering.
+    // verus-boundary 32dfa99741a071ed88928288e277d35a47f6dbff5a5c7691cc6389132f779c6a Project JSON types and materialize the selected text or JSON rendering.
     fn field(value: &Value, name: &str) -> Result<String, (i32, String)> {
         use super::ConfigField;
         let value = &value[name];
         let observed = match value {
-            Value::Null | Value::Bool(false) => ConfigField::Missing,
+            Value::Null => ConfigField::Null,
+            Value::Bool(flag) => ConfigField::Bool(*flag),
             Value::String(text) => ConfigField::Text(text),
-            _ => ConfigField::Json,
+            _ => ConfigField::Other,
         };
         match super::field(observed)? {
             Some((text, end)) => Ok(text[..end].to_owned()),

@@ -2181,9 +2181,13 @@ fn build_config_distinguishes_absent_json_and_literal_text() {
         assert("a\n \r\n\n".spec_bytes() =~= seq![97u8,10,32,13,10,10]);
         assert("\n\n".spec_bytes() =~= seq![10u8,10]);
     }
-    let missing = field(ConfigField::Missing);
+    let missing = field(ConfigField::Null);
     assert(missing matches Err((code,e)) && code == 1 && e@.len() == 0);
-    let rendered = field(ConfigField::Json);
+    let disabled = field(ConfigField::Bool(false));
+    assert(disabled matches Err((code,e)) && code == 1 && e@.len() == 0);
+    let enabled = field(ConfigField::Bool(true));
+    assert(enabled == Ok(None));
+    let rendered = field(ConfigField::Other);
     assert(rendered == Ok(None));
     let literal = field(ConfigField::Text("a\n \r\n\n"));
     assert(literal == Ok(Some(("a\n \r\n\n",4usize))));
