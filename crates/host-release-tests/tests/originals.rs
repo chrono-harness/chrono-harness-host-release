@@ -12412,6 +12412,42 @@ mod dependency_landing {
     }
 
     #[test]
+    fn checked_pull_distinguishes_the_default_refusal_from_an_unauthenticated_writer() {
+        use chrono_host_release::verified_recipe::template_plan::host::Github;
+        let (run, open, _) = checked_pull();
+        let head = run["head_sha"].as_str().unwrap();
+        let event = json!({"workflow_run":run});
+        for authenticated in [true, false] {
+            let mut replay = Replay::new();
+            replay.read(
+                authenticated,
+                format!("commits/{head}/pulls?per_page=100&page=1"),
+                &json!([open]),
+            );
+            replay.read(authenticated, "pulls/108".into(), &open);
+            let result = if authenticated {
+                let mut api = Github {
+                    commands: &mut replay,
+                };
+                select_event(&mut api, REPO, "workflow_run", &event, Some(CHECK))
+            } else {
+                let mut api = EventSource {
+                    commands: &mut replay,
+                    authenticated: false,
+                };
+                select_event(&mut api, REPO, "workflow_run", &event, Some(CHECK))
+            };
+            let expected = if authenticated {
+                "the checked PR has not merged"
+            } else {
+                "missing GH_TOKEN"
+            };
+            assert_eq!(result.unwrap_err(), expected);
+            replay.drained();
+        }
+    }
+
+    #[test]
     fn checked_pull_rejects_a_different_source_before_listing() {
         for (field, value) in [
             ("/head_repository/full_name", "another/repo"),

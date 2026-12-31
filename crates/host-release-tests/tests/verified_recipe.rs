@@ -3363,6 +3363,15 @@ fn checked_pr_binds_the_workflow_branch_and_head(sha: &[u8], branch: &[u8])
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_missing_merge_grant_rejects_without_a_commit() {
+    use policy::template_plan::merge_permission;
+    let denied = merge_permission::<Option<String>>(None);
+    let granted = merge_permission(Some(7u64));
+    assert(denied == Err("the checked PR has not merged"));
+    assert(granted == Ok(7u64));
+}
+
+#[cfg(verus_keep_ghost)]
 fn checked_pr_respects_read_only_and_closed_before_write() {
     use policy::template_plan::{checked_pr_action, CheckedPr};
     broadcast use vstd::string::is_ascii_spec_bytes;

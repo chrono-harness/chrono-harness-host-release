@@ -1078,6 +1078,19 @@ pub(crate) fn merge_method(method: Option<&str>) -> (ok: bool)
         && matches!(bytes[4], b'e' | b'E')
 }
 
+/// The planner may lack permission to write, and the default API has no writer.
+pub(crate) fn merge_permission<T>(grant: Option<T>) -> (out: Result<T, &'static str>)
+    ensures out == match grant {
+        Some(value) => Ok(value),
+        None => Err("the checked PR has not merged"),
+    },
+{
+    match grant {
+        Some(value) => Ok(value),
+        None => Err("the checked PR has not merged"),
+    }
+}
+
 /// Closed PRs are ignored even for the read-only planner. A merged PR never needs a write.
 pub(crate) fn checked_pr_action(number: Option<u64>, expected: u64, identity: bool,
     merged: Option<bool>, state: Option<&str>, may_merge: bool, draft: Option<bool>,
@@ -1097,10 +1110,10 @@ pub(crate) fn checked_pr_action(number: Option<u64>, expected: u64, identity: bo
     }
     if merged == Some(true) { return Ok(CheckedPr::Read); }
     if text_fields(&[(state, "closed")]) { return Ok(CheckedPr::Ignore); }
-    if !may_merge { return Err("the checked PR has not merged"); }
+    let action = merge_permission(if may_merge { Some(CheckedPr::Merge) } else { None })?;
     if merge_allowed(text_fields(&[(state, "open")]), draft == Some(true), fork == Some(true),
         text_fields(&[(enabled, "github-actions[bot]")]), merge_method(method)) {
-        Ok(CheckedPr::Merge)
+        Ok(action)
     } else {
         Err("checked PR has no authorized native auto-merge; inspect and rerun this check")
     }
@@ -2211,14 +2224,14 @@ pub mod host {
 
     pub trait LandingApi {
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String>;
-        // verus-boundary ef707f363adc5b3bbdae2bb95004a00bb76250579dbff3a90c5eb813ddb5ad0f Bind GitHub merge, attempt, job and origin data to the workflow judges.
+        // verus-boundary e978fd2a1ea78ad892712c2867f9a1241b9fb5e814fb5b61bb143144ead7dc76 Bridge the verified read-only refusal to the public GitHub merge reply type.
         fn merge(
             &mut self,
             _repo: &str,
             _number: u64,
             _head: &str,
         ) -> Result<Option<String>, String> {
-            Err("the checked PR has not merged".into())
+            super::merge_permission(None).map_err(str::to_owned)
         }
         // verus-boundary d2c45ad7bca8dcbd99f692f2c7f1fc9d46ec2502f4005638a78cd455bedde8b4 Request and decode GitHub data or pagination for the plan.
         fn all_pages(&mut self, repo: &str, endpoint: &str) -> Result<Vec<Value>, String> {
