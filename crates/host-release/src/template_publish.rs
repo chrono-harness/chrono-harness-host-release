@@ -1,4 +1,5 @@
 //! Publish an accepted Copier template or binary release from the GitHub workflow.
+use super::component_cli::diagnostic::Failure;
 #[cfg(verus_keep_ghost)]
 use super::native_delivery as numbers;
 #[cfg(not(verus_keep_ghost))]
@@ -7,6 +8,8 @@ use crate::delivery as numbers;
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -32,6 +35,35 @@ pub(crate) fn select_judge(command: &str) -> (out: Result<Judge, String>)
     let mut message = "unknown publication judge ".to_string();
     message.push_str(command);
     Err(message)
+}
+
+/// Only the selected judge sees the original request. The release judge
+/// acknowledges success without a payload, represented by JSON null here.
+pub(crate) fn dispatch_judge<'a,T,P,R,O>(
+    command: &str, input: &'a [u8], null: T, publication: P, release: R, origins: O,
+) -> (out: Result<T,String>)
+    where P: FnOnce(&'a [u8]) -> Result<T,String>, R: FnOnce(&'a [u8]) -> Result<(),String>,
+        O: FnOnce(&'a [u8]) -> Result<T,String>,
+    requires
+        command@ == "template-publication-v1"@ ==> publication.requires((input,)),
+        command@ == "template-release-v1"@ ==> release.requires((input,)),
+        command@ == "template-binary-origins-v1"@ ==> origins.requires((input,)),
+    ensures
+        if command@ == "template-publication-v1"@ { publication.ensures((input,),out) }
+        else if command@ == "template-release-v1"@ {
+            (out == Ok(null) && release.ensures((input,),Ok(())))
+            || (out matches Err(e) && release.ensures((input,),Err(e)))
+        } else if command@ == "template-binary-origins-v1"@ { origins.ensures((input,),out) }
+        else { out matches Err(e) && e@ == "unknown publication judge "@ + command@ },
+{
+    match select_judge(command)? {
+        Judge::Publication => publication(input),
+        Judge::Release => {
+            release(input)?;
+            Ok(null)
+        },
+        Judge::Origins => origins(input),
+    }
 }
 
 pub(crate) fn required_text<'a>(value: Option<&'a str>, key: &str) -> (out: Result<&'a str, String>)
@@ -78,6 +110,163 @@ pub(crate) fn required_number(value: Option<u64>, text: Option<&str>, key: &str)
     let mut message = "invalid ".to_string();
     message.push_str(key);
     Err(message)
+}
+
+pub(crate) struct OriginsQuery<'a, T> {
+    pub check_id: u64,
+    pub check_attempt: u64,
+    pub run_id: u64,
+    pub workflow: &'a str,
+    pub check: T,
+    pub current_attempt: u64,
+    pub workflow_sha: &'a str,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn origins_numbers<I, N>(event: I, number: N, ids: (u64, u64, u64)) -> bool
+    where I: Fn(&'static str) -> Result<u64, Failure>,
+        N: Fn(&'static str) -> Result<u64, Failure>,
+{
+    event.ensures(("id",), Ok(ids.0))
+        && event.ensures(("run_attempt",), Ok(ids.1))
+        && number.ensures(("GITHUB_RUN_ID",), Ok(ids.2))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn origins_check<'a, T, I, N, W, G>(
+    event: I, number: N, workflow: W, get: G, ids: (u64, u64, u64), file: &'a str, check: T,
+) -> bool
+    where I: Fn(&'static str) -> Result<u64, Failure>,
+        N: Fn(&'static str) -> Result<u64, Failure>,
+        W: FnOnce(&'static str) -> Result<&'a str, Failure>,
+        G: FnOnce(u64, u64) -> Result<T, Failure>,
+{
+    origins_numbers(event, number, ids)
+        && workflow.ensures(("file",), Ok(file))
+        && get.ensures((ids.0, ids.1), Ok(check))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn origins_query<'a, T, I, N, W, G, S>(
+    event: I, number: N, workflow: W, get: G, source: S, input: OriginsQuery<'a, T>,
+) -> bool
+    where I: Fn(&'static str) -> Result<u64, Failure>,
+        N: Fn(&'static str) -> Result<u64, Failure>,
+        W: FnOnce(&'static str) -> Result<&'a str, Failure>,
+        G: FnOnce(u64, u64) -> Result<T, Failure>,
+        S: FnOnce(&'static str) -> Result<&'a str, Failure>,
+{
+    origins_check(event, number, workflow, get,
+        (input.check_id, input.check_attempt, input.run_id), input.workflow, input.check)
+        && number.ensures(("GITHUB_RUN_ATTEMPT",), Ok(input.current_attempt))
+        && source.ensures(("GITHUB_SHA",), Ok(input.workflow_sha))
+}
+
+/// Read the inputs in the order the publisher uses them. Only these event IDs
+/// may select the check request, and its reply becomes part of the same query.
+pub(crate) fn read_origins_query<'a, T, Q, I, N, W, G, S, B, V>(
+    event: I, number: N, workflow: W, get: G, source: S, build: B, receipts: V,
+) -> (out: Result<(u64, Q, T), Failure>)
+    where I: Fn(&'static str) -> Result<u64, Failure>,
+        N: Fn(&'static str) -> Result<u64, Failure>,
+        W: FnOnce(&'static str) -> Result<&'a str, Failure>,
+        G: FnOnce(u64, u64) -> Result<T, Failure>,
+        S: FnOnce(&'static str) -> Result<&'a str, Failure>,
+        B: FnOnce(OriginsQuery<'a, T>) -> Q,
+        V: FnOnce(&'static str) -> Result<T, Failure>,
+    requires
+        event.requires(("id",)),
+        forall|id: u64| #[trigger] event.ensures(("id",), Ok(id))
+            ==> event.requires(("run_attempt",)),
+        forall|id: u64, n: u64| #[trigger] event.ensures(("id",), Ok(id))
+            && #[trigger] event.ensures(("run_attempt",), Ok(n))
+            ==> number.requires(("GITHUB_RUN_ID",)),
+        forall|ids: (u64, u64, u64)| #[trigger] origins_numbers(event, number, ids)
+            ==> workflow.requires(("file",)),
+        forall|ids: (u64, u64, u64), file: &'a str|
+            #[trigger] origins_numbers(event, number, ids)
+            && #[trigger] workflow.ensures(("file",), Ok(file))
+            ==> get.requires((ids.0, ids.1)),
+        forall|ids: (u64, u64, u64), file: &'a str, check: T|
+            #[trigger] origins_check(event, number, workflow, get, ids, file, check)
+            ==> number.requires(("GITHUB_RUN_ATTEMPT",)),
+        forall|ids: (u64, u64, u64), file: &'a str, check: T, current: u64|
+            #[trigger] origins_check(event, number, workflow, get, ids, file, check)
+            && #[trigger] number.ensures(("GITHUB_RUN_ATTEMPT",), Ok(current))
+            ==> source.requires(("GITHUB_SHA",)),
+        forall|input: OriginsQuery<'a, T>| #[trigger] origins_query(event, number, workflow, get, source, input)
+            ==> build.requires((input,)),
+        forall|input: OriginsQuery<'a, T>, query: Q|
+            origins_query(event, number, workflow, get, source, input)
+            && #[trigger] build.ensures((input,), query)
+            ==> receipts.requires(("BUILD_RECEIPTS",)),
+    ensures
+        (out matches Err(e) && event.ensures(("id",), Err(e)))
+        || exists|id: u64| #[trigger] event.ensures(("id",), Ok(id)) && (
+            (out matches Err(e) && event.ensures(("run_attempt",), Err(e)))
+            || exists|n: u64| #[trigger] event.ensures(("run_attempt",), Ok(n))
+                && (out matches Err(e) && number.ensures(("GITHUB_RUN_ID",), Err(e)))
+        )
+        || exists|ids: (u64, u64, u64)| #[trigger] origins_numbers(event, number, ids) && (
+            (out matches Err(e) && workflow.ensures(("file",), Err(e)))
+            || exists|file: &'a str| #[trigger] workflow.ensures(("file",), Ok(file))
+                && (out matches Err(e) && get.ensures((ids.0, ids.1), Err(e)))
+        )
+        || exists|ids: (u64, u64, u64), file: &'a str, check: T|
+            #[trigger] origins_check(event, number, workflow, get, ids, file, check) && (
+                (out matches Err(e) && number.ensures(("GITHUB_RUN_ATTEMPT",), Err(e)))
+                || exists|n: u64| #[trigger] number.ensures(("GITHUB_RUN_ATTEMPT",), Ok(n))
+                    && (out matches Err(e) && source.ensures(("GITHUB_SHA",), Err(e)))
+            )
+        || exists|input: OriginsQuery<'a, T>, query: Q|
+            origins_query(event, number, workflow, get, source, input)
+            && #[trigger] build.ensures((input,), query)
+            && match out {
+                Err(e) => receipts.ensures(("BUILD_RECEIPTS",), Err(e)),
+                Ok((run, original, outputs)) => run == input.run_id && original == query
+                    && receipts.ensures(("BUILD_RECEIPTS",), Ok(outputs)),
+            },
+{
+    let result = event("id");
+    assert(event.ensures(("id",), result));
+    let check_id = result?;
+    assert(event.ensures(("id",), Ok(check_id)));
+    let result = event("run_attempt");
+    assert(event.ensures(("run_attempt",), result));
+    let check_attempt = result?;
+    assert(event.ensures(("run_attempt",), Ok(check_attempt)));
+    let result = number("GITHUB_RUN_ID");
+    assert(number.ensures(("GITHUB_RUN_ID",), result));
+    let run_id = result?;
+    assert(number.ensures(("GITHUB_RUN_ID",), Ok(run_id)));
+    let ghost ids = (check_id, check_attempt, run_id);
+    assert(origins_numbers(event, number, ids));
+    let result = workflow("file");
+    assert(workflow.ensures(("file",), result));
+    let file = result?;
+    assert(workflow.ensures(("file",), Ok(file)));
+    let result = get(check_id, check_attempt);
+    assert(get.ensures((check_id, check_attempt), result));
+    let check = result?;
+    assert(get.ensures((check_id, check_attempt), Ok(check)));
+    assert(origins_check(event, number, workflow, get, ids, file, check));
+    let result = number("GITHUB_RUN_ATTEMPT");
+    assert(number.ensures(("GITHUB_RUN_ATTEMPT",), result));
+    let current_attempt = result?;
+    assert(number.ensures(("GITHUB_RUN_ATTEMPT",), Ok(current_attempt)));
+    let result = source("GITHUB_SHA");
+    assert(source.ensures(("GITHUB_SHA",), result));
+    let workflow_sha = result?;
+    assert(source.ensures(("GITHUB_SHA",), Ok(workflow_sha)));
+    let input = OriginsQuery {
+        check_id, check_attempt, run_id, workflow: file, check, current_attempt, workflow_sha,
+    };
+    assert(origins_query(event, number, workflow, get, source, input));
+    let query = build(input);
+    assert(build.ensures((input,), query));
+    let result = receipts("BUILD_RECEIPTS");
+    assert(receipts.ensures(("BUILD_RECEIPTS",), result));
+    Ok((run_id, query, result?))
 }
 
 /// Only the previous platform can share an attempt. A cache hit retains
@@ -127,6 +316,146 @@ pub fn landing_source(binary: bool, source_matches: bool) -> (ok: bool)
     ensures ok == (!binary && source_matches),
 { !binary && source_matches }
 
+/// Prepare the notes only after checking the selected reference. Landing notes
+/// require the original receipt and its matching source before serialization.
+pub(crate) fn notes_after_ref<'a, R, T, C, B, L, M, N>(
+    name: &'a str, sha: &'a str, reference: R, stable: bool, landing: bool, binary: bool,
+    check: C, base: B, read: L, matches_source: M, render: N,
+) -> (out: Result<String, Failure>)
+    where
+        C: FnOnce(&'a str, &'a str, R) -> Result<(), Failure>,
+        B: FnOnce(bool, &'a str) -> Result<String, Failure>,
+        L: FnOnce(&'static str) -> Result<T, Failure>,
+        M: FnOnce(&T, &'a str) -> bool,
+        N: FnOnce(&'a str, &T, bool) -> Result<String, Failure>,
+    requires
+        check.requires((name, sha, reference)),
+        check.ensures((name, sha, reference), Ok(())) ==> base.requires((stable, sha)),
+        forall|notes: String| landing && !binary && check.ensures((name, sha, reference), Ok(()))
+            && #[trigger] base.ensures((stable, sha), Ok(notes)) ==> read.requires(("LANDING",)),
+        forall|notes: String, receipt: T| landing && !binary
+            && check.ensures((name, sha, reference), Ok(()))
+            && #[trigger] base.ensures((stable, sha), Ok(notes))
+            && #[trigger] read.ensures(("LANDING",), Ok(receipt))
+            ==> matches_source.requires((&receipt, sha)),
+        forall|notes: String, receipt: T| landing && !binary
+            && check.ensures((name, sha, reference), Ok(()))
+            && #[trigger] base.ensures((stable, sha), Ok(notes))
+            && #[trigger] read.ensures(("LANDING",), Ok(receipt))
+            && matches_source.ensures((&receipt, sha), true)
+            ==> render.requires((sha, &receipt, false)),
+    ensures
+        (out matches Err(e) && check.ensures((name, sha, reference), Err(e)))
+        || (check.ensures((name, sha, reference), Ok(())) && (
+            (out matches Err(e) && base.ensures((stable, sha), Err(e)))
+            || exists|notes: String| #[trigger] base.ensures((stable, sha), Ok(notes)) && (
+                if !landing { out == Ok(notes) }
+                else if binary {
+                    out matches Err(e) && e.class == "ValueError"
+                        && e.reason@ == "unexpected dependency landing for binary publication"@
+                } else {
+                    (out matches Err(e) && read.ensures(("LANDING",), Err(e)))
+                    || exists|receipt: T| #[trigger] read.ensures(("LANDING",), Ok(receipt)) && (
+                        (matches_source.ensures((&receipt, sha), false)
+                            && (out matches Err(e) && e.class == "ValueError"
+                                && e.reason@ == "landing preview source differs from publication"@))
+                        || (matches_source.ensures((&receipt, sha), true)
+                            && render.ensures((sha, &receipt, false), out))
+                    )
+                }
+            )
+        )),
+{
+    let checked = check(name, sha, reference);
+    assert(check.ensures((name, sha, reference), checked));
+    checked?;
+    assert(check.ensures((name, sha, reference), Ok(())));
+    let initial = base(stable, sha);
+    assert(base.ensures((stable, sha), initial));
+    let notes = initial?;
+    assert(base.ensures((stable, sha), Ok(notes)));
+    if !landing { return Ok(notes); }
+    if binary {
+        return Err(Failure::plain("ValueError",
+            "unexpected dependency landing for binary publication".to_string()));
+    }
+    let loaded = read("LANDING");
+    assert(read.ensures(("LANDING",), loaded));
+    let receipt = loaded?;
+    assert(read.ensures(("LANDING",), Ok(receipt)));
+    let same = matches_source(&receipt, sha);
+    assert(matches_source.ensures((&receipt, sha), same));
+    if !landing_source(binary, same) {
+        return Err(Failure::plain("ValueError",
+            "landing preview source differs from publication".to_string()));
+    }
+    render(sha, &receipt, false)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn publication_product<'a, C, T>(
+    config: &'a C, text: T, binary: Option<&'a str>,
+) -> bool
+    where T: Fn(&'a C, &'static str) -> Option<&'a str>,
+{
+    exists|kind: &'a str| #[trigger] text.ensures((config, "kind"), Some(kind))
+        && if kind@ == "copier"@ { binary.is_none() }
+        else { kind@ == "binary"@ && binary.is_some() && text.ensures((config, "binary"), binary) }
+}
+
+/// Resolve the product from the fetched config before reading the output directory.
+pub(crate) fn publication_inputs<'a, C, T, D>(
+    config: &'a C, text: T, dist: D,
+) -> (out: Result<(Option<&'a str>, &'a str), Failure>)
+    where T: Fn(&'a C, &'static str) -> Option<&'a str>,
+        D: FnOnce(&'static str) -> Result<&'a str, Failure>,
+    requires
+        text.requires((config, "kind")),
+        forall|kind: &'a str| #[trigger] text.ensures((config, "kind"), Some(kind))
+            && kind@ == "binary"@ ==> text.requires((config, "binary")),
+        forall|binary: Option<&'a str>| #[trigger] publication_product(config, text, binary)
+            ==> dist.requires(("DIST",)),
+    ensures
+        (text.ensures((config, "kind"), None) && (out matches Err(e)
+            && e.class == "ValueError" && e.reason@ == "missing "@ + "kind"@))
+        || (exists|kind: &'a str| #[trigger] text.ensures((config, "kind"), Some(kind))
+            && (out matches Err(e) && e.class == "ValueError"
+                && if kind@ == "binary"@ {
+                    text.ensures((config, "binary"), None)
+                        && e.reason@ == "missing "@ + "binary"@
+                } else {
+                    kind@ != "copier"@ && e.reason@ == "unsupported product"@
+                }))
+        || (exists|binary: Option<&'a str>| #[trigger] publication_product(config, text, binary)
+            && ((out matches Ok((actual, directory)) && actual == binary
+                && dist.ensures(("DIST",), Ok(directory)))
+                || (out matches Err(e) && dist.ensures(("DIST",), Err(e))))),
+{
+    let raw_kind = text(config, "kind");
+    assert(text.ensures((config, "kind"), raw_kind));
+    let kind = match required_text(raw_kind, "kind") {
+        Ok(kind) => kind,
+        Err(error) => return Err(Failure::plain("ValueError", error)),
+    };
+    assert(text.ensures((config, "kind"), Some(kind)));
+    let binary = if super::same_text(kind, "copier") {
+        None
+    } else if super::same_text(kind, "binary") {
+        let raw_binary = text(config, "binary");
+        assert(text.ensures((config, "binary"), raw_binary));
+        match required_text(raw_binary, "binary") {
+            Ok(binary) => Some(binary),
+            Err(error) => return Err(Failure::plain("ValueError", error)),
+        }
+    } else {
+        return Err(Failure::plain("ValueError", "unsupported product".to_string()));
+    };
+    assert(publication_product(config, text, binary));
+    let directory = dist("DIST");
+    assert(dist.ensures(("DIST",), directory));
+    Ok((binary, directory?))
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Publication { Create, Resume, Replay, Invalid }
 
@@ -162,16 +491,21 @@ pub fn resume_draft<T, E, F>(action: &str, invalid: E, resume: F) -> (out: Resul
 }
 pub(crate) enum NoteWrite { Utf16, Copy, CopySpace }
 
+pub(crate) open spec fn note_transition(ch: char, pretty: bool, in_string: bool, escaped: bool)
+    -> (NoteWrite, bool, bool)
+{
+    let write = if ch as u32 >= 127 { NoteWrite::Utf16 }
+        else if !pretty && !in_string && (ch == ',' || ch == ':') { NoteWrite::CopySpace }
+        else { NoteWrite::Copy };
+    let inside = if ch == '"' && !escaped { !in_string } else { in_string };
+    let pending = if ch as u32 >= 127 { escaped } else { in_string && ch == '\\' && !escaped };
+    (write, inside, pending)
+}
+
 /// Advance the quote and escape state for one character of the serialized notes.
 pub(crate) fn note_step(ch: char, pretty: bool, in_string: bool, escaped: bool)
     -> (out: (NoteWrite, bool, bool))
-    ensures
-        out.0 == if ch as u32 >= 127 { NoteWrite::Utf16 }
-            else if !pretty && !in_string && (ch == ',' || ch == ':') { NoteWrite::CopySpace }
-            else { NoteWrite::Copy },
-        out.1 == if ch == '"' && !escaped { !in_string } else { in_string },
-        out.2 == if ch as u32 >= 127 { escaped }
-            else { in_string && ch == '\\' && !escaped },
+    ensures out == note_transition(ch, pretty, in_string, escaped),
 {
     if ch as u32 > 126 {
         return (NoteWrite::Utf16, in_string, escaped);
@@ -183,6 +517,110 @@ pub(crate) fn note_step(ch: char, pretty: bool, in_string: bool, escaped: bool)
     };
     let inside = if ch == '"' && !escaped { !in_string } else { in_string };
     (write, inside, inside && ch == '\\' && !escaped)
+}
+
+pub(crate) open spec fn note_hex(n: int) -> char {
+    super::files::hex_digit(n) as u8 as char
+}
+
+fn note_digit(n: u32) -> (digit: char)
+    requires n < 16,
+    ensures digit == note_hex(n as int),
+{
+    if n < 10 { (b'0' + n as u8) as char } else { (b'a' + (n - 10) as u8) as char }
+}
+
+pub(crate) open spec fn note_word(word: int) -> Seq<char> {
+    seq!['\\', 'u', note_hex(word / 4096 % 16), note_hex(word / 256 % 16),
+        note_hex(word / 16 % 16), note_hex(word % 16)]
+}
+
+fn append_note_word(text: &mut String, word: u32)
+    ensures final(text)@ == old(text)@ + note_word(word as int),
+{
+    let ghost before = text@;
+    text.push('\\');
+    text.push('u');
+    text.push(note_digit(word / 4096 % 16));
+    text.push(note_digit(word / 256 % 16));
+    text.push(note_digit(word / 16 % 16));
+    text.push(note_digit(word % 16));
+    assert(text@ =~= before + note_word(word as int));
+}
+
+/// The two surrogate words appear high first, with four lowercase digits each.
+pub(crate) open spec fn note_part(ch: char, write: NoteWrite) -> Seq<char> {
+    let scalar = ch as u32 as int;
+    match write {
+        NoteWrite::Copy => seq![ch],
+        NoteWrite::CopySpace => seq![ch, ' '],
+        NoteWrite::Utf16 => if scalar <= 0xffff { note_word(scalar) } else {
+            let offset = scalar - 0x10000;
+            note_word(0xd800 + offset / 1024) + note_word(0xdc00 + offset % 1024)
+        },
+    }
+}
+
+pub(crate) open spec fn note_prefix(raw: Seq<char>, pretty: bool) -> (Seq<char>, bool, bool)
+    decreases raw.len(),
+{
+    if raw.len() == 0 { (Seq::empty(), false, false) } else {
+        let prior = note_prefix(raw.drop_last(), pretty);
+        let step = note_transition(raw.last(), pretty, prior.1, prior.2);
+        (prior.0 + note_part(raw.last(), step.0), step.1, step.2)
+    }
+}
+
+/// Consume the serialized characters once, retaining the exact text and both states.
+pub(crate) fn note_text(raw: &str, pretty: bool) -> (text: String)
+    ensures text@ == note_prefix(raw@, pretty).0,
+{
+    let mut text = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = raw.chars();
+    let ghost mut seen = Seq::<char>::empty();
+    loop
+        invariant
+            seen + chars.remaining() == raw@,
+            (text@, in_string, escaped) == note_prefix(seen, pretty),
+        decreases chars.remaining().len(),
+    {
+        let ghost before = chars.remaining();
+        let Some(ch) = chars.next() else {
+            assert(seen =~= raw@);
+            return text;
+        };
+        let (write, inside, pending) = note_step(ch, pretty, in_string, escaped);
+        let ghost prior = text@;
+        match write {
+            NoteWrite::Utf16 => {
+                let scalar = ch as u32;
+                if scalar <= 0xffff {
+                    append_note_word(&mut text, scalar);
+                } else {
+                    let offset = scalar - 0x10000;
+                    append_note_word(&mut text, 0xd800 + offset / 1024);
+                    append_note_word(&mut text, 0xdc00 + offset % 1024);
+                }
+            },
+            NoteWrite::Copy => text.push(ch),
+            NoteWrite::CopySpace => {
+                text.push(ch);
+                text.push(' ');
+            },
+        }
+        in_string = inside;
+        escaped = pending;
+        proof {
+            assert(text@ =~= prior + note_part(ch, write));
+            let extended = seen.push(ch);
+            assert(extended.drop_last() =~= seen);
+            assert(extended + chars.remaining() =~= seen + before);
+            assert((text@, in_string, escaped) == note_prefix(extended, pretty));
+            seen = extended;
+        }
+    }
 }
 
 /// A draft with no provenance obligations needs no body lookup or edit.
@@ -558,15 +996,17 @@ pub mod host {
     struct TemplateJudge;
 
     impl PublishJudge for TemplateJudge {
-        // verus-boundary e680248666ad3ab1e898378133a7a1656aabe5c730eaed70d844754fc48d8463 Encode release or ref evidence for the publication judge.
+        // verus-boundary 9a48fa4d0b938f3b7a63b0af3a6abb2854b6b7d7c0ea6b0bf8f97ed3fa3a822e Encode the request and supply the three native judges and JSON null to dispatch_judge.
         fn judge(&mut self, command: &str, request: Value) -> Result<Value, String> {
-            use super::Judge;
             let text = request.to_string();
-            match super::select_judge(command)? {
-                Judge::Publication => template_run::publication(text.as_bytes()),
-                Judge::Release => template_run::release(text.as_bytes()).map(|()| Value::Null),
-                Judge::Origins => template_run::binary_origins(text.as_bytes()),
-            }
+            super::dispatch_judge(
+                command,
+                text.as_bytes(),
+                Value::Null,
+                |input| template_run::publication(input),
+                |input| template_run::release(input),
+                |input| template_run::binary_origins(input),
+            )
         }
     }
     // verus-boundary 60c37af6706605a51e9446cbad432a4540dfe510db9b899519a74255c881d7b1 Encode release or ref evidence for the publication judge.
@@ -898,37 +1338,15 @@ pub mod host {
             .map(|(name, pin)| (name.to_owned(), pin))
             .collect()
     }
-    // verus-boundary 5fa68c470d5baa793d9f3f3409e4ba565de9be7af8522bb60b67423062c96fa7 Serialize with Serde and append literal or UTF-16 output selected by note_step.
+    // verus-boundary a78006340d27790b658adbe9b4dc8bb86de7723d076fddb2b0c5fe730d956fe1 Supply the selected Serde spelling to note_text.
     pub fn notes_json(value: &Value, pretty: bool) -> Result<String, String> {
-        use super::NoteWrite;
         let raw = if pretty {
             serde_json::to_string_pretty(value)
         } else {
             serde_json::to_string(value)
         }
         .map_err(|e| e.to_string())?;
-        let mut text = String::new();
-        let mut in_string = false;
-        let mut escaped = false;
-        for ch in raw.chars() {
-            let (write, inside, pending) = super::note_step(ch, pretty, in_string, escaped);
-            match write {
-                NoteWrite::Utf16 => {
-                    use std::fmt::Write;
-                    for word in ch.encode_utf16(&mut [0; 2]) {
-                        write!(text, "\\u{word:04x}").unwrap();
-                    }
-                }
-                NoteWrite::Copy => text.push(ch),
-                NoteWrite::CopySpace => {
-                    text.push(ch);
-                    text.push(' ');
-                }
-            }
-            in_string = inside;
-            escaped = pending;
-        }
-        Ok(text)
+        Ok(super::note_text(&raw, pretty))
     }
 
     pub struct Env(pub BTreeMap<String, String>);
@@ -962,7 +1380,7 @@ pub mod host {
             .map_err(Failure::native)
     }
 
-    // verus-boundary b32dc574206e41dae18d57545149078d4796260f7195af89f360f2e63fb5a467 Read provider JSON through attempt_records and submit the two platform receipts for judgment.
+    // verus-boundary f7f3beb684542c7f8063629eff9b9ca7c69bf8f2c2973aad73edf352b585d1d0 Supply the native inputs to the origins query and submit both platform receipts through attempt_records.
     fn origins_component<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -974,13 +1392,22 @@ pub mod host {
     ) -> Result<Value, Failure> {
         let data = fs::read(env.read("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?;
         let event = codec::json(&data)?;
-        let check_id = number(&event["workflow_run"], "id")?;
-        let check_attempt = number(&event["workflow_run"], "run_attempt")?;
-        let run_id = env.integer("GITHUB_RUN_ID")?;
-        let mut query = json!({"repository":gh.repo,"binary":binary,"source":sha,"workflow":field(&config["check"],"file")?,
-            "check_id":check_id,"check_attempt":check_attempt,"check":gh.get(&format!("actions/runs/{check_id}/attempts/{check_attempt}"))?,
-            "run_id":run_id,"current_attempt":env.integer("GITHUB_RUN_ATTEMPT")?,"workflow_sha":env.read("GITHUB_SHA")?});
-        let outputs = env.value("BUILD_RECEIPTS")?;
+        let repository = gh.repo;
+        let (run_id, mut query, outputs) = super::read_origins_query(
+            |key| number(&event["workflow_run"], key).map_err(Failure::from),
+            |key| env.integer(key).map_err(Failure::from),
+            |key| field(&config["check"], key).map_err(Failure::from),
+            |id, attempt| gh.get(&format!("actions/runs/{id}/attempts/{attempt}")),
+            |key| env.read(key),
+            |input| {
+                let mut query = json!({"repository":repository,"binary":binary,"source":sha,"workflow":input.workflow,
+                    "check_id":input.check_id,"check_attempt":input.check_attempt,"check":null,
+                    "run_id":input.run_id,"current_attempt":input.current_attempt,"workflow_sha":input.workflow_sha});
+                query["check"] = input.check;
+                query
+            },
+            |key| env.value(key),
+        )?;
         let mut previous = None;
         for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
             let selected = codec::json(field(&outputs, key)?.as_bytes())?;
@@ -1054,7 +1481,7 @@ pub mod host {
         publish_from(gh, env, request_token_available, &mut TemplateJudge, false)
     }
 
-    // verus-boundary 90aca3f29bbdea0c5e776d51fca1e49c41388dba18e0480885adc750b963e796 Bind workflow inputs, files and GitHub responses to stable_mode, landing_source, the publication judge and the ordered draft, upload, ref and reply checks.
+    // verus-boundary d16a5b03b88a54a094a4b58b3cf30f18b4293451dd7d400545e5eb7626e2460e Supply the actual ref, workflow inputs and notes to the publication decisions and draft checks.
     fn publish_from<C: Commands>(
         gh: &mut Github<C>,
         env: &Env,
@@ -1073,12 +1500,12 @@ pub mod host {
             .map_err(|e| e.at("main.input_generator").at("main.inputs"))?;
         let config = gh.config(sha).map_err(|e| e.at("main.config"))?;
         let stable = super::stable_mode(mode).ok_or("unsupported publication mode")?;
-        let binary = match field(&config, "kind")? {
-            "copier" => None,
-            "binary" => Some(field(&config, "binary")?),
-            _ => return Err("unsupported product".into()),
-        };
-        let dist = PathBuf::from(env.read("DIST").map_err(|e| e.at("main.dist"))?);
+        let (binary, directory) = super::publication_inputs(
+            &config,
+            |row, key| row[key].as_str(),
+            |key| env.read(key).map_err(|e| e.at("main.dist")),
+        )?;
+        let dist = PathBuf::from(directory);
         if !dist.is_dir() {
             fs::create_dir(&dist).map_err(|e| Failure::io(e, &dist))?;
         }
@@ -1202,27 +1629,30 @@ pub mod host {
         } else {
             gh.get(&format!("git/ref/{name}"))?
         };
-        check_ref(&name, sha, reference, judge)?;
-        let mut notes = if stable {
-            format!("Verified preview {} at {sha}", env.read("PREVIEW")?)
-        } else {
-            format!("Preview of {sha}")
-        };
-        if landing {
-            require(
-                binary.is_none(),
-                "unexpected dependency landing for binary publication",
-            )?;
-            let receipt = env.value("LANDING")?;
-            require(
-                super::landing_source(binary.is_some(), receipt["sha"] == sha),
-                "landing preview source differs from publication",
-            )?;
-            notes = format!(
-                "Preview of {sha}\n\nDependency landing\n{}",
-                notes_json(&receipt, false)?
-            );
-        }
+        let mut notes = super::notes_after_ref(
+            &name,
+            sha,
+            reference,
+            stable,
+            landing,
+            binary.is_some(),
+            |name, sha, reference| check_ref(name, sha, reference, judge).map_err(Failure::from),
+            |stable, sha| {
+                Ok(if stable {
+                    format!("Verified preview {} at {sha}", env.read("PREVIEW")?)
+                } else {
+                    format!("Preview of {sha}")
+                })
+            },
+            |key| env.value(key),
+            |receipt, sha| receipt["sha"] == sha,
+            |sha, receipt, pretty| {
+                Ok(format!(
+                    "Preview of {sha}\n\nDependency landing\n{}",
+                    notes_json(receipt, pretty)?
+                ))
+            },
+        )?;
         if let Some(ref evidence) = origins {
             notes.push_str(&format!(
                 "\n\nBuild origins\n\n```json\n{}\n```",

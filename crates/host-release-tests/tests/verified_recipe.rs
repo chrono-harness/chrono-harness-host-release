@@ -53,6 +53,211 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn publication_origins_query_keeps_the_check_prefix_and_original_values(fault: u8) {
+    use policy::component_cli::diagnostic::Failure;
+    use policy::template_publish::{OriginsQuery, read_origins_query};
+    let out = read_origins_query(
+        |key: &'static str| -> (r: Result<u64, Failure>)
+            requires key == "id" || (fault > 0 && key == "run_attempt"),
+            ensures if key == "id" {
+                if fault == 0 { r matches Err(e) && e.reason@ == "id error"@ } else { r == Ok(3u64) }
+            } else {
+                if fault == 1 { r matches Err(e) && e.reason@ == "attempt error"@ } else { r == Ok(2u64) }
+            },
+        {
+            if key == "id" {
+                if fault == 0 { Err(Failure::plain("ValueError", "id error".to_string())) } else { Ok(3) }
+            } else if fault == 1 { Err(Failure::plain("ValueError", "attempt error".to_string())) }
+            else { Ok(2) }
+        },
+        |key: &'static str| -> (r: Result<u64, Failure>)
+            requires (fault > 1 && key == "GITHUB_RUN_ID") || (fault > 4 && key == "GITHUB_RUN_ATTEMPT"),
+            ensures if key == "GITHUB_RUN_ID" {
+                if fault == 2 { r matches Err(e) && e.reason@ == "run id error"@ } else { r == Ok(5u64) }
+            } else {
+                if fault == 5 { r matches Err(e) && e.reason@ == "run attempt error"@ } else { r == Ok(7u64) }
+            },
+        {
+            if key == "GITHUB_RUN_ID" {
+                if fault == 2 { Err(Failure::plain("KeyError", "run id error".to_string())) } else { Ok(5) }
+            } else if fault == 5 { Err(Failure::plain("KeyError", "run attempt error".to_string())) }
+            else { Ok(7) }
+        },
+        |key: &'static str| -> (r: Result<&'static str, Failure>)
+            requires fault > 2, key == "file",
+            ensures if fault == 3 { r matches Err(e) && e.reason@ == "workflow error"@ }
+                else { r == Ok("check.yml") }
+        {
+            if fault == 3 { Err(Failure::plain("ValueError", "workflow error".to_string())) }
+            else { Ok("check.yml") }
+        },
+        |id: u64, attempt: u64| -> (r: Result<u8, Failure>)
+            requires fault > 3, id == 3, attempt == 2,
+            ensures if fault == 4 { r matches Err(e) && e.reason@ == "check request error"@ }
+                else { r == Ok(11u8) }
+        {
+            if fault == 4 { Err(Failure::plain("HTTPError", "check request error".to_string())) }
+            else { Ok(11) }
+        },
+        |key: &'static str| -> (r: Result<&'static str, Failure>)
+            requires fault > 5, key == "GITHUB_SHA",
+            ensures if fault == 6 { r matches Err(e) && e.reason@ == "workflow sha error"@ }
+                else { r == Ok("workflow-sha") }
+        {
+            if fault == 6 { Err(Failure::plain("KeyError", "workflow sha error".to_string())) }
+            else { Ok("workflow-sha") }
+        },
+        |input: OriginsQuery<'static, u8>| -> (query: u8)
+            requires fault > 6, input.check_id == 3, input.check_attempt == 2, input.run_id == 5,
+                input.workflow == "check.yml", input.check == 11, input.current_attempt == 7,
+                input.workflow_sha == "workflow-sha",
+            ensures query == 19u8
+        { 19 },
+        |key: &'static str| -> (r: Result<u8, Failure>)
+            requires fault > 6, key == "BUILD_RECEIPTS",
+            ensures if fault == 7 { r matches Err(e) && e.reason@ == "receipts error"@ }
+                else { r == Ok(23u8) }
+        {
+            if fault == 7 { Err(Failure::plain("KeyError", "receipts error".to_string())) }
+            else { Ok(23) }
+        },
+    );
+    match fault {
+        0 => assert(out matches Err(e) && e.reason@ == "id error"@),
+        1 => assert(out matches Err(e) && e.reason@ == "attempt error"@),
+        2 => assert(out matches Err(e) && e.reason@ == "run id error"@),
+        3 => assert(out matches Err(e) && e.reason@ == "workflow error"@),
+        4 => assert(out matches Err(e) && e.reason@ == "check request error"@),
+        5 => assert(out matches Err(e) && e.reason@ == "run attempt error"@),
+        6 => assert(out matches Err(e) && e.reason@ == "workflow sha error"@),
+        7 => assert(out matches Err(e) && e.reason@ == "receipts error"@),
+        _ => assert(out == Ok((5u64, 19u8, 23u8))),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_notes_require_the_original_reference_and_landing(stable: bool, landing: bool, binary: bool, fault: u8) {
+    use policy::component_cli::diagnostic::Failure;
+    use policy::template_publish::notes_after_ref;
+    let out = notes_after_ref(
+        "tags/v1", "source", 7u8, stable, landing, binary,
+        |name: &str, sha: &str, reference: u8| -> (r: Result<(), Failure>)
+            requires name == "tags/v1", sha == "source", reference == 7,
+            ensures if fault == 0 { r matches Err(e) && e.reason@ == "reference failure"@ }
+                else { r == Ok(()) }
+        {
+            if fault == 0 { Err(Failure::plain("ValueError", "reference failure".to_string())) }
+            else { Ok(()) }
+        },
+        |is_stable: bool, sha: &str| -> (r: Result<String, Failure>)
+            requires fault > 0, is_stable == stable, sha == "source",
+            ensures if fault == 1 { r matches Err(e) && e.reason@ == "base failure"@ }
+                else { r matches Ok(notes) && notes@ == "base notes"@ }
+        {
+            if fault == 1 { Err(Failure::plain("KeyError", "base failure".to_string())) }
+            else { Ok("base notes".to_string()) }
+        },
+        |key: &'static str| -> (r: Result<u8, Failure>)
+            requires landing, !binary, fault > 1, key == "LANDING",
+            ensures if fault == 2 { r matches Err(e) && e.reason@ == "decode failure"@ }
+                else { r == Ok(17u8) }
+        {
+            if fault == 2 { Err(Failure::plain("json.decoder.JSONDecodeError", "decode failure".to_string())) }
+            else { Ok(17) }
+        },
+        |receipt: &u8, sha: &str| -> (same: bool)
+            requires landing, !binary, fault > 2, *receipt == 17, sha == "source",
+            ensures same == (fault != 3)
+        { fault != 3 },
+        |sha: &str, receipt: &u8, pretty: bool| -> (r: Result<String, Failure>)
+            requires landing, !binary, fault > 3, sha == "source", *receipt == 17, !pretty,
+            ensures if fault == 4 { r matches Err(e) && e.reason@ == "render failure"@ }
+                else { r matches Ok(notes) && notes@ == "landing notes"@ }
+        {
+            if fault == 4 { Err(Failure::plain("ValueError", "render failure".to_string())) }
+            else { Ok("landing notes".to_string()) }
+        },
+    );
+    if fault == 0 {
+        assert(out matches Err(e) && e.reason@ == "reference failure"@);
+    } else if fault == 1 {
+        assert(out matches Err(e) && e.reason@ == "base failure"@);
+    } else if !landing {
+        assert(out matches Ok(notes) && notes@ == "base notes"@);
+    } else if binary {
+        assert(out matches Err(e) && e.reason@ == "unexpected dependency landing for binary publication"@);
+    } else if fault == 2 {
+        assert(out matches Err(e) && e.reason@ == "decode failure"@);
+    } else if fault == 3 {
+        assert(out matches Err(e) && e.reason@ == "landing preview source differs from publication"@);
+    } else if fault == 4 {
+        assert(out matches Err(e) && e.reason@ == "render failure"@);
+    } else {
+        assert(out matches Ok(notes) && notes@ == "landing notes"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_product_precedes_dist_and_returns_original_inputs(config: &'static u8, sample: u8)
+    requires *config == 11,
+{
+    use policy::component_cli::diagnostic::Failure;
+    use policy::template_publish::publication_inputs;
+    proof {
+        reveal_strlit(""); reveal_strlit("other"); reveal_strlit("copier"); reveal_strlit("binary");
+        assert(""@ != "copier"@ && ""@ != "binary"@);
+        assert("other"@ != "copier"@ && "other"@ != "binary"@);
+        assert("copier"@ != "binary"@);
+    }
+    let kind = match sample {
+        0 => None,
+        1 => Some(""),
+        2 => Some("other"),
+        3 => Some("copier"),
+        _ => Some("binary"),
+    };
+    let binary = match sample {
+        4 => None,
+        5 => Some(""),
+        _ => Some("release-bin"),
+    };
+    let out = publication_inputs(
+        config,
+        |row: &'static u8, key: &'static str| -> (r: Option<&'static str>)
+            requires *row == 11, key == "kind" || (sample >= 4 && key == "binary"),
+            ensures r == if key == "kind" { kind } else { binary },
+        { if key == "kind" { kind } else { binary } },
+        |key: &'static str| -> (r: Result<&'static str, Failure>)
+            requires key == "DIST", sample == 3 || sample >= 5,
+            ensures if sample == 6 {
+                r matches Err(e) && e.class == "KeyError" && e.reason@ == "'DIST'"@
+                    && e.frames@ == seq!["main.dist"]
+            } else { r == Ok("output-directory") },
+        {
+            if sample == 6 {
+                proof {
+                    reveal_strlit("'"); reveal_strlit("DIST"); reveal_strlit("'DIST'");
+                    assert("'"@ + "DIST"@ + "'"@ =~= "'DIST'"@);
+                }
+                let error = Failure::key(key).at("main.dist");
+                assert(error.frames@ =~= seq!["main.dist"]);
+                Err(error)
+            } else { Ok("output-directory") }
+        },
+    );
+    match sample {
+        0 => assert(out matches Err(e) && e.class == "ValueError" && e.reason@ == "missing "@ + "kind"@),
+        1 | 2 => assert(out matches Err(e) && e.class == "ValueError" && e.reason@ == "unsupported product"@),
+        3 => assert(out matches Ok((None, directory)) && directory == "output-directory"),
+        4 => assert(out matches Err(e) && e.class == "ValueError" && e.reason@ == "missing "@ + "binary"@),
+        5 => assert(out matches Ok((Some(name), directory)) && name == "" && directory == "output-directory"),
+        6 => assert(out matches Err(e) && e.class == "KeyError" && e.reason@ == "'DIST'"@
+            && e.frames@ == seq!["main.dist"]),
+        _ => assert(out matches Ok((Some(name), directory)) && name == "release-bin" && directory == "output-directory"),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_inputs_keep_provider_spelling_and_key_errors(key: &str) {
     use policy::template_publish::{required_number, required_text};
     let missing = required_text(None, key);
@@ -94,6 +299,45 @@ fn publication_judges_require_the_exact_command() {
         assert("template-release-v1 "@ != "template-binary-origins-v1"@);
     }
     assert(wrong is Err && wrong->Err_0@ == "unknown publication judge "@ + "template-release-v1 "@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_dispatch_preserves_the_request_and_selected_reply() {
+    use policy::template_publish::dispatch_judge;
+    let request: &[u8] = &[123u8,125u8];
+    let unused = |_:&[u8]| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let no_release = |_:&[u8]| -> (r:Result<(),String>) requires false { Ok(()) };
+    proof {
+        reveal_strlit("template-publication-v1");
+        reveal_strlit("template-release-v1");
+        reveal_strlit("template-binary-origins-v1");
+        reveal_strlit("template-release-v1 ");
+    }
+    let publication = dispatch_judge("template-publication-v1",request,0u8,
+        |input:&[u8]| -> (r:Result<u8,String>)
+            requires input@ == request@, ensures r == Ok(11u8) { Ok(11) },
+        no_release,unused);
+    assert(publication == Ok(11u8));
+    let origins = dispatch_judge("template-binary-origins-v1",request,0u8,
+        unused,no_release,
+        |input:&[u8]| -> (r:Result<u8,String>)
+            requires input@ == request@, ensures r == Ok(23u8) { Ok(23) });
+    assert(origins == Ok(23u8));
+    let release = dispatch_judge("template-release-v1",request,0u8,
+        unused,
+        |input:&[u8]| -> (r:Result<(),String>)
+            requires input@ == request@, ensures r == Ok(()) { Ok(()) },
+        unused);
+    assert(release == Ok(0u8));
+    let refused = dispatch_judge("template-release-v1",request,0u8,
+        unused,
+        |input:&[u8]| -> (r:Result<(),String>)
+            requires input@ == request@, ensures r matches Err(e) && e@ == "release refused"@
+            { Err("release refused".to_string()) },
+        unused);
+    assert(refused matches Err(e) && e@ == "release refused"@);
+    let wrong = dispatch_judge("template-release-v1 ",request,0u8,unused,no_release,unused);
+    assert(wrong matches Err(e) && e@ == "unknown publication judge "@ + "template-release-v1 "@);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -203,6 +447,26 @@ fn note_separators_follow_escaped_quotes_and_backslash_pairs() {
     assert(del == (NoteWrite::Utf16, true, true));
     assert(wide == (NoteWrite::Utf16, true, true));
     assert(tilde == (NoteWrite::Copy, true, false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn note_text_keeps_character_order_and_escape_state() {
+    use policy::template_publish::{note_prefix, note_text};
+    let raw = "\"\\\\\\\",:\",";
+    let compact = note_text(raw, false);
+    let pretty = note_text(raw, true);
+    let encoded = note_text("é😀", false);
+    proof {
+        reveal_strlit("\"\\\\\\\",:\",");
+        reveal_strlit("é😀");
+        reveal_with_fuel(note_prefix, 10);
+        assert(raw@ =~= seq!['"', '\\', '\\', '\\', '"', ',', ':', '"', ',']);
+        assert("é😀"@ =~= seq!['é', '😀']);
+        assert(compact@ =~= seq!['"', '\\', '\\', '\\', '"', ',', ':', '"', ',', ' ']);
+        assert(pretty@ == raw@);
+        assert(encoded@ =~= seq!['\\','u','0','0','e','9','\\','u','d','8','3','d',
+            '\\','u','d','e','0','0']);
+    }
 }
 
 #[cfg(verus_keep_ghost)]

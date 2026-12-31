@@ -9596,6 +9596,19 @@ fn landing_and_build_notes_keep_the_published_python_json_spelling() {
   ]
 }"#
     );
+
+    let escaped = json!({"a":r#"\"a,b:c"#,"b":null});
+    assert_eq!(
+        notes_json(&escaped, false).unwrap(),
+        r#"{"a": "\\\"a,b:c", "b": null}"#
+    );
+    assert_eq!(
+        notes_json(&escaped, true).unwrap(),
+        r#"{
+  "a": "\\\"a,b:c",
+  "b": null
+}"#
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -10892,6 +10905,160 @@ mod dependency_landing {
     }
 
     #[test]
+    fn publication_checks_kind_before_dist_and_landing_after_the_tag() {
+        use chrono_host_release::verified_recipe::template_publish::host::{
+            Env, Github, publish, publish_script,
+        };
+        use std::collections::BTreeMap;
+
+        const SHA: &str = "1111111111111111111111111111111111111111";
+        const TAG: &str = "v1.2.3-alpha.7";
+        let mut env = Env(BTreeMap::from([
+            ("MODE".into(), "preview".into()),
+            ("TAG".into(), TAG.into()),
+            ("SOURCE_SHA".into(), SHA.into()),
+        ]));
+        let config = |value: Value| {
+            let mut r = Replay::new();
+            r.read(
+                true,
+                format!("contents/.chrono-harness/release.json?ref={SHA}"),
+                &json!({"content":super::encode_content(value.to_string().as_bytes())}),
+            );
+            r
+        };
+        let check = |make: &dyn Fn() -> Replay, env: &Env, native: &str, script: &str| {
+            for source in [false, true] {
+                let mut r = make();
+                let mut github = Github {
+                    commands: &mut r,
+                    repo: REPO,
+                };
+                let error = if source {
+                    publish_script(&mut github, env, true)
+                        .unwrap_err()
+                        .to_string()
+                } else {
+                    publish(&mut github, env).unwrap_err()
+                };
+                assert_eq!(error, if source { script } else { native });
+                r.drained();
+            }
+        };
+        for (value, message) in [
+            (json!({}), "missing kind"),
+            (json!({"kind":false}), "missing kind"),
+            (json!({"kind":"other"}), "unsupported product"),
+        ] {
+            check(
+                &|| config(value.clone()),
+                &env,
+                message,
+                &format!("ValueError: {message}"),
+            );
+        }
+        check(
+            &|| config(json!({"kind":"copier"})),
+            &env,
+            "missing DIST",
+            "KeyError: 'DIST'",
+        );
+        for value in [
+            json!({"kind":"binary"}),
+            json!({"kind":"binary","binary":false}),
+        ] {
+            check(
+                &|| config(value.clone()),
+                &env,
+                "missing binary",
+                "ValueError: missing binary",
+            );
+        }
+        for value in [
+            json!({"kind":"copier","binary":false}),
+            json!({"kind":"binary","binary":""}),
+        ] {
+            check(
+                &|| config(value.clone()),
+                &env,
+                "missing DIST",
+                "KeyError: 'DIST'",
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        env.0
+            .insert("DIST".into(), temp.path().to_str().unwrap().into());
+        for (input, native, script) in [
+            (
+                "{",
+                "EOF while parsing an object at line 1 column 1",
+                "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+            ),
+            (
+                r#"{"sha":"other"}"#,
+                "landing preview source differs from publication",
+                "ValueError: landing preview source differs from publication",
+            ),
+        ] {
+            env.0.insert("LANDING".into(), input.into());
+            let landing = || {
+                let mut r = config(json!({"kind":"copier"}));
+                for (path, exit, response) in [
+                    (
+                        "git/matching-refs/tags/v1.2.3-alpha.",
+                        0,
+                        "HTTP/2 200 OK\r\n\r\n[]",
+                    ),
+                    (
+                        "releases/tags/v1.2.3-alpha.7",
+                        1,
+                        "HTTP/2 404 Not Found\r\n\r\n{}",
+                    ),
+                    ("releases?per_page=100&page=1", 0, "HTTP/2 200 OK\r\n\r\n[]"),
+                    (
+                        "git/ref/tags/v1.2.3-alpha.7",
+                        1,
+                        "HTTP/2 404 Not Found\r\n\r\n{}",
+                    ),
+                ] {
+                    r.raw(
+                        "gh",
+                        &[
+                            "api",
+                            "--method",
+                            "GET",
+                            &format!("repos/{REPO}/{path}"),
+                            "--include",
+                        ],
+                        exit,
+                        response,
+                    );
+                }
+                let reference = format!("refs/tags/{TAG}");
+                r.body = Some(json!({"ref":reference,"sha":SHA}));
+                let reply = json!({"ref":reference,"object":{"type":"commit","sha":SHA}});
+                r.raw(
+                    "gh",
+                    &[
+                        "api",
+                        "--method",
+                        "POST",
+                        &format!("repos/{REPO}/git/refs"),
+                        "--include",
+                        "--input",
+                        "mock-request",
+                    ],
+                    0,
+                    &format!("HTTP/2 201 Created\r\n\r\n{reply}"),
+                );
+                r
+            };
+            check(&landing, &env, native, script);
+        }
+    }
+
+    #[test]
     fn publication_inputs_preserve_numeric_spelling_and_stop_at_the_first_error() {
         use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, origins};
         use std::collections::BTreeMap;
@@ -10987,6 +11154,17 @@ mod dependency_landing {
         env.0.insert("GITHUB_RUN_ID".into(), "+005".into());
         verify(json!(3), json!(2), &env, &missing, None, "missing file");
         let path = Some("actions/runs/3/attempts/2");
+        env.0.remove("GITHUB_RUN_ATTEMPT");
+        let sha = env.0.remove("GITHUB_SHA").unwrap();
+        verify(
+            json!(3),
+            json!(2),
+            &env,
+            &check,
+            path,
+            "missing GITHUB_RUN_ATTEMPT",
+        );
+        env.0.insert("GITHUB_SHA".into(), sha);
         env.0
             .insert("GITHUB_RUN_ATTEMPT".into(), "18446744073709551616".into());
         verify(
