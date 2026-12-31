@@ -2181,9 +2181,13 @@ fn build_config_distinguishes_absent_json_and_literal_text() {
         assert("a\n \r\n\n".spec_bytes() =~= seq![97u8,10,32,13,10,10]);
         assert("\n\n".spec_bytes() =~= seq![10u8,10]);
     }
-    let missing = field(ConfigField::Missing);
+    let missing = field(ConfigField::Null);
     assert(missing matches Err((code,e)) && code == 1 && e@.len() == 0);
-    let rendered = field(ConfigField::Json);
+    let disabled = field(ConfigField::Bool(false));
+    assert(disabled matches Err((code,e)) && code == 1 && e@.len() == 0);
+    let enabled = field(ConfigField::Bool(true));
+    assert(enabled == Ok(None));
+    let rendered = field(ConfigField::Other);
     assert(rendered == Ok(None));
     let literal = field(ConfigField::Text("a\n \r\n\n"));
     assert(literal == Ok(Some(("a\n \r\n\n",4usize))));
@@ -2992,6 +2996,107 @@ fn retries_observe_the_selected_headers() {
     assert(bad == Err("invalid GitHub Retry-After header"));
     let reset = header_delay(&RetryFields { after:"", remaining:"0", reset:"bad" }, 0);
     assert(reset == Err("invalid GitHub X-RateLimit-Reset header"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_publication_requires_the_exact_environment_prefix(names: &[String], fault: u8) {
+    use policy::template_build::publish_from_environment;
+    let result = publish_from_environment(names,
+        |key: &'static str| -> (r: Result<String, String>)
+            requires key == "GITHUB_REPOSITORY"
+                || (fault > 0 && key == "GITHUB_REF_NAME")
+                || (fault > 1 && key == "PRERELEASE"),
+            ensures
+                if key == "GITHUB_REPOSITORY" {
+                    if fault == 0 { r matches Err(e) && e@ == "repository error"@ }
+                    else { r matches Ok(s) && s@ == "org/project"@ }
+                } else if key == "GITHUB_REF_NAME" {
+                    if fault == 1 { r matches Err(e) && e@ == "ref error"@ }
+                    else { r matches Ok(s) && s@ == "v2"@ }
+                } else {
+                    if fault == 2 { r matches Err(e) && e@ == "mode error"@ }
+                    else { r matches Ok(s) && s@ == "true"@ }
+                },
+        {
+            if key == "GITHUB_REPOSITORY" {
+                if fault == 0 { Err("repository error".to_string()) } else { Ok("org/project".to_string()) }
+            } else if key == "GITHUB_REF_NAME" {
+                if fault == 1 { Err("ref error".to_string()) } else { Ok("v2".to_string()) }
+            } else if fault == 2 { Err("mode error".to_string()) } else { Ok("true".to_string()) }
+        },
+        |repo: String, tag: String, preview: String, assets: &[String]| -> (r: Result<i32, String>)
+            requires fault > 2, repo@ == "org/project"@, tag@ == "v2"@, preview@ == "true"@,
+                assets == names,
+            ensures if fault == 3 { r matches Err(e) && e@ == "dispatch error"@ } else { r == Ok(19i32) }
+        { if fault == 3 { Err("dispatch error".to_string()) } else { Ok(19) } });
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "repository error"@),
+        1 => assert(result matches Err(e) && e@ == "ref error"@),
+        2 => assert(result matches Err(e) && e@ == "mode error"@),
+        3 => assert(result matches Err(e) && e@ == "dispatch error"@),
+        _ => assert(result == Ok(19i32)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn self_release_reads_only_the_selected_environment_and_dispatches(publishing: bool, fault: u8) {
+    use policy::template_build::self_release_from_environment;
+    let (operation, first, second, third) = if publishing {
+        ("publish-self-release", "GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE")
+    } else {
+        ("stage-self-release", "PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP")
+    };
+    proof {
+        reveal_strlit("publish-self-release");
+        reveal_strlit("stage-self-release");
+        assert("publish-self-release"@.len() == 20);
+        assert("stage-self-release"@.len() == 18);
+    }
+    let result = self_release_from_environment(
+        operation,
+        |key: &'static str| -> (r: Result<String, String>)
+            requires key == first || (fault > 0 && key == second) || (fault > 1 && key == third),
+            ensures
+                if key == first {
+                    if fault == 0 { r matches Err(e) && e@ == "first read"@ }
+                    else { r matches Ok(s) && s@ == "first value"@ }
+                } else if key == second {
+                    if fault == 1 { r matches Err(e) && e@ == "second read"@ }
+                    else { r matches Ok(s) && s@ == "second value"@ }
+                } else {
+                    if fault == 2 { r matches Err(e) && e@ == "third read"@ }
+                    else { r matches Ok(s) && s@ == "third value"@ }
+                },
+        {
+            if key == first {
+                if fault == 0 { Err("first read".to_string()) } else { Ok("first value".to_string()) }
+            } else if key == second {
+                if fault == 1 { Err("second read".to_string()) } else { Ok("second value".to_string()) }
+            } else if fault == 2 { Err("third read".to_string()) }
+            else { Ok("third value".to_string()) }
+        },
+        |platform: String, target: String, temp: String| -> (r: Result<i32, String>)
+            requires !publishing, fault > 2,
+                platform@ == "first value"@, target@ == "second value"@, temp@ == "third value"@,
+            ensures if fault == 3 { r matches Err(e) && e@ == "stage error"@ } else { r == Ok(17i32) }
+        { if fault == 3 { Err("stage error".to_string()) } else { Ok(17) } },
+        |repo: String, tag: String, preview: String| -> (r: Result<i32, String>)
+            requires publishing, fault > 2,
+                repo@ == "first value"@, tag@ == "second value"@, preview@ == "third value"@,
+            ensures if fault == 3 { r matches Err(e) && e@ == "publish error"@ } else { r == Ok(19i32) }
+        { if fault == 3 { Err("publish error".to_string()) } else { Ok(19) } },
+    );
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "first read"@),
+        1 => assert(result matches Err(e) && e@ == "second read"@),
+        2 => assert(result matches Err(e) && e@ == "third read"@),
+        3 => if publishing {
+            assert(result matches Err(e) && e@ == "publish error"@);
+        } else {
+            assert(result matches Err(e) && e@ == "stage error"@);
+        },
+        _ => assert(result == Ok(if publishing { 19i32 } else { 17i32 })),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -4078,6 +4183,77 @@ fn receipt_stream_status_distinguishes_retention_from_incomplete_capture() {
     let short_with_path = stream_status(false, true);
     assert(saved == None && lost == Some("unavailable"));
     assert(short == Some("incomplete") && short_with_path == Some("incomplete"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn build_command_preserves_the_selected_observation(capture: bool, failed: bool, signal: i32, code: i32)
+    requires 1 <= signal <= 127, 0 <= code <= 255,
+{
+    use policy::template_build::{build_status, invoke_command};
+    let exited = build_status(Some(code), None);
+    let signalled = build_status(None, Some(signal));
+    let unknown = build_status(None, None);
+    assert(exited == code);
+    assert(signalled == 128 + signal);
+    assert(unknown == 128);
+    let reply = invoke_command(7u8, capture,
+        |command: u8| -> (r: Result<(Option<i32>, Option<i32>, Vec<u8>), u8>)
+            requires capture, command == 7,
+            ensures if failed { r == Err(11u8) } else {
+                r matches Ok((exit, sig, bytes)) && exit == None && sig == Some(signal)
+                    && bytes@ == seq![65u8]
+            }
+        {
+            if failed { return Err(11); }
+            let mut bytes = Vec::new();
+            bytes.push(65u8);
+            assert(bytes@ =~= seq![65u8]);
+            Ok((None, Some(signal), bytes))
+        },
+        |command: u8| -> (r: Result<(Option<i32>, Option<i32>), u8>)
+            requires !capture, command == 7,
+            ensures r == if failed { Err(12u8) } else { Ok((Some(code), None)) }
+        { if failed { Err(12) } else { Ok((Some(code), None)) } });
+    if failed {
+        assert(reply == Err(if capture { 11u8 } else { 12u8 }));
+    } else if capture {
+        assert(reply matches Ok((status, bytes)) && status == 128 + signal && bytes@ == seq![65u8]);
+    } else {
+        assert(reply matches Ok((status, bytes)) && status == code && bytes@.len() == 0);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn self_probe_opens_stdout_then_stderr_before_starting(fault: u8) {
+    use policy::template_build::probe_with_files;
+    let observed = probe_with_files(
+        7u8, 3u8, 4u8,
+        |path: u8| -> (r: Result<u8, u8>)
+            requires path == 3,
+            ensures r == if fault == 0 { Err(11u8) } else { Ok(21u8) }
+        { if fault == 0 { Err(11) } else { Ok(21) } },
+        |path: u8| -> (r: Result<u8, u8>)
+            requires fault > 0, path == 4,
+            ensures r == if fault == 1 { Err(12u8) } else { Ok(22u8) }
+        { if fault == 1 { Err(12) } else { Ok(22) } },
+        |cmd: u8, stdout: u8, stderr: u8| -> (r: Result<(Option<i32>, Option<i32>), u8>)
+            requires fault > 1, cmd == 7, stdout == 21, stderr == 22,
+            ensures r == if fault == 2 { Err(13u8) }
+                else if fault == 3 { Ok((Some(2i32), None)) }
+                else { Ok((None, Some(6i32))) }
+        {
+            if fault == 2 { Err(13) }
+            else if fault == 3 { Ok((Some(2), None)) }
+            else { Ok((None, Some(6))) }
+        },
+    );
+    match fault {
+        0 => assert(observed == Err(11u8)),
+        1 => assert(observed == Err(12u8)),
+        2 => assert(observed == Err(13u8)),
+        3 => assert(observed == Ok(2i32)),
+        _ => assert(observed == Ok(134i32)),
+    }
 }
 
 #[cfg(verus_keep_ghost)]

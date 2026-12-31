@@ -12773,6 +12773,50 @@ fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
         17
     );
     assert_eq!(bind(&sha, &mut |_, _, _| Ok((0, b"wrong\n".to_vec()))), 1);
+
+    // Exercise the real adapter. Only rev-parse stdout is captured.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "git");
+    let run = |calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(
+            root,
+            "bind-template-source",
+            &[],
+            b"",
+            &[("SOURCE_SHA", &sha)],
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        out
+    };
+    let ancestor = json!({
+        "program":"git","args":["merge-base","--is-ancestor",sha,"HEAD"],
+        "stdout":"ancestor\n","stderr":"ancestor diagnostic\n"
+    });
+    let out = run(&[
+        ancestor.clone(),
+        json!({"program":"git","args":["checkout","--detach",sha],
+            "stdout":"checkout\n","stderr":"checkout diagnostic\n"}),
+        json!({"program":"git","args":["rev-parse","HEAD"],
+            "stdout":format!("{sha}\n\n"),"stderr":"head diagnostic\n","exit":73}),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"ancestor\ncheckout\n");
+    assert_eq!(
+        out.stderr,
+        b"ancestor diagnostic\ncheckout diagnostic\nhead diagnostic\n"
+    );
+    let mut interrupted = ancestor;
+    interrupted["abort"] = json!(true);
+    let out = run(&[interrupted]);
+    assert_eq!(out.status.code(), Some(134), "{out:?}");
+    assert_eq!(out.stdout, b"ancestor\n");
+    assert_eq!(out.stderr, b"ancestor diagnostic\n");
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -12895,6 +12939,7 @@ fn binary_template_fields_trim_only_terminal_lf_in_each_consumer() {
         (json!("\n\n"), ""),
         (json!("plain"), "plain"),
         (json!(true), "true"),
+        (json!(0), "0"),
         (json!(17), "17"),
         (json!(["a", 2]), r#"["a",2]"#),
         (json!({"key":"v"}), r#"{"key":"v"}"#),
@@ -14224,6 +14269,172 @@ fn self_release_requires_the_independent_probe_and_publishes_in_manifest_order()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn self_release_probe_truncates_stdout_before_failing_to_open_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path();
+    let target = work.join("target");
+    fs::create_dir_all(target.join("release")).unwrap();
+    mock(work, "target/release/chrono-host-release");
+    replies(
+        work,
+        &[(
+            &[],
+            json!({"program":"chrono-host-release","stdout":"probe ran\n",
+                "stderr":"probe diagnostic\n","exit":2}),
+        )],
+    );
+    let stdout = work.join("out");
+    let stderr = work.join("error");
+    fs::write(&stdout, b"old stdout\n").unwrap();
+    fs::create_dir(&stderr).unwrap();
+    let out = run_cli(
+        work,
+        "stage-self-release",
+        &[],
+        b"",
+        &[
+            ("PLATFORM", "linux-x86_64"),
+            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ("RUNNER_TEMP", work.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let error = std::io::Error::from_raw_os_error(21);
+    assert_eq!(out.stderr, format!("{error}\n").as_bytes());
+    assert_eq!(fs::read(&stdout).unwrap(), b"");
+    assert!(stderr.is_dir());
+    assert!(!work.join("dist").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn self_release_cli_reads_only_the_selected_environment_and_dispatches() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path();
+    let target = work.join("target");
+    fs::create_dir_all(target.join("release")).unwrap();
+    mock(work, "target/release/chrono-host-release");
+    mock(work, "cargo");
+    mock(work, "gh");
+    let stage = [
+        ("PLATFORM", "linux-x86_64"),
+        ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+        ("RUNNER_TEMP", work.to_str().unwrap()),
+    ];
+    let publish = [
+        ("GITHUB_REPOSITORY", "org/project"),
+        ("GITHUB_REF_NAME", "v2"),
+        ("PRERELEASE", "true"),
+    ];
+    let stdout = work.join("out");
+    let stderr = work.join("error");
+    let manifest = work.join("SHA256SUMS");
+    fs::write(&stdout, b"old stdout\n").unwrap();
+    fs::write(&stderr, b"old stderr\n").unwrap();
+    fs::write(&manifest, b"old manifest\n").unwrap();
+    replies(work, &[]);
+    for (operation, vars) in [
+        ("stage-self-release", stage),
+        ("publish-self-release", publish),
+    ] {
+        for (i, (missing, _)) in vars.iter().enumerate() {
+            let out = run_cli(work, operation, &[], b"", &vars[..i]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                format!("{missing}: environment variable not found\n").as_bytes()
+            );
+            assert_eq!(fs::read(&stdout).unwrap(), b"old stdout\n");
+            assert_eq!(fs::read(&stderr).unwrap(), b"old stderr\n");
+            assert_eq!(fs::read(&manifest).unwrap(), b"old manifest\n");
+            assert!(!work.join("dist").exists());
+        }
+    }
+
+    replies(
+        work,
+        &[
+            (
+                &[],
+                json!({"program":"chrono-host-release","stdout":"probe output\n",
+                    "stderr":"probe diagnostic\n","exit":2}),
+            ),
+            (
+                &[
+                    "run",
+                    "--locked",
+                    "--quiet",
+                    "--manifest-path",
+                    "crates/host-release-tests/Cargo.toml",
+                    "--example",
+                    "release_observation",
+                    "--",
+                    "2",
+                    stderr.to_str().unwrap(),
+                ],
+                json!({"program":"cargo","stdout":"observer output\n","exit":17}),
+            ),
+        ],
+    );
+    let out = run_cli(work, "stage-self-release", &[], b"", &stage);
+    assert_eq!(out.status.code(), Some(17), "{out:?}");
+    assert_eq!(out.stdout, b"observer output\n");
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read(&stdout).unwrap(), b"probe output\n");
+    assert_eq!(fs::read(&stderr).unwrap(), b"probe diagnostic\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"old manifest\n");
+    assert!(!work.join("dist").exists());
+
+    let names = [
+        "chrono-host-release-macos-aarch64",
+        "chrono-host-release-linux-x86_64",
+        "chrono-host-release-linux-aarch64",
+    ];
+    for name in names {
+        fs::write(work.join(name), b"fixture").unwrap();
+    }
+    replies(
+        work,
+        &[(
+            &[
+                "release",
+                "create",
+                "v2",
+                "--repo",
+                "org/project",
+                "--verify-tag",
+                "--title",
+                "v2",
+                "--generate-notes",
+                "--prerelease=true",
+                names[0],
+                names[1],
+                names[2],
+                "SHA256SUMS",
+            ],
+            json!({"program":"gh","stdout":"publish output\n","exit":19}),
+        )],
+    );
+    let out = run_cli(work, "publish-self-release", &[], b"", &publish);
+    assert_eq!(out.status.code(), Some(19), "{out:?}");
+    assert_eq!(out.stdout, b"publish output\n");
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        concat!(
+            "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d  chrono-host-release-macos-aarch64\n",
+            "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d  chrono-host-release-linux-x86_64\n",
+            "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d  chrono-host-release-linux-aarch64\n"
+        )
+    );
+    assert_eq!(fs::read(&stdout).unwrap(), b"probe output\n");
+    assert_eq!(fs::read(&stderr).unwrap(), b"probe diagnostic\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate() {
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
@@ -14231,7 +14442,7 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     mock(root, "gh");
     mock(root, "sha256sum");
     mock(root, "validate-pack");
-    let run = |args: &[&str], component_env: bool| {
+    let command = |args: &[&str]| {
         let mut cmd = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
         cmd.current_dir(root)
             .env_clear()
@@ -14239,6 +14450,10 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
             .env("PATH", root)
             .arg("publish-assets")
             .args(args);
+        cmd
+    };
+    let run = |args: &[&str], component_env: bool| {
+        let mut cmd = command(args);
         cmd.env("GITHUB_REPOSITORY", "org/component")
             .env("GITHUB_REF_NAME", "v1");
         if component_env {
@@ -14414,6 +14629,110 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     assert_eq!(out.stderr, b"read failed\n");
     assert!(out.stdout.is_empty());
     assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+
+    let env = [
+        ("GITHUB_REPOSITORY", "org/project"),
+        ("GITHUB_REF_NAME", "v2"),
+        ("PRERELEASE", "true"),
+    ];
+    let names = ["chrono-a-macos-aarch64", "chrono-a-linux-x86_64"];
+    fs::write(&manifest, b"prior\n").unwrap();
+    replies(root, &[]);
+    for (i, (key, _)) in env.iter().enumerate() {
+        for invalid in [false, true] {
+            let mut cmd = command(&names);
+            cmd.envs(env[..i].iter().copied());
+            let reason = if invalid {
+                cmd.env(key, OsString::from_vec(vec![0xff]));
+                r#"environment variable was not valid unicode: "\xFF""#
+            } else {
+                "environment variable not found"
+            };
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.stderr, format!("{key}: {reason}\n").as_bytes());
+            assert_eq!(fs::read(&manifest).unwrap(), b"prior\n");
+        }
+    }
+    let out = command(&names)
+        .env("GITHUB_REPOSITORY", "")
+        .env("GITHUB_REF_NAME", "")
+        .env("PRERELEASE", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"invalid source job prerelease output\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"prior\n");
+
+    mock(root, "gh");
+    replies(
+        root,
+        &[
+            (
+                &names,
+                json!({"program":"sha256sum","stdout":"ordered\n","stderr":"checked\n"}),
+            ),
+            (
+                &[
+                    "release",
+                    "create",
+                    "v2",
+                    "--repo",
+                    "org/project",
+                    "--verify-tag",
+                    "--title",
+                    "v2",
+                    "--generate-notes",
+                    "--prerelease=true",
+                    "chrono-a-macos-aarch64",
+                    "chrono-a-linux-x86_64",
+                    "SHA256SUMS",
+                ],
+                json!({"program":"gh","stdout":"published\n","exit":19}),
+            ),
+        ],
+    );
+    let out = command(&names).envs(env).output().unwrap();
+    assert_eq!(out.status.code(), Some(19), "{out:?}");
+    assert_eq!(out.stdout, b"published\n");
+    assert_eq!(out.stderr, b"checked\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"ordered\n");
+
+    // The substitutes terminate themselves after writing the original streams.
+    let interrupted = |calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = command(&["chrono-tool"])
+            .envs(env)
+            .env("PRERELEASE", "false")
+            .output()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        assert_eq!(out.status.code(), Some(134), "{out:?}");
+        out
+    };
+    let out = interrupted(&[
+        json!({"program":"sha256sum","args":["chrono-tool"],"abort":true,
+        "stdout":"partial\n","stderr":"checksum interrupted\n"}),
+    ]);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"checksum interrupted\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+    let out = interrupted(&[
+        json!({"program":"sha256sum","args":["chrono-tool"],"stdout":"complete\n"}),
+        json!({"program":"gh","args":["release","create","v2","--repo","org/project",
+            "--verify-tag","--title","v2","--generate-notes","--prerelease=false",
+            "chrono-tool","SHA256SUMS"],"abort":true,
+            "stdout":"release output\n","stderr":"release interrupted\n"}),
+    ]);
+    assert_eq!(out.stdout, b"release output\n");
+    assert_eq!(out.stderr, b"release interrupted\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"complete\n");
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -1,5 +1,9 @@
 //! Build steps shared by binary release workflows. GitHub supplies the job environment.
 use super::delivery;
+#[cfg(verus_keep_ghost)]
+use super::process::child_status;
+#[cfg(not(verus_keep_ghost))]
+use crate::process::child_status;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -33,17 +37,22 @@ pub(crate) fn read_config<T,D>(raw:Result<Vec<u8>,String>, decode:D)
 }
 
 pub(crate) enum ConfigField<'a> {
-    Missing,
+    Null,
+    Bool(bool),
     Text(&'a str),
-    Json,
+    Other,
 }
 
+/// Null (including an absent key) and false fail without a diagnostic.
+/// True and other non-string values retain their JSON spelling.
 /// Only literal strings lose trailing LF bytes. The cut is always a UTF-8
 /// boundary since every byte after it is an ASCII line feed.
 pub(crate) fn field<'a>(value:ConfigField<'a>) -> (out:Result<Option<(&'a str,usize)>,(i32,String)>)
     ensures match value {
-        ConfigField::Missing => out matches Err((code,e)) && code == 1 && e@.len() == 0,
-        ConfigField::Json => out == Ok(None),
+        ConfigField::Null => out matches Err((code,e)) && code == 1 && e@.len() == 0,
+        ConfigField::Bool(enabled) => if enabled { out == Ok(None) }
+            else { out matches Err((code,e)) && code == 1 && e@.len() == 0 },
+        ConfigField::Other => out == Ok(None),
         ConfigField::Text(text) => out matches Ok(Some((original,end))) && original == text
             && end <= text.spec_bytes().len()
             && (end == 0 || text.spec_bytes()[end-1] != 10)
@@ -51,8 +60,8 @@ pub(crate) fn field<'a>(value:ConfigField<'a>) -> (out:Result<Option<(&'a str,us
     },
 {
     match value {
-        ConfigField::Missing => Err((1,String::new())),
-        ConfigField::Json => Ok(None),
+        ConfigField::Null | ConfigField::Bool(false) => Err((1,String::new())),
+        ConfigField::Bool(true) | ConfigField::Other => Ok(None),
         ConfigField::Text(text) => {
             let bytes = text.as_bytes();
             let mut end = bytes.len();
@@ -146,6 +155,256 @@ pub fn launch_error_status(missing: bool) -> (status: i32)
     ensures status == if missing { 127i32 } else { 126i32 },
 {
     if missing { 127 } else { 126 }
+}
+
+/// Unix reports a normal exit or a signal. Preserve the original fallback
+/// when neither is available, and give an explicit status precedence.
+pub(crate) open spec fn build_exit(code: Option<i32>, signal: Option<i32>) -> i32 {
+    if code is Some { code.unwrap() }
+    else if signal is Some { (128 + signal.unwrap()) as i32 }
+    else { 128 }
+}
+
+pub(crate) open spec fn valid_exit(code: Option<i32>, signal: Option<i32>) -> bool {
+    (code matches Some(n) ==> 0 <= n <= 255)
+        && (signal matches Some(s) ==> 1 <= s <= 127)
+}
+
+pub(crate) fn build_status(code: Option<i32>, signal: Option<i32>) -> (out: i32)
+    requires valid_exit(code, signal),
+    ensures out == build_exit(code, signal), 0 <= out <= 255,
+{
+    let child = match code {
+        Some(n) => child_status(None, n),
+        None => match signal {
+            Some(s) => child_status(Some(s), -1),
+            None => return 128,
+        },
+    };
+    super::result_exit(child, false)
+}
+
+/// Pass the same prepared command to exactly one operation. Inherited
+/// stdout stays live and contributes no captured bytes to the caller.
+pub(crate) fn invoke_command<T, E, C, I>(command: T, capture: bool, collect: C, inherit: I)
+    -> (out: Result<(i32, Vec<u8>), E>)
+    where C: FnOnce(T) -> Result<(Option<i32>, Option<i32>, Vec<u8>), E>,
+          I: FnOnce(T) -> Result<(Option<i32>, Option<i32>), E>,
+    requires
+        capture ==> collect.requires((command,)),
+        !capture ==> inherit.requires((command,)),
+        forall|code: Option<i32>, signal: Option<i32>, bytes: Vec<u8>| capture
+            && #[trigger] collect.ensures((command,), Ok((code, signal, bytes)))
+            ==> valid_exit(code, signal),
+        forall|code: Option<i32>, signal: Option<i32>| !capture
+            && #[trigger] inherit.ensures((command,), Ok((code, signal)))
+            ==> valid_exit(code, signal),
+    ensures
+        if capture {
+            (out matches Err(e) && collect.ensures((command,), Err(e)))
+            || exists|code: Option<i32>, signal: Option<i32>, bytes: Vec<u8>|
+                #[trigger] collect.ensures((command,), Ok((code, signal, bytes)))
+                && out == Ok((build_exit(code, signal), bytes))
+        } else {
+            (out matches Err(e) && inherit.ensures((command,), Err(e)))
+            || exists|code: Option<i32>, signal: Option<i32>|
+                #[trigger] inherit.ensures((command,), Ok((code, signal)))
+                && (out matches Ok((status, bytes)) && status == build_exit(code, signal)
+                    && bytes@.len() == 0)
+        },
+{
+    if capture {
+        let (code, signal, bytes) = collect(command)?;
+        Ok((build_status(code, signal), bytes))
+    } else {
+        let (code, signal) = inherit(command)?;
+        Ok((build_status(code, signal), Vec::new()))
+    }
+}
+
+/// Open the probe streams in order and start the prepared command only
+/// with both files. Keep the first native error and the observed child status.
+pub(crate) fn probe_with_files<C, P, F, E, O, D, R>(
+    command: C, stdout_path: P, stderr_path: P, open_stdout: O, open_stderr: D, start: R,
+) -> (out: Result<i32, E>)
+    where O: FnOnce(P) -> Result<F, E>, D: FnOnce(P) -> Result<F, E>,
+        R: FnOnce(C, F, F) -> Result<(Option<i32>, Option<i32>), E>,
+    requires
+        open_stdout.requires((stdout_path,)),
+        forall|stdout: F| #[trigger] open_stdout.ensures((stdout_path,), Ok(stdout))
+            ==> open_stderr.requires((stderr_path,)),
+        forall|stdout: F, stderr: F| open_stdout.ensures((stdout_path,), Ok(stdout))
+            && open_stderr.ensures((stderr_path,), Ok(stderr))
+            ==> #[trigger] start.requires((command, stdout, stderr)),
+        forall|stdout: F, stderr: F, code: Option<i32>, signal: Option<i32>|
+            open_stdout.ensures((stdout_path,), Ok(stdout))
+            && open_stderr.ensures((stderr_path,), Ok(stderr))
+            && #[trigger] start.ensures((command, stdout, stderr), Ok((code, signal)))
+            ==> valid_exit(code, signal),
+    ensures
+        (out matches Err(e) && open_stdout.ensures((stdout_path,), Err(e)))
+        || exists|stdout: F| #[trigger] open_stdout.ensures((stdout_path,), Ok(stdout)) && (
+            (out matches Err(e) && open_stderr.ensures((stderr_path,), Err(e)))
+            || exists|stderr: F| #[trigger] open_stderr.ensures((stderr_path,), Ok(stderr)) && (
+                (out matches Err(e) && start.ensures((command, stdout, stderr), Err(e)))
+                || exists|code: Option<i32>, signal: Option<i32>|
+                    #[trigger] start.ensures((command, stdout, stderr), Ok((code, signal)))
+                    && out == Ok(build_exit(code, signal))
+            )
+        ),
+{
+    let opened = open_stdout(stdout_path);
+    assert(open_stdout.ensures((stdout_path,), opened));
+    let stdout = opened?;
+    assert(open_stdout.ensures((stdout_path,), Ok(stdout)));
+    let opened = open_stderr(stderr_path);
+    assert(open_stderr.ensures((stderr_path,), opened));
+    let stderr = opened?;
+    assert(open_stderr.ensures((stderr_path,), Ok(stderr)));
+    let observation = start(command, stdout, stderr);
+    assert(start.ensures((command, stdout, stderr), observation));
+    let (code, signal) = observation?;
+    assert(start.ensures((command, stdout, stderr), Ok((code, signal))));
+    Ok(build_status(code, signal))
+}
+
+type ReleaseKeys = (&'static str, &'static str, &'static str);
+type ReleaseValues = (String, String, String);
+
+pub(crate) open spec fn release_keys(publishing: bool) -> ReleaseKeys {
+    if publishing { ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE") }
+    else { ("PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP") }
+}
+
+fn release_environment_keys(publishing: bool) -> (keys: ReleaseKeys)
+    ensures keys == release_keys(publishing),
+{
+    if publishing { ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "PRERELEASE") }
+    else { ("PLATFORM", "CARGO_TARGET_DIR", "RUNNER_TEMP") }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_ready<R>(
+    keys: ReleaseKeys, read: R,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.requires((keys.0,))
+    && (forall|first: String| #[trigger] read.ensures((keys.0,), Ok(first))
+        ==> read.requires((keys.1,)))
+    && (forall|first: String, second: String|
+        #[trigger] read.ensures((keys.0,), Ok(first))
+        && #[trigger] read.ensures((keys.1,), Ok(second))
+        ==> read.requires((keys.2,)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_values<R>(
+    keys: ReleaseKeys, read: R, values: ReleaseValues,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.ensures((keys.0,), Ok(values.0))
+        && read.ensures((keys.1,), Ok(values.1))
+        && read.ensures((keys.2,), Ok(values.2))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_environment_error<R>(
+    keys: ReleaseKeys, read: R, error: String,
+) -> bool
+    where R: Fn(&'static str) -> Result<String, String>,
+{
+    read.ensures((keys.0,), Err(error))
+        || exists|first: String| #[trigger] read.ensures((keys.0,), Ok(first)) && (
+            read.ensures((keys.1,), Err(error))
+            || exists|second: String| #[trigger] read.ensures((keys.1,), Ok(second))
+                && read.ensures((keys.2,), Err(error)))
+}
+
+/// The two release entry points share the ordered reads and the original error.
+fn read_release_environment<R>(keys: ReleaseKeys, read: R)
+    -> (out: Result<ReleaseValues, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+    requires release_environment_ready(keys, read),
+    ensures match out {
+        Err(e) => release_environment_error(keys, read, e),
+        Ok(values) => release_environment_values(keys, read, values),
+    },
+{
+    let reply = read(keys.0);
+    assert(read.ensures((keys.0,), reply));
+    let first = reply?;
+    assert(read.ensures((keys.0,), Ok(first)));
+    let reply = read(keys.1);
+    assert(read.ensures((keys.1,), reply));
+    let second = reply?;
+    assert(read.ensures((keys.1,), Ok(second)));
+    let reply = read(keys.2);
+    assert(read.ensures((keys.2,), reply));
+    let third = reply?;
+    assert(read.ensures((keys.2,), Ok(third)));
+    Ok((first, second, third))
+}
+
+/// Only the complete publication inputs can dispatch the original names.
+pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, publish: P)
+    -> (out: Result<i32, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+          P: FnOnce(String, String, String, &'a [String]) -> Result<i32, String>,
+    requires
+        release_environment_ready(release_keys(true), read),
+        forall|values: ReleaseValues| #[trigger] release_environment_values(release_keys(true), read, values)
+            ==> publish.requires((values.0, values.1, values.2, names)),
+    ensures
+        (out matches Err(e) && release_environment_error(release_keys(true), read, e))
+        || exists|values: ReleaseValues| #[trigger] release_environment_values(release_keys(true), read, values)
+            && publish.ensures((values.0, values.1, values.2, names), out),
+{
+    let values = read_release_environment(release_environment_keys(true), read)?;
+    assert(release_environment_values(release_keys(true), read, values));
+    publish(values.0, values.1, values.2, names)
+}
+
+pub(crate) open spec fn self_release_publishing(operation: &str) -> bool {
+    operation@ == "publish-self-release"@
+}
+
+/// Select the actual self-release continuation before reading its inputs.
+pub(crate) fn self_release_from_environment<R, S, P>(
+    operation: &str, read: R, stage: S, publish: P,
+) -> (out: Result<i32, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+        S: FnOnce(String, String, String) -> Result<i32, String>,
+        P: FnOnce(String, String, String) -> Result<i32, String>,
+    requires
+        release_environment_ready(release_keys(self_release_publishing(operation)), read),
+        forall|values: ReleaseValues| #[trigger]
+            release_environment_values(release_keys(self_release_publishing(operation)), read, values)
+            ==> if self_release_publishing(operation) {
+                publish.requires((values.0, values.1, values.2))
+            } else {
+                stage.requires((values.0, values.1, values.2))
+            },
+    ensures
+        (out matches Err(e) && release_environment_error(
+            release_keys(self_release_publishing(operation)), read, e))
+        || exists|values: ReleaseValues| #[trigger]
+            release_environment_values(release_keys(self_release_publishing(operation)), read, values)
+            && if self_release_publishing(operation) {
+                publish.ensures((values.0, values.1, values.2), out)
+            } else {
+                stage.ensures((values.0, values.1, values.2), out)
+            },
+{
+    let publishing = super::same_text(operation, "publish-self-release");
+    let values = read_release_environment(release_environment_keys(publishing), read)?;
+    assert(release_environment_values(release_keys(publishing), read, values));
+    if publishing {
+        publish(values.0, values.1, values.2)
+    } else {
+        stage(values.0, values.1, values.2)
+    }
 }
 
 /// Only admitted requests may truncate SHA256SUMS. An open error or
@@ -339,25 +598,25 @@ pub mod host {
     /// Only rev-parse stdout is captured. Both output streams of the host build remain live.
     pub type Invoke<'a> = dyn FnMut(&str, &[&str], bool) -> io::Result<(i32, Vec<u8>)> + 'a;
 
-    // verus-boundary 0bfd199b786350e3871b08682230ef44944ee7c25b30ff097c2ec6727b303719 Execute the build process with its arguments and capture native output.
+    // verus-boundary afe40bf220d2dd6c30f36fd06356b845a4f60ae7f103cb676ea4dffb257547e5 Supply the prepared process and raw exit, signal and captured stdout observations to invoke_command.
     fn invoke(program: &str, args: &[&str], capture: bool) -> io::Result<(i32, Vec<u8>)> {
         let mut command = Command::new(program);
         command.args(args);
-        let (status, stdout) = if capture {
-            let output = command
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .output()?;
-            (output.status, output.stdout)
-        } else {
-            (command.status()?, Vec::new())
-        };
-        Ok((
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-            stdout,
-        ))
+        super::invoke_command(
+            command,
+            capture,
+            |mut command| {
+                let output = command
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .output()?;
+                Ok((output.status.code(), output.status.signal(), output.stdout))
+            },
+            |mut command| {
+                let status = command.status()?;
+                Ok((status.code(), status.signal()))
+            },
+        )
     }
 
     // verus-boundary 847f80a93ec7cc358ef739b2bd380c8fc83a64653db67eceeef0511e5cda1ab3 Execute the build process with its arguments and capture native output.
@@ -474,51 +733,55 @@ pub mod host {
         })
     }
 
-    // verus-boundary 1e05897a1dbc4d6149ce690b786b96c437b81e1414deabdfb1456501e70722dc Read native self-build arguments and connect the command executor.
+    // verus-boundary 7596f6ba8d62e909a27d5a8aa4792bb03b01d19288724e356e09546949726fb1 Supply workflow values and native checksum and release commands to publish_from_environment.
     pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
-        publish_assets(
-            &env("GITHUB_REPOSITORY")?,
-            &env("GITHUB_REF_NAME")?,
-            &env("PRERELEASE")?,
-            &names.iter().map(String::as_str).collect::<Vec<_>>(),
-            Path::new("."),
-            &mut |args, file| {
-                let status = Command::new("sha256sum").args(args).stdout(file).status()?;
-                Ok(status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
-            },
-            &mut invoke,
-        )
+        super::publish_from_environment(names, env, |repo, tag, preview, names| {
+            publish_assets(
+                &repo,
+                &tag,
+                &preview,
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                Path::new("."),
+                &mut |args, file| {
+                    let status = Command::new("sha256sum").args(args).stdout(file).status()?;
+                    Ok(super::build_status(status.code(), status.signal()))
+                },
+                &mut invoke,
+            )
+        })
     }
 
-    // verus-boundary fd25aa362d977a093244f263a4f8933584cf675355aef3378efb02c6f38d297c Read native self-build arguments and connect the command executor.
+    // verus-boundary c8c2112447f707bd9d64052071b0888bd41553dd2d5e8613a92294be86296ef8 Supply native environment reads, staging, and self-publication to the selected release route.
     pub fn run_self_release(operation: &str) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
-        if operation == "publish-self-release" {
-            return publish_self_release(
-                &env("GITHUB_REPOSITORY")?,
-                &env("GITHUB_REF_NAME")?,
-                &env("PRERELEASE")?,
-                Path::new("."),
-                &mut invoke,
-            );
-        }
-        stage_self_binary(
-            &env("PLATFORM")?,
-            Path::new(&env("CARGO_TARGET_DIR")?),
-            Path::new(&env("RUNNER_TEMP")?),
-            &mut |binary, stdout, stderr| {
-                let result = Command::new(binary)
-                    .stdout(fs::File::create(stdout)?)
-                    .stderr(fs::File::create(stderr)?)
-                    .status()?;
-                Ok(result
-                    .code()
-                    .unwrap_or_else(|| 128 + result.signal().unwrap_or(0)))
+        super::self_release_from_environment(
+            operation,
+            env,
+            |platform, target, temp| {
+                stage_self_binary(
+                    &platform,
+                    Path::new(&target),
+                    Path::new(&temp),
+                    &mut |binary, stdout, stderr| {
+                        super::probe_with_files(
+                            Command::new(binary),
+                            stdout,
+                            stderr,
+                            fs::File::create,
+                            fs::File::create,
+                            |mut command, stdout, stderr| {
+                                let status = command.stdout(stdout).stderr(stderr).status()?;
+                                Ok((status.code(), status.signal()))
+                            },
+                        )
+                    },
+                    &mut invoke,
+                )
             },
-            &mut invoke,
+            |repo, tag, preview| {
+                publish_self_release(&repo, &tag, &preview, Path::new("."), &mut invoke)
+            },
         )
     }
 
@@ -550,14 +813,15 @@ pub mod host {
         })
     }
 
-    // verus-boundary a3ea315a82510633c9b5d23e843afb49e9ee97744f93a3cee3799558da88407f Project JSON types and materialize the selected text or JSON rendering.
+    // verus-boundary 32dfa99741a071ed88928288e277d35a47f6dbff5a5c7691cc6389132f779c6a Project JSON types and materialize the selected text or JSON rendering.
     fn field(value: &Value, name: &str) -> Result<String, (i32, String)> {
         use super::ConfigField;
         let value = &value[name];
         let observed = match value {
-            Value::Null | Value::Bool(false) => ConfigField::Missing,
+            Value::Null => ConfigField::Null,
+            Value::Bool(flag) => ConfigField::Bool(*flag),
             Value::String(text) => ConfigField::Text(text),
-            _ => ConfigField::Json,
+            _ => ConfigField::Other,
         };
         match super::field(observed)? {
             Some((text, end)) => Ok(text[..end].to_owned()),
