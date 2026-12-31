@@ -346,6 +346,42 @@ fn only_the_stable_action_consumes_the_preview_tag() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn plan_output_stops_at_the_first_failure(fields: &[(&'static str, String)], fault: u8) {
+    use policy::template_plan::emit_plan;
+    let result = emit_plan(
+        fields,
+        |rows: &[(&'static str, String)]| -> (r: Result<(), u8>)
+            requires rows@ == fields@,
+            ensures r == if fault == 0 { Err(1u8) } else { Ok(()) }
+        { if fault == 0 { Err(1) } else { Ok(()) } },
+        || -> (r: Result<u8, u8>)
+            requires fault != 0,
+            ensures r == if fault == 1 { Err(2u8) } else { Ok(7u8) }
+        { if fault == 1 { Err(2) } else { Ok(7) } },
+        |path: &u8| -> (r: Result<u8, u8>)
+            requires fault > 1, *path == 7,
+            ensures r == if fault == 2 { Err(3u8) } else { Ok(8u8) }
+        { if fault == 2 { Err(3) } else { Ok(8) } },
+        |file: u8, rows: &[(&'static str, String)]| -> (r: Result<u8, u8>)
+            requires fault > 2, file == 8, rows@ == fields@,
+            ensures r == if fault == 3 { Err(4u8) } else { Ok(9u8) }
+        { if fault == 3 { Err(4) } else { Ok(9) } },
+        |file: u8, path: &u8| -> (r: Result<(), u8>)
+            requires fault > 3, file == 9, *path == 7,
+            ensures r == if fault == 4 { Err(5u8) } else { Ok(()) }
+        { if fault == 4 { Err(5) } else { Ok(()) } },
+    );
+    match fault {
+        0 => assert(result == Err(1u8)),
+        1 => assert(result == Err(2u8)),
+        2 => assert(result == Err(3u8)),
+        3 => assert(result == Err(4u8)),
+        4 => assert(result == Err(5u8)),
+        _ => assert(result == Ok(())),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn binary_reads_keep_platform_order_and_the_complete_file_row(fault:u8) {
     use policy::template_publish::checksum_files;
     proof {

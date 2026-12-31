@@ -10068,6 +10068,11 @@ fn release_plan_selects_only_the_producers_published_preview() {
     let mut stdout = Vec::new();
     plan.write(&mut stdout, &output).unwrap();
     assert_eq!(
+        stdout,
+        format!("{{\"mode\": \"stable\", \"sha\": \"{SHA}\", \"tag\": \"v0.1.0\", \"preview\": \"{TAG}\"}}\n")
+            .as_bytes()
+    );
+    assert_eq!(
         std::fs::read_to_string(&output).unwrap(),
         format!("prior=kept\nmode=stable\nsha={SHA}\ntag=v0.1.0\npreview={TAG}\n")
     );
@@ -10075,6 +10080,39 @@ fn release_plan_selects_only_the_producers_published_preview() {
         serde_json::from_slice::<Value>(&stdout).unwrap(),
         json!({"mode":"stable","sha":SHA,"tag":"v0.1.0","preview":TAG})
     );
+
+    struct PartialStdout(Vec<u8>);
+    impl std::io::Write for PartialStdout {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            if !self.0.is_empty() {
+                return Err(std::io::Error::other("stdout failed"));
+            }
+            self.0.push(bytes[0]);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("stdout must not be flushed after a write error")
+        }
+    }
+    let mut partial = PartialStdout(Vec::new());
+    let untouched = temp.path().join("untouched");
+    assert_eq!(
+        plan.write(&mut partial, &untouched).unwrap_err(),
+        "stdout failed"
+    );
+    assert_eq!(partial.0, b"{");
+    assert!(!untouched.exists());
+
+    let mut printed = Vec::new();
+    assert_eq!(
+        plan.write(&mut printed, temp.path()).unwrap_err(),
+        std::io::Error::from_raw_os_error(21).to_string()
+    );
+    assert_eq!(printed, stdout);
     for mut invalid in [
         Producer {
             draft: true,
@@ -11073,6 +11111,19 @@ mod dependency_landing {
         let mut errors = Vec::new();
         let mut r = recovery_history(2, std::slice::from_ref(&first), std::slice::from_ref(&last));
         let raw = recover(&mut r, REPO, 108, Some("landing.yaml"), &mut errors).unwrap();
+        assert_eq!(
+            raw,
+            concat!(
+                r#"{"repository": "chrono-harness/chrono-harness-copier", "landing": {"pr": 108, "#,
+                r#""base": "16ad34c8a6a733f10878dad8bb3d6591edaccf8c", "#,
+                r#""head": "792d8e34eafcbfa0a2d404a5386ae876b51a0f16", "#,
+                r#""sha": "9798705dd5eb436307b5c84b56e9b086fdfedc3d", "#,
+                r#""codeql_run": 45895050659, "codeql_attempt": 2}, "codeql_attempt": "45895050659/2", "#,
+                r#""outcome": "existing", "workflow": "landing.yaml", "runs": ["#,
+                r#"{"url": "first", "attempt": 3, "status": "completed", "conclusion": "failure"}, "#,
+                r#"{"url": "last", "attempt": 1, "status": "queued", "conclusion": null}]}"#
+            )
+        );
         let result: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(result["outcome"], "existing");
         assert_eq!(

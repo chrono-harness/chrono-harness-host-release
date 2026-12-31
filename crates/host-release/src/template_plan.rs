@@ -111,6 +111,58 @@ pub(crate) fn plan_fields(action:ReleaseOutput) -> (out:Vec<(&'static str,String
     out
 }
 
+/// Both destinations consume the same ordered fields. Resolve the path only
+/// after stdout succeeds, and stop at the first error, including a flush error.
+pub(crate) fn emit_plan<'a, P, W, E, S, L, O, A, F>(
+    fields: &'a [(&'static str, String)], stdout: S, locate: L, open: O, append: A, flush: F,
+) -> (out: Result<(), E>)
+    where S: FnOnce(&'a [(&'static str, String)]) -> Result<(), E>,
+        L: FnOnce() -> Result<P, E>, O: FnOnce(&P) -> Result<W, E>,
+        A: FnOnce(W, &'a [(&'static str, String)]) -> Result<W, E>,
+        F: FnOnce(W, &P) -> Result<(), E>,
+    requires
+        stdout.requires((fields,)),
+        stdout.ensures((fields,), Ok(())) ==> locate.requires(()),
+        forall|path: P| stdout.ensures((fields,), Ok(())) && #[trigger] locate.ensures((), Ok(path))
+            ==> open.requires((&path,)),
+        forall|path: P, file: W| stdout.ensures((fields,), Ok(())) && locate.ensures((), Ok(path))
+            && #[trigger] open.ensures((&path,), Ok(file)) ==> append.requires((file, fields)),
+        forall|path: P, file: W, written: W| stdout.ensures((fields,), Ok(()))
+            && locate.ensures((), Ok(path)) && #[trigger] open.ensures((&path,), Ok(file))
+            && #[trigger] append.ensures((file, fields), Ok(written))
+            ==> flush.requires((written, &path)),
+    ensures
+        (out matches Err(e) && stdout.ensures((fields,), Err(e)))
+        || (stdout.ensures((fields,), Ok(())) && (
+            (out matches Err(e) && locate.ensures((), Err(e)))
+            || exists|path: P| #[trigger] locate.ensures((), Ok(path)) && (
+                (out matches Err(e) && open.ensures((&path,), Err(e)))
+                || exists|file: W| #[trigger] open.ensures((&path,), Ok(file)) && (
+                    (out matches Err(e) && append.ensures((file, fields), Err(e)))
+                    || exists|written: W| #[trigger] append.ensures((file, fields), Ok(written))
+                        && flush.ensures((written, &path), out)
+                )
+            )
+        )),
+{
+    let printed = stdout(fields);
+    assert(stdout.ensures((fields,), printed));
+    printed?;
+    let location = locate();
+    assert(locate.ensures((), location));
+    let path = location?;
+    assert(locate.ensures((), Ok(path)));
+    let opened = open(&path);
+    assert(open.ensures((&path,), opened));
+    let file = opened?;
+    assert(open.ensures((&path,), Ok(file)));
+    let appended = append(file, fields);
+    assert(append.ensures((file, fields), appended));
+    let written = appended?;
+    assert(append.ensures((file, fields), Ok(written)));
+    flush(written, &path)
+}
+
 /// The release plan accepts only a direct commit with a 40-digit hexadecimal ID.
 pub(crate) fn direct_commit(kind:Option<&str>, revision:&str) -> (ok:bool)
     ensures ok == (text_pair((kind,"commit")) && revision.spec_bytes().len() == 40
@@ -2569,36 +2621,45 @@ pub mod host {
                 .map_err(Failure::native)
         }
 
-        // verus-boundary 799c3d045031ff93375485982983b7da26a6e5a382d2efb00ed36423b6c3dfdb Render sorted plan JSON and workflow outputs.
+        // verus-boundary 3e21773c3bedfb2cc2eb1bc74c755ece5271a5bdc5499e5448b5a3e12defe8fe Supply stdout, path, file and flush operations to emit_plan.
         fn write_to(
             &self,
             mut stdout: impl Write,
             output: impl FnOnce() -> Result<std::path::PathBuf, Failure>,
         ) -> Result<(), Failure> {
-            let pairs = self
-                .0
-                .iter()
-                .map(|(k, v)| {
-                    Ok(format!(
-                        "{}: {}",
-                        sorted_json(&json!(k))?,
-                        sorted_json(&json!(v))?
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            writeln!(stdout, "{{{}}}", pairs.join(", ")).map_err(|e| e.to_string())?;
-            let path = output()?;
-            let mut output = BufWriter::new(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| Failure::io(e, &path).at("plan.open_output"))?,
-            );
-            for (key, value) in &self.0 {
-                writeln!(output, "{key}={value}").map_err(|e| e.to_string())?;
-            }
-            output.flush().map_err(|e| Failure::io(e, &path))
+            super::emit_plan(
+                &self.0,
+                |fields| {
+                    let pairs = fields
+                        .iter()
+                        .map(|(k, v)| {
+                            Ok(format!(
+                                "{}: {}",
+                                sorted_json(&json!(k))?,
+                                sorted_json(&json!(v))?
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    writeln!(stdout, "{{{}}}", pairs.join(", ")).map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+                output,
+                |path| {
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map(BufWriter::new)
+                        .map_err(|e| Failure::io(e, path).at("plan.open_output"))
+                },
+                |mut writer, fields| {
+                    for (key, value) in fields {
+                        writeln!(writer, "{key}={value}").map_err(|e| e.to_string())?;
+                    }
+                    Ok(writer)
+                },
+                |mut writer, path| writer.flush().map_err(|e| Failure::io(e, path)),
+            )
         }
     }
     // verus-boundary 5f2ef4d7a8d14aeb3e2bfba3b8c42db0126c6594235c4ed773ba06a24cf84b31 Render sorted plan JSON and workflow outputs.
