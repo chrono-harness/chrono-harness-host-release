@@ -128,7 +128,7 @@ pub(crate) fn emit_plan<'a, P, W, E, S, L, O, A, F>(
         forall|path: P, file: W| stdout.ensures((fields,), Ok(())) && locate.ensures((), Ok(path))
             && #[trigger] open.ensures((&path,), Ok(file)) ==> append.requires((file, fields)),
         forall|path: P, file: W, written: W| stdout.ensures((fields,), Ok(()))
-            && locate.ensures((), Ok(path)) && open.ensures((&path,), Ok(file))
+            && locate.ensures((), Ok(path)) && #[trigger] open.ensures((&path,), Ok(file))
             && #[trigger] append.ensures((file, fields), Ok(written))
             ==> flush.requires((written, &path)),
     ensures
