@@ -2998,6 +2998,46 @@ fn retries_observe_the_selected_headers() {
     assert(reset == Err("invalid GitHub X-RateLimit-Reset header"));
 }
 
+#[cfg(verus_keep_ghost)]
+fn component_publication_requires_the_exact_environment_prefix(names: &[String], fault: u8) {
+    use policy::template_build::publish_from_environment;
+    let result = publish_from_environment(names,
+        |key: &'static str| -> (r: Result<String, String>)
+            requires key == "GITHUB_REPOSITORY"
+                || (fault > 0 && key == "GITHUB_REF_NAME")
+                || (fault > 1 && key == "PRERELEASE"),
+            ensures
+                if key == "GITHUB_REPOSITORY" {
+                    if fault == 0 { r matches Err(e) && e@ == "repository error"@ }
+                    else { r matches Ok(s) && s@ == "org/project"@ }
+                } else if key == "GITHUB_REF_NAME" {
+                    if fault == 1 { r matches Err(e) && e@ == "ref error"@ }
+                    else { r matches Ok(s) && s@ == "v2"@ }
+                } else {
+                    if fault == 2 { r matches Err(e) && e@ == "mode error"@ }
+                    else { r matches Ok(s) && s@ == "true"@ }
+                },
+        {
+            if key == "GITHUB_REPOSITORY" {
+                if fault == 0 { Err("repository error".to_string()) } else { Ok("org/project".to_string()) }
+            } else if key == "GITHUB_REF_NAME" {
+                if fault == 1 { Err("ref error".to_string()) } else { Ok("v2".to_string()) }
+            } else if fault == 2 { Err("mode error".to_string()) } else { Ok("true".to_string()) }
+        },
+        |repo: String, tag: String, preview: String, assets: &[String]| -> (r: Result<i32, String>)
+            requires fault > 2, repo@ == "org/project"@, tag@ == "v2"@, preview@ == "true"@,
+                assets == names,
+            ensures if fault == 3 { r matches Err(e) && e@ == "dispatch error"@ } else { r == Ok(19i32) }
+        { if fault == 3 { Err("dispatch error".to_string()) } else { Ok(19) } });
+    match fault {
+        0 => assert(result matches Err(e) && e@ == "repository error"@),
+        1 => assert(result matches Err(e) && e@ == "ref error"@),
+        2 => assert(result matches Err(e) && e@ == "mode error"@),
+        3 => assert(result matches Err(e) && e@ == "dispatch error"@),
+        _ => assert(result == Ok(19i32)),
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn component_manifest_rejects_before_open() {
     use policy::template_build::publish_components;

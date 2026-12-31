@@ -14232,7 +14232,7 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     mock(root, "gh");
     mock(root, "sha256sum");
     mock(root, "validate-pack");
-    let run = |args: &[&str], component_env: bool| {
+    let command = |args: &[&str]| {
         let mut cmd = Command::new(std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap());
         cmd.current_dir(root)
             .env_clear()
@@ -14240,6 +14240,10 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
             .env("PATH", root)
             .arg("publish-assets")
             .args(args);
+        cmd
+    };
+    let run = |args: &[&str], component_env: bool| {
+        let mut cmd = command(args);
         cmd.env("GITHUB_REPOSITORY", "org/component")
             .env("GITHUB_REF_NAME", "v1");
         if component_env {
@@ -14415,6 +14419,76 @@ fn publish_assets_cli_keeps_component_and_validated_content_contracts_separate()
     assert_eq!(out.stderr, b"read failed\n");
     assert!(out.stdout.is_empty());
     assert_eq!(fs::read(&manifest).unwrap(), b"partial\n");
+
+    let env = [
+        ("GITHUB_REPOSITORY", "org/project"),
+        ("GITHUB_REF_NAME", "v2"),
+        ("PRERELEASE", "true"),
+    ];
+    let names = ["chrono-a-macos-aarch64", "chrono-a-linux-x86_64"];
+    fs::write(&manifest, b"prior\n").unwrap();
+    replies(root, &[]);
+    for (i, (key, _)) in env.iter().enumerate() {
+        for invalid in [false, true] {
+            let mut cmd = command(&names);
+            cmd.envs(env[..i].iter().copied());
+            let reason = if invalid {
+                cmd.env(key, OsString::from_vec(vec![0xff]));
+                r#"environment variable was not valid unicode: "\xFF""#
+            } else {
+                "environment variable not found"
+            };
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.stderr, format!("{key}: {reason}\n").as_bytes());
+            assert_eq!(fs::read(&manifest).unwrap(), b"prior\n");
+        }
+    }
+    let out = command(&names)
+        .env("GITHUB_REPOSITORY", "")
+        .env("GITHUB_REF_NAME", "")
+        .env("PRERELEASE", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"invalid source job prerelease output\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"prior\n");
+
+    mock(root, "gh");
+    replies(
+        root,
+        &[
+            (
+                &names,
+                json!({"program":"sha256sum","stdout":"ordered\n","stderr":"checked\n"}),
+            ),
+            (
+                &[
+                    "release",
+                    "create",
+                    "v2",
+                    "--repo",
+                    "org/project",
+                    "--verify-tag",
+                    "--title",
+                    "v2",
+                    "--generate-notes",
+                    "--prerelease=true",
+                    "chrono-a-macos-aarch64",
+                    "chrono-a-linux-x86_64",
+                    "SHA256SUMS",
+                ],
+                json!({"program":"gh","stdout":"published\n","exit":19}),
+            ),
+        ],
+    );
+    let out = command(&names).envs(env).output().unwrap();
+    assert_eq!(out.status.code(), Some(19), "{out:?}");
+    assert_eq!(out.stdout, b"published\n");
+    assert_eq!(out.stderr, b"checked\n");
+    assert_eq!(fs::read(&manifest).unwrap(), b"ordered\n");
 }
 
 #[cfg(not(verus_keep_ghost))]

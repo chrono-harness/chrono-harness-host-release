@@ -153,6 +153,39 @@ pub fn launch_error_status(missing: bool) -> (status: i32)
     if missing { 127 } else { 126 }
 }
 
+/// Read the workflow inputs in order. Only the complete prefix can dispatch
+/// the original component names, and the first failure is returned unchanged.
+pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, publish: P)
+    -> (out: Result<i32, String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+          P: FnOnce(String, String, String, &'a [String]) -> Result<i32, String>,
+    requires
+        read.requires(("GITHUB_REPOSITORY",)),
+        forall|repo: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
+            ==> read.requires(("GITHUB_REF_NAME",)),
+        forall|repo: String, tag: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
+            && #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag))
+            ==> read.requires(("PRERELEASE",)),
+        forall|repo: String, tag: String, preview: String|
+            #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
+            && #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag))
+            && #[trigger] read.ensures(("PRERELEASE",), Ok(preview))
+            ==> publish.requires((repo, tag, preview, names)),
+    ensures
+        (out matches Err(e) && read.ensures(("GITHUB_REPOSITORY",), Err(e)))
+        || exists|repo: String| #[trigger] read.ensures(("GITHUB_REPOSITORY",), Ok(repo)) && (
+            (out matches Err(e) && read.ensures(("GITHUB_REF_NAME",), Err(e)))
+            || exists|tag: String| #[trigger] read.ensures(("GITHUB_REF_NAME",), Ok(tag)) && (
+                (out matches Err(e) && read.ensures(("PRERELEASE",), Err(e)))
+                || exists|preview: String| #[trigger] read.ensures(("PRERELEASE",), Ok(preview))
+                    && publish.ensures((repo, tag, preview, names), out))),
+{
+    let repo = read("GITHUB_REPOSITORY")?;
+    let tag = read("GITHUB_REF_NAME")?;
+    let preview = read("PRERELEASE")?;
+    publish(repo, tag, preview, names)
+}
+
 /// Only admitted requests may truncate SHA256SUMS. An open error or
 /// nonzero checksum status stops the release before publication.
 pub fn publish_components<'a, 'b, C, P>(repo: &'a str, tag: &'a str, preview: &str,
@@ -479,23 +512,25 @@ pub mod host {
         })
     }
 
-    // verus-boundary 1e05897a1dbc4d6149ce690b786b96c437b81e1414deabdfb1456501e70722dc Read native self-build arguments and connect the command executor.
+    // verus-boundary 5aa44ab72b92d7a296c4ed02efa7d7ba3dc3a1d20c38d6805c4dfe89031dd9e8 Supply workflow values and native checksum and release commands to publish_from_environment.
     pub fn run_publish_assets(names: &[String]) -> Result<i32, String> {
         let env = |name| env::var(name).map_err(|e| format!("{name}: {e}"));
-        publish_assets(
-            &env("GITHUB_REPOSITORY")?,
-            &env("GITHUB_REF_NAME")?,
-            &env("PRERELEASE")?,
-            &names.iter().map(String::as_str).collect::<Vec<_>>(),
-            Path::new("."),
-            &mut |args, file| {
-                let status = Command::new("sha256sum").args(args).stdout(file).status()?;
-                Ok(status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
-            },
-            &mut invoke,
-        )
+        super::publish_from_environment(names, env, |repo, tag, preview, names| {
+            publish_assets(
+                &repo,
+                &tag,
+                &preview,
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                Path::new("."),
+                &mut |args, file| {
+                    let status = Command::new("sha256sum").args(args).stdout(file).status()?;
+                    Ok(status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+                },
+                &mut invoke,
+            )
+        })
     }
 
     // verus-boundary fd25aa362d977a093244f263a4f8933584cf675355aef3378efb02c6f38d297c Read native self-build arguments and connect the command executor.
