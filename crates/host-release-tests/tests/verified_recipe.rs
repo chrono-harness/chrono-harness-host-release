@@ -4129,9 +4129,12 @@ fn build_command_preserves_the_selected_observation(capture: bool, failed: bool,
     requires 1 <= signal <= 127, 0 <= code <= 255,
 {
     use policy::template_build::{build_status, invoke_command};
-    assert(build_status(Some(code), None) == code);
-    assert(build_status(None, Some(signal)) == 128 + signal);
-    assert(build_status(None, None) == 128);
+    let exited = build_status(Some(code), None);
+    let signalled = build_status(None, Some(signal));
+    let unknown = build_status(None, None);
+    assert(exited == code);
+    assert(signalled == 128 + signal);
+    assert(unknown == 128);
     let reply = invoke_command(7u8, capture,
         |command: u8| -> (r: Result<(Option<i32>, Option<i32>, Vec<u8>), u8>)
             requires capture, command == 7,
@@ -4140,7 +4143,11 @@ fn build_command_preserves_the_selected_observation(capture: bool, failed: bool,
                     && bytes@ == seq![65u8]
             }
         {
-            if failed { Err(11) } else { Ok((None, Some(signal), vec![65u8])) }
+            if failed { return Err(11); }
+            let mut bytes = Vec::new();
+            bytes.push(65u8);
+            assert(bytes@ =~= seq![65u8]);
+            Ok((None, Some(signal), bytes))
         },
         |command: u8| -> (r: Result<(Option<i32>, Option<i32>), u8>)
             requires !capture, command == 7,

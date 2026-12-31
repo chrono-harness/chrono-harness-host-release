@@ -209,8 +209,8 @@ pub(crate) fn invoke_command<T, E, C, I>(command: T, capture: bool, collect: C, 
             (out matches Err(e) && inherit.ensures((command,), Err(e)))
             || exists|code: Option<i32>, signal: Option<i32>|
                 #[trigger] inherit.ensures((command,), Ok((code, signal)))
-                && out matches Ok((status, bytes)) && status == build_exit(code, signal)
-                && bytes@.len() == 0
+                && (out matches Ok((status, bytes)) && status == build_exit(code, signal)
+                    && bytes@.len() == 0)
         },
 {
     if capture {
