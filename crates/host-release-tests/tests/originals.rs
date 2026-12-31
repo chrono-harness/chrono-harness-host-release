@@ -10754,11 +10754,27 @@ mod dependency_landing {
     }
 
     fn recovery_history(total: usize, first: &[Value], last: &[Value]) -> Replay {
+        recovery_history_at(
+            "2026-11-27T00:00:00Z",
+            "%3E%3D2026-11-27T00%3A00%3A00Z",
+            total,
+            first,
+            last,
+        )
+    }
+
+    fn recovery_history_at(
+        created: &str,
+        encoded: &str,
+        total: usize,
+        first: &[Value],
+        last: &[Value],
+    ) -> Replay {
         let data = fixture();
         let sha = data["run"]["head_sha"].as_str().unwrap();
         let mut run = data["run"].clone();
         run["run_attempt"] = json!(2);
-        run["created_at"] = json!("2026-11-27T00:00:00Z");
+        run["created_at"] = json!(created);
         let mut r = Replay::new();
         r.read(true, "pulls/108".into(), &data["pull"]);
         r.pages(
@@ -10775,12 +10791,39 @@ mod dependency_landing {
         r.read(true, "pulls/108".into(), &data["pull"]);
         r.read(true, format!("git/commits/{sha}"), &data["commit"]);
         r.split_pages(
-            "actions/workflows/landing.yaml/runs?branch=dev&created=%3E%3D2026-11-27T00%3A00%3A00Z",
+            &format!("actions/workflows/landing.yaml/runs?branch=dev&created={encoded}"),
             total,
             first,
             last,
         );
         r
+    }
+
+    #[test]
+    fn recovery_encodes_the_created_filter_before_reading_existing_runs() {
+        use chrono_host_release::verified_recipe::template_plan::host::recover;
+        let run = json!({"display_title":"CodeQL 45895050659/2","event":"workflow_dispatch",
+            "html_url":"existing","run_attempt":1,"status":"queued","conclusion":null});
+        for (created, encoded) in [
+            (
+                "2026-11-27T00:00:00+08:00",
+                "%3E%3D2026-11-27T00%3A00%3A00%2B08%3A00",
+            ),
+            (
+                " +é/中&%~_.-AZaz09",
+                "%3E%3D+%2B%C3%A9%2F%E4%B8%AD%26%25~_.-AZaz09",
+            ),
+            ("", "%3E%3D"),
+        ] {
+            let mut r = recovery_history_at(created, encoded, 1, &[], std::slice::from_ref(&run));
+            let mut stderr = Vec::new();
+            let raw = recover(&mut r, REPO, 108, Some("landing.yaml"), &mut stderr).unwrap();
+            let result: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["outcome"], "existing");
+            assert_eq!(result["runs"][0]["url"], "existing");
+            assert!(stderr.is_empty());
+            r.drained();
+        }
     }
 
     #[test]

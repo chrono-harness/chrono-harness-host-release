@@ -367,6 +367,59 @@ pub(crate) fn landing_receipt(pull: bool, id: u64, attempt: u64)
 
 pub enum Recovery { Identify, Existing, Dispatch }
 
+pub(crate) open spec fn query_digit(n:u8) -> char {
+    (if n < 10 { (48 + n) as u8 } else { (55 + n) as u8 }) as char
+}
+
+fn upper_digit(n:u8) -> (digit:char)
+    requires n < 16,
+    ensures digit == query_digit(n),
+{
+    if n < 10 { (b'0' + n) as char } else { (b'A' + (n - 10)) as char }
+}
+
+pub(crate) open spec fn query_part(b:u8) -> Seq<char> {
+    if super::delivery::name_byte(b) || b == 126 { seq![b as char] }
+    else if b == 32 { seq!['+'] }
+    else { seq!['%',query_digit(b / 16),query_digit(b % 16)] }
+}
+
+pub(crate) open spec fn query_text(input:Seq<u8>) -> Seq<char>
+    decreases input.len(),
+{
+    if input.len() == 0 { Seq::empty() }
+    else { query_text(input.drop_last()) + query_part(input.last()) }
+}
+
+/// Encode each UTF-8 byte of the history filter. Only spaces become '+'.
+pub(crate) fn query_value(bytes:&[u8]) -> (out:String)
+    ensures out@ == query_text(bytes@),
+{
+    let mut output = String::new();
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), output@ == query_text(bytes@.take(i as int)),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if (b'0' <= b && b <= b'9') || (b'A' <= b && b <= b'Z') || (b'a' <= b && b <= b'z')
+            || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            output.push(b as char);
+        } else if b == b' ' {
+            output.push('+');
+        } else {
+            output.push('%');
+            output.push(upper_digit(b / 16));
+            output.push(upper_digit(b % 16));
+        }
+        assert(bytes@.take(i+1).drop_last() =~= bytes@.take(i as int));
+        assert(output@ =~= query_text(bytes@.take(i+1)));
+        i += 1;
+    }
+    assert(bytes@.take(i as int) =~= bytes@);
+    output
+}
+
 pub fn recovery_mode(workflow: bool, previous: usize) -> (mode: Recovery)
     ensures
         (mode == Recovery::Identify) == !workflow,
@@ -2156,22 +2209,6 @@ pub mod host {
         }
     }
 
-    // verus-boundary d347f865404aeb61471eb470dd56c6019cc651d1fec3df1fc198d9d95f65a700 Request and decode GitHub data or pagination for the plan.
-    fn query_value(value: &str) -> String {
-        let mut output = String::new();
-        for b in value.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                output.push(b as char);
-            } else if b == b' ' {
-                output.push('+');
-            } else {
-                use std::fmt::Write;
-                write!(output, "%{b:02X}").unwrap();
-            }
-        }
-        output
-    }
-
     pub trait LandingApi {
         fn get(&mut self, repo: &str, path: &str) -> Result<Value, String>;
         // verus-boundary ef707f363adc5b3bbdae2bb95004a00bb76250579dbff3a90c5eb813ddb5ad0f Bind GitHub merge, attempt, job and origin data to the workflow judges.
@@ -3047,7 +3084,7 @@ pub mod host {
         Ok(format!("{{{}}}", pairs.join(", ")))
     }
 
-    // verus-boundary 0fe5c1e5e807324bdb5e81ca322aced18d2d870fac52fa648b3ac9b33e9c38a2 Project GitHub fields for source and history selection, serialize the selected rows and perform notice and dispatch I/O.
+    // verus-boundary fcc6425e78a8cba25d8ee8b80299d1cafe96bbcb161677f717a2abafd6e2ed82 Project GitHub fields for source and history selection, serialize the selected rows and perform notice and dispatch I/O.
     pub fn recover(
         commands: &mut impl Commands,
         repo: &str,
@@ -3109,7 +3146,8 @@ pub mod host {
         let title = format!("CodeQL {attempt}");
         let mut previous = Vec::new();
         if let Some(name) = workflow {
-            let query = query_value(&format!(">={}", field(source, "created_at")?));
+            let created = field(source, "created_at")?;
+            let query = super::query_value(format!(">={created}").as_bytes());
             let history = recovery_runs(
                 &mut api,
                 repo,

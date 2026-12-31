@@ -3212,6 +3212,23 @@ fn recovery_keeps_exact_events_in_page_order_including_repeats() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn recovery_query_encodes_spaces_plus_and_utf8_bytes_in_order() {
+    use policy::template_plan::{query_text,query_value};
+    let empty = query_value(&[]);
+    let bytes = [32u8,43,195,169];
+    let encoded = query_value(&bytes);
+    proof {
+        reveal_strlit("");
+        reveal_strlit("+%2B%C3%A9");
+        assert(bytes@ =~= seq![32u8,43,195,169]);
+        reveal_with_fuel(query_text, 5);
+        assert("+%2B%C3%A9"@ =~= seq!['+','%','2','B','%','C','3','%','A','9']);
+    }
+    assert(empty@ == ""@);
+    assert(encoded@ == "+%2B%C3%A9"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn recovery_stops_at_write_flush_or_send_and_propagates_the_receipt() {
     use policy::template_plan::dispatch_recovery;
     let write = |v:u8| -> (r:Result<u8,u8>) requires v==1, ensures r==Ok(2u8) { Ok(2) };
