@@ -2592,7 +2592,7 @@ mod native {
     }
 
     impl Snapshot {
-        // verus-boundary 9364a64e0ea5b2a04c3ae6eb0517997a4cdf07c2c9352d87d68b50a9d27aaf9b Read the pinned Git snapshot and deserialize the registered recipe.
+        // verus-boundary ce9be779aa6328af01600ba10566d2d0a17d0ea6af3fce41b667afbf4a4b8de6 Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
@@ -2620,7 +2620,12 @@ mod native {
                     let mut workflow: Value =
                         serde_yaml_ng::from_slice(&fixed.read(workflow_path)?)
                             .map_err(|e| format!("invalid release workflow: {e}"))?;
-                    let jobs = serde_json::from_value(workflow["jobs"].take())
+                    let jobs = workflow
+                        .as_object_mut()
+                        .and_then(|workflow| workflow.get_mut("jobs"))
+                        .map(Value::take)
+                        .unwrap_or(Value::Null);
+                    let jobs = serde_json::from_value(jobs)
                         .map_err(|e| format!("invalid release workflow jobs: {e}"))?;
                     Ok((workflow, jobs))
                 },
