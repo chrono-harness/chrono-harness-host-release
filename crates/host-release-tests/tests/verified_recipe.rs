@@ -8880,4 +8880,60 @@ fn preview_package_records_bind_paths_and_stop_after_the_first_error() {
         });
     assert(failed matches Err(e) && e@ == "release record occupied"@);
 }
+
+fn preview_bridge_binds_the_one_completed_run_and_ignores_unselected_rows() {
+    use policy::recipe::preview::{bridge_run,BridgeRun};
+    let rows = [7u8,9u8];
+    let ambiguous = bridge_run(Some(1),Some(&rows),
+        |_:&u8| -> (out:BridgeRun) requires false { (None,None,None,None) });
+    assert(ambiguous == Ok(None));
+    let one = [7u8];
+    let missing = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("completed"),Some("success"),Some(22),None)
+        { (Some("completed"),Some("success"),Some(22),None) });
+    assert(missing matches Err(e) && e@ == "missing landing attempt"@);
+    let running = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("in_progress"),None,None,None)
+        { (Some("in_progress"),None,None,None) });
+    assert(running == Ok(None));
+    let ready = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("completed"),Some("success"),Some(22),Some(3))
+        { (Some("completed"),Some("success"),Some(22),Some(3)) });
+    assert(ready == Ok(Some((&one[0],22,3))));
+}
+
+fn preview_selection_uses_the_observed_checkout_and_requires_all_front_inputs() {
+    use policy::native_delivery::{delivery_environment,select_from_source};
+    proof {
+        reveal_strlit("");
+        reveal_strlit("configured");
+        reveal_strlit("E_RELEASE_DELIVERY: missing ");
+        reveal_strlit("PATH");
+        reveal_strlit("E_RELEASE_DELIVERY: missing PATH");
+        assert("E_RELEASE_DELIVERY: missing "@ + "PATH"@ =~= "E_RELEASE_DELIVERY: missing PATH"@);
+    }
+    let empty = delivery_environment(Some(""),"PATH");
+    assert(empty matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing PATH"@);
+    let path = delivery_environment(Some("configured"),"PATH");
+    assert(path == Ok("configured"));
+    let bad:Result<Option<()>,String> = select_from_source(11u8,"collection",
+        |_:u8| -> (out:Result<(u8,String,String),String>)
+            ensures out matches Err(e) && e@ == "dirty"@ { Err("dirty".to_string()) },
+        |_:String,_:String| -> (out:Result<u8,String>) requires false { Ok(0) },
+        |_:u8,_:&str,_:u8| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(bad matches Err(e) && e@ == "dirty"@);
+    let selected:Result<Option<()>,String> = select_from_source(11u8,"collection",
+        |session:u8| -> (out:Result<(u8,String,String),String>) requires session == 11
+            ensures out matches Ok((13,c,t)) && c@ == "commit"@ && t@ == "tree"@
+        { Ok((13,"commit".to_string(),"tree".to_string())) },
+        |c:String,t:String| -> (out:Result<u8,String>) requires c@ == "commit"@ && t@ == "tree"@
+            ensures out == Ok(17) { Ok(17) },
+        |session:u8,collection:&str,identity:u8| -> (out:Result<(),String>)
+            requires session == 13 && collection@ == "collection"@ && identity == 17
+            ensures out == Ok(()) { Ok(()) });
+    assert(selected == Ok(None));
+}
 }

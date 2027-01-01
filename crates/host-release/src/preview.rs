@@ -2082,6 +2082,71 @@ pub(crate) fn package_for_plan<I,P>(previous: Option<I>, package: Option<P>, nee
     }
 }
 
+/// The unique completed landing supplies the original run and attempt.
+/// An unselected row cannot fail identity extraction or reach a download.
+pub(crate) type BridgeRun<'a> = (Option<&'a str>,Option<&'a str>,Option<u64>,Option<u64>);
+
+pub(crate) open spec fn bridge_ids(fields:BridgeRun) -> Result<Option<(u64,u64)>,&'static str> {
+    if !delivery::text_pair((fields.0,"completed"))
+        || !delivery::text_pair((fields.1,"success")) { Ok(None) }
+    else { match (fields.2,fields.3) {
+        (None,_) => Err("missing landing run id"),
+        (_,None) => Err("missing landing attempt"),
+        (Some(run),Some(attempt)) => Ok(Some((run,attempt))),
+    }}
+}
+
+pub(crate) fn bridge_run<'a,T,F>(count:Option<u64>, rows:Option<&'a [T]>, observe:F)
+    -> (out:Result<Option<(&'a T,u64,u64)>,&'static str>)
+    where F:FnOnce(&'a T)->BridgeRun<'a>,
+    requires match rows {
+        Some(values) if count == Some(1u64) && values.len() == 1 => observe.requires((&values[0],)),
+        _ => true,
+    },
+    ensures match rows {
+        None => out == Err("missing landing runs"),
+        Some(values) => if count != Some(1u64) || values.len() != 1 { out == Ok(None) }
+            else { exists|fields:BridgeRun<'a>| #[trigger] observe.ensures((&values[0],),fields)
+                && match bridge_ids(fields) {
+                    Ok(None) => out == Ok(None),
+                    Err(e) => out == Err(e),
+                    Ok(Some((run,attempt))) => out == Ok(Some((&values[0],run,attempt))),
+                }
+            },
+    },
+{
+    let rows = rows.ok_or("missing landing runs")?;
+    if !delivery::single_original(count,rows.len()) { return Ok(None); }
+    let row = &rows[0];
+    let fields = observe(row);
+    assert(observe.ensures((row,),fields));
+    if !delivery::text_fields(&[(fields.0,"completed"),(fields.1,"success")]) {
+        return Ok(None);
+    }
+    let run = fields.2.ok_or("missing landing run id")?;
+    let attempt = fields.3.ok_or("missing landing attempt")?;
+    Ok(Some((row,run,attempt)))
+}
+
+/// Prepare an original only when an actual consumer can reuse it.
+pub(crate) fn prepare_reuse<I,T,F>(needed:bool, previous:Option<I>, prepare:F)
+    -> (out:Result<Option<T>,String>)
+    where F:FnOnce(I)->Result<Option<T>,String>,
+    requires match previous {
+        Some(original) if needed => prepare.requires((original,)),
+        _ => true,
+    },
+    ensures match previous {
+        Some(original) if needed => prepare.ensures((original,),out),
+        _ => out == Ok(None),
+    },
+{
+    match previous {
+        Some(original) if needed => prepare(original),
+        _ => Ok(None),
+    }
+}
+
 /// Pass the one opened handle through serialization to its final consumer.
 pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &'a V, write: W, finish: F)
     -> (out: Result<T,String>)
@@ -3291,7 +3356,7 @@ mod native {
         Ok((None, Vec::new()))
     }
 
-    // verus-boundary 21ad2d2917c1e16fcd5709568e7f8cdd80c1a3e6f2c112dac588cf6fd2713ba1 Read the original GitHub landing run and its pinned collection using the given head.
+    // verus-boundary 68dbfcedf3a92cb518019d4df5dafa0f7b3eff2b931422d681c948cc118e8631 Read the original GitHub landing run and its pinned collection using the given head.
     fn read_bridge(
         root: &Path,
         output: &Path,
@@ -3304,57 +3369,64 @@ mod native {
             config.repository, config.workflow_id
         );
         let list = crate::publication::read_api(commands, endpoint)?;
-        let runs = list["workflow_runs"]
-            .as_array()
-            .ok_or("missing landing runs")?;
-        if !super::delivery::single_original(list["total_count"].as_u64(), runs.len()) {
-            return Ok(None);
-        }
-        let run = &runs[0];
-        if run["status"] != "completed" || run["conclusion"] != "success" {
-            return Ok(None);
-        }
-        let run_id = run["id"].as_u64().ok_or("missing landing run id")?;
-        let attempt = run["run_attempt"]
-            .as_u64()
-            .ok_or("missing landing attempt")?;
-        crate::publication::verify_landing_run(config, run, head, run_id, attempt)?;
-        let directory = output.join(format!("landing-{run_id}-{attempt}"));
-        let name = format!("chrono-collection-{run_id}-{attempt}");
-        if crate::delivery::promotion::download(
-            &config.repository,
-            run,
-            &name,
-            &directory,
-            None,
-            commands,
+        let Some((run, run_id, attempt)) = super::bridge_run(
+            list["total_count"].as_u64(),
+            list["workflow_runs"].as_array().map(Vec::as_slice),
+            |row| {
+                (
+                    row["status"].as_str(),
+                    row["conclusion"].as_str(),
+                    row["id"].as_u64(),
+                    row["run_attempt"].as_u64(),
+                )
+            },
         )?
-        .is_none()
-        {
-            return Ok(None);
-        }
-        let Some(bridge) = landing(&directory, &config.repository, run_id, attempt, head)? else {
+        else {
             return Ok(None);
         };
-        if !bridge.unaffected() {
-            return Ok(None);
-        }
-        Ok(Some((
-            bridge.base,
-            InterveningLanding {
-                collection: directory
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_str()
-                    .ok_or("invalid landing path")?
-                    .into(),
-                run_id,
-                attempt,
+        crate::publication::verify_landing_run(config, run, head, run_id, attempt)?;
+        crate::delivery::load_origin(
+            commands,
+            run_id,
+            attempt,
+            |commands, run_id, attempt| {
+                let directory = output.join(format!("landing-{run_id}-{attempt}"));
+                let name = format!("chrono-collection-{run_id}-{attempt}");
+                crate::delivery::promotion::download(
+                    &config.repository,
+                    run,
+                    &name,
+                    &directory,
+                    None,
+                    commands,
+                )
+                .map(|artifact| artifact.map(|_| directory))
             },
-        )))
+            |directory, run_id, attempt| {
+                landing(&directory, &config.repository, run_id, attempt, head)
+                    .map(|bridge| bridge.map(|bridge| (directory, bridge)))
+            },
+            |(directory, bridge), run_id, attempt| {
+                super::prepare_reuse(bridge.unaffected(), Some(bridge), |bridge| {
+                    Ok(Some((
+                        bridge.base,
+                        InterveningLanding {
+                            collection: directory
+                                .strip_prefix(root)
+                                .map_err(|e| e.to_string())?
+                                .to_str()
+                                .ok_or("invalid landing path")?
+                                .into(),
+                            run_id,
+                            attempt,
+                        },
+                    )))
+                })
+            },
+        )
     }
 
-    // verus-boundary ee78d07035eec502d8b8bdfce6fa519830174298dd138f7de82bf78dcfbb59cd Supply platform snapshots and persist the workflow job selections.
+    // verus-boundary 4f6fc77b376a74fe978a4889f6087e55c0fe3f8ea511a17ade01c4bbf881ae20 Supply platform snapshots and persist the workflow job selections.
     pub fn select_landing(
         root: &Path,
         output: &Path,
@@ -3402,12 +3474,11 @@ mod native {
             request.platform = platform.clone();
             decisions.insert(platform, plan(root, config, &request, environment)?);
         }
-        let origin = match &request.previous {
-            Some(old) if decisions.values().any(|p| !p.needs_original.is_empty()) => {
-                prepare_previous(root, output, config, old, environment, commands)?
-            }
-            _ => None,
-        };
+        let origin = super::prepare_reuse(
+            decisions.values().any(|p| !p.needs_original.is_empty()),
+            request.previous.as_ref(),
+            |old| prepare_previous(root, output, config, old, environment, commands),
+        )?;
         let mut skipped = BTreeSet::new();
         for (platform, decision) in decisions {
             let mut origins = BTreeMap::new();

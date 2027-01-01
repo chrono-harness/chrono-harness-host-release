@@ -386,13 +386,13 @@ pub(crate) fn preview_receipt(schema: bool, passed: bool, identity: bool,
     publication_receipt(schema,passed,identity,false,false,draft,tag) && lineage && preview == Some(true)
 }
 
-/// One fixed attempt is used for the run, publication and package selection.
-/// A missing source cannot reach the next stage. Preserve the original error.
-pub(crate) fn load_origin<'a, C, R, P, T, E, F, G, H>(session:C, run:&'a str, attempt:&'a str,
+/// Keep the same run and attempt across the three observations.
+/// Absence and errors end the original's reads at the stage that returned them.
+pub(crate) fn load_origin<I:Copy, C, R, P, T, E, F, G, H>(session:C, run:I, attempt:I,
     read:F, publication:G, inventory:H) -> (out:Result<Option<T>,E>)
-    where F:FnOnce(C,&'a str,&'a str)->Result<Option<R>,E>,
-        G:FnOnce(R,&'a str,&'a str)->Result<Option<P>,E>,
-        H:FnOnce(P,&'a str,&'a str)->Result<Option<T>,E>,
+    where F:FnOnce(C,I,I)->Result<Option<R>,E>,
+        G:FnOnce(R,I,I)->Result<Option<P>,E>,
+        H:FnOnce(P,I,I)->Result<Option<T>,E>,
     requires
         read.requires((session,run,attempt)),
         forall|r:R| read.ensures((session,run,attempt),Ok(Some(r))) ==>
@@ -960,6 +960,55 @@ pub(crate) fn finish_delivery<T,W>(outcome:Result<Option<T>,String>, write:W) ->
     }
 }
 
+/// Environment decoding supplies an absent value for a missing or non-text key.
+pub(crate) fn delivery_environment<'a>(value: Option<&'a str>, name: &str) -> (out:Result<&'a str,String>)
+    ensures match value {
+        Some(text) if text@.len() > 0 => out == Ok(text),
+        _ => out is Err && out.unwrap_err()@ == "E_RELEASE_DELIVERY: missing "@ + name@,
+    },
+{
+    if let Some(text) = value {
+        if !text.is_empty() { return Ok(text); }
+    }
+    let mut message = "E_RELEASE_DELIVERY: missing ".to_string();
+    message.push_str(name);
+    Err(message)
+}
+
+/// Resolve the preview from the observed checkout before entering selection.
+/// No collection read is authorized by an incomplete source or identity.
+pub(crate) fn select_from_source<'a,C,I,T,S,R,P>(session:C, collection:&'a str, source:S, resolve:R, plan:P)
+    -> (out:Result<Option<T>,String>)
+    where S:FnOnce(C)->Result<(C,String,String),String>,
+        R:FnOnce(String,String)->Result<I,String>,
+        P:FnOnce(C,&'a str,I)->Result<(),String>,
+    requires source.requires((session,)),
+        forall|c:C,commit:String,tree:String| #[trigger] source.ensures((session,),Ok((c,commit,tree)))
+            ==> resolve.requires((commit,tree)),
+        forall|c:C,commit:String,tree:String,i:I| #[trigger] source.ensures((session,),Ok((c,commit,tree)))
+            && #[trigger] resolve.ensures((commit,tree),Ok(i)) ==> plan.requires((c,collection,i)),
+    ensures
+        (out matches Err(e) && source.ensures((session,),Err(e)))
+        || exists|c:C,commit:String,tree:String| #[trigger] source.ensures((session,),Ok((c,commit,tree))) && (
+            (out matches Err(e) && resolve.ensures((commit,tree),Err(e)))
+            || exists|i:I| #[trigger] resolve.ensures((commit,tree),Ok(i)) && match out {
+                Err(e) => plan.ensures((c,collection,i),Err(e)),
+                Ok(None) => plan.ensures((c,collection,i),Ok(())),
+                _ => false,
+            }),
+{
+    let observed = source(session);
+    assert(source.ensures((session,),observed));
+    let (session,commit,tree) = observed?;
+    let identity = resolve(commit,tree);
+    assert(resolve.ensures((commit,tree),identity));
+    let identity = identity?;
+    let planned = plan(session,collection,identity);
+    assert(plan.ensures((session,collection,identity),planned));
+    planned?;
+    Ok(None)
+}
+
 /// Only the requested release may adopt these two fixed host paths.
 pub(crate) fn adopted_host(version:&str, actual:Option<&str>, lock:Option<&str>,
     bootstrap:Option<&str>) -> (ok:bool)
@@ -1426,13 +1475,12 @@ fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| error(format!("missing {name}")))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 22549197c1f82e0634ba5332da92062be0a31d70d968906aca5f236014f46cba Read required JSON or environment text.
+// verus-boundary 39f6d596ebc2a9b1bb1affaec91d6b84e5f906fe917031482c81e7dd2bf2ea60 Read required JSON or environment text.
 fn env<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
-    environment
-        .get(OsStr::new(name))
-        .and_then(|v| v.to_str())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| error(format!("missing {name}")))
+    delivery_environment(
+        environment.get(OsStr::new(name)).and_then(|v| v.to_str()),
+        name,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1950,7 +1998,7 @@ fn perform(
 
 #[cfg(not(verus_keep_ghost))]
 /// 自动预发布从固定落地集合选择组件。读取远端所用的 Git、gh 和原流沿用发布执行器。
-// verus-boundary b0f8029b643344adf3ad07064fcf64ccc6b575270b2032443e8e8e5a85c6fe4f Supply the selected preview and workflow environment to the command and record the outcome without a result payload.
+// verus-boundary 6b17d97d5acb5c446797155d6cc4a3f4deb092679cecbb5af13d4d862460e76d Supply the selected preview and workflow environment to the command and record the outcome without a result payload.
 pub fn select_preview(
     root: &Path,
     output: &Path,
@@ -1989,20 +2037,27 @@ pub fn select_preview(
         report: json!({"schema":"chrono-preview-selection/v1","status":"failed","processes":[]}),
         bodies: 0,
     };
-    let result = (|| {
-        let (commit, tree) = source(&mut executor)?;
-        let current = identity::resolve(&loaded.plan.version, &commit, &tree, environment)?;
-        recipe::preview::select_landing(
-            &root,
-            &output,
-            &config,
-            collection,
-            &current,
-            environment,
-            &mut executor,
-        )
-    })();
-    write_delivery(&output, executor.report, result.map(|()| None))
+    let result = select_from_source(
+        &mut executor,
+        collection,
+        |executor| {
+            let (commit, tree) = source(executor)?;
+            Ok((executor, commit, tree))
+        },
+        |commit, tree| identity::resolve(&loaded.plan.version, &commit, &tree, environment),
+        |executor, collection, current| {
+            recipe::preview::select_landing(
+                &root,
+                &output,
+                &config,
+                collection,
+                &current,
+                environment,
+                executor,
+            )
+        },
+    );
+    write_delivery(&output, executor.report, result)
 }
 
 #[cfg(not(verus_keep_ghost))]
