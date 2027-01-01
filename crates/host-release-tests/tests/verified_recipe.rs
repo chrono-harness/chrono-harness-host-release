@@ -2037,6 +2037,128 @@ fn recipe_group_checks_reach_later_members() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn recipe_json_preserves_the_checked_path_bytes_and_first_error() {
+    use policy::recipe::read_recipe_json;
+    let blocked = read_recipe_json(Err("path".to_string()),
+        |_:u8| -> (r:Result<Vec<u8>,String>) requires false { Ok(Vec::new()) },
+        |_:Vec<u8>| -> (r:Result<u8,String>) requires false { Ok(0) });
+    assert(blocked matches Err(e) && e@ == "path"@);
+
+    let missing = read_recipe_json(Ok(19u8),
+        |path:u8| -> (r:Result<Vec<u8>,String>)
+            requires path == 19, ensures r matches Err(e) && e@ == "read"@
+            { Err("read".to_string()) },
+        |_:Vec<u8>| -> (r:Result<u8,String>) requires false { Ok(0) });
+    assert(missing matches Err(e) && e@ == "read"@);
+
+    let invalid = read_recipe_json(Ok(19u8),
+        |path:u8| -> (r:Result<Vec<u8>,String>)
+            requires path == 19, ensures r matches Ok(bytes) && bytes@ == seq![123u8]
+            { let mut bytes = Vec::new(); bytes.push(123u8); Ok(bytes) },
+        |bytes:Vec<u8>| -> (r:Result<u8,String>)
+            requires bytes@ == seq![123u8], ensures r matches Err(e) && e@ == "decode"@
+            { Err("decode".to_string()) });
+    assert(invalid matches Err(e) && e@ == "decode"@);
+
+    let value = read_recipe_json(Ok(19u8),
+        |path:u8| -> (r:Result<Vec<u8>,String>)
+            requires path == 19, ensures r matches Ok(bytes) && bytes@ == seq![123u8,125u8]
+            {
+                let mut bytes = Vec::new();
+                bytes.push(123u8);
+                bytes.push(125u8);
+                assert(bytes@ =~= seq![123u8,125u8]);
+                Ok(bytes)
+            },
+        |bytes:Vec<u8>| -> (r:Result<u8,String>)
+            requires bytes@ == seq![123u8,125u8], ensures r == Ok(23u8)
+            { Ok(23) });
+    assert(value == Ok(23u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_registration_uses_the_runner_for_the_query_and_preserves_its_result() {
+    use policy::recipe::registration_query;
+    let missing = registration_query(17,
+        |name:&str| -> (r:Result<u8,String>)
+            requires name@ == "chrono-harness"@, ensures r matches Err(e) && e@ == "runner"@
+            { Err("runner".to_string()) },
+        |_:&u8,_:u64| -> (r:Result<u8,String>) requires false { Ok(0) });
+    assert(missing matches Err(e) && e@ == "runner"@);
+
+    let response = registration_query(17,
+        |name:&str| -> (r:Result<u8,String>)
+            requires name@ == "chrono-harness"@, ensures r == Ok(11u8)
+            { Ok(11) },
+        |runner:&u8,seconds:u64| -> (r:Result<u8,String>)
+            requires *runner == 11, seconds == 17, ensures r == Ok(29u8)
+            { Ok(29) });
+    assert(response == Ok(29u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_registration_keeps_the_bound_child_and_observation_first(fault:u8) {
+    use policy::recipe::registration_command;
+    let reply = registration_command("chrono-judge-registration", 17,
+        |name:&str| -> (r:Result<u8,String>)
+            requires name@ == "chrono-judge-registration"@,
+            ensures if fault == 0 { r matches Err(e) && e@ == "child path"@ }
+                else { r == Ok(19u8) }
+        { if fault == 0 { Err("child path".to_string()) } else { Ok(19) } },
+        |path:&u8| -> (r:Result<String,String>)
+            requires fault != 0, *path == 19,
+            ensures if fault == 1 { r matches Err(e) && e@ == "digest read"@ }
+                else { r matches Ok(digest) && digest@ == "child digest"@ }
+        { if fault == 1 { Err("digest read".to_string()) } else { Ok("child digest".to_string()) } },
+        |path:u8,digest:String,seconds:u64| -> (r:Result<(Option<String>,(i32,Vec<u8>,Vec<u8>)),String>)
+            requires fault > 1, path == 19, digest@ == "child digest"@, seconds == 17,
+            ensures if fault == 2 { r matches Err(e) && e@ == "observer transport"@ }
+                else { r matches Ok((failure,(code,stdout,stderr))) && code == 7
+                    && stdout@ == seq![123u8] && stderr@ == seq![33u8]
+                    && if fault == 3 { failure matches Some(e) && e@ == "observation"@ }
+                        else { failure is None } }
+        {
+            if fault == 2 { return Err("observer transport".to_string()); }
+            let mut stdout = Vec::new();
+            stdout.push(123u8);
+            let mut stderr = Vec::new();
+            stderr.push(33u8);
+            let failure = if fault == 3 { Some("observation".to_string()) } else { None };
+            Ok((failure,(7,stdout,stderr)))
+        });
+    if fault == 0 { assert(reply matches Err(e) && e@ == "child path"@); }
+    else if fault == 1 { assert(reply matches Err(e) && e@ == "digest read"@); }
+    else if fault == 2 { assert(reply matches Err(e) && e@ == "observer transport"@); }
+    else if fault == 3 { assert(reply matches Err(e) && e@ == "observation"@); }
+    else {
+        assert(reply matches Ok((code,stdout,stderr)) && code == 7
+            && stdout@ == seq![123u8] && stderr@ == seq![33u8]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn recipe_overlap_short_circuits_and_checks_the_reverse_direction() {
+    use policy::recipe::component_overlap;
+    let forward = component_overlap("bin/tool","bin",
+        |path:&str,prefix:&str| -> (hit:bool)
+            requires path@ == "bin/tool"@, prefix@ == "bin"@, ensures hit
+            { true });
+    assert(forward);
+
+    let reverse = component_overlap("bin","bin/tool",
+        |path:&str,prefix:&str| -> (hit:bool)
+            requires (path@ == "bin"@ && prefix@ == "bin/tool"@)
+                || (path@ == "bin/tool"@ && prefix@ == "bin"@),
+            ensures hit == (path@ == "bin/tool"@ && prefix@ == "bin"@)
+            { str::eq(path,"bin/tool") && str::eq(prefix,"bin") });
+    assert(reverse);
+
+    let clear = component_overlap("bin","binary",
+        |_:&str,_:&str| -> (hit:bool) ensures !hit { false });
+    assert(!clear);
+}
+
+#[cfg(verus_keep_ghost)]
 fn recipe_row_order_preserves_the_first_error() {
     use policy::recipe::check_rows;
     let rows: &[u8] = &[0u8,2u8,3u8];

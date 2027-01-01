@@ -620,6 +620,76 @@ fn recipe_path_errors_precede_json_and_incremental_requires_a_present_boolean() 
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recipe_registration_binds_the_child_digest_and_the_recipe_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let command = "template-next-version-v1";
+    let host = root.join(command);
+    fs::create_dir(&host).unwrap();
+    let runner_dir = root.join("runner");
+    let registration_dir = root.join("registration");
+    fs::create_dir(&runner_dir).unwrap();
+    fs::create_dir(&registration_dir).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_chrono-release-query-mock"),
+        runner_dir.join("chrono-harness"),
+    )
+    .unwrap();
+    // The Rust runner mock observes the launch header without executing this file.
+    let executable = registration_dir.join("chrono-judge-registration");
+    fs::write(&executable, b"registration fixture bytes").unwrap();
+    let path = std::env::join_paths([&runner_dir, &registration_dir]).unwrap();
+    let mut loaded = release_inputs();
+    loaded.recipe.limits.unit_seconds = 37;
+    let methods = recipe_files(&host, loaded).to_string();
+
+    for (failure, exit, stdout, stderr, diagnostic) in [
+        (
+            Some("observation timed out"),
+            7,
+            "{",
+            "child diagnostic\n",
+            "observation timed out",
+        ),
+        (None, 7, "{", "child diagnostic\n", "child diagnostic"),
+        (
+            None,
+            0,
+            methods.as_str(),
+            "",
+            "E_RELEASE_RECIPE: missing tool binding: git",
+        ),
+    ] {
+        fs::write(host.join("calls"), b"0").unwrap();
+        let script = json!({
+            "registration_probe":{
+                "runner_directory":runner_dir, "executable":executable,
+                "sha256":"ea00c6d00b447016b088adedfe95d075ed70961d64d092e4e5aa44e0bdd7b2d5",
+                "seconds":37
+            },
+            "sequence":[{
+                "program":"chrono-judge-registration", "args":["execution-methods"],
+                "stdin":{}, "exit":exit, "stdout":stdout, "stderr":stderr, "failure":failure
+            }]
+        });
+        fs::write(host.join("mock.json"), script.to_string()).unwrap();
+        let out = run_cli(
+            &root,
+            command,
+            &["out", "--collect"],
+            b"",
+            &[("PATH", path.to_str().unwrap())],
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr, format!("{diagnostic}\n").as_bytes());
+        assert_eq!(fs::read(host.join("calls")).unwrap(), b"1");
+        assert!(!root.join("out").exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recipe_overlap_uses_components_in_both_directions() {
     use chrono_host_release::recipe::overlaps;
     for (left, right, expected) in [
