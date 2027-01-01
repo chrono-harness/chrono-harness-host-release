@@ -1288,6 +1288,15 @@ pub(crate) trait Names {
 
     fn has(&self, key: &str) -> (found: bool)
         ensures found == self.keys().contains(key@);
+
+    fn is_empty(&self) -> (empty: bool)
+        ensures empty == (self.keys() == Set::<Seq<char>>::empty());
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub(crate) struct Plan<N> {
+    pub required: N,
+    pub needs_original: N,
 }
 
 /// Observe the profile's original operations array and its individual strings.
@@ -2067,19 +2076,58 @@ pub(crate) fn discover_prior<'a,C,I,B,N,P,A>(seen: &mut N, head: &'a str, sessio
     }))
 }
 
-pub(crate) fn package_for_plan<I,P>(previous: Option<I>, package: Option<P>, needed: bool)
+pub(crate) fn package_for_plan<I,P,N:Names>(previous: Option<I>, package: Option<P>, jobs: &N)
     -> (out: Result<Option<(I,P)>,&'static str>)
     ensures out == match (previous,package) {
-        (Some(prior),Some(original)) if needed => Ok(Some((prior,original))),
+        (Some(prior),Some(original)) if jobs.keys() != Set::<Seq<char>>::empty() => Ok(Some((prior,original))),
         (None,Some(_)) => Err("previous package requires a previous release"),
         _ => Ok(None),
     },
 {
     match (previous,package) {
-        (Some(prior),Some(original)) if needed => Ok(Some((prior,original))),
+        (Some(prior),Some(original)) if !jobs.is_empty() => Ok(Some((prior,original))),
         (None,Some(_)) => Err("previous package requires a previous release"),
         _ => Ok(None),
     }
+}
+
+pub(crate) open spec fn platform_needs_original<N:Names>(plan: &Plan<N>) -> bool {
+    plan.needs_original.keys() != Set::<Seq<char>>::empty()
+}
+
+pub(crate) open spec fn any_platform_needs_original<N:Names>(plans:Seq<(&str,Plan<N>)>) -> bool {
+    exists|i:int| 0 <= i < plans.len() && platform_needs_original(&(#[trigger] plans[i]).1)
+}
+
+/// Only actual original-job sets from finished plans can request the prior package.
+pub(crate) fn prepare_platform_reuse<N:Names,I,T,F>(plans:&[(&str,Plan<N>)], previous:Option<I>, prepare:F)
+    -> (out:Result<Option<T>,String>)
+    where F:FnOnce(I)->Result<Option<T>,String>,
+    requires match previous {
+        Some(prior) if any_platform_needs_original(plans@) => prepare.requires((prior,)),
+        _ => true,
+    },
+    ensures match previous {
+        Some(prior) if any_platform_needs_original(plans@) => prepare.ensures((prior,),out),
+        _ => out == Ok(None),
+    },
+{
+    let Some(prior) = previous else { return Ok(None); };
+    let mut i = 0usize;
+    while i < plans.len()
+        invariant i <= plans.len(), previous == Some(prior),
+            any_platform_needs_original(plans@) ==> prepare.requires((prior,)),
+            forall|j:int| 0 <= j < i ==> !platform_needs_original(&(#[trigger] plans@[j]).1),
+        decreases plans.len()-i,
+    {
+        if !plans[i].1.needs_original.is_empty() {
+            assert(platform_needs_original(&plans@[i as int].1));
+            assert(any_platform_needs_original(plans@));
+            return prepare(prior);
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 /// The unique completed landing supplies the original run and attempt.
@@ -2168,22 +2216,106 @@ pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &
 }
 
 /// A recovered package receives the same selection record first.
-pub(crate) fn write_platform_selection<'a,T,O,P>(record: &'a T, recovered: bool, original: O, platform: P)
+pub(crate) fn write_platform_selection<'a,T,O,P>(record: &'a T, recovered: &[&str], original: O, platform: P)
     -> (out: Result<(),String>)
     where O: FnOnce(&'a T)->Result<(),String>, P: FnOnce(&'a T)->Result<(),String>,
     requires
-        recovered ==> original.requires((record,)),
-        !recovered || original.ensures((record,),Ok(())) ==> platform.requires((record,)),
+        recovered.len() > 0 ==> original.requires((record,)),
+        recovered.len() == 0 || original.ensures((record,),Ok(())) ==> platform.requires((record,)),
     ensures
-        (out matches Err(e) && recovered && original.ensures((record,),Err(e)))
-        || ((!recovered || original.ensures((record,),Ok(()))) && platform.ensures((record,),out)),
+        (out matches Err(e) && recovered.len() > 0 && original.ensures((record,),Err(e)))
+        || ((recovered.len() == 0 || original.ensures((record,),Ok(()))) && platform.ensures((record,),out)),
 {
-    if recovered {
+    if recovered.len() > 0 {
         let wrote = original(record);
         assert(original.ensures((record,),wrote));
         wrote?;
     }
     platform(record)
+}
+
+/// Publish the skip list only after every platform record succeeds in order.
+#[verifier::prophetic]
+pub(crate) open spec fn selection_prefix<'a,C,N,W>(write:W, rows:&'a [(&'a str,Plan<N>)], path:Seq<C>) -> bool
+    where W:Fn(C,&'a str,&'a Plan<N>)->Result<C,String>,
+{
+    0 < path.len() <= rows.len()+1
+        && forall|i:int| 0 <= i < path.len()-1
+            ==> #[trigger] write.ensures((path[i],rows@[i].0,&rows@[i].1),Ok(path[i+1]))
+}
+
+pub(crate) fn write_selections<'a,C,N,W,F>(rows:&'a [(&'a str,Plan<N>)], initial:C, write:W, finish:F)
+    -> (out:Result<(),String>)
+    where W:Fn(C,&'a str,&'a Plan<N>)->Result<C,String>, F:FnOnce(C)->Result<(),String>,
+    requires
+        forall|i:int,c:C| 0 <= i < rows.len() ==> #[trigger] write.requires((c,rows@[i].0,&rows@[i].1)),
+        forall|path:Seq<C>| path.len() == rows.len()+1 && path[0] == initial
+            && #[trigger] selection_prefix(write,rows,path) ==> finish.requires((path.last(),)),
+    ensures exists|path:Seq<C>| path[0] == initial && #[trigger] selection_prefix(write,rows,path)
+        && if path.len() == rows.len()+1 { finish.ensures((path.last(),),out) }
+        else {
+            let i = path.len()-1;
+            out matches Err(e) && write.ensures((path[i],rows@[i].0,&rows@[i].1),Err(e))
+        },
+{
+    let mut state = initial;
+    let ghost mut path = seq![initial];
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), path.len() == i+1, path[0] == initial, path.last() == state,
+            selection_prefix(write,rows,path),
+            forall|j:int,c:C| 0 <= j < rows.len() ==> #[trigger] write.requires((c,rows@[j].0,&rows@[j].1)),
+        decreases rows.len()-i,
+    {
+        let row = &rows[i];
+        let next = write(state,row.0,&row.1);
+        assert(write.ensures((state,row.0,&row.1),next));
+        match next {
+            Err(e) => return Err(e),
+            Ok(next) => {
+                proof {
+                    let longer = path.push(next);
+                    assert(selection_prefix(write,rows,longer));
+                    path = longer;
+                }
+                state = next;
+            },
+        }
+        i += 1;
+    }
+    finish(state)
+}
+
+pub(crate) fn include_skipped<N:Names>(skipped:&mut N, jobs:&[&str])
+    ensures forall|name:Seq<char>| #[trigger] final(skipped).keys().contains(name)
+        <==> old(skipped).keys().contains(name)
+            || (exists|i:int| 0 <= i < jobs.len() && (#[trigger] jobs@[i])@ == name),
+{
+    let mut i = 0usize;
+    while i < jobs.len()
+        invariant i <= jobs.len(),
+            forall|name:Seq<char>| #[trigger] skipped.keys().contains(name)
+                <==> old(skipped).keys().contains(name)
+                    || (exists|j:int| 0 <= j < i && (#[trigger] jobs@[j])@ == name),
+        decreases jobs.len()-i,
+    {
+        let ghost before = skipped.keys();
+        skipped.include(jobs[i]);
+        assert forall|name:Seq<char>| #[trigger] skipped.keys().contains(name)
+            <==> old(skipped).keys().contains(name)
+                || (exists|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name) by {
+            if name == jobs@[i as int]@ {
+                assert(skipped.keys().contains(name));
+            } else {
+                assert(skipped.keys().contains(name) == before.contains(name));
+                if exists|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name {
+                    let j = choose|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name;
+                    assert(j < i);
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Keep each original record's returned path with its observation.
@@ -2266,6 +2398,11 @@ mod native {
         // verus-boundary 7ae32f4f54025b064f66a6188d37153904db8710d172a154308438ac0b97281a Look up the exact borrowed name in the native ordered set.
         fn has(&self, key: &str) -> bool {
             self.contains(key)
+        }
+
+        // verus-boundary b079ac8b9af5f45b3dd383143d4c237e0936fea80debf8f08be4118bbbf50e41 Observe whether the original ordered job set is empty.
+        fn is_empty(&self) -> bool {
+            BTreeSet::is_empty(self)
         }
     }
 
@@ -2807,11 +2944,7 @@ mod native {
         }
     }
 
-    #[derive(Debug, Serialize)]
-    struct Plan {
-        required: BTreeSet<String>,
-        needs_original: BTreeSet<String>,
-    }
+    type Plan = super::Plan<BTreeSet<String>>;
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -3426,7 +3559,7 @@ mod native {
         )
     }
 
-    // verus-boundary 4f6fc77b376a74fe978a4889f6087e55c0fe3f8ea511a17ade01c4bbf881ae20 Supply platform snapshots and persist the workflow job selections.
+    // verus-boundary 9d801180a062a46e5a6924da1c0126d3087df717cd2e309c5fd58a741aa13584 Supply platform snapshots and persist the workflow job selections.
     pub fn select_landing(
         root: &Path,
         output: &Path,
@@ -3461,7 +3594,7 @@ mod native {
             environment,
             commands,
         )?;
-        let mut request = Request {
+        let request = Request {
             collection: collection.into(),
             platform: String::new(),
             current: current.clone(),
@@ -3469,78 +3602,82 @@ mod native {
             previous_package: None,
             intervening,
         };
-        let mut decisions = BTreeMap::new();
-        for platform in config.packages.keys() {
-            request.platform = platform.clone();
-            decisions.insert(platform, plan(root, config, &request, environment)?);
-        }
-        let origin = super::prepare_reuse(
-            decisions.values().any(|p| !p.needs_original.is_empty()),
-            request.previous.as_ref(),
-            |old| prepare_previous(root, output, config, old, environment, commands),
-        )?;
-        let mut skipped = BTreeSet::new();
-        for (platform, decision) in decisions {
-            let mut origins = BTreeMap::new();
-            if let Some(prepared) = &origin {
-                let old = &prepared.identity;
-                let observation = &prepared.observation;
-                let selection = prepared.selections[platform].clone();
-                let (run, release, artifact) = super::write_package_records(
-                    (&format!("{platform}-run.json"), &observation["run"]),
-                    (
-                        &format!("{platform}-public.json"),
-                        &observation["verified_publication"]["release"],
-                    ),
-                    (
-                        &format!("{platform}-artifact.json"),
-                        &observation["package_artifacts"][platform],
-                    ),
-                    |name, value| store_record(root, output, name, value),
-                )?;
-                let metadata = PreviousPackage {
-                    selection,
-                    run,
-                    release,
-                    artifact,
-                };
-                origins = retained_origins(
-                    root,
-                    config,
-                    platform,
-                    old,
-                    &metadata,
-                    &decision,
-                    environment,
-                    Some(&prepared.packages[platform]),
-                )?;
-            }
-            skipped.extend(origins.keys().cloned());
-            let report = serde_json::json!({"schema":"chrono-release-preview-plan/v1","current":current,"previous":request.previous,
-                "platform":platform,"jobs":decision,"validated_originals":origins});
-            let mut report = report;
-            report["recovery_started_ns"] = serde_json::json!(started_ns);
-            super::write_platform_selection(
-                &report,
-                !origins.is_empty(),
-                |record| {
-                    let prepared = origin.as_ref().ok_or("missing recovered package")?;
-                    let directory = crate::files::no_symlink_parents(
-                        root,
-                        &prepared.packages[platform].directory,
+        let platforms: Vec<_> = config.packages.keys().map(String::as_str).collect();
+        let decisions = crate::delivery::read_inventory(&platforms, |platform| {
+            plan(root, config, &request, platform, environment)
+        })?;
+        let origin = super::prepare_platform_reuse(&decisions, request.previous.as_ref(), |old| {
+            prepare_previous(root, output, config, old, environment, commands)
+        })?;
+        super::write_selections(
+            &decisions,
+            BTreeSet::new(),
+            |mut skipped, platform, decision| {
+                let origins = super::prepare_reuse(true, origin.as_ref(), |prepared| {
+                    let observation = &prepared.observation;
+                    let selection = prepared.selections[platform].clone();
+                    let (run, release, artifact) = super::write_package_records(
+                        (&format!("{platform}-run.json"), &observation["run"]),
+                        (
+                            &format!("{platform}-public.json"),
+                            &observation["verified_publication"]["release"],
+                        ),
+                        (
+                            &format!("{platform}-artifact.json"),
+                            &observation["package_artifacts"][platform],
+                        ),
+                        |name, value| store_record(root, output, name, value),
                     )?;
-                    store_record(root, &directory, "preview.json", record).map(|_| ())
-                },
-                |record| {
-                    store_record(root, output, &format!("{platform}.json"), record).map(|_| ())
-                },
-            )?;
-        }
-        store_record(root, output, "skipped.json", &serde_json::json!(skipped))?;
-        Ok(())
+                    let metadata = PreviousPackage {
+                        selection,
+                        run,
+                        release,
+                        artifact,
+                    };
+                    retained_origins(
+                        root,
+                        config,
+                        platform,
+                        &prepared.identity,
+                        &metadata,
+                        decision,
+                        environment,
+                        Some(&prepared.packages[platform]),
+                    )
+                    .map(Some)
+                })?
+                .unwrap_or_default();
+                let recovered: Vec<_> = origins.keys().map(String::as_str).collect();
+                super::include_skipped(&mut skipped, &recovered);
+                let report = serde_json::json!({
+                    "schema":"chrono-release-preview-plan/v1","current":current,"previous":request.previous,
+                    "platform":platform,"jobs":decision,"validated_originals":origins,
+                    "recovery_started_ns":started_ns,
+                });
+                super::write_platform_selection(
+                    &report,
+                    &recovered,
+                    |record| {
+                        let prepared = origin.as_ref().ok_or("missing recovered package")?;
+                        let directory = crate::files::no_symlink_parents(
+                            root,
+                            &prepared.packages[platform].directory,
+                        )?;
+                        store_record(root, &directory, "preview.json", record).map(|_| ())
+                    },
+                    |record| {
+                        store_record(root, output, &format!("{platform}.json"), record).map(|_| ())
+                    },
+                )?;
+                Ok(skipped)
+            },
+            |skipped| {
+                store_record(root, output, "skipped.json", &serde_json::json!(skipped)).map(|_| ())
+            },
+        )
     }
 
-    // verus-boundary 1c4ead01242235fdd9b64a71346199d9e9ff3b3aefc457ac8956b3354cee8b37 Serialize the selected preview plan and retained origins.
+    // verus-boundary 3b7aacdb3cccd8a94632c78a6cca9e66c0ae1ef5dd5811b204200c017d572bb9 Serialize the selected preview plan and retained origins.
     pub fn write_plan(
         root: &Path,
         output: &Path,
@@ -3553,11 +3690,11 @@ mod native {
             .map_err(|error| error.to_string())?;
         let request: Request = serde_json::from_value(recipe::read_json(root, request_path)?)
             .map_err(|error| error.to_string())?;
-        let result = plan(root, &config, &request, environment)?;
+        let result = plan(root, &config, &request, &request.platform, environment)?;
         let originals = match super::package_for_plan(
             request.previous.as_ref(),
             request.previous_package.as_ref(),
-            !result.needs_original.is_empty(),
+            &result.needs_original,
         )? {
             Some((previous, package)) => retained_origins(
                 root,
@@ -3596,15 +3733,15 @@ mod native {
         )
     }
 
-    // verus-boundary 6c1450e9d951dc60f43dffff471103910204cb584a374081d03491df8e7a33c8 Read both committed registration views and project requires_build decisions onto native job names.
+    // verus-boundary 8fff60b27aa3822f10c94703e489a5260305a37922ed7be8d6f3ed2624afee8d Read both committed registration views and project requires_build decisions onto native job names.
     fn plan(
         root: &Path,
         config: &crate::delivery::Config,
         request: &Request,
+        platform: &str,
         environment: &Environment,
     ) -> Result<Plan, String> {
         let current = &request.current;
-        let platform = &request.platform;
         if current.channel != Channel::Preview {
             return Err("component planning requires a preview identity".into());
         }

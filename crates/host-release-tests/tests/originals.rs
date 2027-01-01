@@ -19338,70 +19338,117 @@ mod preview_native {
             let mut request = inputs(&root, "file:notes", OLD, "file:notes");
             request["platform"] = json!(platform);
             snapshots(&root, "test", "ubuntu-latest", false);
-            let path = root.join("mock.json");
-            let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            for tree in [OLD_TREE, NEW_TREE] {
-                let key = |operation: &str, source: &str| {
-                    let flags = [
-                        "--no-optional-locks",
-                        "--no-replace-objects",
-                        "--literal-pathspecs",
-                    ];
-                    let identifier = format!("{tree}:{source}");
-                    match operation {
-                        "mode" => json!([
-                            flags[0],
-                            flags[1],
-                            flags[2],
-                            "ls-tree",
-                            "--format=%(objectmode)",
-                            tree,
-                            "--",
-                            source
-                        ]),
-                        _ => json!([flags[0], flags[1], flags[2], "cat-file", "blob", identifier]),
-                    }
-                    .to_string()
-                };
-                let read = |script: &Value, source| {
-                    serde_json::from_str::<Value>(
-                        script[&key("blob", source)]["stdout"].as_str().unwrap(),
-                    )
-                    .unwrap()
-                };
-                let mut config = read(&script, CONFIG);
-                let mut other_frontend = config["native_frontends"]["test"].clone();
-                let other_profile = ".chrono-harness/ci/other-profile.json";
-                other_frontend["job"] = json!("other_producer");
-                other_frontend["bootstrap_profile"] = json!(other_profile);
-                config["native_frontends"]["zz"] = other_frontend;
-                config["native_jobs"]["zz"] = config["native_jobs"]["test"].clone();
-                let mut workflow = read(&script, WORKFLOW);
-                workflow["jobs"]["other_producer"] = workflow["jobs"]["producer"].clone();
-                let mut profile = read(&script, PROFILE);
-                profile["tool_bindings_registry"] = json!("other-bindings");
-                let mode = script[&key("mode", PROFILE)].clone();
-                script[&key("mode", other_profile)] = mode.clone();
-                script[&key("mode", "other-bindings")] = mode;
-                for (name, value) in [
-                    (CONFIG, config),
-                    (WORKFLOW, workflow),
-                    (other_profile, profile),
-                    ("other-bindings", json!({"check":"other-tool"})),
-                    (
-                        "bindings",
-                        json!({"check": if tree == OLD_TREE { "original-tool" } else { "changed-tool" }}),
-                    ),
-                ] {
-                    script[&key("blob", name)] =
-                        json!({"program":"git","stdout": value.to_string(),"exit":0,"stderr":""});
-                }
-            }
-            let calls = script["sequence"].as_array_mut().unwrap();
-            calls.insert(6, calls[5].clone());
-            calls.insert(3, calls[2].clone());
-            fs::write(path, script.to_string()).unwrap();
+            add_second_preview_platform(&root, false);
             assert_plan_jobs(&root, &request, required, retained, "8");
+        }
+    }
+
+    fn add_second_preview_platform(root: &Path, change_both: bool) {
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for tree in [OLD_TREE, NEW_TREE] {
+            let key = |operation: &str, source: &str| {
+                let flags = [
+                    "--no-optional-locks",
+                    "--no-replace-objects",
+                    "--literal-pathspecs",
+                ];
+                let identifier = format!("{tree}:{source}");
+                match operation {
+                    "mode" => json!([
+                        flags[0],
+                        flags[1],
+                        flags[2],
+                        "ls-tree",
+                        "--format=%(objectmode)",
+                        tree,
+                        "--",
+                        source
+                    ]),
+                    _ => json!([flags[0], flags[1], flags[2], "cat-file", "blob", identifier]),
+                }
+                .to_string()
+            };
+            let read = |script: &Value, source| {
+                serde_json::from_str::<Value>(
+                    script[&key("blob", source)]["stdout"].as_str().unwrap(),
+                )
+                .unwrap()
+            };
+            let mut config = read(&script, CONFIG);
+            let mut other_frontend = config["native_frontends"]["test"].clone();
+            let other_profile = ".chrono-harness/ci/other-profile.json";
+            other_frontend["job"] = json!("other_producer");
+            other_frontend["bootstrap_profile"] = json!(other_profile);
+            config["native_frontends"]["zz"] = other_frontend;
+            config["native_jobs"]["zz"] = config["native_jobs"]["test"].clone();
+            let mut workflow = read(&script, WORKFLOW);
+            workflow["jobs"]["other_producer"] = workflow["jobs"]["producer"].clone();
+            let mut profile = read(&script, PROFILE);
+            profile["tool_bindings_registry"] = json!("other-bindings");
+            let mode = script[&key("mode", PROFILE)].clone();
+            script[&key("mode", other_profile)] = mode.clone();
+            script[&key("mode", "other-bindings")] = mode;
+            for (name, value) in [
+                (CONFIG, config),
+                (WORKFLOW, workflow),
+                (other_profile, profile),
+                (
+                    "other-bindings",
+                    json!({"check": if change_both && tree == NEW_TREE { "changed-other-tool" } else { "other-tool" }}),
+                ),
+                (
+                    "bindings",
+                    json!({"check": if tree == OLD_TREE { "original-tool" } else { "changed-tool" }}),
+                ),
+            ] {
+                script[&key("blob", name)] =
+                    json!({"program":"git","stdout": value.to_string(),"exit":0,"stderr":""});
+            }
+        }
+        let calls = script["sequence"].as_array_mut().unwrap();
+        calls.insert(6, calls[5].clone());
+        calls.insert(3, calls[2].clone());
+        fs::write(path, script.to_string()).unwrap();
+    }
+
+    #[test]
+    fn automatic_preview_observes_prior_release_only_for_a_platform_with_original_jobs() {
+        for all_required in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            select_fixture(&root, OLD);
+            add_second_preview_platform(&root, all_required);
+            let mut config = selection_record(&root, "config");
+            config["packages"]["zz"] =
+                json!({"directory":"other-package","platform":"macos-arm64"});
+            fs::write(root.join("config"), config.to_string()).unwrap();
+            assert_selection(&root, None, |calls, snapshots| {
+                let tag = fixed_previous(calls, snapshots);
+                // Both ordered platform plans finish before the optional release lookup.
+                calls.extend_from_slice(snapshots);
+                calls.extend_from_slice(snapshots);
+                if !all_required {
+                    calls.push(gh_get(
+                        format!("repos/x/y/releases/tags/{tag}"),
+                        &previous_record(OLD, true),
+                    ));
+                }
+            });
+            let required = json!({"required":["compile","verify_job"],"needs_original":[]});
+            assert_eq!(
+                selection_record(&root, "selection/test.json")["jobs"],
+                required
+            );
+            let other = selection_record(&root, "selection/zz.json");
+            if all_required {
+                assert_eq!(other["jobs"], required);
+            } else {
+                assert_eq!(
+                    other["jobs"],
+                    json!({"required":[],"needs_original":["compile","verify_job"]})
+                );
+            }
         }
     }
 

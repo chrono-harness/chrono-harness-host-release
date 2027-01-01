@@ -8564,6 +8564,17 @@ impl policy::recipe::preview::Names for FrontendTestOwners {
         proof { frontend_test_key_membership(self.0@,key@); }
         false
     }
+
+    fn is_empty(&self) -> (empty:bool) {
+        let empty = self.0.len() == 0;
+        if empty {
+            assert(self.keys() =~= Set::empty());
+        } else {
+            proof { frontend_test_key_membership(self.0@,self.0@[0]@); }
+            assert(self.keys().contains(self.0@[0]@));
+        }
+        empty
+    }
 }
 
 fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
@@ -8830,9 +8841,9 @@ fn preview_discovery_keeps_the_head_and_stops_at_the_fixed_tag() {
 }
 
 fn preview_record_first_error_prevents_follow_up_writes() {
-    use policy::recipe::preview::{write_platform_selection,write_then_finish,package_for_plan};
+    use policy::recipe::preview::{write_platform_selection,write_then_finish,package_for_plan,Names};
     let record = 13u8;
-    let occupied = write_platform_selection(&record,true,
+    let occupied = write_platform_selection(&record,&["compile"],
         |record:&u8| -> (out:Result<(),String>)
             requires *record == 13
             ensures out matches Err(e) && e@ == "occupied original"@
@@ -8853,12 +8864,48 @@ fn preview_record_first_error_prevents_follow_up_writes() {
         { Err("partial write".to_string()) },
         |_:u8| -> (out:Result<u8,String>) requires false { Ok(0) });
     assert(failed matches Err(e) && e@ == "partial write"@);
-    let missing = package_for_plan(None::<u8>,Some(3u8),false);
+    let mut originals = FrontendTestOwners(Vec::new());
+    assert(originals.keys() =~= Set::empty());
+    let missing = package_for_plan(None::<u8>,Some(3u8),&originals);
     assert(missing matches Err(e) && e@ == "previous package requires a previous release"@);
-    let reuse = package_for_plan(Some(2u8),Some(3u8),true);
-    assert(reuse == Ok(Some((2u8,3u8))));
-    let rebuild = package_for_plan(Some(2u8),Some(3u8),false);
+    let rebuild = package_for_plan(Some(2u8),Some(3u8),&originals);
     assert(rebuild == Ok(None));
+    originals.include("compile");
+    assert(originals.keys().contains("compile"@));
+    let reuse = package_for_plan(Some(2u8),Some(3u8),&originals);
+    assert(reuse == Ok(Some((2u8,3u8))));
+}
+
+fn preview_reuse_uses_later_platforms_actual_jobs_and_requires_a_prior() {
+    use policy::recipe::preview::{Names,Plan,prepare_platform_reuse,any_platform_needs_original,platform_needs_original};
+    let mut later = FrontendTestOwners(Vec::new());
+    later.include("compile");
+    let plans = [
+        ("first",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+        ("second",Plan { required:FrontendTestOwners(Vec::new()), needs_original:later }),
+    ];
+    assert(!platform_needs_original(&plans[0].1));
+    assert(platform_needs_original(&plans[1].1));
+    assert(any_platform_needs_original(plans@));
+    let recovered = prepare_platform_reuse(&plans,Some(29u64),
+        |prior:u64| -> (out:Result<Option<u64>,String>)
+            requires prior == 29
+            ensures out == Ok(Some(prior))
+        { Ok(Some(prior)) });
+    assert(recovered == Ok(Some(29)));
+    let no_prior = prepare_platform_reuse(&plans,None,
+        |_:u64| -> (out:Result<Option<u64>,String>) requires false { Ok(None) });
+    assert(no_prior == Ok(None));
+    let empty = [
+        ("first",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+        ("second",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+    ];
+    assert forall|i:int| 0 <= i < empty.len() implies !platform_needs_original(&(#[trigger] empty@[i]).1) by {
+        assert(i == 0 || i == 1);
+    }
+    let no_jobs = prepare_platform_reuse(&empty,Some(29u64),
+        |_:u64| -> (out:Result<Option<u64>,String>) requires false { Ok(None) });
+    assert(no_jobs == Ok(None));
 }
 
 fn preview_package_records_bind_paths_and_stop_after_the_first_error() {
