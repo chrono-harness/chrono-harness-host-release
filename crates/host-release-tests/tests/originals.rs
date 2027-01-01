@@ -16745,6 +16745,33 @@ mod preview_native {
     }
 
     #[test]
+    fn bridge_identity_is_required_only_for_a_completed_successful_row() {
+        for (status, conclusion, failure) in [
+            ("in_progress", None, None),
+            ("completed", Some("failure"), None),
+            (
+                "completed",
+                Some("success"),
+                Some("missing landing attempt"),
+            ),
+        ] {
+            select_with_history(failure, |calls, snapshots| {
+                calls.push(git_reply(
+                    &["--no-replace-objects", "tag", "--points-at", OLD],
+                    "",
+                ));
+                calls.push(gh_get(
+                    format!("repos/x/y/actions/workflows/1/runs?event=push&head_sha={OLD}&per_page=2"),
+                    &json!({"total_count":1,"workflow_runs":[{"id":22,"status":status,"conclusion":conclusion}]}),
+                ));
+                if failure.is_none() {
+                    calls.extend_from_slice(&snapshots[3..]);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn preview_selection_stops_at_the_first_occupied_record() {
         for name in ["test.json", "skipped.json"] {
             let temp = tempfile::tempdir().unwrap();
@@ -20013,32 +20040,6 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
                         });
                     }
 
-                    #[test]
-                    fn bridge_identity_is_required_only_for_a_completed_successful_row() {
-                        for (status, conclusion, failure) in [
-                            ("in_progress", None, None),
-                            ("completed", Some("failure"), None),
-                            (
-                                "completed",
-                                Some("success"),
-                                Some("missing landing attempt"),
-                            ),
-                        ] {
-                            select_with_history(failure, |calls, snapshots| {
-                                calls.push(git_reply(
-                                    &["--no-replace-objects", "tag", "--points-at", OLD],
-                                    "",
-                                ));
-                                calls.push(gh_get(
-                    format!("repos/x/y/actions/workflows/1/runs?event=push&head_sha={OLD}&per_page=2"),
-                    &json!({"total_count":1,"workflow_runs":[{"id":22,"status":status,"conclusion":conclusion}]}),
-                ));
-                                if failure.is_none() {
-                                    calls.extend_from_slice(&snapshots[3..]);
-                                }
-                            });
-                        }
-                    }
                     adopted.to_string()
                 }
                 (1, false) => {
