@@ -18619,6 +18619,91 @@ mod preview_native {
     }
 
     #[test]
+    fn snapshot_manifest_owners_gate_test_owners_and_workflow_on_either_side() {
+        for previous in [true, false] {
+            // With all three faults present, expose each later fault only after
+            // removing its predecessors. Count Git and registration together.
+            for (duplicate, owners_fail, error, prefix) in [
+                (true, true, "ambiguous manifest owner: Cargo.toml", "12"),
+                (false, true, "snapshot test-owners failed", "13"),
+                (false, false, "missing registered workflow path", "15"),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+                let (commit, tree, registration) = if previous {
+                    (OLD, OLD_TREE, 0)
+                } else {
+                    request["previous"] = Value::Null;
+                    (CURRENT, NEW_TREE, 3)
+                };
+                snapshots(&root, "test", "ubuntu-latest", false);
+                let path = root.join("mock.json");
+                let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let mut projects = script["sequence"][registration]["stdin"].clone();
+                let rows = projects["projects"].as_array_mut().unwrap();
+                rows.push(json!({"manifest":true})); // A non-string manifest needs no id.
+                if duplicate {
+                    rows.push(json!({"manifest":"Cargo.toml","id":"rival"}));
+                }
+
+                let git = |argv: &[&str]| {
+                    let mut args = vec![
+                        "--no-optional-locks",
+                        "--no-replace-objects",
+                        "--literal-pathspecs",
+                    ];
+                    args.extend_from_slice(argv);
+                    let mut reply = script[serde_json::to_string(&args).unwrap()].clone();
+                    assert_eq!(reply["program"], "git");
+                    reply["args"] = json!(args);
+                    reply
+                };
+                let blob = |name: &str, contents: Option<&Value>| {
+                    let mode = git(&["ls-tree", "--format=%(objectmode)", tree, "--", name]);
+                    let mut data = git(&["cat-file", "blob", &format!("{tree}:{name}")]);
+                    if let Some(contents) = contents {
+                        data["stdout"] = json!(contents.to_string());
+                    }
+                    [mode, data]
+                };
+
+                let mut methods = script["sequence"][registration].clone();
+                methods["stdin"] = projects.clone();
+                let mut owners = script["sequence"][registration + 1].clone();
+                owners["stdin"] = projects.clone();
+                if owners_fail {
+                    owners["exit"] = json!(7);
+                    owners["stderr"] = json!("snapshot test-owners failed\n");
+                    owners["stdout"] = json!("");
+                }
+                let mut calls = vec![git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{commit}^{{tree}}"),
+                ])];
+                for name in [CONFIG, "plan", "host"] {
+                    calls.extend(blob(name, None));
+                }
+                calls.extend(blob("registry", Some(&projects)));
+                calls.push(methods);
+                calls.extend(blob("registry", Some(&projects)));
+                calls.push(owners);
+                calls.extend(blob(
+                    "workflow.json",
+                    Some(&json!({"workflow_path": false})),
+                ));
+                assert_eq!(calls.len(), 15);
+                // Keep the later faults in the mock and check the observed prefix.
+                script["ordered_snapshot_git"] = json!(true);
+                script["sequence"] = json!(calls);
+                fs::write(path, script.to_string()).unwrap();
+                rejected(&root, &request, error, prefix);
+            }
+        }
+    }
+
+    #[test]
     fn first_old_registration_error_survives_without_a_plan_or_later_queries() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
