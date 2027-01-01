@@ -343,6 +343,19 @@ fn main() -> ExitCode {
                 assert_eq!(args[7], "--dir");
                 fs::rename(fixture, &args[8]).unwrap();
             }
+            if let Some(fixture) = reply["assemble_fixture"].as_str() {
+                assert_eq!(args[0], "assemble");
+                assert_eq!(args[3], "--output");
+                fs::rename(fixture, &args[4]).unwrap();
+            }
+            if let Some(expected) = reply["input_bytes"].as_str() {
+                assert_eq!(name, "gh");
+                let [.., flag, path] = args.as_slice() else {
+                    panic!("missing input path")
+                };
+                assert_eq!(flag, "--input");
+                assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+            }
             if reply["child"].is_string() {
                 local_child(reply, &spec["env"]);
             } else if !bootstrap {

@@ -338,6 +338,44 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))
     .collect();
+    // The registered workflow is read before any of the three run inputs.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut missing = environment.clone();
+    for key in [
+        "CHRONO_RELEASE_PREVIEW_RUN",
+        "CHRONO_RELEASE_PREVIEW_ATTEMPT",
+        "CHRONO_RELEASE_RUN",
+    ] {
+        missing.remove(std::ffi::OsStr::new(key));
+    }
+    let mut mock = Archive {
+        root,
+        fault: "api",
+        step: 0,
+        public: vec![],
+    };
+    for (bytes, expected) in [
+        (&b"!"[..], "expected value at line 1 column 1"),
+        (
+            &b"{}"[..],
+            "E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN",
+        ),
+    ] {
+        fs::write(root.join("workflow.json"), bytes).unwrap();
+        let rejection = prepare(
+            root,
+            &root.join("out"),
+            &config,
+            &loaded,
+            &stable,
+            &missing,
+            &mut mock,
+        );
+        assert_eq!(rejection.err().as_deref(), Some(expected));
+        assert_eq!(mock.step, 0);
+        assert!(!root.join("out").exists());
+    }
     // Missing workflow fields must not mask a bad run or attempt. Even a
     // syntactically valid pair cannot start a request without both fields.
     let invalid = "E_RELEASE_PROMOTION: explicit positive preview run and attempt required";
@@ -346,6 +384,7 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
     for (run, attempt, workflow, expected) in [
         ("29", "0", json!({}), invalid),
         ("0", "2", json!({}), invalid),
+        ("", "2", json!({}), invalid),
         ("+29", "2", json!({}), invalid),
         ("29", "02", json!({}), invalid),
         ("29", "18446744073709551616", json!({}), invalid),
@@ -3313,9 +3352,10 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
         ];
         if let Some(fault) = preflight {
             let commit = source["commit"].as_str().unwrap();
+            let exit = if fault == "git-error" { 37 } else { 0 };
             commands["sequence"].as_array_mut().unwrap().insert(2,json!({"program":"git",
                 "args":["--no-replace-objects","rev-parse","--verify","--end-of-options",format!("{commit}:{workflow}")],
-                "stdout":format!("{blob}\n"),"stderr":"","exit":0,"fault":fault}));
+                "stdout":format!("{blob}\n"),"stderr":"","exit":exit,"fault":fault}));
             if fault == "occupied" {
                 commands["sequence"][2]["occupied_archive"] =
                     json!(format!("{dir}/executable.tar"));
@@ -3354,6 +3394,11 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
     let archive = fs::read(dir.join("executable.tar")).unwrap();
     let manifest: Value =
         serde_json::from_slice(&fs::read(dir.join("frontend.json")).unwrap()).unwrap();
+    let preflight: Value =
+        serde_json::from_slice(&fs::read(dir.join("workflow.json")).unwrap()).unwrap();
+    assert_eq!(preflight["status"], "passed");
+    assert_eq!(preflight["identity"], manifest["workflow"]);
+    assert!(preflight.get("failure").is_none());
     assert_eq!(
         manifest,
         json!({"schema":"chrono-release-frontend/v1","source":source,
@@ -3364,6 +3409,28 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
         "archive":{"path":"executable.tar","size":archive.len(),"sha256":digest(&archive)},
         "executable":{"path":"release","sha256":hash,"size":size,"mode":mode,"error":null}})
     );
+    let out = run("bad-workflow", &checkout, &source, "3", Some("git-error"));
+    let git_error = format!(
+        "E_RELEASE_IDENTITY: workflow Git observation exited 37 for {}:{workflow}",
+        source["commit"].as_str().unwrap()
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stderr, format!("{git_error}\n").as_bytes());
+    let dir = root.join("bad-workflow");
+    let preflight: Value =
+        serde_json::from_slice(&fs::read(dir.join("workflow.json")).unwrap()).unwrap();
+    assert_eq!(preflight["status"], "failed");
+    assert_eq!(preflight["failure"], git_error);
+    assert!(preflight.get("identity").is_none());
+    assert_eq!(preflight["processes"].as_array().unwrap().len(), 1);
+    assert_eq!(preflight["processes"][0]["exit_code"], 37);
+    assert_eq!(
+        fs::read(dir.join("processes/0.stdout")).unwrap(),
+        out.stdout
+    );
+    for path in ["executable.tar", "original.json", "stream", "frontend.json"] {
+        assert!(!dir.join(path).exists());
+    }
     let out = run("occupied", &checkout, &source, "3", Some("occupied"));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let blocked = root.join("occupied");
@@ -5117,6 +5184,12 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
                 .unwrap();
         assert_eq!(record["failure"], expected, "{dir}: {out:?}");
         assert_eq!(record["status"], "failed");
+        if !dir.ends_with("preview") {
+            assert_eq!(
+                record["lineage"],
+                json!({"kind":"github","run_id":"42","attempt":"2","job":"deliver"})
+            );
+        }
         assert_eq!(record["processes"].as_array().unwrap().len(), count);
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap(),
@@ -5152,6 +5225,23 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
                 format!("{expected}\n")
             );
         }
+    }
+    for (dir, supplied, field) in [
+        ("missing-run", &[][..], "CHRONO_RELEASE_RUN"),
+        ("missing-attempt", &vars[..1], "CHRONO_RELEASE_ATTEMPT"),
+        ("missing-job", &vars[..2], "CHRONO_RELEASE_JOB"),
+    ] {
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(&root, ".", &[dir, "--deliver", "config"], b"", supplied);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("E_RELEASE_DELIVERY: missing {field}\n").as_bytes()
+        );
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "0");
+        assert!(root.join(dir).is_dir());
+        assert!(!root.join(dir).join("receipt.json").exists());
     }
 }
 
@@ -17870,6 +17960,145 @@ mod preview_native {
         calls.push(tag_ref);
         if fault != "occupied record" {
             calls.extend_from_slice(&snapshots[6..]);
+        }
+    }
+
+    #[test]
+    fn delivery_hands_off_only_a_written_publication_request() {
+        use chrono_host_release::transport;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (request, _) = prior_receipts(&root, "ok");
+        let version = request["previous"]["version"].as_str().unwrap();
+        mock(&root, "gh");
+        let mut config = selection_record(&root, "config");
+        config["frontend"] = json!("test");
+        config["tools"] = json!({"git":"git","gh":"gh"});
+        fs::write(root.join("config"), config.to_string()).unwrap();
+
+        let frontend = root.join("frontend");
+        fs::create_dir(&frontend).unwrap();
+        let executable = frontend.join("release");
+        fs::hard_link(
+            std::env::var_os("CHRONO_HOST_RELEASE_TEST_EXE").unwrap(),
+            &executable,
+        )
+        .unwrap();
+        let packed =
+            transport::pack(&frontend, "release", &frontend.join("executable.tar")).unwrap();
+        let bootstrap = super::installation_original(&frontend, "original.json", b"{}");
+        let source = json!({"commit":OLD,"tree":OLD_TREE,"dirty":false,"error":null});
+        let platform = json!({"system":"Linux","machine":"x64"});
+        fs::write(frontend.join("frontend.json"), json!({
+            "schema":"chrono-release-frontend/v1","source":source,"system":"Linux","machine":"x64",
+            "lineage":{"kind":"github","job":"producer","run_id":"29","attempt":"1"},
+            "executable":packed.executable.receipt("release"),"archive":packed.archive.receipt(),"bootstrap":bootstrap,
+        }).to_string()).unwrap();
+        let installed = ".chrono-harness/bin/chrono-host-release";
+        let summary = json!({"destinations":[installed],"installed":[{"path":installed,"sha256":packed.executable.sha256}],"streams":[]});
+        let report = |stdin: Value, reply: &Value| {
+            json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
+            "stdin":stdin,"stdout":reply.to_string(),"stderr":"","exit":0})
+        };
+        let git = || {
+            [
+                git_reply(&["rev-parse", "HEAD"], OLD),
+                git_reply(&["rev-parse", "HEAD^{tree}"], OLD_TREE),
+                git_reply(&["status", "--porcelain", "--untracked-files=normal"], ""),
+            ]
+        };
+        let mut script = selection_record(&root, "mock.json");
+        let mut registration = script["sequence"][3].clone();
+        registration["stdin"] = json!({});
+        script["sequence"] = json!([registration]);
+        let needs = json!({
+            "producer":{"result":"success","outputs":{"artifact_id":"33","run_id":"29","attempt":"1"}},
+            "aggregate":{"result":"success","outputs":{"artifact_id":"42","run_id":"29","attempt":"1"}},
+        });
+        let expected_body = json!({
+            "query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+            "variables":{"owner":"x","repo":"y","tag":version},
+        }).to_string();
+
+        for (dir, blocked) in [("delivery", false), ("blocked-request", true)] {
+            let output = root.join(dir);
+            let path = output.join("request-0.json");
+            fs::create_dir(root.join("assembled-fixture")).unwrap();
+            for name in ["release.json", "tool-linux-x64"] {
+                fs::copy(
+                    root.join("package").join(name),
+                    root.join("assembled-fixture").join(name),
+                )
+                .unwrap();
+            }
+            fs::write(root.join("assembled-fixture/install.sh"), b"installer\n").unwrap();
+
+            let mut calls = Vec::from(git());
+            calls.push(report(json!({"operation":"platform"}), &platform));
+            calls.push(report(
+                json!({"operation":"retained","profile":PROFILE,"platform":platform,
+                "source":source,"report":"{}","directory":frontend,"revision":null}),
+                &summary,
+            ));
+            calls.push(json!({"program":"package/tool-linux-x64","args":["assemble","--input",root.join("package"),
+                "--output",output.join("release"),"--base-url",format!("https://github.com/x/y/releases/download/{version}"),
+                "--curl","curl"],"stdout":"","stderr":"","exit":0,"assemble_fixture":"assembled-fixture"}));
+            calls.extend(git());
+            let mut ci = gh_get(
+                "repos/x/y/actions/runs/11/attempts/1".into(),
+                &json!({"id":11,"run_attempt":1,"workflow_id":1,"path":".github/workflows/check.yml",
+                   "repository":{"full_name":"x/y"},"event":"push","head_branch":"dev","head_sha":OLD,
+                   "status":"completed","conclusion":"success"}),
+            );
+            if blocked {
+                ci["block_receipt"] = json!(path);
+            }
+            calls.push(ci);
+            if !blocked {
+                calls.push(
+                    json!({"program":"gh","args":["api","--method","POST","graphql","--input",path],
+                    "input_bytes":expected_body,"stdout":"{}","stderr":"","exit":17}),
+                );
+            }
+            script["job"] = json!("deliver");
+            script["units"] = json!(calls);
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+            fs::write(root.join("calls"), "0").unwrap();
+            let result = Command::new(&executable)
+                .env_clear()
+                .env("TMPDIR", std::env::temp_dir())
+                .env("PATH", &root)
+                .env("CHRONO_RELEASE_RUN", "29")
+                .env("CHRONO_RELEASE_ATTEMPT", "2")
+                .env("CHRONO_RELEASE_JOB", "deliver")
+                .env("CHRONO_RELEASE_CHANNEL", "preview")
+                .env("CHRONO_RELEASE_SOURCE", OLD)
+                .env("CHRONO_RELEASE_CI_RUN_ID", "11")
+                .env("CHRONO_RELEASE_CI_ATTEMPT", "1")
+                .env("CHRONO_RELEASE_DEPENDENCIES", needs.to_string())
+                .current_dir(&root)
+                .args([".", dir, "--deliver", "config"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(2), "{result:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("calls")).unwrap(),
+                if blocked { "11" } else { "12" },
+                "{result:?}"
+            );
+            let expected = if blocked {
+                assert!(path.is_dir());
+                format!("E_RELEASE_DELIVERY: {}", fs::write(&path, []).unwrap_err())
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), expected_body.as_bytes());
+                "E_RELEASE_PUBLICATION: original GitHub API exited 17: graphql".to_owned()
+            };
+            assert_eq!(result.stderr, format!("{expected}\n").as_bytes());
+            let receipt = selection_record(&output, "receipt.json");
+            assert_eq!(receipt["failure"], expected);
+            assert!(!output.join("request-1.json").exists());
         }
     }
 
