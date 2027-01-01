@@ -18148,7 +18148,7 @@ mod preview_native {
         let mut script = selection_record(&root, "mock.json");
         let mut registration = script["sequence"][3].clone();
         registration["stdin"] = json!({});
-        script["sequence"] = json!([registration]);
+        script["sequence"] = json!([registration.clone()]);
         let needs = json!({
             "producer":{"result":"success","outputs":{"artifact_id":"33","run_id":"29","attempt":"1"}},
             "aggregate":{"result":"success","outputs":{"artifact_id":"42","run_id":"29","attempt":"1"}},
@@ -18171,7 +18171,8 @@ mod preview_native {
             }
             fs::write(root.join("assembled-fixture/install.sh"), b"installer\n").unwrap();
 
-            let mut calls = Vec::from(git());
+            let mut calls = vec![registration.clone()];
+            calls.extend(git());
             calls.push(report(json!({"operation":"platform"}), &platform));
             calls.push(report(
                 json!({"operation":"retained","profile":PROFILE,"platform":platform,
