@@ -9217,6 +9217,7 @@ fn script_dispatch_and_template_completion_keep_the_original_status() {
     assert(compile == (5u8,127i32,ScriptReason::MissingCommand));
     assert(exercise == (6u8,126i32,ScriptReason::Bash3Directory));
     let silent = template_completion(Err((5,String::new())));
+    proof { reveal_strlit("original"); }
     let diagnosed = template_completion(Err((1,"original".to_string())));
     assert(silent == (5i32,None));
     assert(diagnosed.0 == 1 && (diagnosed.1 matches Some(e) && e@ == "original"@));

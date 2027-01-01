@@ -608,31 +608,29 @@ pub(crate) enum ScriptReason { Directory, Bash3Directory, MissingCommand, Native
 pub(crate) fn script_launch_failure<D:FnOnce()->bool>(step:CargoStep, missing:bool, bash3:bool, is_dir:D)
     -> (out:(u8,i32,ScriptReason))
     requires step is Exercise ==> is_dir.requires(()),
-    ensures exists|directory:bool| (if step is Exercise { is_dir.ensures((),directory) } else { !directory })
-        && out.0 == match step { CargoStep::Compile => 5u8, CargoStep::Exercise => 6u8, CargoStep::Copy => 7u8, _ => 0u8 }
-        && out.1 == match step {
-            CargoStep::Finished(code) => code,
-            CargoStep::Exercise => if directory { 126i32 } else if bash3 { 1i32 } else if missing { 127i32 } else { 126i32 },
-            _ => if missing { 127i32 } else { 126i32 },
-        }
-        && out.2 == if directory && bash3 { ScriptReason::Bash3Directory }
-            else if directory { ScriptReason::Directory }
-            else if missing && (step is Compile || step is Copy) { ScriptReason::MissingCommand }
-            else { ScriptReason::Native },
+    ensures out.0 == match step { CargoStep::Compile => 5u8, CargoStep::Exercise => 6u8, CargoStep::Copy => 7u8, _ => 0u8 },
+        if step is Exercise {
+            exists|directory:bool| #[trigger] is_dir.ensures((),directory)
+                && out.1 == (if directory { 126i32 } else if bash3 { 1i32 } else if missing { 127i32 } else { 126i32 })
+                && out.2 == (if directory && bash3 { ScriptReason::Bash3Directory }
+                    else if directory { ScriptReason::Directory } else { ScriptReason::Native })
+        } else {
+            out.1 == (match step { CargoStep::Finished(code) => code, _ => if missing { 127i32 } else { 126i32 } })
+                && out.2 == (if missing && (step is Compile || step is Copy) { ScriptReason::MissingCommand } else { ScriptReason::Native })
+        },
 {
     let (line, missing_command, ordinary) = script_spawn_error(step,missing);
-    let exercise = matches!(step,CargoStep::Exercise);
-    let directory = if exercise {
-        let observed = is_dir();
-        assert(is_dir.ensures((),observed));
-        observed
-    } else { false };
-    let status = if exercise { script_path_status(bash3,directory,ordinary) } else { ordinary };
-    let reason = if directory && bash3 { ScriptReason::Bash3Directory }
-        else if directory { ScriptReason::Directory }
-        else if missing_command { ScriptReason::MissingCommand }
-        else { ScriptReason::Native };
-    (line,status,reason)
+    if matches!(step,CargoStep::Exercise) {
+        let directory = is_dir();
+        assert(is_dir.ensures((),directory));
+        let status = script_path_status(bash3,directory,ordinary);
+        let reason = if directory && bash3 { ScriptReason::Bash3Directory }
+            else if directory { ScriptReason::Directory } else { ScriptReason::Native };
+        (line,status,reason)
+    } else {
+        let reason = if missing_command { ScriptReason::MissingCommand } else { ScriptReason::Native };
+        (line,ordinary,reason)
+    }
 }
 
 /// Read the target only for an admitted five-argument invocation, retaining
@@ -1184,7 +1182,7 @@ pub mod host {
         run_script_for_bash(args, false)
     }
 
-    // verus-boundary 34d06e28e88cae639732983cbc575a0070e974046f2bbe9359524765f9246aa5 Bind template arguments and the host command implementation.
+    // verus-boundary b547c3d7fb45a7824a34585b2d6c00225b8a0171d8b2681a9fb0c5f609742f4d Supply the original script operands, optional OS target and observed child status to script_invocation.
     pub fn run_script_for_bash(args: &[OsString], bash3: bool) -> Result<i32, String> {
         super::script_invocation(
             args,
