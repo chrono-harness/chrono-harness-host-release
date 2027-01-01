@@ -8300,6 +8300,141 @@ fn preview_original_stops_before_read_hash_or_decode() {
     assert(valid == Ok(7u8));
 }
 
+type SnapshotFields<'a> = (Option<&'a str>,Option<&'a str>,Option<&'a str>);
+
+impl<'a> policy::recipe::preview::SnapshotText for SnapshotFields<'a> {
+    open spec fn text_at(&self, key: Seq<char>) -> Option<&str> {
+        if key == "manifest"@ { self.0 }
+        else if key == "id"@ { self.1 }
+        else if key == "workflow_path"@ { self.2 }
+        else { None }
+    }
+
+    fn text(&self, key:&str) -> (out:Option<&str>) {
+        if policy::same_text(key,"manifest") { self.0 }
+        else if policy::same_text(key,"id") { self.1 }
+        else if policy::same_text(key,"workflow_path") { self.2 }
+        else { None }
+    }
+}
+
+struct SnapshotRegistry<'a> {
+    rows: Option<&'a [SnapshotFields<'a>]>,
+}
+
+impl<'a> policy::recipe::preview::SnapshotProjects for SnapshotRegistry<'a> {
+    type Row = SnapshotFields<'a>;
+
+    open spec fn project_rows(&self) -> Option<&[Self::Row]> { self.rows }
+
+    fn projects(&self) -> (out:Option<&[Self::Row]>) { self.rows }
+}
+
+fn preview_snapshot_validates_the_original_rows_before_querying() {
+    use policy::recipe::preview::{manifest_prefix,snapshot_inputs};
+    proof {
+        reveal_strlit("manifest");
+        reveal_strlit("id");
+        reveal_strlit("workflow_path");
+    }
+    let unavailable = |_:&SnapshotRegistry,_:u64| -> (out:Result<u8,String>)
+        requires false { Ok(0) };
+    let no_config = |_:&str| -> (out:Result<SnapshotFields<'static>,String>)
+        requires false { Ok((None,None,None)) };
+    let no_workflow = |_:&str| -> (out:Result<u8,String>) requires false { Ok(0) };
+    let missing = SnapshotRegistry { rows:None };
+    let out = snapshot_inputs(&missing,37,"workflow.json",unavailable,no_config,no_workflow);
+    assert(out matches Err(e) && e@ == "missing release projects"@);
+
+    let skipped = (None,None,None);
+    let first = (Some("Cargo.toml"),Some("build"),None);
+    let ghost empty = Map::<Seq<char>,Seq<char>>::empty();
+    let ghost base = empty.insert("Cargo.toml"@,"project:"@ + "build"@);
+    let missing_id = vec![skipped,first,(Some("Cargo.toml"),None,None)];
+    let rows = missing_id.as_slice();
+    assert(manifest_prefix(rows@,1) == Ok(empty));
+    assert(manifest_prefix(rows@,2) == Ok(base));
+    assert(manifest_prefix(rows@,3) == Err("missing release project id"@));
+    let registry = SnapshotRegistry { rows:Some(rows) };
+    let out = snapshot_inputs(&registry,37,"workflow.json",unavailable,no_config,no_workflow);
+    assert(out matches Err(e) && e@ == "missing release project id"@);
+
+    let duplicate = vec![skipped,first,(Some("Cargo.toml"),Some("rival"),None)];
+    let rows = duplicate.as_slice();
+    proof {
+        reveal_strlit("Cargo.toml");
+        reveal_strlit("ambiguous manifest owner: ");
+        reveal_strlit("ambiguous manifest owner: Cargo.toml");
+        assert("ambiguous manifest owner: Cargo.toml"@ =~=
+            "ambiguous manifest owner: "@ + "Cargo.toml"@);
+    }
+    assert(manifest_prefix(rows@,1) == Ok(empty));
+    assert(manifest_prefix(rows@,2) == Ok(base));
+    assert(manifest_prefix(rows@,3) == Err("ambiguous manifest owner: Cargo.toml"@));
+    let registry = SnapshotRegistry { rows:Some(rows) };
+    let out = snapshot_inputs(&registry,37,"workflow.json",unavailable,no_config,no_workflow);
+    assert(out matches Err(e) && e@ == "ambiguous manifest owner: Cargo.toml"@);
+}
+
+fn preview_snapshot_reads_only_the_configured_workflow_after_the_bound_query() {
+    use policy::recipe::preview::{manifest_prefix,snapshot_inputs};
+    proof {
+        reveal_strlit("manifest");
+        reveal_strlit("id");
+        reveal_strlit("workflow_path");
+    }
+    let entries = vec![(None,None,None),(Some("Cargo.toml"),Some("build"),None)];
+    let rows = entries.as_slice();
+    let registry = SnapshotRegistry { rows:Some(rows) };
+    let config = "workflow.json";
+    let file = ".github/workflows/check.yml";
+    let ghost empty = Map::<Seq<char>,Seq<char>>::empty();
+    let ghost model = empty.insert("Cargo.toml"@,"project:"@ + "build"@);
+    assert(manifest_prefix(rows@,1) == Ok(empty));
+    assert(manifest_prefix(rows@,2) == Ok(model));
+    let no_config = |_:&str| -> (out:Result<SnapshotFields<'static>,String>)
+        requires false { Ok((None,None,None)) };
+    let no_workflow = |_:&str| -> (out:Result<u8,String>) requires false { Ok(0) };
+    let failed = snapshot_inputs(&registry,37,config,
+        |p:&SnapshotRegistry, seconds:u64| -> (out:Result<u8,String>)
+            requires p.rows == Some(rows), seconds == 37,
+            ensures out matches Err(e) && e@ == "test owners rejected"@ {
+                Err("test owners rejected".to_string())
+            },
+        no_config,no_workflow);
+    assert(failed matches Err(e) && e@ == "test owners rejected"@);
+
+    let test_owners = |p:&SnapshotRegistry, seconds:u64| -> (out:Result<u8,String>)
+        requires p.rows == Some(rows), seconds == 37,
+        ensures out == Ok(17) { Ok(17) };
+    let missing = snapshot_inputs(&registry,37,config,test_owners,
+        |p:&str| -> (out:Result<SnapshotFields<'static>,String>) requires p == config,
+            ensures out == Ok((None,None,None)) { Ok((None,None,None)) },
+        no_workflow);
+    assert(missing matches Err(e) && e@ == "missing registered workflow path"@);
+
+    let read_config = |p:&str| -> (out:Result<SnapshotFields<'static>,String>)
+        requires p == config,
+        ensures out == Ok((None,None,Some(file))) { Ok((None,None,Some(file))) };
+    let read_error = snapshot_inputs(&registry,37,config,test_owners,read_config,
+        |p:&str| -> (out:Result<u8,String>) requires p == file,
+            ensures out matches Err(e) && e@ == "workflow read rejected"@ {
+                Err("workflow read rejected".to_string())
+            });
+    assert(read_error matches Err(e) && e@ == "workflow read rejected"@);
+    let valid = snapshot_inputs(&registry,37,config,test_owners,read_config,
+        |p:&str| -> (out:Result<u8,String>) requires p == file,
+            ensures out == Ok(41) { Ok(41) });
+    proof {
+        reveal_strlit("project:");
+        reveal_strlit("build");
+        reveal_strlit("project:build");
+        assert("project:build"@ =~= "project:"@ + "build"@);
+    }
+    assert(valid matches Ok((owners,17,41)) && owners@.contains_key("Cargo.toml"@)
+        && owners@["Cargo.toml"@]@ == "project:build"@);
+}
+
 fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
     use policy::recipe::{Unit,preview::source_affected};
     let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),

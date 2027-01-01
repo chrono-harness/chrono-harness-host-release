@@ -1095,6 +1095,188 @@ pub fn matching_predecessor(preview: bool, source: &str, base: &str) -> (matches
     preview && same_text(source, base)
 }
 
+/// Observe strings and the project array in the original decoded registry.
+pub(crate) trait SnapshotText {
+    spec fn text_at(&self, key: Seq<char>) -> Option<&str>;
+
+    fn text(&self, key: &str) -> (out: Option<&str>)
+        ensures out == self.text_at(key@);
+}
+
+pub(crate) trait SnapshotProjects {
+    type Row: SnapshotText;
+
+    spec fn project_rows(&self) -> Option<&[Self::Row]>;
+
+    fn projects(&self) -> (out: Option<&[Self::Row]>)
+        ensures out == self.project_rows();
+}
+
+/// Each successful prefix extends the same table. A row with a manifest
+/// must supply its id even when the manifest was already seen.
+pub(crate) open spec fn manifest_prefix<R:SnapshotText>(rows:Seq<R>, n:int)
+    -> Result<Map<Seq<char>,Seq<char>>,Seq<char>>
+    decreases n,
+{
+    if n <= 0 || n > rows.len() { Ok(Map::empty()) }
+    else {
+        match manifest_prefix(rows,n-1) {
+            Err(e) => Err(e),
+            Ok(owners) => match rows[n-1].text_at("manifest"@) {
+                None => Ok(owners),
+                Some(manifest) => match rows[n-1].text_at("id"@) {
+                    None => Err("missing release project id"@),
+                    Some(id) => if owners.contains_key(manifest@) {
+                        Err("ambiguous manifest owner: "@ + manifest@)
+                    } else { Ok(owners.insert(manifest@,"project:"@ + id@)) },
+                },
+            },
+        }
+    }
+}
+
+proof fn manifest_prefix_error<R:SnapshotText>(rows:Seq<R>, first:int, end:int, error:Seq<char>)
+    requires 0 <= first <= end <= rows.len(), manifest_prefix(rows,first) == Err(error),
+    ensures manifest_prefix(rows,end) == Err(error),
+    decreases end-first,
+{
+    if first < end {
+        manifest_prefix_error(rows,first,end-1,error);
+        assert(manifest_prefix(rows,end) == Err(error));
+    }
+}
+
+pub(crate) open spec fn manifest_values(model:Map<Seq<char>,Seq<char>>,
+    table:Map<Seq<char>,String>) -> bool
+{
+    &&& table.dom() =~= model.dom()
+    &&& forall|key:Seq<char>| #[trigger] table.contains_key(key) ==> table[key]@ == model[key]
+}
+
+fn manifest_owners<R:SnapshotText>(rows:&[R]) -> (out:Result<StringHashMap<String>,String>)
+    ensures match manifest_prefix(rows@,rows.len() as int) {
+        Err(e) => out matches Err(error) && error@ == e,
+        Ok(model) => out matches Ok(owners) && owners.well_formed()
+            && manifest_values(model,owners@),
+    },
+{
+    let mut owners = StringHashMap::<String>::new();
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), owners.well_formed(),
+            manifest_prefix(rows@,i as int) matches Ok(model) && manifest_values(model,owners@),
+        decreases rows.len()-i,
+    {
+        let row = &rows[i];
+        let ghost model = manifest_prefix(rows@,i as int)->Ok_0;
+        let ghost before = owners@;
+        if let Some(manifest) = row.text("manifest") {
+            let Some(id) = row.text("id") else {
+                let error = "missing release project id".to_string();
+                assert(manifest_prefix(rows@,i+1) == Err(error@));
+                proof { manifest_prefix_error(rows@,i+1,rows.len() as int,error@); }
+                return Err(error);
+            };
+            let mut owner = "project:".to_string();
+            owner.push_str(id);
+            if owners.insert(manifest.to_string(),owner).is_some() {
+                assert(before.contains_key(manifest@));
+                assert(model.contains_key(manifest@));
+                let mut error = "ambiguous manifest owner: ".to_string();
+                error.push_str(manifest);
+                assert(manifest_prefix(rows@,i+1) == Err(error@));
+                proof { manifest_prefix_error(rows@,i+1,rows.len() as int,error@); }
+                return Err(error);
+            }
+            assert(!before.contains_key(manifest@));
+            assert(!model.contains_key(manifest@));
+            proof {
+                let after = model.insert(manifest@,"project:"@ + id@);
+                assert(manifest_prefix(rows@,i+1) == Ok(after));
+                assert(owners@.dom() =~= after.dom());
+                assert forall|key:Seq<char>| #[trigger] owners@.contains_key(key)
+                    implies owners@[key]@ == after[key] by {
+                    if key != manifest@ {
+                        assert(before.contains_key(key));
+                    }
+                }
+                assert(manifest_values(after,owners@));
+            }
+        } else {
+            assert(manifest_prefix(rows@,i+1) == Ok(model));
+        }
+        i += 1;
+    }
+    Ok(owners)
+}
+
+pub(crate) open spec fn snapshot_manifest_model<P:SnapshotProjects>(projects:&P)
+    -> Result<Map<Seq<char>,Seq<char>>,Seq<char>>
+{
+    match projects.project_rows() {
+        None => Err("missing release projects"@),
+        Some(rows) => manifest_prefix(rows@,rows.len() as int),
+    }
+}
+
+pub(crate) type SnapshotInputs<T,W> = (StringHashMap<String>,T,W);
+
+/// A validated registry supplies the exact test-owner query. A successful
+/// query admits the configured workflow read, then its exact named file.
+pub(crate) fn snapshot_inputs<'a,P,C,T,W,O,F,G>(projects:&'a P, seconds:u64,
+    config_path:&'a str, test_owners:O, read_config:F, read_workflow:G)
+    -> (out:Result<SnapshotInputs<T,W>,String>)
+    where P:SnapshotProjects, C:SnapshotText,
+        O:FnOnce(&'a P,u64)->Result<T,String>, F:FnOnce(&'a str)->Result<C,String>,
+        G:FnOnce(&str)->Result<W,String>,
+    requires
+        snapshot_manifest_model(projects) is Ok ==> test_owners.requires((projects,seconds)),
+        forall|targets:T| snapshot_manifest_model(projects) is Ok
+            && #[trigger] test_owners.ensures((projects,seconds),Ok(targets))
+            ==> read_config.requires((config_path,)),
+        forall|targets:T,config:C| snapshot_manifest_model(projects) is Ok
+            && #[trigger] test_owners.ensures((projects,seconds),Ok(targets))
+            && #[trigger] read_config.ensures((config_path,),Ok(config))
+            ==> match config.text_at("workflow_path"@) {
+                None => true,
+                Some(path) => read_workflow.requires((path,)),
+            },
+    ensures match snapshot_manifest_model(projects) {
+        Err(e) => out matches Err(error) && error@ == e,
+        Ok(model) => (out matches Err(e) && test_owners.ensures((projects,seconds),Err(e)))
+            || exists|targets:T| #[trigger] test_owners.ensures((projects,seconds),Ok(targets)) && (
+                (out matches Err(e) && read_config.ensures((config_path,),Err(e)))
+                || exists|config:C| #[trigger] read_config.ensures((config_path,),Ok(config))
+                    && match config.text_at("workflow_path"@) {
+                        None => out matches Err(e) && e@ == "missing registered workflow path"@,
+                        Some(path) => match out {
+                            Err(e) => read_workflow.ensures((path,),Err(e)),
+                            Ok((owners,bound,workflow)) => owners.well_formed()
+                                && manifest_values(model,owners@) && bound == targets
+                                && read_workflow.ensures((path,),Ok(workflow)),
+                        },
+                    }
+            ),
+    },
+{
+    let Some(rows) = projects.projects() else {
+        return Err("missing release projects".to_string());
+    };
+    let owners = manifest_owners(rows)?;
+    let targets = test_owners(projects,seconds);
+    assert(test_owners.ensures((projects,seconds),targets));
+    let targets = targets?;
+    let config = read_config(config_path);
+    assert(read_config.ensures((config_path,),config));
+    let config = config?;
+    let Some(path) = config.text("workflow_path") else {
+        return Err("missing registered workflow path".to_string());
+    };
+    let workflow = read_workflow(path);
+    assert(read_workflow.ensures((path,),workflow));
+    Ok((owners,targets,workflow?))
+}
+
 /// The adapter supplies ordered sets of unit IDs and registered job names.
 pub(crate) trait Names {
     spec fn keys(&self) -> Set<Seq<char>>;
@@ -1858,9 +2040,25 @@ mod native {
         Ok(Some(answer.evidence))
     }
 
+    impl super::SnapshotText for Value {
+        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the named Serde string, treating other JSON types as absent.
+        fn text(&self, key: &str) -> Option<&str> {
+            self[key].as_str()
+        }
+    }
+
+    impl super::SnapshotProjects for Value {
+        type Row = Value;
+
+        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the project's original Serde array in its given order.
+        fn projects(&self) -> Option<&[Value]> {
+            self["projects"].as_array().map(Vec::as_slice)
+        }
+    }
+
     struct Snapshot {
         loaded: Loaded,
-        build_owners: BTreeMap<String, String>,
+        build_owners: super::StringHashMap<String>,
         test_targets: BTreeMap<String, BTreeSet<String>>,
         jobs: BTreeMap<String, Value>,
         frontend_inputs: BTreeMap<String, Value>,
@@ -1885,35 +2083,23 @@ mod native {
             let read = |path: &str| crate::codec::json(&fixed.read(path)?);
             let loaded = Loaded::load_from(root, read)?;
             let projects = read(&loaded.recipe.projects)?;
-            let mut build_owners = BTreeMap::new();
-            for project in projects["projects"]
-                .as_array()
-                .ok_or("missing release projects")?
-            {
-                if let Some(manifest) = project["manifest"].as_str() {
-                    let id = project["id"].as_str().ok_or("missing release project id")?;
-                    if build_owners
-                        .insert(manifest.to_owned(), format!("project:{id}"))
-                        .is_some()
-                    {
-                        return Err(format!("ambiguous manifest owner: {manifest}"));
-                    }
-                }
-            }
-            let test_targets = recipe::registration_view(
-                root,
-                "test-owners",
+            let (build_owners, test_targets, (workflow, jobs)) = super::snapshot_inputs(
                 &projects,
                 loaded.recipe.limits.unit_seconds,
+                workflow_config,
+                |projects, seconds| {
+                    recipe::registration_view(root, "test-owners", projects, seconds)
+                },
+                read,
+                |workflow_path| {
+                    let mut workflow: Value =
+                        serde_yaml_ng::from_slice(&fixed.read(workflow_path)?)
+                            .map_err(|e| format!("invalid release workflow: {e}"))?;
+                    let jobs = serde_json::from_value(workflow["jobs"].take())
+                        .map_err(|e| format!("invalid release workflow jobs: {e}"))?;
+                    Ok((workflow, jobs))
+                },
             )?;
-            let config = read(workflow_config)?;
-            let workflow_path = config["workflow_path"]
-                .as_str()
-                .ok_or("missing registered workflow path")?;
-            let mut workflow: Value = serde_yaml_ng::from_slice(&fixed.read(workflow_path)?)
-                .map_err(|e| format!("invalid release workflow: {e}"))?;
-            let jobs: BTreeMap<String, Value> = serde_json::from_value(workflow["jobs"].take())
-                .map_err(|e| format!("invalid release workflow jobs: {e}"))?;
             let mut frontend_inputs = BTreeMap::new();
             let mut frontend_owners = BTreeMap::new();
             for (platform, frontend) in &loaded.recipe.native_frontends {

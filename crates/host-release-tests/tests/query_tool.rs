@@ -674,9 +674,13 @@ fn main() -> ExitCode {
         _ => None,
     };
     let key = serde_json::to_string(&key_args).unwrap();
-    let reply = replies
-        .get(&key)
-        .unwrap_or_else(|| panic!("unexpected command {args:?}"));
+    let reply = if replies["ordered_snapshot_git"] == true {
+        next_call(replies["sequence"].as_array().unwrap(), "git", args)
+    } else {
+        replies
+            .get(&key)
+            .unwrap_or_else(|| panic!("unexpected command {args:?}"))
+    };
     if let Some(program) = reply["program"].as_str() {
         assert_eq!(env::current_exe().unwrap().file_name().unwrap(), program);
     }
