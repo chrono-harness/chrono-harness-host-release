@@ -8500,29 +8500,74 @@ impl<'a> policy::recipe::preview::FrontendRegistry for FrontendTestRegistry<'a> 
     fn owner<'b>(&self, method:&'b Self::Method) -> (out:&'b str) { method.0 }
 }
 
-struct FrontendTestOwners(vstd::hash_map::StringHashMap<()>);
+struct FrontendTestOwners(Vec<String>);
 
-impl FrontendTestOwners {
-    #[verifier::type_invariant]
-    spec fn valid(&self) -> bool { self.0.well_formed() }
+spec fn frontend_test_keys(rows:Seq<String>) -> Set<Seq<char>>
+    decreases rows.len(),
+{
+    if rows.len() == 0 { Set::empty() }
+    else { frontend_test_keys(rows.drop_last()).insert(rows.last()@) }
+}
+
+proof fn frontend_test_key_membership(rows:Seq<String>,key:Seq<char>)
+    ensures frontend_test_keys(rows).contains(key)
+        <==> exists|i:int| 0 <= i < rows.len() && (#[trigger] rows[i])@ == key,
+    decreases rows.len(),
+{
+    if rows.len() > 0 {
+        let before = rows.drop_last();
+        frontend_test_key_membership(before,key);
+        if frontend_test_keys(before).contains(key) {
+            let i = choose|i:int| 0 <= i < before.len() && (#[trigger] before[i])@ == key;
+            assert(rows[i]@ == key);
+        }
+        if rows.last()@ == key {
+            assert(rows[rows.len()-1]@ == key);
+        }
+        if exists|i:int| 0 <= i < rows.len() && (#[trigger] rows[i])@ == key {
+            let i = choose|i:int| 0 <= i < rows.len() && (#[trigger] rows[i])@ == key;
+            if i < before.len() {
+                assert(before[i]@ == key);
+            } else {
+                assert(rows.last()@ == key);
+            }
+        }
+    }
 }
 
 impl policy::recipe::preview::Names for FrontendTestOwners {
-    closed spec fn keys(&self) -> Set<Seq<char>> { self.0@.dom() }
+    closed spec fn keys(&self) -> Set<Seq<char>> { frontend_test_keys(self.0@) }
 
     fn include(&mut self, key:&str) -> (fresh:bool) {
-        proof { use_type_invariant(&*self); }
-        self.0.insert(key.to_string(),()).is_none()
+        if self.has(key) { return false; }
+        let ghost before = self.0@;
+        self.0.push(key.to_string());
+        assert(self.0@.drop_last() =~= before);
+        assert(frontend_test_keys(self.0@) == frontend_test_keys(before).insert(key@));
+        true
     }
 
     fn has(&self, key:&str) -> (found:bool) {
-        proof { use_type_invariant(self); }
-        self.0.get(key).is_some()
+        let mut i = 0usize;
+        while i < self.0.len()
+            invariant i <= self.0.len(),
+                forall|j:int| 0 <= j < i ==> (#[trigger] self.0@[j])@ != key@,
+            decreases self.0.len()-i,
+        {
+            if policy::same_text(self.0[i].as_str(),key) {
+                assert(self.0@[i as int]@ == key@);
+                proof { frontend_test_key_membership(self.0@,key@); }
+                return true;
+            }
+            i += 1;
+        }
+        proof { frontend_test_key_membership(self.0@,key@); }
+        false
     }
 }
 
 fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
-    use policy::recipe::preview::{frontend_prefix,select_frontend,Names};
+    use policy::recipe::preview::{frontend_owner_keys,frontend_prefix,select_frontend,FrontendRegistry,Names};
     proof {
         reveal_strlit("bootstrap"); reveal_strlit("sign"); reveal_strlit("duplicate");
         reveal_strlit("missing"); reveal_strlit("shared");
@@ -8534,12 +8579,26 @@ fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
 
     let rows: &[Option<&str>] = &[Some("sign"),Some("bootstrap"),Some("sign")];
     let profile = FrontendTestProfile { names:Some(rows), projects:None, bindings:None };
+    assert(rows@ =~= seq![Some("sign"),Some("bootstrap"),Some("sign")]);
+    let ghost one = Seq::empty().push(&sign[0]);
+    let ghost two = one.push(&bootstrap[0]);
+    let ghost three = two.push(&sign[0]);
     assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
-    assert(frontend_prefix(&profile,&registry,rows@,1) == Ok(seq![&sign[0]]));
-    assert(frontend_prefix(&profile,&registry,rows@,2) == Ok(seq![&sign[0],&bootstrap[0]]));
-    assert(frontend_prefix(&profile,&registry,rows@,3) == Ok(seq![&sign[0],&bootstrap[0],&sign[0]]));
-    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
-    assert(out matches Ok((selected,owners)) && selected@ == seq![&sign[0],&bootstrap[0],&sign[0]]
+    assert(frontend_prefix(&profile,&registry,rows@,1) == Ok(one));
+    assert(frontend_prefix(&profile,&registry,rows@,2) == Ok(two));
+    assert(frontend_prefix(&profile,&registry,rows@,3) == Ok(three));
+    assert(three =~= seq![&sign[0],&bootstrap[0],&sign[0]]);
+    assert(one.drop_last() =~= Seq::empty());
+    assert(two.drop_last() =~= one);
+    assert(registry.owner_at(&sign[0])@ == "shared"@);
+    assert(registry.owner_at(&bootstrap[0])@ == "shared"@);
+    assert(frontend_owner_keys(&registry,Seq::empty()) == Set::<Seq<char>>::empty());
+    assert(three.drop_last() =~= two);
+    assert(frontend_owner_keys(&registry,one) =~= set!["shared"@]);
+    assert(frontend_owner_keys(&registry,two) =~= set!["shared"@]);
+    assert(frontend_owner_keys(&registry,three) =~= set!["shared"@]);
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(Vec::new()));
+    assert(out matches Ok((selected,owners)) && selected@ == three
         && owners.keys() =~= set!["shared"@]);
 
     let rows: &[Option<&str>] = &[None,Some("duplicate")];
@@ -8547,7 +8606,7 @@ fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
     assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
     assert(frontend_prefix(&profile,&registry,rows@,1) == Err("invalid frontend operation"@));
     assert(frontend_prefix(&profile,&registry,rows@,2) == Err("invalid frontend operation"@));
-    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(Vec::new()));
     assert(out matches Err(e) && e@ == "invalid frontend operation"@);
 
     let rows: &[Option<&str>] = &[Some("duplicate"),None];
@@ -8555,7 +8614,7 @@ fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
     assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
     assert(frontend_prefix(&profile,&registry,rows@,1) == Err("missing or ambiguous frontend operation"@));
     assert(frontend_prefix(&profile,&registry,rows@,2) == Err("missing or ambiguous frontend operation"@));
-    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(Vec::new()));
     assert(out matches Err(e) && e@ == "missing or ambiguous frontend operation"@);
 }
 
@@ -8566,7 +8625,7 @@ fn preview_frontend_stops_before_bindings_when_registration_fails() {
     let binding_path = "bindings";
     proof { reveal_strlit("projects"); reveal_strlit("tool_bindings_registry"); }
     let failed = snapshot_frontend(profile_path,37,
-        FrontendTestOwners(vstd::hash_map::StringHashMap::new()),
+        FrontendTestOwners(Vec::new()),
         |path:&str| -> (out:Result<FrontendTestProfile<'static>,String>)
             requires path == profile_path || path == registry_path,
             ensures out matches Ok(doc) && doc.names.is_none()
@@ -8587,13 +8646,26 @@ fn preview_frontend_stops_before_bindings_when_registration_fails() {
 }
 
 fn preview_frontend_platforms_stop_at_the_first_reported_failure() {
-    use policy::recipe::preview::snapshot_frontends;
-    let rows = [("alpha","first"),("omega","later")];
-    let result = snapshot_frontends(&rows, |path:&str| -> (out:Result<u8,String>)
+    use policy::recipe::preview::{frontend_platform_prefix,snapshot_frontends};
+    let rows: &[(&str,&str)] = &[("alpha","first"),("omega","later")];
+    let read = |path:&str| -> (out:Result<u8,String>)
         requires path == "first",
         ensures out matches Err(e) && e@ == "first frontend failure"@ {
         Err("first frontend failure".to_string())
-    });
+    };
+    assert forall|prefix:Seq<(&str,u8)>| prefix.len() < rows.len()
+        && #[trigger] frontend_platform_prefix(rows,read,prefix)
+        implies read.requires((rows[prefix.len() as int].1,)) by {
+        if prefix.len() > 0 {
+            assert(read.ensures((rows[0].1,),Ok(prefix[0].1)));
+            assert(false);
+        }
+    }
+    let result = snapshot_frontends(rows,read);
+    if let Ok(results) = &result {
+        assert(read.ensures((rows[0].1,),Ok(results@[0].1)));
+        assert(false);
+    }
     assert(result matches Err(e) && e@ == "first frontend failure"@);
 }
 

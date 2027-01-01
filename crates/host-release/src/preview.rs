@@ -1385,6 +1385,7 @@ pub(crate) fn select_frontend<'a,P:FrontendProfile,M:FrontendRegistry,S:Names>(
     let mut i = 0usize;
     while i < rows.len()
         invariant i <= rows.len(), operations.len() == i,
+            profile.operation_rows() == Some(rows),
             frontend_prefix(profile,registry,rows@,i as int) == Ok(operations@),
             owners.keys() == frontend_owner_keys(registry,operations@),
         decreases rows.len()-i,
@@ -1443,24 +1444,24 @@ pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
         owners.keys() =~= Set::empty(),
         read.requires((path,)),
         forall|profile:P| #[trigger] read.ensures((path,),Ok(profile))
-            && frontend_paths(&profile) matches Ok((projects,_))
-            ==> read.requires((projects,)),
+            && frontend_paths(&profile) is Ok
+            ==> read.requires(((frontend_paths(&profile)->Ok_0).0,)),
         forall|profile:P,projects:P| #[trigger] read.ensures((path,),Ok(profile))
-            && frontend_paths(&profile) matches Ok((registry,_))
-            && #[trigger] read.ensures((registry,),Ok(projects))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
             ==> register.requires((&projects,seconds)),
         forall|profile:P,projects:P,methods:M| #[trigger] read.ensures((path,),Ok(profile))
-            && frontend_paths(&profile) matches Ok((registry,bindings))
-            && #[trigger] read.ensures((registry,),Ok(projects))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
             && #[trigger] register.ensures((&projects,seconds),Ok(methods))
             && frontend_choices(&profile,&methods) is Ok
-            ==> read.requires((bindings,)),
+            ==> read.requires(((frontend_paths(&profile)->Ok_0).1,)),
         forall|profile:P,projects:P,methods:M,bound:P,ops:&[&M::Method]|
             #[trigger] read.ensures((path,),Ok(profile))
-            && frontend_paths(&profile) matches Ok((registry,bindings))
-            && #[trigger] read.ensures((registry,),Ok(projects))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
             && #[trigger] register.ensures((&projects,seconds),Ok(methods))
-            && #[trigger] read.ensures((bindings,),Ok(bound))
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).1,),Ok(bound))
             && frontend_choices(&profile,&methods) == Ok(ops@)
             ==> #[trigger] pack.requires((&profile,&bound,ops)),
     ensures
@@ -1477,11 +1478,11 @@ pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
                                 Err(e) => out matches Err(error) && error@ == e,
                                 Ok(ops) => (out matches Err(e) && read.ensures((bindings,),Err(e)))
                                     || exists|bound:P,selected:&[&M::Method]|
-                                        #[trigger] read.ensures((bindings,),Ok(bound))
+                                        out is Ok
+                                        && #[trigger] read.ensures((bindings,),Ok(bound))
                                         && selected@ == ops
-                                        && out matches Ok((value,selected_owners))
-                                        && #[trigger] pack.ensures((&profile,&bound,selected),value)
-                                        && selected_owners.keys() == frontend_owner_keys(&methods,ops),
+                                        && #[trigger] pack.ensures((&profile,&bound,selected),(out->Ok_0).0)
+                                        && (out->Ok_0).1.keys() == frontend_owner_keys(&methods,ops),
                             }
                     ),
             },
@@ -1489,6 +1490,7 @@ pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
     let profile_result = read(path);
     assert(read.ensures((path,),profile_result));
     let profile = profile_result?;
+    assert(read.ensures((path,),Ok(profile)));
     let Some(bindings) = profile.text("tool_bindings_registry") else {
         return Err("missing frontend toolchain registry".to_string());
     };
@@ -1498,17 +1500,43 @@ pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
     let projects_result = read(registry);
     assert(read.ensures((registry,),projects_result));
     let projects = projects_result?;
+    assert(read.ensures((registry,),Ok(projects)));
     let methods_result = register(&projects,seconds);
     assert(register.ensures((&projects,seconds),methods_result));
     let methods = methods_result?;
+    assert(register.ensures((&projects,seconds),Ok(methods)));
     let (operations,owners) = select_frontend(&profile,&methods,owners)?;
     let bindings_result = read(bindings);
     assert(read.ensures((bindings,),bindings_result));
     let bound = bindings_result?;
+    assert(read.ensures((bindings,),Ok(bound)));
     let ops = operations.as_slice();
     let packed = pack(&profile,&bound,ops);
     assert(pack.ensures((&profile,&bound,ops),packed));
-    Ok((packed,owners))
+    assert(frontend_paths(&profile) == Ok((registry,bindings)));
+    assert(frontend_choices(&profile,&methods) == Ok(ops@));
+    let out = Ok((packed,owners));
+    let ghost chosen = ops@;
+    assert((out->Ok_0).1.keys() == frontend_owner_keys(&methods,chosen));
+    assert(pack.ensures((&profile,&bound,ops),(out->Ok_0).0));
+    assert(exists|data:P,selected:&[&M::Method]|
+        out is Ok
+        && #[trigger] read.ensures((bindings,),Ok(data))
+        && selected@ == chosen
+        && #[trigger] pack.ensures((&profile,&data,selected),(out->Ok_0).0)
+        && (out->Ok_0).1.keys() == frontend_owner_keys(&methods,chosen));
+    assert(exists|registered:M| #[trigger] register.ensures((&projects,seconds),Ok(registered))
+        && match frontend_choices(&profile,&registered) {
+            Err(e) => out matches Err(error) && error@ == e,
+            Ok(ops) => (out matches Err(e) && read.ensures((bindings,),Err(e)))
+                || exists|data:P,selected:&[&M::Method]|
+                    out is Ok
+                    && #[trigger] read.ensures((bindings,),Ok(data))
+                    && selected@ == ops
+                    && #[trigger] pack.ensures((&profile,&data,selected),(out->Ok_0).0)
+                    && (out->Ok_0).1.keys() == frontend_owner_keys(&registered,ops),
+        });
+    out
 }
 
 #[verifier::prophetic]
@@ -1525,9 +1553,9 @@ pub(crate) open spec fn frontend_platform_prefix<'a,T,F>(platforms:&[(&'a str,&'
 pub(crate) fn snapshot_frontends<'a,T,F>(platforms:&[(&'a str,&'a str)], read:F)
     -> (out:Result<Vec<(&'a str,T)>,String>)
     where F:Fn(&'a str)->Result<T,String>,
-    requires forall|i:usize,prefix:Seq<(&'a str,T)>| i < platforms.len() && prefix.len() == i
+    requires forall|prefix:Seq<(&'a str,T)>| prefix.len() < platforms.len()
         && #[trigger] frontend_platform_prefix(platforms,read,prefix)
-        ==> #[trigger] read.requires((platforms[i as int].1,)),
+        ==> read.requires((platforms[prefix.len() as int].1,)),
     ensures match out {
         Ok(results) => results.len() == platforms.len()
             && frontend_platform_prefix(platforms,read,results@),
@@ -1541,9 +1569,13 @@ pub(crate) fn snapshot_frontends<'a,T,F>(platforms:&[(&'a str,&'a str)], read:F)
     while i < platforms.len()
         invariant i <= platforms.len(), results.len() == i,
             frontend_platform_prefix(platforms,read,results@),
+            forall|prefix:Seq<(&'a str,T)>| prefix.len() < platforms.len()
+                && #[trigger] frontend_platform_prefix(platforms,read,prefix)
+                ==> read.requires((platforms[prefix.len() as int].1,)),
         decreases platforms.len()-i,
     {
         let (platform,path) = platforms[i];
+        assert(read.requires((platforms[i as int].1,)));
         let response = read(path);
         assert(read.ensures((path,),response));
         let value = response?;
