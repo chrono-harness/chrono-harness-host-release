@@ -18470,6 +18470,7 @@ mod preview_native {
 
     fn mixed_preview_snapshots(root: &Path, owner_only: bool) -> Value {
         const EARLY_PROFILE: &str = ".chrono-harness/ci/early-profile.json";
+        let early_script = json!({"id":"early-frontend"});
         let mut script = selection_record(root, "mock.json");
         let blob = |tree, path| {
             json!([
@@ -18509,6 +18510,11 @@ mod preview_native {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"id":"early_aggregate","artifact_name":"early-platform"}));
+            let mut projects = read(&script, tree, "registry");
+            projects["scripts"]
+                .as_array_mut()
+                .unwrap()
+                .push(early_script.clone());
             let binding = if tree == NEW_TREE && !owner_only {
                 "early-new"
             } else {
@@ -18518,6 +18524,7 @@ mod preview_native {
                 (CONFIG, recipe),
                 (WORKFLOW, workflow),
                 ("workflow.json", publication),
+                ("registry", projects),
                 (
                     EARLY_PROFILE,
                     json!({"tool_bindings_registry":"early-bindings",
@@ -18541,10 +18548,17 @@ mod preview_native {
             }
         }
         for row in script["sequence"].as_array_mut().unwrap() {
+            if let Some(scripts) = row
+                .get_mut("stdin")
+                .and_then(|input| input.get_mut("scripts"))
+                .and_then(Value::as_array_mut)
+            {
+                scripts.push(early_script.clone());
+            }
             if row["args"] == json!(["execution-methods"]) {
                 let mut methods: Value =
                     serde_json::from_str(row["stdout"].as_str().unwrap()).unwrap();
-                methods["bootstrap-early"] = json!([{"owner":"script:early_frontend",
+                methods["bootstrap-early"] = json!([{"owner":"script:early-frontend",
                     "operation":"bootstrap-early","tool":"check","argv":[]}]);
                 row["stdout"] = json!(methods.to_string());
             }
@@ -18603,7 +18617,7 @@ mod preview_native {
                     33,
                     CURRENT,
                     OLD,
-                    "script:early_frontend",
+                    "script:early-frontend",
                     (&[], &sha(b"[]")),
                 );
             }
@@ -18652,6 +18666,7 @@ mod preview_native {
                     calls.extend_from_slice(&retained_reads);
                 }
             });
+            assert!(!root.join("selection/request-0.json").exists());
             let early = selection_record(&root, "selection/aa.json");
             assert_eq!(early["platform"], "aa");
             assert_eq!(
