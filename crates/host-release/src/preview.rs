@@ -1290,6 +1290,304 @@ pub(crate) trait Names {
         ensures found == self.keys().contains(key@);
 }
 
+/// Observe the profile's original operations array and its individual strings.
+pub(crate) trait FrontendProfile: SnapshotText {
+    type Row;
+
+    spec fn operation_rows(&self) -> Option<&[Self::Row]>;
+    spec fn operation_name<'a>(&self, row:&'a Self::Row) -> Option<&'a str>;
+
+    fn operations(&self) -> (out:Option<&[Self::Row]>)
+        ensures out == self.operation_rows();
+    fn operation<'a>(&self, row:&'a Self::Row) -> (out:Option<&'a str>)
+        ensures out == self.operation_name(row);
+}
+
+/// The registration view supplies each exact group and the owner of each row.
+pub(crate) trait FrontendRegistry {
+    type Method;
+
+    spec fn group_at(&self, name:Seq<char>) -> Option<&[Self::Method]>;
+    spec fn owner_at<'a>(&self, method:&'a Self::Method) -> &'a str;
+
+    fn group(&self, name:&str) -> (out:Option<&[Self::Method]>)
+        ensures out == self.group_at(name@);
+    fn owner<'a>(&self, method:&'a Self::Method) -> (out:&'a str)
+        ensures out == self.owner_at(method);
+}
+
+pub(crate) open spec fn frontend_prefix<'a,P:FrontendProfile,M:FrontendRegistry>(
+    profile:&P, registry:&'a M, rows:Seq<P::Row>, n:int)
+    -> Result<Seq<&'a M::Method>,Seq<char>>
+    decreases n,
+{
+    if n <= 0 || n > rows.len() { Ok(Seq::empty()) }
+    else { match frontend_prefix(profile,registry,rows,n-1) {
+        Err(e) => Err(e),
+        Ok(ops) => match profile.operation_name(&rows[n-1]) {
+            None => Err("invalid frontend operation"@),
+            Some(name) => match registry.group_at(name@) {
+                Some(group) if group.len() == 1 => Ok(ops.push(&group[0])),
+                _ => Err("missing or ambiguous frontend operation"@),
+            },
+        },
+    } }
+}
+
+proof fn frontend_prefix_error<P:FrontendProfile,M:FrontendRegistry>(
+    profile:&P, registry:&M, rows:Seq<P::Row>, first:int, end:int, error:Seq<char>)
+    requires 0 <= first <= end <= rows.len(),
+        frontend_prefix(profile,registry,rows,first) == Err(error),
+    ensures frontend_prefix(profile,registry,rows,end) == Err(error),
+    decreases end-first,
+{
+    if first < end {
+        frontend_prefix_error(profile,registry,rows,first,end-1,error);
+        assert(frontend_prefix(profile,registry,rows,end) == Err(error));
+    }
+}
+
+pub(crate) open spec fn frontend_choices<'a,P:FrontendProfile,M:FrontendRegistry>(
+    profile:&P, registry:&'a M) -> Result<Seq<&'a M::Method>,Seq<char>>
+{
+    match profile.operation_rows() {
+        None => Err("missing frontend operations"@),
+        Some(rows) => frontend_prefix(profile,registry,rows@,rows.len() as int),
+    }
+}
+
+pub(crate) open spec fn frontend_owner_keys<M:FrontendRegistry>(
+    registry:&M, ops:Seq<&M::Method>) -> Set<Seq<char>>
+    decreases ops.len(),
+{
+    if ops.len() == 0 { Set::empty() }
+    else {
+        frontend_owner_keys(registry,ops.drop_last()).insert(registry.owner_at(ops.last())@)
+    }
+}
+
+/// Select only the names declared by the profile. Repeated names keep
+/// their positions in the operation list and contribute one set member.
+pub(crate) fn select_frontend<'a,P:FrontendProfile,M:FrontendRegistry,S:Names>(
+    profile:&P, registry:&'a M, mut owners:S)
+    -> (out:Result<(Vec<&'a M::Method>,S),String>)
+    requires owners.keys() =~= Set::empty(),
+    ensures match frontend_choices(profile,registry) {
+        Err(e) => out matches Err(error) && error@ == e,
+        Ok(ops) => out matches Ok((bound,owners)) && bound@ == ops
+            && owners.keys() == frontend_owner_keys(registry,ops),
+    },
+{
+    let Some(rows) = profile.operations() else {
+        return Err("missing frontend operations".to_string());
+    };
+    let mut operations = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), operations.len() == i,
+            profile.operation_rows() == Some(rows),
+            frontend_prefix(profile,registry,rows@,i as int) == Ok(operations@),
+            owners.keys() == frontend_owner_keys(registry,operations@),
+        decreases rows.len()-i,
+    {
+        let Some(name) = profile.operation(&rows[i]) else {
+            let error = "invalid frontend operation".to_string();
+            assert(frontend_prefix(profile,registry,rows@,i+1) == Err(error@));
+            proof { frontend_prefix_error(profile,registry,rows@,i+1,rows.len() as int,error@); }
+            return Err(error);
+        };
+        let group = registry.group(name);
+        let group = match group {
+            Some(group) if group.len() == 1 => group,
+            _ => {
+                let error = "missing or ambiguous frontend operation".to_string();
+                assert(frontend_prefix(profile,registry,rows@,i+1) == Err(error@));
+                proof { frontend_prefix_error(profile,registry,rows@,i+1,rows.len() as int,error@); }
+                return Err(error);
+            },
+        };
+        let method = &group[0];
+        let owner = registry.owner(method);
+        let ghost before = operations@;
+        owners.include(owner);
+        operations.push(method);
+        assert(operations@ =~= before.push(method));
+        assert(frontend_prefix(profile,registry,rows@,i+1) == Ok(operations@));
+        assert(operations@.drop_last() =~= before);
+        assert(frontend_owner_keys(registry,operations@)
+            == frontend_owner_keys(registry,before).insert(owner@));
+        i += 1;
+    }
+    Ok((operations,owners))
+}
+
+pub(crate) open spec fn frontend_paths<P:SnapshotText>(profile:&P)
+    -> Result<(&str,&str),Seq<char>>
+{
+    match profile.text_at("tool_bindings_registry"@) {
+        None => Err("missing frontend toolchain registry"@),
+        Some(bindings) => match profile.text_at("projects"@) {
+            None => Err("missing frontend project registry"@),
+            Some(projects) => Ok((projects,bindings)),
+        },
+    }
+}
+
+/// Read the profile and registry, query the original registration, then
+/// select methods before reading the bindings used by the contract.
+pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
+    read:R, register:Q, pack:K) -> (out:Result<(T,S),String>)
+    where P:FrontendProfile, M:FrontendRegistry, S:Names,
+        R:Fn(&str)->Result<P,String>, Q:FnOnce(&P,u64)->Result<M,String>,
+        K:FnOnce(&P,&P,&[&M::Method])->T,
+    requires
+        owners.keys() =~= Set::empty(),
+        read.requires((path,)),
+        forall|profile:P| #[trigger] read.ensures((path,),Ok(profile))
+            && frontend_paths(&profile) is Ok
+            ==> read.requires(((frontend_paths(&profile)->Ok_0).0,)),
+        forall|profile:P,projects:P| #[trigger] read.ensures((path,),Ok(profile))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
+            ==> register.requires((&projects,seconds)),
+        forall|profile:P,projects:P,methods:M| #[trigger] read.ensures((path,),Ok(profile))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
+            && #[trigger] register.ensures((&projects,seconds),Ok(methods))
+            && frontend_choices(&profile,&methods) is Ok
+            ==> read.requires(((frontend_paths(&profile)->Ok_0).1,)),
+        forall|profile:P,projects:P,methods:M,bound:P,ops:&[&M::Method]|
+            #[trigger] read.ensures((path,),Ok(profile))
+            && frontend_paths(&profile) is Ok
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).0,),Ok(projects))
+            && #[trigger] register.ensures((&projects,seconds),Ok(methods))
+            && #[trigger] read.ensures(((frontend_paths(&profile)->Ok_0).1,),Ok(bound))
+            && frontend_choices(&profile,&methods) == Ok(ops@)
+            ==> #[trigger] pack.requires((&profile,&bound,ops)),
+    ensures
+        (out matches Err(e) && read.ensures((path,),Err(e)))
+        || exists|profile:P| #[trigger] read.ensures((path,),Ok(profile))
+            && match frontend_paths(&profile) {
+                Err(e) => out matches Err(error) && error@ == e,
+                Ok((registry,bindings)) =>
+                    (out matches Err(e) && read.ensures((registry,),Err(e)))
+                    || exists|projects:P| #[trigger] read.ensures((registry,),Ok(projects)) && (
+                        (out matches Err(e) && register.ensures((&projects,seconds),Err(e)))
+                        || exists|methods:M| #[trigger] register.ensures((&projects,seconds),Ok(methods))
+                            && match frontend_choices(&profile,&methods) {
+                                Err(e) => out matches Err(error) && error@ == e,
+                                Ok(ops) => (out matches Err(e) && read.ensures((bindings,),Err(e)))
+                                    || exists|bound:P,selected:&[&M::Method]|
+                                        out is Ok
+                                        && #[trigger] read.ensures((bindings,),Ok(bound))
+                                        && selected@ == ops
+                                        && #[trigger] pack.ensures((&profile,&bound,selected),(out->Ok_0).0)
+                                        && (out->Ok_0).1.keys() == frontend_owner_keys(&methods,ops),
+                            }
+                    ),
+            },
+{
+    let profile_result = read(path);
+    assert(read.ensures((path,),profile_result));
+    let profile = profile_result?;
+    assert(read.ensures((path,),Ok(profile)));
+    let Some(bindings) = profile.text("tool_bindings_registry") else {
+        return Err("missing frontend toolchain registry".to_string());
+    };
+    let Some(registry) = profile.text("projects") else {
+        return Err("missing frontend project registry".to_string());
+    };
+    let projects_result = read(registry);
+    assert(read.ensures((registry,),projects_result));
+    let projects = projects_result?;
+    assert(read.ensures((registry,),Ok(projects)));
+    let methods_result = register(&projects,seconds);
+    assert(register.ensures((&projects,seconds),methods_result));
+    let methods = methods_result?;
+    assert(register.ensures((&projects,seconds),Ok(methods)));
+    let (operations,owners) = select_frontend(&profile,&methods,owners)?;
+    let bindings_result = read(bindings);
+    assert(read.ensures((bindings,),bindings_result));
+    let bound = bindings_result?;
+    assert(read.ensures((bindings,),Ok(bound)));
+    let ops = operations.as_slice();
+    let packed = pack(&profile,&bound,ops);
+    assert(pack.ensures((&profile,&bound,ops),packed));
+    assert(frontend_paths(&profile) == Ok((registry,bindings)));
+    assert(frontend_choices(&profile,&methods) == Ok(ops@));
+    let out = Ok((packed,owners));
+    let ghost chosen = ops@;
+    assert((out->Ok_0).1.keys() == frontend_owner_keys(&methods,chosen));
+    assert(pack.ensures((&profile,&bound,ops),(out->Ok_0).0));
+    assert(exists|data:P,selected:&[&M::Method]|
+        out is Ok
+        && #[trigger] read.ensures((bindings,),Ok(data))
+        && selected@ == chosen
+        && #[trigger] pack.ensures((&profile,&data,selected),(out->Ok_0).0)
+        && (out->Ok_0).1.keys() == frontend_owner_keys(&methods,chosen));
+    assert(exists|registered:M| #[trigger] register.ensures((&projects,seconds),Ok(registered))
+        && match frontend_choices(&profile,&registered) {
+            Err(e) => out matches Err(error) && error@ == e,
+            Ok(ops) => (out matches Err(e) && read.ensures((bindings,),Err(e)))
+                || exists|data:P,selected:&[&M::Method]|
+                    out is Ok
+                    && #[trigger] read.ensures((bindings,),Ok(data))
+                    && selected@ == ops
+                    && #[trigger] pack.ensures((&profile,&data,selected),(out->Ok_0).0)
+                    && (out->Ok_0).1.keys() == frontend_owner_keys(&registered,ops),
+        });
+    out
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn frontend_platform_prefix<'a,T,F>(platforms:&[(&'a str,&'a str)],
+    read:F, results:Seq<(&'a str,T)>) -> bool
+    where F:Fn(&'a str)->Result<T,String>,
+{
+    &&& results.len() <= platforms.len()
+    &&& forall|j:int| 0 <= j < results.len() ==> (#[trigger] results[j]).0 == platforms[j].0
+        && read.ensures((platforms[j].1,),Ok(results[j].1))
+}
+
+/// Traverse the caller's ordered platform view and preserve its first error.
+pub(crate) fn snapshot_frontends<'a,T,F>(platforms:&[(&'a str,&'a str)], read:F)
+    -> (out:Result<Vec<(&'a str,T)>,String>)
+    where F:Fn(&'a str)->Result<T,String>,
+    requires forall|prefix:Seq<(&'a str,T)>| prefix.len() < platforms.len()
+        && #[trigger] frontend_platform_prefix(platforms,read,prefix)
+        ==> read.requires((platforms[prefix.len() as int].1,)),
+    ensures match out {
+        Ok(results) => results.len() == platforms.len()
+            && frontend_platform_prefix(platforms,read,results@),
+        Err(e) => exists|prefix:Seq<(&'a str,T)>| prefix.len() < platforms.len()
+            && #[trigger] frontend_platform_prefix(platforms,read,prefix)
+            && read.ensures((platforms[prefix.len() as int].1,),Err(e)),
+    },
+{
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    while i < platforms.len()
+        invariant i <= platforms.len(), results.len() == i,
+            frontend_platform_prefix(platforms,read,results@),
+            forall|prefix:Seq<(&'a str,T)>| prefix.len() < platforms.len()
+                && #[trigger] frontend_platform_prefix(platforms,read,prefix)
+                ==> read.requires((platforms[prefix.len() as int].1,)),
+        decreases platforms.len()-i,
+    {
+        let (platform,path) = platforms[i];
+        assert(read.requires((platforms[i as int].1,)));
+        let response = read(path);
+        assert(read.ensures((path,),response));
+        let value = response?;
+        let ghost before = results@;
+        results.push((platform,value));
+        assert(results@ =~= before.push((platform,value)));
+        assert(frontend_platform_prefix(platforms,read,results@));
+        i += 1;
+    }
+    Ok(results)
+}
+
 /// A snapshot's frontend applies to every unit. Otherwise only the
 /// relevant registry key is queried. A verifier needs a test binding
 /// even if its owner is already reached. Only an owner miss needs the
@@ -2056,6 +2354,34 @@ mod native {
         }
     }
 
+    impl super::FrontendProfile for Value {
+        type Row = Value;
+
+        // verus-boundary 6c5af2f6fb925837d134614a80a7409b6996a9788d3333cc041abf81593b1760 Borrow the profile's original Serde operations array in its given order.
+        fn operations(&self) -> Option<&[Value]> {
+            self["operations"].as_array().map(Vec::as_slice)
+        }
+
+        // verus-boundary 6ff3d6de337bcd7c881802f90ece538312a3e46857962020ba45f277337d19fa Observe a single operation string from the original profile array.
+        fn operation<'a>(&self, row: &'a Value) -> Option<&'a str> {
+            row.as_str()
+        }
+    }
+
+    impl super::FrontendRegistry for BTreeMap<String, Vec<Method>> {
+        type Method = Method;
+
+        // verus-boundary cbb2431e06949635807b504102ac27d17a3e99988d297abe9ac022aeb1162a97 Borrow the original method group by the exact selected operation name.
+        fn group(&self, name: &str) -> Option<&[Method]> {
+            self.get(name).map(Vec::as_slice)
+        }
+
+        // verus-boundary be2dce8a3a5849a0f2cdfb2e141f80852da6247e38d2668b3496096aa09309c7 Borrow the owner carried by the selected registration method.
+        fn owner<'a>(&self, method: &'a Method) -> &'a str {
+            &method.owner
+        }
+    }
+
     struct Snapshot {
         loaded: Loaded,
         build_owners: super::StringHashMap<String>,
@@ -2067,7 +2393,7 @@ mod native {
     }
 
     impl Snapshot {
-        // verus-boundary 59ab738fe48c03dd1cb3bf677fec7728e305e511b1566e30673fc447799a752e Read the pinned Git snapshot and deserialize the registered recipe.
+        // verus-boundary 9364a64e0ea5b2a04c3ae6eb0517997a4cdf07c2c9352d87d68b50a9d27aaf9b Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
@@ -2102,40 +2428,33 @@ mod native {
             )?;
             let mut frontend_inputs = BTreeMap::new();
             let mut frontend_owners = BTreeMap::new();
-            for (platform, frontend) in &loaded.recipe.native_frontends {
-                let profile = read(&frontend.bootstrap_profile)?;
-                let bindings = profile["tool_bindings_registry"]
-                    .as_str()
-                    .ok_or("missing frontend toolchain registry")?;
-                let registrations = read(
-                    profile["projects"]
-                        .as_str()
-                        .ok_or("missing frontend project registry")?,
-                )?;
-                let methods: BTreeMap<String, Vec<Method>> = recipe::registration_view(
-                    root,
-                    "execution-methods",
-                    &registrations,
+            let frontends: Vec<_> = loaded
+                .recipe
+                .native_frontends
+                .iter()
+                .map(|(platform, frontend)| {
+                    (platform.as_str(), frontend.bootstrap_profile.as_str())
+                })
+                .collect();
+            for (platform, (inputs, owners)) in super::snapshot_frontends(&frontends, |path| {
+                super::snapshot_frontend(
+                    path,
                     loaded.recipe.limits.unit_seconds,
-                )?;
-                let mut owners = BTreeSet::new();
-                let mut operations = Vec::new();
-                for name in profile["operations"]
-                    .as_array()
-                    .ok_or("missing frontend operations")?
-                {
-                    let [method] = methods
-                        .get(name.as_str().ok_or("invalid frontend operation")?)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                    else {
-                        return Err("missing or ambiguous frontend operation".into());
-                    };
-                    owners.insert(method.owner.clone());
-                    operations.push(method);
-                }
-                frontend_inputs.insert(platform.clone(), serde_json::json!({"profile":profile,"bindings":read(bindings)?,"operations":operations}));
-                frontend_owners.insert(platform.clone(), owners);
+                    BTreeSet::new(),
+                    read,
+                    |projects, seconds| {
+                        recipe::registration_view::<BTreeMap<String, Vec<Method>>>(
+                            root,
+                            "execution-methods",
+                            projects,
+                            seconds,
+                        )
+                    },
+                    |profile, bindings, operations| serde_json::json!({"profile":profile,"bindings":bindings,"operations":operations}),
+                )
+            })? {
+                frontend_inputs.insert(platform.to_owned(), inputs);
+                frontend_owners.insert(platform.to_owned(), owners);
             }
             Ok(Self {
                 loaded,
