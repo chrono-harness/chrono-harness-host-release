@@ -16568,6 +16568,11 @@ mod preview_native {
 
     fn select_fixture(root: &Path, base: &str) {
         inputs(root, "file:notes", OLD, "file:notes");
+        snapshots(root, "test", "ubuntu-latest", false);
+        prepare_selection_fixture(root, base);
+    }
+
+    fn prepare_selection_fixture(root: &Path, base: &str) {
         landing(
             root,
             "direct",
@@ -16577,7 +16582,6 @@ mod preview_native {
             "file:notes",
             (&[], &sha(b"[]")),
         );
-        snapshots(root, "test", "ubuntu-latest", false);
         mock(root, "gh");
         let mut config = selection_record(root, "config");
         config["tools"] = json!({"git":"git","gh":"gh"});
@@ -16593,6 +16597,22 @@ mod preview_native {
         failure: Option<&str>,
         history: impl FnOnce(&mut Vec<Value>, &[Value]),
     ) {
+        let (out, receipt) = run_selection(root, history);
+        if let Some(reason) = failure {
+            assert_eq!(out.status.code(), Some(2), "{receipt}");
+            assert_eq!(receipt["status"], "failed");
+            assert_eq!(receipt["failure"], reason);
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{receipt}");
+            assert_eq!(receipt["status"], "passed");
+            assert_eq!(selection_record(root, "selection/skipped.json"), json!([]));
+        }
+    }
+
+    fn run_selection(
+        root: &Path,
+        history: impl FnOnce(&mut Vec<Value>, &[Value]),
+    ) -> (std::process::Output, Value) {
         let mut script = selection_record(root, "mock.json");
         let snapshots = script["sequence"].take();
         let mut local = snapshots[3].clone();
@@ -16626,15 +16646,7 @@ mod preview_native {
             calls.len().to_string(),
             "{receipt}"
         );
-        if let Some(reason) = failure {
-            assert_eq!(out.status.code(), Some(2), "{receipt}");
-            assert_eq!(receipt["status"], "failed");
-            assert_eq!(receipt["failure"], reason);
-        } else {
-            assert_eq!(out.status.code(), Some(0), "{receipt}");
-            assert_eq!(receipt["status"], "passed");
-            assert_eq!(selection_record(root, "selection/skipped.json"), json!([]));
-        }
+        (out, receipt)
     }
 
     #[test]
@@ -16769,6 +16781,50 @@ mod preview_native {
                 );
                 assert_eq!(report["validated_originals"], json!({}));
                 assert!(report["recovery_started_ns"].as_u64().unwrap() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_selection_keeps_existing_output_and_requires_the_registered_tool_path() {
+        for occupied in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            select_fixture(&root, OLD);
+            let mut script = selection_record(&root, "mock.json");
+            let mut local = script["sequence"][3].clone();
+            local["stdin"] = json!({});
+            script["sequence"] = json!([local]);
+            fs::write(root.join("mock.json"), script.to_string()).unwrap();
+            let output = root.join("selection");
+            if occupied {
+                fs::create_dir(&output).unwrap();
+                fs::write(output.join("receipt.json"), b"already recorded").unwrap();
+            }
+            let out = super::run_cli(
+                &root,
+                ".",
+                &["selection", "--select-preview", "config", "direct"],
+                b"",
+                &[("PATH", ""), ("CHRONO_RELEASE_CHANNEL", "preview")],
+            );
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "1");
+            assert!(!output.join("skipped.json").exists());
+            if occupied {
+                assert_eq!(
+                    fs::read(output.join("receipt.json")).unwrap(),
+                    b"already recorded"
+                );
+                let exists = std::io::Error::from_raw_os_error(17);
+                assert_eq!(
+                    out.stderr,
+                    format!("E_RELEASE_DELIVERY: {exists}\n").as_bytes()
+                );
+            } else {
+                assert_eq!(out.stderr, b"E_RELEASE_DELIVERY: missing PATH\n");
+                assert!(!output.join("receipt.json").exists());
             }
         }
     }
@@ -17638,6 +17694,312 @@ mod preview_native {
         fs::write(mock_path, script.to_string()).unwrap();
         fs::write(path, report.to_string()).unwrap();
         (request, report)
+    }
+
+    const RECOVERED_PACKAGE: &str = "selection/origin/platforms/test";
+
+    fn archive_download(
+        calls: &mut Vec<Value>,
+        root: &Path,
+        row: &Value,
+        fixture: &str,
+        path: &str,
+    ) {
+        let name = row["name"].as_str().unwrap();
+        let endpoint = format!("repos/x/y/actions/runs/29/artifacts?name={name}&per_page=100");
+        let list = json!({"total_count":1,"artifacts":[row]});
+        calls.push(gh_get(endpoint.clone(), &list));
+        calls.push(
+            json!({"program":"gh","args":["run","download","29","--repo","x/y","--name",name,
+            "--dir",root.join(path)],"stdout":"","stderr":"","exit":0,"download_fixture":fixture}),
+        );
+        calls.push(gh_get(endpoint, &list));
+    }
+
+    fn append_released_preview(
+        root: &Path,
+        calls: &mut Vec<Value>,
+        snapshots: &[Value],
+        previous: &Value,
+        fault: &str,
+    ) {
+        use super::installation_original as store;
+        let tag = fixed_previous(calls, snapshots);
+        assert_eq!(previous["version"], tag);
+        calls.extend_from_slice(&snapshots[..6]);
+        let run = json!({"id":29,"run_attempt":2,"workflow_id":2,"path":WORKFLOW,
+            "repository":{"full_name":"x/y"},"event":"workflow_run","head_sha":OLD,
+            "head_branch":"dev","status":"completed","conclusion":"success"});
+        let receipt = root.join("publication-fixture");
+        let assets = receipt.join("release");
+        fs::create_dir_all(&assets).unwrap();
+        let manifest = fs::read(root.join("package/release.json")).unwrap();
+        let binary = fs::read(root.join("package/tool-linux-x64")).unwrap();
+        let mut inventory = json!({});
+        let mut public_assets = Vec::new();
+        for (name, bytes) in [
+            ("install.sh", &b"fixture installer\n"[..]),
+            ("release.json", &manifest),
+            ("tool-linux-x64", &binary),
+        ] {
+            let file = store(&assets, name, bytes);
+            inventory[name] = json!({"size":file["size"],"sha256":file["sha256"]});
+            public_assets.push(json!({"name":name,"state":"uploaded","size":file["size"],
+                "digest":format!("sha256:{}",file["sha256"].as_str().unwrap())}));
+        }
+        let release = json!({"id":41,"draft":false,"prerelease":true,"tag_name":tag,
+            "target_commitish":OLD,"assets":public_assets,
+            "body":"Release run: https://github.com/x/y/actions/runs/29/attempts/2"});
+        let release_endpoint = format!("repos/x/y/releases/tags/{tag}");
+        calls.push(gh_get(release_endpoint.clone(), &release));
+        calls.push(snapshots[0].clone());
+        let mut observed = run;
+        if fault == "producer attempt" {
+            observed["run_attempt"] = json!(1);
+        }
+        calls.push(gh_get(
+            "repos/x/y/actions/runs/29/attempts/2".into(),
+            &observed,
+        ));
+        if fault == "producer attempt" {
+            return;
+        }
+        calls.push(git_reply(
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{OLD}:{WORKFLOW}"),
+            ],
+            OLD_TREE,
+        ));
+        let attempt = if fault == "collector attempt" {
+            "3"
+        } else {
+            "1"
+        };
+        let published = json!({
+            "schema":"chrono-release-publication/v1","status":"passed","identity":previous,
+            "lineage":{"kind":"github","run_id":"29","attempt":"2","job":"producer"},
+            "dependencies":{"aggregate":{"result":"success","outputs":{"artifact_id":"42","run_id":"29","attempt":attempt}}},
+            "result":{"release":release,"assets":inventory},
+            "processes":[{"stdout":store(&receipt,"stdout",b"published"),"stderr":store(&receipt,"stderr",b""),
+                "exit_code":0,"observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]
+        });
+        fs::write(receipt.join("receipt.json"), published.to_string()).unwrap();
+        let artifact = |id, name| {
+            json!({"id":id,"name":name,"expired":false,"size_in_bytes":19,
+            "workflow_run":{"id":29,"head_sha":OLD}})
+        };
+        archive_download(
+            calls,
+            root,
+            &artifact(51, "published-29-2"),
+            "publication-fixture",
+            "selection/origin/publication",
+        );
+        if fault == "collector attempt" {
+            return;
+        }
+        if fault == "platform" {
+            let mut wrong = selection_record(root, "package/release.json");
+            let platform = wrong["platforms"]
+                .as_object_mut()
+                .unwrap()
+                .remove("linux-x64")
+                .unwrap();
+            wrong["platforms"]["macos-arm64"] = platform;
+            fs::write(root.join("package/release.json"), wrong.to_string()).unwrap();
+        }
+        archive_download(
+            calls,
+            root,
+            &artifact(42, "platform-29-1"),
+            "package",
+            RECOVERED_PACKAGE,
+        );
+        if fault == "platform" {
+            return;
+        }
+        calls.push(gh_get(
+            "repos/x/y/actions/runs/11/attempts/1".into(),
+            &json!({"id":11,"run_attempt":1,"workflow_id":1,"path":".github/workflows/check.yml",
+                "repository":{"full_name":"x/y"},"head_branch":"dev","event":"push",
+                "head_sha":OLD,"status":"completed","conclusion":"success"}),
+        ));
+        calls.push(gh_get(release_endpoint, &release));
+        calls.push(gh_get(
+            "repos/x/y/releases/41/assets?per_page=100".into(),
+            &release["assets"],
+        ));
+        let mut tag_ref = gh_get(
+            format!("repos/x/y/git/ref/tags/{tag}"),
+            &json!({"object":{"type":"commit","sha":OLD}}),
+        );
+        if fault == "occupied record" {
+            tag_ref["occupied_archive"] = json!("selection/test-public.json");
+        }
+        calls.push(tag_ref);
+        if fault != "occupied record" {
+            calls.extend_from_slice(&snapshots[6..]);
+        }
+    }
+
+    #[test]
+    fn automatic_preview_and_manual_plan_consume_the_same_downloaded_originals() {
+        for (fault, diagnostic) in [
+            ("ok", None),
+            (
+                "producer attempt",
+                Some(
+                    "E_RELEASE_PROMOTION: original preview workflow attempt is not successful or has another identity",
+                ),
+            ),
+            (
+                "collector attempt",
+                Some("E_RELEASE_DELIVERY: current dependency cannot select aggregate"),
+            ),
+            (
+                "platform",
+                Some(
+                    "E_RELEASE_PROMOTION: original package differs from the public preview binaries",
+                ),
+            ),
+            ("occupied record", None),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (mut request, report) = prior_receipts(&root, "ok");
+            prepare_selection_fixture(&root, OLD);
+            let script_path = root.join("mock.json");
+            let mut script = selection_record(&root, "mock.json");
+            let calls = script["sequence"].as_array_mut().unwrap();
+            assert_eq!(calls.len(), 11);
+            for (row, unit) in calls[9..].iter_mut().zip(["build", "verify"]) {
+                row["stdin"]["directory"] = json!(
+                    root.join(RECOVERED_PACKAGE)
+                        .join("originals")
+                        .join(unit)
+                        .join("frontend")
+                );
+            }
+            fs::write(&script_path, script.to_string()).unwrap();
+            let (out, receipt) = run_selection(&root, |calls, snapshots| {
+                append_released_preview(&root, calls, snapshots, &request["previous"], fault);
+            });
+            assert!(!root.join("selection/request-0.json").exists());
+            if fault != "ok" {
+                let exists = std::io::Error::from_raw_os_error(17).to_string();
+                assert_eq!(out.status.code(), Some(2), "{fault}: {receipt}");
+                assert_eq!(receipt["status"], "failed", "{receipt}");
+                assert_eq!(
+                    receipt["failure"],
+                    diagnostic.unwrap_or(&exists),
+                    "{receipt}"
+                );
+                assert!(!root.join("selection/test.json").exists());
+                assert!(!root.join("selection/skipped.json").exists());
+                assert!(!root.join(RECOVERED_PACKAGE).join("preview.json").exists());
+                assert!(!root.join("selection/test-artifact.json").exists());
+                if fault == "occupied record" {
+                    assert_eq!(
+                        selection_record(&root, "selection/test-run.json")["run_attempt"],
+                        2
+                    );
+                    assert_eq!(
+                        fs::read(root.join("selection/test-public.json")).unwrap(),
+                        b"prior"
+                    );
+                } else {
+                    assert!(!root.join("selection/test-run.json").exists());
+                    assert!(!root.join("selection/test-public.json").exists());
+                }
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(0), "{receipt}");
+            assert_eq!(receipt["status"], "passed");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            let automatic = selection_record(&root, "selection/test.json");
+            let downloaded = root.join(RECOVERED_PACKAGE);
+            assert_eq!(
+                fs::read(root.join("selection/test.json")).unwrap(),
+                fs::read(downloaded.join("preview.json")).unwrap()
+            );
+            assert_eq!(
+                automatic["jobs"],
+                json!({"required":[],"needs_original":["compile","verify_job"]})
+            );
+            assert!(automatic["recovery_started_ns"].as_u64().unwrap() > 0);
+            assert_eq!(
+                selection_record(&root, "selection/skipped.json"),
+                json!(["compile", "verify_job"])
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-run.json")["run_attempt"],
+                2
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-artifact.json")["name"],
+                "platform-29-1"
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-public.json")["id"],
+                41
+            );
+            for (unit, job) in [("build", "compile"), ("verify", "verify_job")] {
+                let bytes =
+                    fs::read(downloaded.join("originals").join(unit).join("receipt.json")).unwrap();
+                assert_eq!(
+                    automatic["validated_originals"][job],
+                    json!({
+                        "selection":report["selected"][unit],"receipt_sha256":sha(&bytes),
+                        "release":request["previous"],"collector":request["previous_package"]["selection"]
+                    })
+                );
+            }
+
+            let mut config = selection_record(&root, "config");
+            config["packages"]["test"]["directory"] = json!(RECOVERED_PACKAGE);
+            fs::write(root.join("config"), config.to_string()).unwrap();
+            request["collection"] = json!("direct");
+            request["intervening"] = json!([]);
+            for (key, name) in [
+                ("run", "run"),
+                ("artifact", "artifact"),
+                ("release", "public"),
+            ] {
+                request["previous_package"][key] = json!(format!("selection/test-{name}.json"));
+            }
+            fs::write(&script_path, script.to_string()).unwrap();
+            fs::write(root.join("calls"), "0").unwrap();
+            let plan = invoke(&root, &request);
+            assert_eq!(plan.status.code(), Some(0), "{plan:?}");
+            assert!(plan.stdout.is_empty() && plan.stderr.is_empty(), "{plan:?}");
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "11");
+            let manual = selection_record(&root, OUTPUT);
+            for key in [
+                "schema",
+                "current",
+                "previous",
+                "platform",
+                "jobs",
+                "validated_originals",
+            ] {
+                assert_eq!(manual[key], automatic[key], "{key}");
+            }
+            let original = fs::read(root.join(OUTPUT)).unwrap();
+            fs::write(root.join("calls"), "0").unwrap();
+            let repeated = invoke(&root, &request);
+            assert_eq!(repeated.status.code(), Some(2), "{repeated:?}");
+            assert!(repeated.stdout.is_empty(), "{repeated:?}");
+            assert!(
+                String::from_utf8_lossy(&repeated.stderr).contains("File exists"),
+                "{repeated:?}"
+            );
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "11");
+            assert_eq!(fs::read(root.join(OUTPUT)).unwrap(), original);
+        }
     }
 
     #[test]
@@ -19602,6 +19964,33 @@ fn installation_stops_before_launch_on_bad_originals_or_failed_adoption() {
                             exit: 17,
                             stdout: b"invalid".to_vec(),
                         });
+                    }
+
+                    #[test]
+                    fn bridge_identity_is_required_only_for_a_completed_successful_row() {
+                        for (status, conclusion, failure) in [
+                            ("in_progress", None, None),
+                            ("completed", Some("failure"), None),
+                            (
+                                "completed",
+                                Some("success"),
+                                Some("missing landing attempt"),
+                            ),
+                        ] {
+                            select_with_history(failure, |calls, snapshots| {
+                                calls.push(git_reply(
+                                    &["--no-replace-objects", "tag", "--points-at", OLD],
+                                    "",
+                                ));
+                                calls.push(gh_get(
+                    format!("repos/x/y/actions/workflows/1/runs?event=push&head_sha={OLD}&per_page=2"),
+                    &json!({"total_count":1,"workflow_runs":[{"id":22,"status":status,"conclusion":conclusion}]}),
+                ));
+                                if failure.is_none() {
+                                    calls.extend_from_slice(&snapshots[3..]);
+                                }
+                            });
+                        }
                     }
                     adopted.to_string()
                 }
