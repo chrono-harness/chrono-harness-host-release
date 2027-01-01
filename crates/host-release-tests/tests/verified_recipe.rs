@@ -4572,6 +4572,35 @@ fn receipt_stream_status_distinguishes_retention_from_incomplete_capture() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn stream_receipt_keeps_the_original_payload_and_failure_order(
+    path:String, first:String, second:String, bytes:Vec<u8>,
+) {
+    use policy::process::{CapturedStream,StreamPayload};
+    let ghost original = bytes@;
+    let ghost expected_path = path@;
+    let ghost ordered = seq![first,second];
+    let failures = vec![first,second];
+    assert(failures@ =~= ordered);
+    let mut stream = CapturedStream { bytes, path:None, failures, complete:true };
+    let (data,status,payload) = stream.receipt_parts();
+    assert(data@ == original && status == Some("unavailable"));
+    assert(payload matches StreamPayload::Inline(errors) && errors@ == ordered);
+    stream.complete = false;
+    let (data,status,payload) = stream.receipt_parts();
+    assert(data@ == original && status == Some("incomplete"));
+    assert(payload matches StreamPayload::Inline(errors) && errors@ == ordered);
+    // Public values can carry a path even when capture is incomplete.
+    stream.path = Some(path);
+    let (data,status,payload) = stream.receipt_parts();
+    assert(data@ == original && status == Some("incomplete"));
+    assert(payload matches StreamPayload::Path(name) && name@ == expected_path);
+    stream.complete = true;
+    let (data,status,payload) = stream.receipt_parts();
+    assert(data@ == original && status == None);
+    assert(payload matches StreamPayload::Path(name) && name@ == expected_path);
+}
+
+#[cfg(verus_keep_ghost)]
 fn build_command_preserves_the_selected_observation(capture: bool, failed: bool, signal: i32, code: i32)
     requires 1 <= signal <= 127, 0 <= code <= 255,
 {

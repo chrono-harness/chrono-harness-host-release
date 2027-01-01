@@ -3491,6 +3491,31 @@ fn compiler_fingerprint_projects_only_matching_proxies_to_their_own_active_compi
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn assert_process_receipt(row: &Value, expected: Value) {
+    // The clock and launcher belong to the live mock. Check their domains
+    // separately so the fixed expectation never takes values from the receipt.
+    let started = row["started_ns"].as_u64().unwrap();
+    let finished = row["finished_ns"].as_u64().unwrap();
+    assert!(started > 0 && finished >= started);
+    let observation = &row["observation"];
+    assert!(observation["launcher_pid"].as_u64().unwrap() > 0);
+    let timeout = observation["timeout_ns"].as_u64().unwrap();
+    assert!((1..=10_000_000_000).contains(&timeout));
+    let mut fixed = row.clone();
+    let fields = fixed.as_object_mut().unwrap();
+    fields.remove("started_ns");
+    fields.remove("finished_ns");
+    let observation = fields
+        .get_mut("observation")
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    observation.remove("launcher_pid");
+    observation.remove("timeout_ns");
+    assert_eq!(fixed, expected);
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn units_check_each_producer_before_staging_and_each_consumer_after_execution() {
     use chrono_host_release::recipe::{Binding, Consumer, Unit};
@@ -3658,6 +3683,9 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                     }
                 }
                 "stage-mode" => tracking["fault"] = json!(dir),
+                "verify-retention" => {
+                    tracking["occupied_archive"] = json!("verify-retention/processes/9.stderr");
+                }
                 "changed-metadata-blocked" => {
                     tracking["block_receipt"] = json!(format!("{dir}/dependency-file.json"))
                 }
@@ -3694,6 +3722,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             }
             if matches!(dir, "transport" | "child-transport") {
                 child["failure"] = json!("lost stream");
+            }
+            if dir == "verify-retention" {
+                child["failure"] = json!("lost stream");
+                child["fault"] = json!("stderr-incomplete");
             }
             if dir != "replaced" && !dir.starts_with("changed-") && !dir.starts_with("stage-") {
                 calls.push(child);
@@ -3940,6 +3972,49 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     snapshots(&changed, "verification", false);
     let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
     snapshots(&ok, "verification", true);
+    let (failed, _) = run("verify", "verify-retention", &selected, "0", 23, false);
+    snapshots(&failed, "verification", true);
+    let rows = failed["processes"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    let argv = [
+        root.join("unused").to_str().unwrap().to_owned(),
+        "--assets".into(),
+        "tool and other".into(),
+    ];
+    let retention = format!("retention: {}", std::io::Error::from_raw_os_error(17));
+    assert_process_receipt(
+        &rows[9],
+        json!({
+            "phase":"verification","operation":"check","argv":argv,"cwd":root,"pid":78,
+            "exit_code":23,
+            "stdout":{"path":"processes/9.stdout","size":12,
+                "sha256":"988520c6a91fdd2718fa0c79f4c38a69aadf5a1b050896a0332334b924acfb77"},
+            "stderr":{"status":"incomplete","error":retention,"size":11,
+                "sha256":"05e52de8e785005fce0634967cbdc22c35c19121689d6e54af257ae432539874",
+                "bytes":[99,104,105,108,100,32,101,114,114,111,114]},
+            "observation":{"executable":root.join("unused"),"environment_digest":"env",
+                "output_limit_bytes":67108864,
+                "sha256":"febe1d741b49e5a9c31526728d8c5134a803adfc4c04c4f052673722ed85597e",
+                "exit_signal":null,"engine_exit_code":23,"failure":"lost stream"}
+        }),
+    );
+    assert_eq!(
+        failed["failure"],
+        json!({
+            "phase":"verification","exit_code":23,
+            "message":format!("E_RELEASE_EXECUTION: original verification process exited 23: {argv:?}")
+        })
+    );
+    assert_eq!(
+        failed["secondary_failures"],
+        json!([
+            {"phase":"verification","component":"original process transport","message":"lost stream"},
+            {"phase":"verification","component":"original process transport","message":retention}
+        ])
+    );
+    let streams = root.join("verify-retention/processes");
+    assert_eq!(fs::read(streams.join("9.stdout")).unwrap(), b"check output");
+    assert_eq!(fs::read(streams.join("9.stderr")).unwrap(), b"prior");
     selected["verify"] = verify;
     // Finish the selected run after both package failures. Independent
     // fault cases reuse its originals but have their own output directories.
@@ -4974,6 +5049,11 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
             3,
         ),
         ("clean", "missing delivery frontend", 3),
+        (
+            "delivery-retention",
+            "E_RELEASE_DELIVERY: delivery process or original stream retention failed",
+            2,
+        ),
     ] {
         let mut cfg = config.clone();
         match dir {
@@ -5000,6 +5080,15 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
             ),
         ];
         let mut script = json!({"job":"deliver","units":calls});
+        if dir == "delivery-retention" {
+            // The runner double reads this fixture but never launches Git.
+            fs::write(root.join("git"), b"git").unwrap();
+            script["units"][0]["exit"] = json!(0);
+            script["units"][0]["occupied_archive"] = json!("delivery-retention/processes/1.stdout");
+            script["units"][1]["exit"] = json!(37);
+            script["units"][1]["stdout"] = json!("abc");
+            script["units"][1]["stderr"] = json!("hello");
+        }
         if dir.starts_with("blocked") {
             script["units"][0]["block_receipt"] = json!(format!("{dir}/receipt.json"));
         }
@@ -5033,10 +5122,36 @@ fn delivery_rejects_unregistered_inputs_before_observing_the_source() {
             fs::read_to_string(root.join("calls")).unwrap(),
             count.to_string()
         );
-        assert_eq!(
-            String::from_utf8(out.stderr).unwrap(),
-            format!("{expected}\n")
-        );
+        if dir == "delivery-retention" {
+            assert!(record.get("result").is_none());
+            assert_process_receipt(
+                &record["processes"][1],
+                json!({
+                    "phase":"delivery","operation":null,"tool":"git",
+                    "argv":[root.join("git"),"rev-parse","HEAD^{tree}"],"cwd":root,"pid":78,
+                    "exit_code":37,
+                    "stdout":{"status":"unavailable","size":3,"bytes":[97,98,99],
+                        "error":format!("retention: {}",std::io::Error::from_raw_os_error(17)),
+                        "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+                    "stderr":{"path":"processes/1.stderr","size":5,
+                        "sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},
+                    "observation":{"executable":root.join("git"),"environment_digest":"env",
+                        "output_limit_bytes":67108864,
+                        "sha256":"9a881b9b9f23849475296a8cd768ea1965bc3152df7118e60c145975af6aa58a",
+                        "exit_signal":null,"engine_exit_code":37,"failure":null}
+                }),
+            );
+            let streams = root.join(dir).join("processes");
+            assert_eq!(fs::read(streams.join("1.stdout")).unwrap(), b"prior");
+            assert_eq!(fs::read(streams.join("1.stderr")).unwrap(), b"hello");
+            assert_eq!(out.stdout, format!("{}abc", "a".repeat(40)).as_bytes());
+            assert_eq!(out.stderr, format!("hello{expected}\n").as_bytes());
+        } else {
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("{expected}\n")
+            );
+        }
     }
 }
 
