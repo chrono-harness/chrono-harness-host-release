@@ -10506,14 +10506,14 @@ mod dependency_landing {
 
     struct Replay {
         calls: VecDeque<(String, Vec<String>, Reply)>,
-        body: Option<Value>,
+        bodies: VecDeque<Value>,
     }
 
     impl Replay {
         fn new() -> Self {
             Self {
                 calls: VecDeque::new(),
-                body: None,
+                bodies: VecDeque::new(),
             }
         }
 
@@ -10551,7 +10551,8 @@ mod dependency_landing {
         }
 
         fn put(&mut self, head: &str, status: u16, response: Value) {
-            self.body = Some(json!({"sha": head, "merge_method": "merge"}));
+            self.bodies
+                .push_back(json!({"sha": head, "merge_method": "merge"}));
             let args = vec![
                 "api".into(),
                 "--method".into(),
@@ -10576,7 +10577,7 @@ mod dependency_landing {
 
         fn drained(&self) {
             assert!(self.calls.is_empty());
-            assert!(self.body.is_none());
+            assert!(self.bodies.is_empty());
         }
     }
 
@@ -10589,7 +10590,7 @@ mod dependency_landing {
             Ok(reply)
         }
         fn body(&mut self, value: &Value) -> Result<String, String> {
-            assert_eq!(self.body.take().as_ref(), Some(value));
+            assert_eq!(self.bodies.pop_front().as_ref(), Some(value));
             Ok("mock-request".into())
         }
     }
@@ -11036,7 +11037,7 @@ mod dependency_landing {
                     );
                 }
                 let reference = format!("refs/tags/{TAG}");
-                r.body = Some(json!({"ref":reference,"sha":SHA}));
+                r.bodies.push_back(json!({"ref":reference,"sha":SHA}));
                 let reply = json!({"ref":reference,"object":{"type":"commit","sha":SHA}});
                 r.raw(
                     "gh",
@@ -11055,6 +11056,132 @@ mod dependency_landing {
                 r
             };
             check(&landing, &env, native, script);
+        }
+    }
+
+    #[test]
+    fn publication_reads_back_the_exact_landing_body_before_publishing() {
+        use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+        use std::collections::BTreeMap;
+
+        const SHA: &str = "1111111111111111111111111111111111111111";
+        const TAG: &str = "v1.2.3-alpha.7";
+        const BODY: &str = concat!(
+            "Preview of 1111111111111111111111111111111111111111\n\nDependency landing\n",
+            r#"{"sha": "1111111111111111111111111111111111111111", "z": "\u00e9\ud83d\ude00\\\"a,b:c"}"#
+        );
+        let dist = tempfile::tempdir().unwrap();
+        let env = Env(BTreeMap::from([
+            ("MODE".into(), "preview".into()),
+            ("TAG".into(), TAG.into()),
+            ("SOURCE_SHA".into(), SHA.into()),
+            ("DIST".into(), dist.path().to_str().unwrap().into()),
+            (
+                "LANDING".into(),
+                r#"{"z":"é😀\\\"a,b:c","sha":"1111111111111111111111111111111111111111"}"#.into(),
+            ),
+        ]));
+        let tag_path = format!("git/ref/tags/{TAG}");
+        let tag_ref = format!("refs/tags/{TAG}");
+        let reference = json!({"ref":tag_ref,"object":{"type":"commit","sha":SHA}});
+        let release = |body: &str, draft: bool| {
+            json!({"id":10,"tag_name":TAG,"target_commitish":SHA,"name":TAG,
+                "draft":draft,"prerelease":true,"assets":[],"body":body})
+        };
+        let http = |r: &mut Replay,
+                    method: &str,
+                    path: &str,
+                    status: &str,
+                    reply: &Value,
+                    body: Option<Value>| {
+            let endpoint = format!("repos/{REPO}/{path}");
+            let mut args = vec!["api", "--method", method, &endpoint, "--include"];
+            if let Some(body) = body {
+                r.bodies.push_back(body);
+                args.extend(["--input", "mock-request"]);
+            }
+            let exit = i32::from(status.starts_with("404 "));
+            r.raw(
+                "gh",
+                &args,
+                exit,
+                &format!("HTTP/2 {status}\r\n\r\n{reply}"),
+            );
+        };
+
+        for (second_body, expected) in [
+            (BODY.to_owned(), Ok(None)),
+            (
+                BODY.replacen("a,b:c", "a,b;c", 1),
+                Err("different build origins on draft".to_owned()),
+            ),
+        ] {
+            let mut r = Replay::new();
+            r.read(
+                true,
+                format!("contents/.chrono-harness/release.json?ref={SHA}"),
+                &json!({"content":super::encode_content(br#"{"kind":"copier"}"#)}),
+            );
+            for (path, status, reply) in [
+                ("git/matching-refs/tags/v1.2.3-alpha.", "200 OK", json!([])),
+                ("releases/tags/v1.2.3-alpha.7", "404 Not Found", json!({})),
+                ("releases?per_page=100&page=1", "200 OK", json!([])),
+                (tag_path.as_str(), "404 Not Found", json!({})),
+            ] {
+                http(&mut r, "GET", path, status, &reply, None);
+            }
+            http(
+                &mut r,
+                "POST",
+                "git/refs",
+                "201 Created",
+                &reference,
+                Some(json!({"ref":tag_ref,"sha":SHA})),
+            );
+            http(
+                &mut r,
+                "POST",
+                "releases",
+                "201 Created",
+                &release(BODY, true),
+                Some(json!({"tag_name":TAG,"target_commitish":SHA,"name":TAG,
+                    "body":BODY,"draft":true,"prerelease":true})),
+            );
+            http(
+                &mut r,
+                "GET",
+                "releases/10",
+                "200 OK",
+                &release(BODY, true),
+                None,
+            );
+            http(&mut r, "GET", &tag_path, "200 OK", &reference, None);
+            http(
+                &mut r,
+                "GET",
+                "releases/10",
+                "200 OK",
+                &release(&second_body, true),
+                None,
+            );
+            if expected.is_ok() {
+                http(&mut r, "GET", &tag_path, "200 OK", &reference, None);
+                http(
+                    &mut r,
+                    "PATCH",
+                    "releases/10",
+                    "200 OK",
+                    &release(BODY, false),
+                    Some(json!({"draft":false})),
+                );
+            }
+            let mut github = Github {
+                commands: &mut r,
+                repo: REPO,
+            };
+            assert_eq!(publish(&mut github, &env), expected);
+            r.drained();
+            assert!(std::fs::read_dir(dist.path()).unwrap().next().is_none());
         }
     }
 
