@@ -16513,6 +16513,30 @@ mod preview_native {
         json!({"program":"git","args":args,"stdout":stdout,"stderr":"","exit":0})
     }
 
+    fn gh_get(endpoint: String, reply: &Value) -> Value {
+        json!({"program":"gh","args":["api","--method","GET",endpoint],
+            "stdout":reply.to_string(),"stderr":"","exit":0})
+    }
+
+    fn fixed_previous(calls: &mut Vec<Value>, snapshots: &[Value]) -> String {
+        let tag = format!("v1.0.0-dev.11.1.g{OLD}");
+        calls.push(git_reply(
+            &["--no-replace-objects", "tag", "--points-at", OLD],
+            &tag,
+        ));
+        calls.push(git_reply(
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--verify",
+                &format!("{OLD}^{{tree}}"),
+            ],
+            OLD_TREE,
+        ));
+        calls.push(snapshots[0].clone());
+        tag
+    }
+
     fn select_with_origin(
         release: Value,
         exit: i32,
@@ -16520,21 +16544,7 @@ mod preview_native {
         origin: Option<&[Value]>,
     ) {
         select_with_history(failure, |calls, snapshots| {
-            let tag = format!("v1.0.0-dev.11.1.g{OLD}");
-            calls.push(git_reply(
-                &["--no-replace-objects", "tag", "--points-at", OLD],
-                &tag,
-            ));
-            calls.push(git_reply(
-                &[
-                    "--no-replace-objects",
-                    "rev-parse",
-                    "--verify",
-                    &format!("{OLD}^{{tree}}"),
-                ],
-                OLD_TREE,
-            ));
-            calls.push(snapshots[0].clone());
+            let tag = fixed_previous(calls, snapshots);
             calls.extend_from_slice(snapshots);
             calls.push(json!({"program":"gh","args":["api","--method","GET",
                 format!("repos/x/y/releases/tags/{tag}")],"stdout":release.to_string(),
@@ -16549,26 +16559,41 @@ mod preview_native {
     fn select_with_history(failure: Option<&str>, history: impl FnOnce(&mut Vec<Value>, &[Value])) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        inputs(&root, "file:notes", OLD, "file:notes");
+        select_fixture(&root, OLD);
+        assert_selection(&root, failure, history);
+        if failure.is_some() {
+            assert!(!root.join("selection/skipped.json").exists());
+        }
+    }
+
+    fn select_fixture(root: &Path, base: &str) {
+        inputs(root, "file:notes", OLD, "file:notes");
         landing(
-            &root,
+            root,
             "direct",
             33,
             CURRENT,
-            OLD,
+            base,
             "file:notes",
             (&[], &sha(b"[]")),
         );
-        snapshots(&root, "test", "ubuntu-latest", false);
-        mock(&root, "gh");
-        let read = |name: &str| -> Value {
-            serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
-        };
-        let mut config = read("config");
+        snapshots(root, "test", "ubuntu-latest", false);
+        mock(root, "gh");
+        let mut config = selection_record(root, "config");
         config["tools"] = json!({"git":"git","gh":"gh"});
         fs::write(root.join("config"), config.to_string()).unwrap();
+    }
 
-        let mut script = read("mock.json");
+    fn selection_record(root: &Path, name: &str) -> Value {
+        serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
+    }
+
+    fn assert_selection(
+        root: &Path,
+        failure: Option<&str>,
+        history: impl FnOnce(&mut Vec<Value>, &[Value]),
+    ) {
+        let mut script = selection_record(root, "mock.json");
         let snapshots = script["sequence"].take();
         let mut local = snapshots[3].clone();
         local["stdin"] = json!({});
@@ -16584,7 +16609,7 @@ mod preview_native {
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
 
         let out = super::run_cli(
-            &root,
+            root,
             ".",
             &["selection", "--select-preview", "config", "direct"],
             b"",
@@ -16595,7 +16620,7 @@ mod preview_native {
                 ("CHRONO_RELEASE_CI_ATTEMPT", "1"),
             ],
         );
-        let receipt = read("selection/receipt.json");
+        let receipt = selection_record(root, "selection/receipt.json");
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap(),
             calls.len().to_string(),
@@ -16605,11 +16630,146 @@ mod preview_native {
             assert_eq!(out.status.code(), Some(2), "{receipt}");
             assert_eq!(receipt["status"], "failed");
             assert_eq!(receipt["failure"], reason);
-            assert!(!root.join("selection/skipped.json").exists());
         } else {
             assert_eq!(out.status.code(), Some(0), "{receipt}");
             assert_eq!(receipt["status"], "passed");
-            assert_eq!(read("selection/skipped.json"), json!([]));
+            assert_eq!(selection_record(root, "selection/skipped.json"), json!([]));
+        }
+    }
+
+    #[test]
+    fn ambiguous_tags_continue_only_through_a_confirmed_unaffected_bridge() {
+        for (ambiguous, node, affected) in
+            [(true, "file:notes", false), (false, "project:legacy", true)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            select_fixture(&root, MIDDLE);
+            landing(
+                &root,
+                "bridge-download",
+                22,
+                MIDDLE,
+                OLD,
+                node,
+                (&[], &sha(b"[]")),
+            );
+            let run = json!({"id":22,"run_attempt":1,"workflow_id":1,"path":".github/workflows/check.yml",
+                "repository":{"full_name":"x/y"},"event":"push","head_sha":MIDDLE,
+                "head_branch":"dev","status":"completed","conclusion":"success"});
+            let artifact = json!({"total_count":1,"artifacts":[{"id":94,"expired":false,
+                "name":"chrono-collection-22-1","size_in_bytes":19,
+                "workflow_run":{"id":22,"head_sha":MIDDLE}}]});
+            assert_selection(&root, None, |calls, snapshots| {
+                let tags = if ambiguous {
+                    format!("v1.0.0-dev.21.1.g{MIDDLE}\nv1.0.0-dev.22.1.g{MIDDLE}\n")
+                } else {
+                    format!("v1.0.0-dev.99.1.g{OLD}\nv1.0.0\n")
+                };
+                calls.push(git_reply(
+                    &["--no-replace-objects", "tag", "--points-at", MIDDLE],
+                    &tags,
+                ));
+                calls.push(gh_get(
+                    format!(
+                        "repos/x/y/actions/workflows/1/runs?event=push&head_sha={MIDDLE}&per_page=2"
+                    ),
+                    &json!({"total_count":1,"workflow_runs":[run]}),
+                ));
+                let list =
+                    "repos/x/y/actions/runs/22/artifacts?name=chrono-collection-22-1&per_page=100";
+                calls.push(gh_get(list.into(), &artifact));
+                calls.push(
+                    json!({"program":"gh","args":["run","download","22","--repo","x/y",
+                    "--name","chrono-collection-22-1","--dir",root.join("selection/landing-22-1")],
+                    "stdout":"","stderr":"","exit":0,"download_fixture":"bridge-download"}),
+                );
+                calls.push(gh_get(list.into(), &artifact));
+                if affected {
+                    calls.extend_from_slice(&snapshots[3..]);
+                } else {
+                    let tag = fixed_previous(calls, snapshots);
+                    calls.extend_from_slice(snapshots);
+                    calls.push(gh_get(
+                        format!("repos/x/y/releases/tags/{tag}"),
+                        &previous_record(OLD, true),
+                    ));
+                }
+            });
+            let report = selection_record(&root, "selection/test.json");
+            assert!(
+                root.join("selection/landing-22-1/collection/context.json")
+                    .is_file()
+            );
+            assert_eq!(report["validated_originals"], json!({}));
+            if affected {
+                assert!(report["previous"].is_null());
+                assert_eq!(
+                    report["jobs"],
+                    json!({"required":["compile","verify_job"],"needs_original":[]})
+                );
+            } else {
+                assert_eq!(report["previous"]["source_commit"], OLD);
+                assert_eq!(report["previous"]["source_tree"], OLD_TREE);
+                assert_eq!(
+                    report["jobs"],
+                    json!({"required":[],"needs_original":["compile","verify_job"]})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_malformed_predecessor_tag_fails_before_tree_or_history_reads() {
+        select_with_history(
+            Some("missing landing identity in preview tag"),
+            |calls, _| {
+                calls.push(git_reply(
+                    &["--no-replace-objects", "tag", "--points-at", OLD],
+                    &format!("v1.0.0-dev.11.g{OLD}"),
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn preview_selection_stops_at_the_first_occupied_record() {
+        for name in ["test.json", "skipped.json"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            select_fixture(&root, OLD);
+            let message = std::io::Error::from_raw_os_error(17).to_string();
+            assert_selection(&root, Some(&message), |calls, snapshots| {
+                calls.push(git_reply(
+                    &["--no-replace-objects", "tag", "--points-at", OLD],
+                    "",
+                ));
+                calls.push(gh_get(
+                    format!(
+                        "repos/x/y/actions/workflows/1/runs?event=push&head_sha={OLD}&per_page=2"
+                    ),
+                    &json!({"total_count":0,"workflow_runs":[]}),
+                ));
+                calls.extend_from_slice(&snapshots[3..]);
+                calls.last_mut().unwrap()["occupied_archive"] = json!(format!("selection/{name}"));
+            });
+            assert_eq!(
+                fs::read(root.join("selection").join(name)).unwrap(),
+                b"prior"
+            );
+            if name == "test.json" {
+                assert!(!root.join("selection/skipped.json").exists());
+            } else {
+                let report = selection_record(&root, "selection/test.json");
+                assert_eq!(report["platform"], "test");
+                assert_eq!(report["current"]["source_commit"], CURRENT);
+                assert_eq!(
+                    report["jobs"],
+                    json!({"required":["compile","verify_job"],"needs_original":[]})
+                );
+                assert_eq!(report["validated_originals"], json!({}));
+                assert!(report["recovery_started_ns"].as_u64().unwrap() > 0);
+            }
         }
     }
 
@@ -16639,15 +16799,25 @@ mod preview_native {
     }
 
     fn assert_jobs(root: &Path, request: &Value, required: &[&str], originals: &[&str]) {
+        assert_plan_jobs(root, request, required, originals, "6");
+    }
+
+    fn assert_plan_jobs(
+        root: &Path,
+        request: &Value,
+        required: &[&str],
+        originals: &[&str],
+        calls: &str,
+    ) {
         let out = invoke(root, request);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
-        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), calls);
         let report: Value = serde_json::from_slice(&fs::read(root.join(OUTPUT)).unwrap()).unwrap();
         assert_eq!(
             report,
             json!({
-                "schema":"chrono-release-preview-plan/v1","platform":"test",
+                "schema":"chrono-release-preview-plan/v1","platform":request["platform"],
                 "current":request["current"],"previous":request["previous"],
                 "intervening":request["intervening"],
                 "jobs":{"required":required,"needs_original":originals},
@@ -17697,6 +17867,24 @@ mod preview_native {
         assert_eq!(plan["validated_originals"], wanted);
     }
 
+    #[test]
+    fn retained_package_gates_validation_on_its_own_old_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (mut request, _) = prior_receipts(&root, "ok");
+        request["previous_package"]["run"] = json!("unavailable-run");
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let query = &mut script["sequence"][7];
+        assert_eq!(query["args"], json!(["test-owners"]));
+        assert_eq!(query["stdin"]["projects"][0]["id"], "legacy");
+        query["exit"] = json!(7);
+        query["stdout"] = json!("");
+        query["stderr"] = json!("retained test-owners failed\n");
+        fs::write(path, script.to_string()).unwrap();
+        rejected(&root, &request, "retained test-owners failed", "8");
+    }
+
     // Deliver the selected plan through native needs. The production CLI
     // runs from its selected frontend, with Rust doubles for all commands.
     fn recover_unit(fault: &str, collection: bool, error: Option<&str>) {
@@ -18488,6 +18676,56 @@ mod preview_native {
     }
 
     #[test]
+    fn preview_plan_preserves_an_existing_output_and_removes_its_staging_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = inputs(&root, "file:notes", OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        fs::write(root.join("request"), request.to_string()).unwrap();
+        fs::write(root.join(OUTPUT), b"previous output\n").unwrap();
+        let names = || {
+            fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = names();
+        let out = invoke(&root, &request);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("File exists"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        assert_eq!(fs::read(root.join(OUTPUT)).unwrap(), b"previous output\n");
+        assert_eq!(names(), before);
+    }
+
+    #[test]
+    fn preview_plan_requires_a_previous_identity_before_reading_its_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+        snapshots(&root, "test", "ubuntu-latest", false);
+        request["previous"] = Value::Null;
+        request["previous_package"] = json!({
+            "selection":{"job":"aggregate","artifact_id":"42","run_id":"29","attempt":"1"},
+            "run":"unavailable-run","artifact":"unavailable-artifact","release":"unavailable-publication"
+        });
+        let path = root.join("mock.json");
+        let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        script["sequence"] = json!(script["sequence"].as_array().unwrap()[3..]);
+        fs::write(path, script.to_string()).unwrap();
+        rejected(
+            &root,
+            &request,
+            "previous package requires a previous release",
+            "3",
+        );
+    }
+
+    #[test]
     fn landing_checks_original_paths_then_reads_then_digests_before_json() {
         for file in ["report.json", "stdout"] {
             let temp = tempfile::tempdir().unwrap();
@@ -18623,10 +18861,29 @@ mod preview_native {
         for previous in [true, false] {
             // With all three faults present, expose each later fault only after
             // removing its predecessors. Count Git and registration together.
-            for (duplicate, owners_fail, error, prefix) in [
-                (true, true, "ambiguous manifest owner: Cargo.toml", "12"),
-                (false, true, "snapshot test-owners failed", "13"),
-                (false, false, "missing registered workflow path", "15"),
+            for (duplicate, owners_fail, workflow, error, prefix) in [
+                (
+                    true,
+                    true,
+                    false,
+                    "ambiguous manifest owner: Cargo.toml",
+                    "12",
+                ),
+                (false, true, false, "snapshot test-owners failed", "13"),
+                (
+                    false,
+                    false,
+                    false,
+                    "missing registered workflow path",
+                    "15",
+                ),
+                (
+                    false,
+                    false,
+                    true,
+                    "invalid release workflow jobs: invalid type: null, expected a map",
+                    "17",
+                ),
             ] {
                 let temp = tempfile::tempdir().unwrap();
                 let root = temp.path().canonicalize().unwrap();
@@ -18691,15 +18948,98 @@ mod preview_native {
                 calls.push(owners);
                 calls.extend(blob(
                     "workflow.json",
-                    Some(&json!({"workflow_path": false})),
+                    Some(&json!({"workflow_path": if workflow { json!(WORKFLOW) } else { json!(false) }})),
                 ));
                 assert_eq!(calls.len(), 15);
+                if workflow {
+                    let [mode, mut content] = blob(WORKFLOW, None);
+                    content["stdout"] = json!("- jobs\n");
+                    calls.extend([mode, content]);
+                }
                 // Keep the later faults in the mock and check the observed prefix.
                 script["ordered_snapshot_git"] = json!(true);
                 script["sequence"] = json!(calls);
                 fs::write(path, script.to_string()).unwrap();
                 rejected(&root, &request, error, prefix);
             }
+        }
+    }
+
+    #[test]
+    fn only_the_platform_with_changed_frontend_bindings_requires_work() {
+        for (platform, required, retained) in [
+            ("test", &["compile", "verify_job"][..], &[][..]),
+            ("zz", &[][..], &["compile", "verify_job"][..]),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            request["platform"] = json!(platform);
+            snapshots(&root, "test", "ubuntu-latest", false);
+            let path = root.join("mock.json");
+            let mut script: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for tree in [OLD_TREE, NEW_TREE] {
+                let key = |operation: &str, source: &str| {
+                    let flags = [
+                        "--no-optional-locks",
+                        "--no-replace-objects",
+                        "--literal-pathspecs",
+                    ];
+                    let identifier = format!("{tree}:{source}");
+                    match operation {
+                        "mode" => json!([
+                            flags[0],
+                            flags[1],
+                            flags[2],
+                            "ls-tree",
+                            "--format=%(objectmode)",
+                            tree,
+                            "--",
+                            source
+                        ]),
+                        _ => json!([flags[0], flags[1], flags[2], "cat-file", "blob", identifier]),
+                    }
+                    .to_string()
+                };
+                let read = |script: &Value, source| {
+                    serde_json::from_str::<Value>(
+                        script[&key("blob", source)]["stdout"].as_str().unwrap(),
+                    )
+                    .unwrap()
+                };
+                let mut config = read(&script, CONFIG);
+                let mut other_frontend = config["native_frontends"]["test"].clone();
+                let other_profile = ".chrono-harness/ci/other-profile.json";
+                other_frontend["job"] = json!("other_producer");
+                other_frontend["bootstrap_profile"] = json!(other_profile);
+                config["native_frontends"]["zz"] = other_frontend;
+                config["native_jobs"]["zz"] = config["native_jobs"]["test"].clone();
+                let mut workflow = read(&script, WORKFLOW);
+                workflow["jobs"]["other_producer"] = workflow["jobs"]["producer"].clone();
+                let mut profile = read(&script, PROFILE);
+                profile["tool_bindings_registry"] = json!("other-bindings");
+                let mode = script[&key("mode", PROFILE)].clone();
+                script[&key("mode", other_profile)] = mode.clone();
+                script[&key("mode", "other-bindings")] = mode;
+                for (name, value) in [
+                    (CONFIG, config),
+                    (WORKFLOW, workflow),
+                    (other_profile, profile),
+                    ("other-bindings", json!({"check":"other-tool"})),
+                    (
+                        "bindings",
+                        json!({"check": if tree == OLD_TREE { "original-tool" } else { "changed-tool" }}),
+                    ),
+                ] {
+                    script[&key("blob", name)] =
+                        json!({"program":"git","stdout": value.to_string(),"exit":0,"stderr":""});
+                }
+            }
+            let calls = script["sequence"].as_array_mut().unwrap();
+            calls.insert(6, calls[5].clone());
+            calls.insert(3, calls[2].clone());
+            fs::write(path, script.to_string()).unwrap();
+            assert_plan_jobs(&root, &request, required, retained, "8");
         }
     }
 

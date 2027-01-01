@@ -337,6 +337,12 @@ fn main() -> ExitCode {
                 fs::write(directory.join("mock.json"), checkout.to_string()).unwrap();
                 fs::write(directory.join("calls"), "0").unwrap();
             }
+            if let Some(fixture) = reply["download_fixture"].as_str() {
+                assert_eq!(name, "gh");
+                assert_eq!(args[..2], ["run", "download"]);
+                assert_eq!(args[7], "--dir");
+                fs::rename(fixture, &args[8]).unwrap();
+            }
             if reply["child"].is_string() {
                 local_child(reply, &spec["env"]);
             } else if !bootstrap {
