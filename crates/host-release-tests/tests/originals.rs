@@ -18114,14 +18114,14 @@ mod preview_native {
                 "exit_code":0,"observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]
         });
         fs::write(receipt.join("receipt.json"), published.to_string()).unwrap();
-        let artifact = |id, name| {
+        let artifact = |id, name: String| {
             json!({"id":id,"name":name,"expired":false,"size_in_bytes":19,
             "workflow_run":{"id":29,"head_sha":OLD}})
         };
         archive_download(
             calls,
             root,
-            &artifact(51, "published-29-2"),
+            &artifact(51, "published-29-2".into()),
             "publication-fixture",
             "selection/origin/publication",
         );
@@ -18143,7 +18143,7 @@ mod preview_native {
             archive_download(
                 calls,
                 root,
-                &artifact(package.artifact, &name),
+                &artifact(package.artifact, name),
                 package.directory,
                 &format!("selection/origin/platforms/{}", package.native),
             );
