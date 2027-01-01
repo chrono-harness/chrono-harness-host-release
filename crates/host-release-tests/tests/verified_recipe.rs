@@ -8303,7 +8303,7 @@ fn preview_original_stops_before_read_hash_or_decode() {
 type SnapshotFields<'a> = (Option<&'a str>,Option<&'a str>,Option<&'a str>);
 
 impl<'a> policy::recipe::preview::SnapshotText for SnapshotFields<'a> {
-    open spec fn text_at(&self, key: Seq<char>) -> Option<&str> {
+    closed spec fn text_at(&self, key: Seq<char>) -> Option<&str> {
         if key == "manifest"@ { self.0 }
         else if key == "id"@ { self.1 }
         else if key == "workflow_path"@ { self.2 }
@@ -8325,7 +8325,7 @@ struct SnapshotRegistry<'a> {
 impl<'a> policy::recipe::preview::SnapshotProjects for SnapshotRegistry<'a> {
     type Row = SnapshotFields<'a>;
 
-    open spec fn project_rows(&self) -> Option<&[Self::Row]> { self.rows }
+    closed spec fn project_rows(&self) -> Option<&[Self::Row]> { self.rows }
 
     fn projects(&self) -> (out:Option<&[Self::Row]>) { self.rows }
 }
@@ -8352,6 +8352,8 @@ fn preview_snapshot_validates_the_original_rows_before_querying() {
     let ghost base = empty.insert("Cargo.toml"@,"project:"@ + "build"@);
     let missing_id = vec![skipped,first,(Some("Cargo.toml"),None,None)];
     let rows = missing_id.as_slice();
+    assert(rows@ =~= seq![skipped,first,(Some("Cargo.toml"),None,None)]);
+    assert(manifest_prefix(rows@,0) == Ok(empty));
     assert(manifest_prefix(rows@,1) == Ok(empty));
     assert(manifest_prefix(rows@,2) == Ok(base));
     assert(manifest_prefix(rows@,3) == Err("missing release project id"@));
@@ -8368,6 +8370,8 @@ fn preview_snapshot_validates_the_original_rows_before_querying() {
         assert("ambiguous manifest owner: Cargo.toml"@ =~=
             "ambiguous manifest owner: "@ + "Cargo.toml"@);
     }
+    assert(rows@ =~= seq![skipped,first,(Some("Cargo.toml"),Some("rival"),None)]);
+    assert(manifest_prefix(rows@,0) == Ok(empty));
     assert(manifest_prefix(rows@,1) == Ok(empty));
     assert(manifest_prefix(rows@,2) == Ok(base));
     assert(manifest_prefix(rows@,3) == Err("ambiguous manifest owner: Cargo.toml"@));
@@ -8390,6 +8394,8 @@ fn preview_snapshot_reads_only_the_configured_workflow_after_the_bound_query() {
     let file = ".github/workflows/check.yml";
     let ghost empty = Map::<Seq<char>,Seq<char>>::empty();
     let ghost model = empty.insert("Cargo.toml"@,"project:"@ + "build"@);
+    assert(rows@ =~= seq![(None,None,None),(Some("Cargo.toml"),Some("build"),None)]);
+    assert(manifest_prefix(rows@,0) == Ok(empty));
     assert(manifest_prefix(rows@,1) == Ok(empty));
     assert(manifest_prefix(rows@,2) == Ok(model));
     let no_config = |_:&str| -> (out:Result<SnapshotFields<'static>,String>)
