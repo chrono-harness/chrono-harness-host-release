@@ -17799,7 +17799,7 @@ mod preview_native {
                 "--end-of-options",
                 &format!("{OLD}:{WORKFLOW}"),
             ],
-            OLD_TREE,
+            &format!("{OLD_TREE}\n"),
         ));
         let attempt = if fault == "collector attempt" {
             "3"
