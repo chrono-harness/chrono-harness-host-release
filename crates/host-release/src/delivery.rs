@@ -975,6 +975,236 @@ pub(crate) fn delivery_environment<'a>(value: Option<&'a str>, name: &str) -> (o
     Err(message)
 }
 
+/// Reserve the request slot even when encoding or writing fails. Only a
+/// successful write makes that same path available to the command.
+pub(crate) fn write_request<V,P,B,A,E,W,T>(next:&mut usize, value:V, path:A, encode:E, write:W, text:T)
+    -> (out:Result<String,String>)
+    where A:FnOnce(usize)->P, E:FnOnce(V)->Result<B,String>,
+        W:FnOnce(&P,B)->Result<(),String>, T:FnOnce(P)->Result<String,String>,
+    requires *old(next) < usize::MAX, path.requires((*old(next),)), encode.requires((value,)),
+        forall|p:P,b:B| #[trigger] path.ensures((*old(next),),p) && #[trigger] encode.ensures((value,),Ok(b))
+            ==> write.requires((&p,b)),
+        forall|p:P,b:B| #[trigger] path.ensures((*old(next),),p) && #[trigger] encode.ensures((value,),Ok(b))
+            && write.ensures((&p,b),Ok(())) ==> text.requires((p,)),
+    ensures *final(next) == *old(next) + 1,
+        (out matches Err(e) && encode.ensures((value,),Err(e)))
+        || exists|p:P,b:B| #[trigger] path.ensures((*old(next),),p) && #[trigger] encode.ensures((value,),Ok(b)) && (
+            (out matches Err(e) && write.ensures((&p,b),Err(e)))
+            || (write.ensures((&p,b),Ok(())) && text.ensures((p,),out))),
+{
+    let target = path(*next);
+    assert(path.ensures((*old(next),),target));
+    *next += 1;
+    let bytes = encode(value);
+    assert(encode.ensures((value,),bytes));
+    let bytes = bytes?;
+    let written = write(&target,bytes);
+    assert(write.ensures((&target,bytes),written));
+    written?;
+    text(target)
+}
+
+/// Workflow preflight publishes its identity or failure. Unlike the delivery
+/// receipt, a workflow write error is itself the returned error.
+pub(crate) fn record_workflow<I,W>(outcome:Result<I,String>, write:W) -> (out:Result<I,String>)
+    where W:FnOnce(&'static str,Option<&I>,Option<&String>)->Result<(),String>,
+    requires match outcome {
+        Ok(value) => write.requires(("passed",Some(&value),None)),
+        Err(error) => write.requires(("failed",None,Some(&error))),
+    },
+    ensures match outcome {
+        Ok(value) => exists|written:Result<(),String>|
+            #[trigger] write.ensures(("passed",Some(&value),None),written)
+            && match written { Ok(()) => out == outcome, Err(error) => out == Err(error) },
+        Err(failure) => exists|written:Result<(),String>|
+            #[trigger] write.ensures(("failed",None,Some(&failure)),written)
+            && match written { Ok(()) => out == outcome, Err(error) => out == Err(error) },
+    },
+{
+    match &outcome {
+        Ok(identity) => write("passed",Some(identity),None)?,
+        Err(error) => write("failed",None,Some(error))?,
+    }
+    outcome
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn release_fields<'a,F:Fn(&'static str)->Result<&'a str,String>>(
+    keys:[&'static str;3], read:F, out:Result<[&'a str;3],String>) -> bool
+{
+    (out matches Err(e) && read.ensures((keys[0],),Err(e)))
+    || exists|first:&'a str| #[trigger] read.ensures((keys[0],),Ok(first)) && (
+        (out matches Err(e) && read.ensures((keys[1],),Err(e)))
+        || exists|second:&'a str| #[trigger] read.ensures((keys[1],),Ok(second)) && match out {
+            Err(e) => read.ensures((keys[2],),Err(e)),
+            Ok(values) => values[0] == first && values[1] == second
+                && read.ensures((keys[2],),Ok(values[2])),
+        })
+}
+
+/// Read the configured names in order, stopping at the original first error.
+fn read_release_fields<'a,F:Fn(&'static str)->Result<&'a str,String>>(keys:[&'static str;3], read:&F)
+    -> (out:Result<[&'a str;3],String>)
+    requires read.requires((keys[0],)),
+        forall|first:&'a str| #[trigger] read.ensures((keys[0],),Ok(first)) ==> read.requires((keys[1],)),
+        forall|first:&'a str,second:&'a str| #[trigger] read.ensures((keys[0],),Ok(first))
+            && #[trigger] read.ensures((keys[1],),Ok(second)) ==> read.requires((keys[2],)),
+    ensures release_fields(keys,*read,out),
+{
+    let first = read(keys[0]);
+    assert(read.ensures((keys[0],),first));
+    let first = first?;
+    let second = read(keys[1]);
+    assert(read.ensures((keys[1],),second));
+    let second = second?;
+    let third = read(keys[2]);
+    assert(read.ensures((keys[2],),third));
+    Ok([first,second,third?])
+}
+
+pub(crate) open spec fn lineage_keys() -> [&'static str;3] {
+    ["CHRONO_RELEASE_RUN","CHRONO_RELEASE_ATTEMPT","CHRONO_RELEASE_JOB"]
+}
+
+/// Deliver and finish exactly once from the same complete publication lineage.
+pub(crate) fn run_delivery<'a,S,T,F,D,W>(read:F, deliver:D, finish:W) -> (out:Result<i32,String>)
+    where F:Fn(&'static str)->Result<&'a str,String>,
+        D:FnOnce([&'a str;3])->(S,Result<T,String>),
+        W:FnOnce(S,Result<Option<T>,String>)->Result<i32,String>,
+    requires read.requires((lineage_keys()[0],)),
+        forall|run:&'a str| #[trigger] read.ensures((lineage_keys()[0],),Ok(run))
+            ==> read.requires((lineage_keys()[1],)),
+        forall|run:&'a str,attempt:&'a str| #[trigger] read.ensures((lineage_keys()[0],),Ok(run))
+            && #[trigger] read.ensures((lineage_keys()[1],),Ok(attempt)) ==> read.requires((lineage_keys()[2],)),
+        forall|lineage:[&'a str;3]| #[trigger] release_fields(lineage_keys(),read,Ok(lineage))
+            ==> deliver.requires((lineage,)),
+        forall|lineage:[&'a str;3],s:S,result:Result<T,String>|
+            #[trigger] release_fields(lineage_keys(),read,Ok(lineage)) && #[trigger] deliver.ensures((lineage,),(s,result))
+            ==> finish.requires((s,match result { Ok(value) => Ok(Some(value)), Err(e) => Err(e) })),
+    ensures (out matches Err(e) && release_fields(lineage_keys(),read,Err(e)))
+        || exists|lineage:[&'a str;3],s:S,result:Result<T,String>|
+            #[trigger] release_fields(lineage_keys(),read,Ok(lineage)) && #[trigger] deliver.ensures((lineage,),(s,result))
+            && finish.ensures((s,match result { Ok(value) => Ok(Some(value)), Err(e) => Err(e) }),out),
+{
+    let lineage = read_release_fields(["CHRONO_RELEASE_RUN","CHRONO_RELEASE_ATTEMPT","CHRONO_RELEASE_JOB"],&read)?;
+    assert(release_fields(lineage_keys(),read,Ok(lineage)));
+    let delivery = deliver(lineage);
+    assert(deliver.ensures((lineage,),delivery));
+    let (session,outcome) = delivery;
+    let receipt = match outcome { Ok(value) => Ok(Some(value)), Err(e) => Err(e) };
+    finish(session,receipt)
+}
+
+/// An empty promotion input is present. Its spelling is checked by the
+/// consumer of the original run or attempt, after earlier input checks.
+pub(crate) fn promotion_environment<'a>(value:Option<&'a str>, key:&str) -> (out:Result<&'a str,String>)
+    ensures match value {
+        Some(value) => out == Ok(value),
+        None => out is Err && out.unwrap_err()@ == "E_RELEASE_PROMOTION: missing "@ + key@,
+    },
+{
+    match value {
+        Some(value) => Ok(value),
+        None => {
+            let mut message = "E_RELEASE_PROMOTION: missing ".to_string();
+            message.push_str(key);
+            Err(message)
+        },
+    }
+}
+
+pub(crate) open spec fn promotion_keys() -> [&'static str;3] {
+    ["CHRONO_RELEASE_PREVIEW_RUN","CHRONO_RELEASE_PREVIEW_ATTEMPT","CHRONO_RELEASE_RUN"]
+}
+
+pub(crate) open spec fn promotion_registration<'a>(channel:&Channel, registered:Option<(u64,&'a str)>,
+    out:Result<&'a str,String>) -> bool
+{
+    if !(channel is Stable) {
+        out is Err && out.unwrap_err()@ == "E_RELEASE_PROMOTION: only stable releases promote previews"@
+    } else { match registered {
+        None => out is Err && out.unwrap_err()@ == "E_RELEASE_PROMOTION: missing promotion registration"@,
+        Some((0,_)) => out is Err && out.unwrap_err()@ == "E_RELEASE_PROMOTION: missing release workflow identity"@,
+        Some((_,path)) => out == Ok(path),
+    }}
+}
+
+fn promotion_path<'a>(channel:&Channel, registered:Option<(u64,&'a str)>) -> (out:Result<&'a str,String>)
+    ensures promotion_registration(channel,registered,out),
+{
+    if !matches!(channel,Channel::Stable) {
+        return Err("E_RELEASE_PROMOTION: only stable releases promote previews".to_string());
+    }
+    let Some((id,path)) = registered else {
+        return Err("E_RELEASE_PROMOTION: missing promotion registration".to_string());
+    };
+    if id == 0 { return Err("E_RELEASE_PROMOTION: missing release workflow identity".to_string()); }
+    Ok(path)
+}
+
+/// Read the declared workflow before the environment. An earlier run may
+/// resolve a preview of the same source and admit its exact attempt reader.
+pub(crate) fn prepare_promotion<'a,W,I,T,R,F,P,O>(channel:&Channel, registered:Option<(u64,&'a str)>,
+    source:[&'a str;3], workflow:R, read:F, preview:P, origin:O) -> (out:Result<T,String>)
+    where R:FnOnce(&'a str)->Result<W,String>, F:Fn(&'static str)->Result<&'a str,String>,
+        P:FnOnce([&'a str;3])->Result<I,String>, O:FnOnce(W,I,&'a str,&'a str)->Result<Option<T>,String>,
+    requires forall|path:&'a str| #[trigger] promotion_registration(channel,registered,Ok(path))
+            ==> workflow.requires((path,)),
+        forall|path:&'a str,w:W| #[trigger] promotion_registration(channel,registered,Ok(path))
+            && #[trigger] workflow.ensures((path,),Ok(w)) ==> read.requires((promotion_keys()[0],)),
+        forall|path:&'a str,w:W,run:&'a str| #[trigger] promotion_registration(channel,registered,Ok(path))
+            && #[trigger] workflow.ensures((path,),Ok(w)) && #[trigger] read.ensures((promotion_keys()[0],),Ok(run))
+            ==> read.requires((promotion_keys()[1],)),
+        forall|path:&'a str,w:W,run:&'a str,attempt:&'a str| #[trigger] promotion_registration(channel,registered,Ok(path))
+            && #[trigger] workflow.ensures((path,),Ok(w)) && #[trigger] read.ensures((promotion_keys()[0],),Ok(run))
+            && #[trigger] read.ensures((promotion_keys()[1],),Ok(attempt)) ==> read.requires((promotion_keys()[2],)),
+        forall|path:&'a str,w:W,ids:[&'a str;3]| #[trigger] promotion_registration(channel,registered,Ok(path))
+            && #[trigger] workflow.ensures((path,),Ok(w)) && #[trigger] release_fields(promotion_keys(),read,Ok(ids))
+            && ids[0]@ != ids[2]@ ==> preview.requires((source,)),
+        forall|path:&'a str,w:W,ids:[&'a str;3],i:I| #[trigger] promotion_registration(channel,registered,Ok(path))
+            && #[trigger] workflow.ensures((path,),Ok(w)) && #[trigger] release_fields(promotion_keys(),read,Ok(ids))
+            && ids[0]@ != ids[2]@ && #[trigger] preview.ensures((source,),Ok(i)) ==> origin.requires((w,i,ids[0],ids[1])),
+    ensures (out matches Err(e) && promotion_registration(channel,registered,Err(e)))
+        || exists|path:&'a str| #[trigger] promotion_registration(channel,registered,Ok(path)) && (
+            (out matches Err(e) && workflow.ensures((path,),Err(e)))
+            || exists|w:W| #[trigger] workflow.ensures((path,),Ok(w)) && (
+                (out matches Err(e) && release_fields(promotion_keys(),read,Err(e)))
+                || exists|ids:[&'a str;3]| #[trigger] release_fields(promotion_keys(),read,Ok(ids)) && (
+                    if ids[0]@ == ids[2]@ {
+                        out matches Err(e) && e@ == "E_RELEASE_PROMOTION: preview must be a completed earlier run"@
+                    } else {
+                        (out matches Err(e) && preview.ensures((source,),Err(e)))
+                        || exists|i:I,result:Result<Option<T>,String>| #[trigger] preview.ensures((source,),Ok(i))
+                            && #[trigger] origin.ensures((w,i,ids[0],ids[1]),result) && match result {
+                                Ok(Some(value)) => out == Ok(value),
+                                Ok(None) => out matches Err(e) && e@
+                                    == "E_RELEASE_PROMOTION: required original preview run or artifact is unavailable"@,
+                                Err(e) => out == Err(e),
+                            }
+                    }))),
+{
+    let path = promotion_path(channel,registered)?;
+    assert(promotion_registration(channel,registered,Ok(path)));
+    let observed = workflow(path);
+    assert(workflow.ensures((path,),observed));
+    let document = observed?;
+    let ids = read_release_fields(["CHRONO_RELEASE_PREVIEW_RUN","CHRONO_RELEASE_PREVIEW_ATTEMPT","CHRONO_RELEASE_RUN"],&read)?;
+    assert(release_fields(promotion_keys(),read,Ok(ids)));
+    if str::eq(ids[0],ids[2]) {
+        return Err("E_RELEASE_PROMOTION: preview must be a completed earlier run".to_string());
+    }
+    let selected = preview(source);
+    assert(preview.ensures((source,),selected));
+    let selected = selected?;
+    let readback = origin(document,selected,ids[0],ids[1]);
+    assert(origin.ensures((document,selected,ids[0],ids[1]),readback));
+    match readback {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err("E_RELEASE_PROMOTION: required original preview run or artifact is unavailable".to_string()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Resolve the preview from the observed checkout before entering selection.
 /// No collection read is authorized by an incomplete source or identity.
 pub(crate) fn select_from_source<'a,C,I,T,S,R,P>(session:C, collection:&'a str, source:S, resolve:R, plan:P)
@@ -1709,20 +1939,26 @@ impl Commands for Executor<'_> {
             stdout: captured.stdout.bytes,
         })
     }
-    // verus-boundary 478524145db0a403268755048f7df8e4cf2c736a54bbb39322d5061225b51994 Run the delivery subprocess and return its original exit and response bytes.
+    // verus-boundary c4e51a89d54a9e9817e6d02e42e4bbeed6007129103302726fd1d1b82cc0cc2c Supply the output path, JSON bytes, file write and path text to write_request.
     fn body(&mut self, value: &Value) -> Result<String, String> {
-        let path = self.output.join(format!("request-{}.json", self.bodies));
-        self.bodies += 1;
-        fs::write(&path, serde_json::to_vec(value).map_err(error)?).map_err(error)?;
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| error("invalid request path"))
+        write_request(
+            &mut self.bodies,
+            value,
+            |index| self.output.join(format!("request-{index}.json")),
+            |value| serde_json::to_vec(value).map_err(error),
+            |path, bytes| fs::write(path, bytes).map_err(error),
+            |path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| error("invalid request path"))
+            },
+        )
     }
 }
 
 /// frontend 在导出前使用现有发布执行器观察工作流，失败原流也归该 artifact 保管。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0f292de7c55044a34a3a37221cb067c0e20877631fa1b0d87fd11b51c792b4da Obtain the workflow environment for identity verification.
+// verus-boundary 91ea5baabf6f0a64669650908e3aaaf71ebaabb6290bf074d0aff598aa808fd2 Obtain the workflow identity observation and persist the workflow receipt selected by record_workflow.
 pub(crate) fn workflow_preflight(
     root: &Path,
     output: &Path,
@@ -1749,19 +1985,20 @@ pub(crate) fn workflow_preflight(
     };
     let outcome =
         identity::verify_workflow(workflow_path, source_commit, environment, &mut executor);
-    match &outcome {
-        Ok(identity) => {
-            executor.report["status"] = json!("passed");
+    record_workflow(outcome, |status, identity, failure| {
+        executor.report["status"] = json!(status);
+        if let Some(identity) = identity {
             executor.report["identity"] = serde_json::to_value(identity).map_err(error)?;
         }
-        Err(failure) => executor.report["failure"] = json!(failure),
-    }
-    fs::write(
-        output.join("workflow.json"),
-        serde_json::to_vec_pretty(&executor.report).map_err(error)?,
-    )
-    .map_err(error)?;
-    outcome
+        if let Some(failure) = failure {
+            executor.report["failure"] = json!(failure);
+        }
+        fs::write(
+            output.join("workflow.json"),
+            serde_json::to_vec_pretty(&executor.report).map_err(error)?,
+        )
+        .map_err(error)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1803,13 +2040,14 @@ fn source(executor: &mut impl Commands) -> Result<(String, String), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 870b3c7e3ab0fd9af7831273cb35e3fac3e969ffd450005c243c1064e62650fe Project ordered package and job bindings for registered_delivery, load_promotion, read_inventory and selected_package. Supply paths, external fields and Git observations for assemble_args, assembled, publication_route and delivery_numbers.
+// verus-boundary c7b4bf9ffbcffb3c2d0c891cbae2ef9400fcc279f5471e2132fe47c9f68ab8d7 Project ordered package and job bindings for registered_delivery, load_promotion, read_inventory and selected_package. Supply paths, external fields and Git observations for assemble_args, assembled, publication_route and delivery_numbers.
 fn perform(
     root: &Path,
     output: &Path,
     config: &Config,
     loaded: &Loaded,
     environment: &Environment,
+    [run, attempt]: [&str; 2],
     executor: &mut Executor<'_>,
 ) -> Result<Value, String> {
     config.publication.validate()?;
@@ -1835,8 +2073,6 @@ fn perform(
     let identity = identity::resolve(&loaded.plan.version, &commit, &tree, environment)?;
     executor.report["identity"] = serde_json::to_value(&identity).map_err(error)?;
     let needs = crate::codec::json(env(environment, "CHRONO_RELEASE_DEPENDENCIES")?.as_bytes())?;
-    let run = env(environment, "CHRONO_RELEASE_RUN")?;
-    let attempt = env(environment, "CHRONO_RELEASE_ATTEMPT")?;
     executor.report["dependencies"] = needs.clone();
     let declared = loaded
         .recipe
@@ -2061,7 +2297,7 @@ pub fn select_preview(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a3b48790cf412c104c1c43e546713131e7e0fa510ea1c4e3cda5ed125e96fe3 Supply the workflow environment and output path to perform and write_delivery.
+// verus-boundary fcbbd8dd995048065670258c4d64ee6986509efb3487784ecb24aec2bf1e5cef Supply the registered tools, workflow lineage, delivery and receipt writer to run_delivery.
 pub fn run(
     root: &Path,
     output: &Path,
@@ -2090,20 +2326,35 @@ pub fn run(
             ))
         })
         .collect::<Result<_, String>>()?;
-    let mut executor = Executor {
-        root: &root,
-        output: &output,
-        environment,
-        tools,
-        started: Instant::now(),
-        seconds: loaded.recipe.limits.unit_seconds,
-        report: json!({"schema":"chrono-release-publication/v1","status":"failed","processes":[],
-            "lineage":{"kind":"github","run_id":env(environment,"CHRONO_RELEASE_RUN")?,
-                "attempt":env(environment,"CHRONO_RELEASE_ATTEMPT")?,"job":env(environment,"CHRONO_RELEASE_JOB")?}}),
-        bodies: 0,
-    };
-    let outcome = perform(&root, &output, &config, &loaded, environment, &mut executor);
-    write_delivery(&output, executor.report, outcome.map(Some))
+    // The original deadline starts before reading the publication lineage.
+    let started = Instant::now();
+    run_delivery(
+        |key| env(environment, key),
+        |[run_id, attempt, job]| {
+            let mut executor = Executor {
+                root: &root,
+                output: &output,
+                environment,
+                tools,
+                started,
+                seconds: loaded.recipe.limits.unit_seconds,
+                report: json!({"schema":"chrono-release-publication/v1","status":"failed","processes":[],
+                    "lineage":{"kind":"github","run_id":run_id,"attempt":attempt,"job":job}}),
+                bodies: 0,
+            };
+            let outcome = perform(
+                &root,
+                &output,
+                &config,
+                &loaded,
+                environment,
+                [run_id, attempt],
+                &mut executor,
+            );
+            (executor.report, outcome)
+        },
+        |report, outcome| write_delivery(&output, report, outcome),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2546,12 +2797,12 @@ pub mod promotion {
     fn error(message: impl std::fmt::Display) -> String {
         format!("E_RELEASE_PROMOTION: {message}")
     }
-    // verus-boundary 348e2a798c827c963c0ab688e413f0943bce1120212f3dd5925ecf3fae320f55 Read required JSON or environment text.
+    // verus-boundary 16be386227a81a6e1ae205b54ce01a69d58689ccaaea0d1e4f6a5acc65446dd1 Supply the named environment observation to promotion_environment.
     fn env<'a>(environment: &'a Environment, key: &str) -> Result<&'a str, String> {
-        environment
-            .get(OsStr::new(key))
-            .and_then(|v| v.to_str())
-            .ok_or_else(|| error(format!("missing {key}")))
+        delivery::promotion_environment(
+            environment.get(OsStr::new(key)).and_then(|v| v.to_str()),
+            key,
+        )
     }
 
     /// 固定 attempt 的成功终态包括原发布及两平台安装；不能只核 source SHA。
@@ -2678,7 +2929,7 @@ pub mod promotion {
         })
     }
 
-    // verus-boundary 5586c40527b085e6a86bc3d10e2ef6ca3fb8b127dc67d467f92d951c6c770c93 Read the selected promotion configuration and workflow artifact.
+    // verus-boundary 1c2cb1344b8c908a817d4207c95fe736caab93f8d72dbf407f7706d79dc8bcf5 Supply the declared workflow read, environment, preview resolution and origin reader to prepare_promotion.
     pub fn prepare(
         root: &Path,
         output: &Path,
@@ -2688,35 +2939,31 @@ pub mod promotion {
         environment: &Environment,
         commands: &mut impl Commands,
     ) -> Result<Prepared, String> {
-        if stable.channel != Channel::Stable {
-            return Err(error("only stable releases promote previews"));
-        }
-        let promotion = config
-            .promotion
-            .as_ref()
-            .ok_or_else(|| error("missing promotion registration"))?;
-        if promotion.workflow_id == 0 {
-            return Err(error("missing release workflow identity"));
-        }
-        let workflow = recipe::read_json(root, &promotion.workflow_config)?;
-        let run_id = env(environment, "CHRONO_RELEASE_PREVIEW_RUN")?;
-        let attempt = env(environment, "CHRONO_RELEASE_PREVIEW_ATTEMPT")?;
-        if run_id == env(environment, "CHRONO_RELEASE_RUN")? {
-            return Err(error("preview must be a completed earlier run"));
-        }
-        let mut preview_environment = environment.clone();
-        preview_environment.insert("CHRONO_RELEASE_CHANNEL".into(), "preview".into());
-        preview_environment.remove(OsStr::new("CHRONO_RELEASE_VERSION"));
-        let preview = identity::resolve(
-            &loaded.plan.version,
-            &stable.source_commit,
-            &stable.source_tree,
-            &preview_environment,
-        )?;
-        read_preview_origin(
-            root, output, config, loaded, &preview, &workflow, run_id, attempt, commands,
-        )?
-        .ok_or_else(|| error("required original preview run or artifact is unavailable"))
+        delivery::prepare_promotion(
+            &stable.channel,
+            config
+                .promotion
+                .as_ref()
+                .map(|promotion| (promotion.workflow_id, promotion.workflow_config.as_str())),
+            [
+                &loaded.plan.version,
+                &stable.source_commit,
+                &stable.source_tree,
+            ],
+            |path| recipe::read_json(root, path),
+            |key| env(environment, key),
+            |[version, commit, tree]| {
+                let mut preview_environment = environment.clone();
+                preview_environment.insert("CHRONO_RELEASE_CHANNEL".into(), "preview".into());
+                preview_environment.remove(OsStr::new("CHRONO_RELEASE_VERSION"));
+                identity::resolve(version, commit, tree, &preview_environment)
+            },
+            |workflow, preview, run_id, attempt| {
+                read_preview_origin(
+                    root, output, config, loaded, &preview, &workflow, run_id, attempt, commands,
+                )
+            },
+        )
     }
 
     /// 晋升和增量预发布均从同一公开测试版的原发布记录中选平台包。

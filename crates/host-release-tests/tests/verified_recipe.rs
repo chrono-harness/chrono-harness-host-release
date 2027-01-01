@@ -8983,4 +8983,130 @@ fn preview_selection_uses_the_observed_checkout_and_requires_all_front_inputs() 
             ensures out == Ok(()) { Ok(()) });
     assert(selected == Ok(None));
 }
+
+#[cfg(verus_keep_ghost)]
+fn delivery_body_keeps_the_slot_and_first_failure(fault:u8) {
+    use policy::native_delivery::write_request;
+    let mut next = 7usize;
+    let result = write_request(&mut next,93u8,
+        |index:usize| -> (path:u8) requires index == 7 ensures path == 31 { 31 },
+        |value:u8| -> (r:Result<u8,String>) requires value == 93
+            ensures if fault == 0 { r matches Err(e) && e@ == "encode"@ } else { r == Ok(73u8) }
+        { if fault == 0 { Err("encode".to_string()) } else { Ok(73) } },
+        |path:&u8,bytes:u8| -> (r:Result<(),String>) requires *path == 31, bytes == 73, fault != 0
+            ensures if fault == 1 { r matches Err(e) && e@ == "write"@ } else { r == Ok(()) }
+        { if fault == 1 { Err("write".to_string()) } else { Ok(()) } },
+        |path:u8| -> (r:Result<String,String>) requires path == 31, fault > 1
+            ensures if fault == 2 { r matches Err(e) && e@ == "path text"@ }
+                else { r matches Ok(text) && text@ == "request-7.json"@ }
+        { if fault == 2 { Err("path text".to_string()) } else { Ok("request-7.json".to_string()) } });
+    assert(next == 8);
+    if fault == 0 { assert(result matches Err(e) && e@ == "encode"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "write"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "path text"@); }
+    else { assert(result matches Ok(text) && text@ == "request-7.json"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn workflow_receipt_binds_identity_or_failure_and_propagates_write_error(blocked:bool) {
+    use policy::native_delivery::record_workflow;
+    let accepted = record_workflow(Ok(73u8),
+        |status:&'static str,identity:Option<&u8>,error:Option<&String>| -> (r:Result<(),String>)
+            requires status@ == "passed"@, identity matches Some(value) && *value == 73, error is None
+            ensures r == Ok(()) { Ok(()) });
+    assert(accepted == Ok(73u8));
+    let failed = record_workflow(Err::<u8,String>("workflow".to_string()),
+        |status:&'static str,identity:Option<&u8>,error:Option<&String>| -> (r:Result<(),String>)
+            requires status@ == "failed"@, identity is None, error matches Some(e) && e@ == "workflow"@
+            ensures if blocked { r matches Err(e) && e@ == "receipt write"@ } else { r == Ok(()) }
+        { if blocked { Err("receipt write".to_string()) } else { Ok(()) } });
+    if blocked { assert(failed matches Err(e) && e@ == "receipt write"@); }
+    else { assert(failed matches Err(e) && e@ == "workflow"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn delivery_reads_one_lineage_before_delivering_and_finishing(fault:u8) {
+    use policy::native_delivery::run_delivery;
+    let result = run_delivery(
+        |key:&'static str| -> (r:Result<&'static str,String>)
+            requires key == "CHRONO_RELEASE_RUN" || (fault > 0 && key == "CHRONO_RELEASE_ATTEMPT")
+                || (fault > 1 && key == "CHRONO_RELEASE_JOB"),
+            ensures if key == "CHRONO_RELEASE_RUN" {
+                if fault == 0 { r matches Err(e) && e@ == "run"@ } else { r == Ok("42") }
+            } else if key == "CHRONO_RELEASE_ATTEMPT" {
+                if fault == 1 { r matches Err(e) && e@ == "attempt"@ } else { r == Ok("3") }
+            } else {
+                if fault == 2 { r matches Err(e) && e@ == "job"@ } else { r == Ok("deliver") }
+            },
+        {
+            if str::eq(key,"CHRONO_RELEASE_RUN") {
+                if fault == 0 { Err("run".to_string()) } else { Ok("42") }
+            } else if str::eq(key,"CHRONO_RELEASE_ATTEMPT") {
+                if fault == 1 { Err("attempt".to_string()) } else { Ok("3") }
+            } else if fault == 2 { Err("job".to_string()) } else { Ok("deliver") }
+        },
+        |lineage:[&'static str;3]| -> (r:(u8,Result<u8,String>))
+            requires fault > 2, lineage[0] == "42", lineage[1] == "3", lineage[2] == "deliver"
+            ensures r.0 == 51 && (if fault == 3 { r.1 matches Err(e) && e@ == "deliver"@ } else { r.1 == Ok(62u8) })
+        { (51,if fault == 3 { Err("deliver".to_string()) } else { Ok(62) }) },
+        |session:u8,receipt:Result<Option<u8>,String>| -> (r:Result<i32,String>)
+            requires session == 51, fault > 2,
+                if fault == 3 { receipt matches Err(e) && e@ == "deliver"@ } else { receipt == Ok(Some(62u8)) }
+            ensures if fault == 3 { r matches Err(e) && e@ == "deliver"@ } else { r == Ok(0i32) }
+        { match receipt { Err(e) => Err(e), Ok(_) => Ok(0) } });
+    if fault == 0 { assert(result matches Err(e) && e@ == "run"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "attempt"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "job"@); }
+    else if fault == 3 { assert(result matches Err(e) && e@ == "deliver"@); }
+    else { assert(result == Ok(0i32)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn promotion_reads_the_declared_workflow_and_binds_the_selected_input(fault:u8) {
+    use policy::native_delivery::{prepare_promotion,promotion_environment};
+    use policy::workflow_identity::Channel;
+    let empty = promotion_environment(Some(""),"CHRONO_RELEASE_PREVIEW_RUN");
+    assert(empty == Ok(""));
+    let absent = promotion_environment(None,"CHRONO_RELEASE_PREVIEW_RUN");
+    proof {
+        reveal_strlit("E_RELEASE_PROMOTION: missing ");
+        reveal_strlit("CHRONO_RELEASE_PREVIEW_RUN");
+        reveal_strlit("E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN");
+        assert("E_RELEASE_PROMOTION: missing "@ + "CHRONO_RELEASE_PREVIEW_RUN"@
+            =~= "E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN"@);
+    }
+    assert(absent matches Err(e) && e@ == "E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN"@);
+    let result = prepare_promotion(&Channel::Stable,Some((8,"workflow.json")),["version","commit","tree"],
+        |path:&'static str| -> (r:Result<u8,String>) requires path == "workflow.json"
+            ensures if fault == 0 { r matches Err(e) && e@ == "workflow"@ } else { r == Ok(15u8) }
+        { if fault == 0 { Err("workflow".to_string()) } else { Ok(15) } },
+        |key:&'static str| -> (r:Result<&'static str,String>)
+            requires fault > 0, key == "CHRONO_RELEASE_PREVIEW_RUN"
+                || (fault > 1 && key == "CHRONO_RELEASE_PREVIEW_ATTEMPT") || (fault > 2 && key == "CHRONO_RELEASE_RUN"),
+            ensures if key == "CHRONO_RELEASE_PREVIEW_RUN" {
+                if fault == 1 { r matches Err(e) && e@ == "run"@ } else { r == Ok("29") }
+            } else if key == "CHRONO_RELEASE_PREVIEW_ATTEMPT" {
+                if fault == 2 { r matches Err(e) && e@ == "attempt"@ } else { r == Ok("2") }
+            } else if fault == 3 { r == Ok("29") } else { r == Ok("30") },
+        {
+            if str::eq(key,"CHRONO_RELEASE_PREVIEW_RUN") {
+                if fault == 1 { Err("run".to_string()) } else { Ok("29") }
+            } else if str::eq(key,"CHRONO_RELEASE_PREVIEW_ATTEMPT") {
+                if fault == 2 { Err("attempt".to_string()) } else { Ok("2") }
+            } else if fault == 3 { Ok("29") } else { Ok("30") }
+        },
+        |source:[&'static str;3]| -> (r:Result<u8,String>)
+            requires fault > 3, source[0] == "version", source[1] == "commit", source[2] == "tree"
+            ensures r == Ok(21u8) { Ok(21) },
+        |workflow:u8,preview:u8,run:&'static str,attempt:&'static str| -> (r:Result<Option<u8>,String>)
+            requires fault > 3, workflow == 15, preview == 21, run == "29", attempt == "2"
+            ensures if fault == 4 { r == Ok(None) } else { r == Ok(Some(27u8)) }
+        { if fault == 4 { Ok(None) } else { Ok(Some(27)) } });
+    if fault == 0 { assert(result matches Err(e) && e@ == "workflow"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "run"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "attempt"@); }
+    else if fault == 3 { assert(result matches Err(e) && e@ == "E_RELEASE_PROMOTION: preview must be a completed earlier run"@); }
+    else if fault == 4 { assert(result matches Err(e) && e@ == "E_RELEASE_PROMOTION: required original preview run or artifact is unavailable"@); }
+    else { assert(result == Ok(27u8)); }
+}
 }
