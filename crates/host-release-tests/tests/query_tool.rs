@@ -484,14 +484,23 @@ fn main() -> ExitCode {
             reply
         } else {
             let scripted = replies["sequence"].as_array();
+            let probe = replies.get("registration_probe");
             let (program, seconds) = if registration {
-                assert_eq!(
-                    std::path::Path::new(spec["program"].as_str().unwrap())
-                        .parent()
-                        .unwrap(),
-                    std::path::Path::new(spec["env"]["PATH"].as_str().unwrap())
-                );
-                ("chrono-judge-registration", 10)
+                let seconds = if let Some(probe) = probe {
+                    assert_eq!(spec["env"]["PATH"], probe["runner_directory"]);
+                    assert_eq!(spec["program"], probe["executable"]);
+                    assert_eq!(header["expected_sha256"], probe["sha256"]);
+                    probe["seconds"].as_u64().unwrap()
+                } else {
+                    assert_eq!(
+                        std::path::Path::new(spec["program"].as_str().unwrap())
+                            .parent()
+                            .unwrap(),
+                        std::path::Path::new(spec["env"]["PATH"].as_str().unwrap())
+                    );
+                    10
+                };
+                ("chrono-judge-registration", seconds)
             } else {
                 (
                     "chrono-host-bootstrap",
@@ -511,8 +520,14 @@ fn main() -> ExitCode {
             let reply = if let Some(calls) = scripted {
                 let args: Vec<String> = serde_json::from_value(spec["args"].clone()).unwrap();
                 assert_eq!(spec["output_limit_bytes"], 64 * 1024 * 1024);
-                assert_eq!(spec["timeout_seconds"], 10);
-                assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
+                if registration && probe.is_some() {
+                    assert_eq!(spec["timeout_seconds"], seconds);
+                    let path = std::path::Path::new(spec["program"].as_str().unwrap());
+                    assert_eq!(header["expected_sha256"], hash(&fs::read(path).unwrap()));
+                } else {
+                    assert_eq!(spec["timeout_seconds"], 10);
+                    assert_eq!(header["expected_sha256"], hash(&fs::read(program).unwrap()));
+                }
                 next_call(calls, program, &args)
             } else {
                 &replies[serde_json::to_string(&spec["args"]).unwrap()]

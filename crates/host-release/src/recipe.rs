@@ -335,6 +335,100 @@ fn needs_prepare_binding(rust_required: bool, is_compiler: bool) -> (needed: boo
 {
     !rust_required || !is_compiler
 }
+
+/// A path failure precludes even a read. Only the bytes from that checked
+/// path may reach the decoder, with each diagnostic preserved verbatim.
+pub(crate) fn read_recipe_json<P,T,R,D>(checked: Result<P,String>, read: R, decode: D)
+    -> (out: Result<T,String>)
+    where R: FnOnce(P) -> Result<Vec<u8>,String>, D: FnOnce(Vec<u8>) -> Result<T,String>,
+    requires
+        checked matches Ok(path) ==> read.requires((path,)),
+        forall|path:P, bytes:Vec<u8>| checked == Ok(path)
+            && #[trigger] read.ensures((path,),Ok(bytes)) ==> decode.requires((bytes,)),
+    ensures match checked {
+        Err(e) => out == Err(e),
+        Ok(path) => (out matches Err(e) && read.ensures((path,),Err(e)))
+            || exists|bytes:Vec<u8>| #[trigger] read.ensures((path,),Ok(bytes))
+                && decode.ensures((bytes,),out),
+    },
+{
+    let path = checked?;
+    let raw = read(path);
+    assert(read.ensures((path,),raw));
+    let bytes = raw?;
+    decode(bytes)
+}
+
+/// The runner determines the query environment. Its identity must not be
+/// substituted for the registration executable's identity.
+pub(crate) fn registration_query<P,T,L,Q>(seconds: u64, locate: L, query: Q)
+    -> (out: Result<T,String>)
+    where L: FnOnce(&'static str) -> Result<P,String>, Q: FnOnce(&P,u64) -> Result<T,String>,
+    requires
+        locate.requires(("chrono-harness",)),
+        forall|runner:P| #[trigger] locate.ensures(("chrono-harness",),Ok(runner))
+            ==> query.requires((&runner,seconds)),
+    ensures
+        (out matches Err(e) && locate.ensures(("chrono-harness",),Err(e)))
+        || exists|runner:P| #[trigger] locate.ensures(("chrono-harness",),Ok(runner))
+            && query.ensures((&runner,seconds),out),
+{
+    let selected = locate("chrono-harness");
+    assert(locate.ensures(("chrono-harness",),selected));
+    let runner = selected?;
+    query(&runner,seconds)
+}
+
+/// Bind the observation to the resolved child, its own digest and the
+/// original limit. An observation failure overrides even a nonzero exit
+/// with a diagnostic. Otherwise the registry receives both original streams.
+pub(crate) fn registration_command<'a,P,L,H,R>(
+    program: &'a str, seconds: u64, locate: L, hash: H, run: R,
+) -> (out: Result<(i32,Vec<u8>,Vec<u8>),String>)
+    where L: FnOnce(&'a str) -> Result<P,String>, H: FnOnce(&P) -> Result<String,String>,
+        R: FnOnce(P,String,u64) -> Result<(Option<String>,(i32,Vec<u8>,Vec<u8>)),String>,
+    requires
+        locate.requires((program,)),
+        forall|path:P| #[trigger] locate.ensures((program,),Ok(path)) ==> hash.requires((&path,)),
+        forall|path:P, digest:String| locate.ensures((program,),Ok(path))
+            && #[trigger] hash.ensures((&path,),Ok(digest)) ==> run.requires((path,digest,seconds)),
+    ensures
+        (out matches Err(e) && locate.ensures((program,),Err(e)))
+        || exists|path:P| #[trigger] locate.ensures((program,),Ok(path)) && (
+            (out matches Err(e) && hash.ensures((&path,),Err(e)))
+            || exists|digest:String| #[trigger] hash.ensures((&path,),Ok(digest)) && (
+                (out matches Err(e) && run.ensures((path,digest,seconds),Err(e)))
+                || exists|reply:(Option<String>,(i32,Vec<u8>,Vec<u8>))|
+                    #[trigger] run.ensures((path,digest,seconds),Ok(reply))
+                    && out == match reply.0 { Some(e) => Err(e), None => Ok(reply.1) }
+            )
+        ),
+{
+    let selected = locate(program);
+    assert(locate.ensures((program,),selected));
+    let path = selected?;
+    let identity = hash(&path);
+    assert(hash.ensures((&path,),identity));
+    let digest = identity?;
+    let observed = run(path,digest,seconds);
+    assert(run.ensures((path,digest,seconds),observed));
+    let (failure,streams) = observed?;
+    if let Some(e) = failure { return Err(e); }
+    Ok(streams)
+}
+
+/// Compare OS path components in both directions, stopping at the first hit.
+pub(crate) fn component_overlap<'a,F>(a: &'a str, b: &'a str, prefix: F) -> (hit: bool)
+    where F: Fn(&'a str,&'a str) -> bool,
+    requires prefix.requires((a,b)), prefix.ensures((a,b),false) ==> prefix.requires((b,a)),
+    ensures (hit && prefix.ensures((a,b),true))
+        || (prefix.ensures((a,b),false) && prefix.ensures((b,a),hit)),
+{
+    let forward = prefix(a,b);
+    assert(prefix.ensures((a,b),forward));
+    if forward { return true; }
+    prefix(b,a)
+}
 }
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{no_symlink_parents, resolve_program};
@@ -363,55 +457,69 @@ fn error(message: impl std::fmt::Display) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 48069c4bc1e491b95c8527fdc92eeaf441965c4d7a9a17b1734b3e48ee2eade4 Read and deserialize a recipe file after native path validation.
+// verus-boundary b76b33c608a26610eaedae7c1cc60bfaa175e5a33e219ec5bb54ebf95fbee1c8 Supply native path validation, file bytes and JSON decoding to read_recipe_json.
 pub fn read_json(root: &Path, relative: &str) -> Result<Value, String> {
-    let path = no_symlink_parents(root, relative)?;
-    crate::codec::json(&fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?)
+    read_recipe_json(
+        no_symlink_parents(root, relative),
+        |path| fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display()))),
+        |bytes| crate::codec::json(&bytes),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0897e51f78f0047d1973b0922c94c5e77711ec77b35ff789215b7d39feb3e3ca Invoke the registered query tool with the supplied projects document.
+// verus-boundary 227ff3fccfc972fc29525d72839351c73b36787a7a77458e77658f444c66cc19 Supply native runner and child identities, query transport and process observations.
 pub(crate) fn registration_view<T: serde::de::DeserializeOwned>(
     root: &Path,
     view: &str,
     projects: &Value,
     timeout_seconds: u64,
 ) -> Result<T, String> {
-    let runner = resolve_program(root, "chrono-harness", None)?;
-    let runner_directory = runner
-        .parent()
-        .ok_or("runner has no executable directory")?;
-    registrations::query(
-        view,
-        projects,
-        runner_directory,
-        |program, argument, env, input| {
-            let executable = resolve_program(root, program, None)?;
-            let digest = crate::files::file_identity(&executable)?.0;
-            let spec = crate::observed::CommandSpec {
-                program: executable
-                    .to_str()
-                    .ok_or("invalid registration executable path")?
-                    .into(),
-                args: vec![argument.to_owned()],
-                env,
-                timeout_seconds,
-                output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
-            };
-            let result = crate::observed::run_process_observed(root, &spec, input, &digest)?;
-            if let Some(failure) = result.failure {
-                return Err(failure);
-            }
-            Ok((result.exit_code, result.stdout_bytes, result.stderr_bytes))
+    registration_query(
+        timeout_seconds,
+        |name| resolve_program(root, name, None),
+        |runner, seconds| {
+            let runner_directory = runner
+                .parent()
+                .ok_or("runner has no executable directory")?;
+            registrations::query(
+                view,
+                projects,
+                runner_directory,
+                |program, argument, env, input| {
+                    registration_command(
+                        program,
+                        seconds,
+                        |name| resolve_program(root, name, None),
+                        |path| Ok(crate::files::file_identity(path)?.0),
+                        |executable, digest, timeout_seconds| {
+                            let spec = crate::observed::CommandSpec {
+                                program: executable
+                                    .to_str()
+                                    .ok_or("invalid registration executable path")?
+                                    .into(),
+                                args: vec![argument.to_owned()],
+                                env,
+                                timeout_seconds,
+                                output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
+                            };
+                            let result =
+                                crate::observed::run_process_observed(root, &spec, input, &digest)?;
+                            Ok((
+                                result.failure,
+                                (result.exit_code, result.stdout_bytes, result.stderr_bytes),
+                            ))
+                        },
+                    )
+                },
+            )
         },
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a8cdc752fd595e67b816aa10f6de3f6760619f3d72246fe4cd8210c9fa4e90a7 Compare path components with the OS path implementation.
+// verus-boundary 2779799442e66dbf93c135e0f7fcdb66d5a564ad9e41a1ae060cc4ed7e262060 Supply the OS component prefix comparison to component_overlap.
 pub fn overlaps(a: &str, b: &str) -> bool {
-    let (a, b) = (Path::new(a), Path::new(b));
-    a.starts_with(b) || b.starts_with(a)
+    component_overlap(a, b, |path, prefix| Path::new(path).starts_with(prefix))
 }
 
 #[cfg(not(verus_keep_ghost))]
