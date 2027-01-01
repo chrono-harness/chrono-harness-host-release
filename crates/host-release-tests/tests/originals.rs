@@ -17951,6 +17951,36 @@ mod preview_native {
 
     const RECOVERED_PACKAGE: &str = "selection/origin/platforms/test";
 
+    struct PreviewPackageFixture {
+        directory: &'static str,
+        native: &'static str,
+        platform: &'static str,
+        collector: &'static str,
+        artifact: u64,
+        prefix: &'static str,
+        attempt: u64,
+    }
+
+    const RETAINED_PACKAGE: PreviewPackageFixture = PreviewPackageFixture {
+        directory: "package",
+        native: "test",
+        platform: "linux-x64",
+        collector: "aggregate",
+        artifact: 42,
+        prefix: "platform",
+        attempt: 1,
+    };
+
+    const REBUILT_PACKAGE: PreviewPackageFixture = PreviewPackageFixture {
+        directory: "earlier-package",
+        native: "aa",
+        platform: "macos-arm64",
+        collector: "early_aggregate",
+        artifact: 142,
+        prefix: "early-platform",
+        attempt: 2,
+    };
+
     fn archive_download(
         calls: &mut Vec<Value>,
         root: &Path,
@@ -17976,27 +18006,75 @@ mod preview_native {
         previous: &Value,
         fault: &str,
     ) {
-        use super::installation_original as store;
         let tag = fixed_previous(calls, snapshots);
         assert_eq!(previous["version"], tag);
         calls.extend_from_slice(&snapshots[..6]);
+        append_preview_downloads(
+            root,
+            calls,
+            &snapshots[0],
+            previous,
+            &[RETAINED_PACKAGE],
+            fault,
+        );
+        if !matches!(
+            fault,
+            "producer attempt" | "collector attempt" | "platform" | "occupied record"
+        ) {
+            calls.extend_from_slice(&snapshots[6..]);
+        }
+    }
+
+    fn append_preview_downloads(
+        root: &Path,
+        calls: &mut Vec<Value>,
+        registration: &Value,
+        previous: &Value,
+        packages: &[PreviewPackageFixture],
+        fault: &str,
+    ) {
+        use super::installation_original as store;
+        let tag = previous["version"].as_str().unwrap();
         let run = json!({"id":29,"run_attempt":2,"workflow_id":2,"path":WORKFLOW,
             "repository":{"full_name":"x/y"},"event":"workflow_run","head_sha":OLD,
             "head_branch":"dev","status":"completed","conclusion":"success"});
         let receipt = root.join("publication-fixture");
         let assets = receipt.join("release");
         fs::create_dir_all(&assets).unwrap();
-        let manifest = fs::read(root.join("package/release.json")).unwrap();
-        let binary = fs::read(root.join("package/tool-linux-x64")).unwrap();
+        let mut platforms = serde_json::Map::new();
+        let mut binaries = Vec::new();
+        let mut dependencies = serde_json::Map::new();
+        for package in packages {
+            let directory = root.join(package.directory);
+            let manifest = selection_record(&directory, "release.json");
+            let member = manifest["platforms"][package.platform].clone();
+            let name = member["tool"]["file"].as_str().unwrap().to_owned();
+            binaries.push((name.clone(), fs::read(directory.join(name)).unwrap()));
+            platforms.insert(package.platform.into(), member);
+            let attempt = if fault == "collector attempt" {
+                3
+            } else {
+                package.attempt
+            };
+            dependencies.insert(package.collector.into(), json!({"result":"success","outputs":{
+                "artifact_id":package.artifact.to_string(),"run_id":"29","attempt":attempt.to_string()
+            }}));
+        }
+        let manifest = json!({"schema":"chrono-release/v1","version":tag,
+            "source_commit":OLD,"source_tree":OLD_TREE,"platforms":platforms});
+        let mut files = vec![
+            ("install.sh".to_owned(), b"fixture installer\n".to_vec()),
+            (
+                "release.json".to_owned(),
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+        ];
+        files.extend(binaries);
         let mut inventory = json!({});
         let mut public_assets = Vec::new();
-        for (name, bytes) in [
-            ("install.sh", &b"fixture installer\n"[..]),
-            ("release.json", &manifest),
-            ("tool-linux-x64", &binary),
-        ] {
-            let file = store(&assets, name, bytes);
-            inventory[name] = json!({"size":file["size"],"sha256":file["sha256"]});
+        for (name, bytes) in files {
+            let file = store(&assets, &name, &bytes);
+            inventory[&name] = json!({"size":file["size"],"sha256":file["sha256"]});
             public_assets.push(json!({"name":name,"state":"uploaded","size":file["size"],
                 "digest":format!("sha256:{}",file["sha256"].as_str().unwrap())}));
         }
@@ -18005,7 +18083,7 @@ mod preview_native {
             "body":"Release run: https://github.com/x/y/actions/runs/29/attempts/2"});
         let release_endpoint = format!("repos/x/y/releases/tags/{tag}");
         calls.push(gh_get(release_endpoint.clone(), &release));
-        calls.push(snapshots[0].clone());
+        calls.push(registration.clone());
         let mut observed = run;
         if fault == "producer attempt" {
             observed["run_attempt"] = json!(1);
@@ -18027,15 +18105,10 @@ mod preview_native {
             ],
             &format!("{OLD_TREE}\n"),
         ));
-        let attempt = if fault == "collector attempt" {
-            "3"
-        } else {
-            "1"
-        };
         let published = json!({
             "schema":"chrono-release-publication/v1","status":"passed","identity":previous,
             "lineage":{"kind":"github","run_id":"29","attempt":"2","job":"producer"},
-            "dependencies":{"aggregate":{"result":"success","outputs":{"artifact_id":"42","run_id":"29","attempt":attempt}}},
+            "dependencies":dependencies,
             "result":{"release":release,"assets":inventory},
             "processes":[{"stdout":store(&receipt,"stdout",b"published"),"stderr":store(&receipt,"stderr",b""),
                 "exit_code":0,"observation":{"failure":null,"exit_signal":null,"engine_exit_code":0}}]
@@ -18065,13 +18138,16 @@ mod preview_native {
             wrong["platforms"]["macos-arm64"] = platform;
             fs::write(root.join("package/release.json"), wrong.to_string()).unwrap();
         }
-        archive_download(
-            calls,
-            root,
-            &artifact(42, "platform-29-1"),
-            "package",
-            RECOVERED_PACKAGE,
-        );
+        for package in packages {
+            let name = format!("{}-29-{}", package.prefix, package.attempt);
+            archive_download(
+                calls,
+                root,
+                &artifact(package.artifact, &name),
+                package.directory,
+                &format!("selection/origin/platforms/{}", package.native),
+            );
+        }
         if fault == "platform" {
             return;
         }
@@ -18094,9 +18170,6 @@ mod preview_native {
             tag_ref["occupied_archive"] = json!("selection/test-public.json");
         }
         calls.push(tag_ref);
-        if fault != "occupied record" {
-            calls.extend_from_slice(&snapshots[6..]);
-        }
     }
 
     #[test]
@@ -18392,6 +18465,359 @@ mod preview_native {
             );
             assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "11");
             assert_eq!(fs::read(root.join(OUTPUT)).unwrap(), original);
+        }
+    }
+
+    fn mixed_preview_snapshots(root: &Path, owner_only: bool) -> Value {
+        let mut script = selection_record(root, "mock.json");
+        let blob = |tree, path| {
+            json!([
+                "--no-optional-locks",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "cat-file",
+                "blob",
+                format!("{tree}:{path}")
+            ])
+            .to_string()
+        };
+        let read = |script: &Value, tree, path| -> Value {
+            serde_json::from_str(script[&blob(tree, path)]["stdout"].as_str().unwrap()).unwrap()
+        };
+        for tree in [OLD_TREE, NEW_TREE] {
+            let mut recipe = read(&script, tree, CONFIG);
+            let mut early_frontend = recipe["native_frontends"]["test"].clone();
+            early_frontend["job"] = json!("early_producer");
+            early_frontend["bootstrap_profile"] = json!("early-profile");
+            recipe["native_frontends"]["aa"] = early_frontend;
+            recipe["native_jobs"]["aa"] = json!({
+                "build":"early_compile","verify":"early_verify","collect":"early_aggregate"
+            });
+
+            let mut workflow = read(&script, tree, WORKFLOW);
+            workflow["env"] = json!({"RELEASE_SCOPE":"preview"});
+            workflow["jobs"]["early_producer"] = json!({"runs-on":"macos-latest"});
+            workflow["jobs"]["early_compile"] =
+                json!({"needs":["early_producer"],"runs-on":"macos-latest"});
+            workflow["jobs"]["early_verify"] =
+                json!({"needs":["early_compile"],"runs-on":"macos-latest"});
+            workflow["jobs"]["early_aggregate"] =
+                json!({"needs":["early_compile","early_verify"],"runs-on":"macos-latest"});
+            let mut publication = read(&script, tree, "workflow.json");
+            publication["jobs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"early_aggregate","artifact_name":"early-platform"}));
+            let binding = if tree == NEW_TREE && !owner_only {
+                "early-new"
+            } else {
+                "early-old"
+            };
+            for (path, value) in [
+                (CONFIG, recipe),
+                (WORKFLOW, workflow),
+                ("workflow.json", publication),
+                (
+                    "early-profile",
+                    json!({"tool_bindings_registry":"early-bindings",
+                    "projects":"registry","operations":["bootstrap-early"]}),
+                ),
+                ("early-bindings", json!({"check":binding})),
+            ] {
+                let mode = json!([
+                    "--no-optional-locks",
+                    "--no-replace-objects",
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--format=%(objectmode)",
+                    tree,
+                    "--",
+                    path
+                ])
+                .to_string();
+                script[&mode] = json!({"program":"git","stdout":"100644\n","exit":0,"stderr":""});
+                script[&blob(tree, path)] = git_reply(&[], &value.to_string());
+            }
+        }
+        for row in script["sequence"].as_array_mut().unwrap() {
+            if row["args"] == json!(["execution-methods"]) {
+                let mut methods: Value =
+                    serde_json::from_str(row["stdout"].as_str().unwrap()).unwrap();
+                methods["bootstrap-early"] = json!([{"owner":"script:early_frontend",
+                    "operation":"bootstrap-early","tool":"check","argv":[]}]);
+                row["stdout"] = json!(methods.to_string());
+            }
+        }
+        script
+    }
+
+    fn earlier_preview_package(root: &Path, late: &Value, previous: &Value) {
+        use super::installation_original as store;
+
+        let dir = root.join(REBUILT_PACKAGE.directory);
+        fs::create_dir(&dir).unwrap();
+        let binary = store(&dir, "tool-macos-arm64", b"early platform binary");
+        let manifest = json!({"schema":"chrono-release/v1","version":previous["version"],
+            "source_commit":OLD,"source_tree":OLD_TREE,"platforms":{"macos-arm64":{"tool":{
+                "file":binary["path"],"size":binary["size"],"sha256":binary["sha256"]}}}});
+        let manifest = store(
+            &dir,
+            "release.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        );
+        let stream = store(&dir, "stream", b"");
+        let mut collector = late.clone();
+        collector["lineage"]["job"] = json!(REBUILT_PACKAGE.collector);
+        collector["lineage"]["attempt"] = json!("2");
+        collector["context"]["system"] = json!("Darwin");
+        collector["context"]["machine"] = json!("arm64");
+        collector["package"] =
+            json!({"release_sha256":manifest["sha256"],"assets":{"tool":binary}});
+        collector["processes"] = json!([{"exit_code":0,"stdout":stream,"stderr":stream}]);
+        // This platform's old package is valid, with no per-unit files to reuse.
+        collector["originals"] = json!({"build":{},"verify":{}});
+        collector["assets"] = json!({});
+        collector["selected"] = json!({
+            "build":{"job":"early_compile","artifact_id":"131","run_id":"29","attempt":"2"},
+            "verify":{"job":"early_verify","artifact_id":"132","run_id":"29","attempt":"2"}
+        });
+        let needs = |id| json!({"result":"success","outputs":{"artifact_id":id,"run_id":"29","attempt":"2"}});
+        let input = json!({"early_compile":needs("131"),"early_verify":needs("132"),"early_producer":needs("133")});
+        collector["dependency_input"] = store(&dir, "needs", &serde_json::to_vec(&input).unwrap());
+        fs::write(dir.join("receipt.json"), collector.to_string()).unwrap();
+    }
+
+    #[test]
+    fn mixed_preview_reuses_the_later_package_in_both_entrypoints() {
+        for (owner_only, blocked) in [(false, false), (true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (mut request, report) = prior_receipts(&root, "ok");
+            earlier_preview_package(&root, &report, &request["previous"]);
+            prepare_selection_fixture(&root, OLD);
+            if owner_only {
+                landing(
+                    &root,
+                    "direct",
+                    33,
+                    CURRENT,
+                    OLD,
+                    "script:early_frontend",
+                    (&[], &sha(b"[]")),
+                );
+            }
+            let mut config = selection_record(&root, "config");
+            config["packages"]["aa"] =
+                json!({"directory":"earlier-package","platform":"macos-arm64"});
+            fs::write(root.join("config"), config.to_string()).unwrap();
+
+            let path = root.join("mock.json");
+            let mut script = mixed_preview_snapshots(&root, owner_only);
+            let rows = script["sequence"].as_array_mut().unwrap();
+            assert_eq!(rows.len(), 11);
+            for (row, unit) in rows[9..].iter_mut().zip(["build", "verify"]) {
+                row["stdin"]["directory"] = json!(
+                    root.join(RECOVERED_PACKAGE)
+                        .join("originals")
+                        .join(unit)
+                        .join("frontend")
+                );
+            }
+            let before = [&rows[0], &rows[1], &rows[2], &rows[2]].map(Value::clone);
+            let after = [&rows[3], &rows[4], &rows[5], &rows[5]].map(Value::clone);
+            let retained_reads = rows[9..].to_vec();
+            fs::write(&path, script.to_string()).unwrap();
+            let (out, receipt) = run_selection(&root, |calls, snapshots| {
+                fixed_previous(calls, snapshots);
+                for _ in 0..2 {
+                    calls.extend_from_slice(&before);
+                    calls.extend_from_slice(&after);
+                }
+                append_preview_downloads(
+                    &root,
+                    calls,
+                    &before[0],
+                    &request["previous"],
+                    &[REBUILT_PACKAGE, RETAINED_PACKAGE],
+                    "ok",
+                );
+                if blocked {
+                    calls.last_mut().unwrap()["occupied_archive"] =
+                        json!("selection/test-public.json");
+                }
+                calls.extend_from_slice(&before);
+                if !blocked {
+                    calls.extend_from_slice(&before);
+                    calls.extend_from_slice(&retained_reads);
+                }
+            });
+            let early = selection_record(&root, "selection/aa.json");
+            assert_eq!(early["platform"], "aa");
+            assert_eq!(
+                early["jobs"],
+                json!({"required":["early_compile","early_verify"],"needs_original":[]})
+            );
+            assert_eq!(early["validated_originals"], json!({}));
+            let recovered_early = "selection/origin/platforms/aa";
+            assert!(!root.join(recovered_early).join("preview.json").exists());
+            assert_eq!(
+                selection_record(&root, "selection/aa-artifact.json")["id"],
+                142
+            );
+            assert_eq!(
+                selection_record(&root, "selection/aa-artifact.json")["name"],
+                "early-platform-29-2"
+            );
+            assert_eq!(
+                selection_record(&root, "selection/aa-public.json")["id"],
+                41
+            );
+            assert_eq!(
+                selection_record(&root, "selection/aa-run.json")["run_attempt"],
+                2
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-run.json")["run_attempt"],
+                2
+            );
+            let downloaded = root.join(RECOVERED_PACKAGE);
+            if blocked {
+                let exists = std::io::Error::from_raw_os_error(17).to_string();
+                assert_eq!(out.status.code(), Some(2), "{receipt}");
+                assert_eq!(out.stderr, format!("{exists}\n").as_bytes());
+                assert_eq!(receipt["status"], "failed");
+                assert_eq!(receipt["failure"], exists);
+                assert_eq!(
+                    fs::read(root.join("selection/test-public.json")).unwrap(),
+                    b"prior"
+                );
+                for absent in [
+                    "selection/test-artifact.json",
+                    "selection/test.json",
+                    "selection/skipped.json",
+                ] {
+                    assert!(!root.join(absent).exists(), "{absent}");
+                }
+                assert!(downloaded.join("receipt.json").exists());
+                assert!(!downloaded.join("preview.json").exists());
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(0), "{receipt}");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            assert_eq!(receipt["status"], "passed");
+            let late = selection_record(&root, "selection/test.json");
+            assert_eq!(late["platform"], "test");
+            assert_eq!(
+                late["jobs"],
+                json!({"required":[],"needs_original":["compile","verify_job"]})
+            );
+            assert_eq!(early["recovery_started_ns"], late["recovery_started_ns"]);
+            assert!(late["recovery_started_ns"].as_u64().unwrap() > 0);
+            assert_eq!(
+                fs::read(downloaded.join("preview.json")).unwrap(),
+                fs::read(root.join("selection/test.json")).unwrap()
+            );
+            assert_eq!(
+                selection_record(&root, "selection/skipped.json"),
+                json!(["compile", "verify_job"])
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-artifact.json")["id"],
+                42
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-artifact.json")["name"],
+                "platform-29-1"
+            );
+            assert_eq!(
+                selection_record(&root, "selection/test-public.json")["id"],
+                41
+            );
+            for (unit, job) in [("build", "compile"), ("verify", "verify_job")] {
+                let original =
+                    fs::read(downloaded.join("originals").join(unit).join("receipt.json")).unwrap();
+                assert_eq!(
+                    late["validated_originals"][job],
+                    json!({
+                        "selection":report["selected"][unit],"receipt_sha256":sha(&original),
+                        "release":request["previous"],"collector":request["previous_package"]["selection"]
+                    })
+                );
+            }
+            assert_eq!(late["validated_originals"].as_object().unwrap().len(), 2);
+
+            config["packages"]["aa"]["directory"] = json!(recovered_early);
+            config["packages"]["test"]["directory"] = json!(RECOVERED_PACKAGE);
+            fs::write(root.join("config"), config.to_string()).unwrap();
+            request["collection"] = json!("direct");
+            request["intervening"] = json!([]);
+            let manual = |request: &Value, name: &str, prefix: &str, failure: Option<&str>| {
+                fs::write(root.join("request"), request.to_string()).unwrap();
+                fs::write(root.join("calls"), "0").unwrap();
+                let out = cli(
+                    &root,
+                    ".",
+                    &[name, "--plan-preview", "config", "request"],
+                    b"",
+                );
+                assert!(out.stdout.is_empty(), "{out:?}");
+                assert_eq!(
+                    fs::read_to_string(root.join("calls")).unwrap(),
+                    prefix,
+                    "{out:?}"
+                );
+                if let Some(error) = failure {
+                    assert_eq!(out.status.code(), Some(2), "{out:?}");
+                    assert_eq!(out.stderr, format!("{error}\n").as_bytes());
+                    assert!(!root.join(name).exists());
+                } else {
+                    assert_eq!(out.status.code(), Some(0), "{out:?}");
+                    assert!(out.stderr.is_empty(), "{out:?}");
+                }
+            };
+            let mut calls = before.to_vec();
+            calls.extend_from_slice(&after);
+            calls.extend_from_slice(&before);
+            calls.extend(retained_reads);
+            script["sequence"] = json!(calls);
+            fs::write(&path, script.to_string()).unwrap();
+            for (platform, automatic, prefix) in [("aa", &early, "8"), ("test", &late, "14")] {
+                let mut plan = request.clone();
+                plan["platform"] = json!(platform);
+                if platform == "aa" {
+                    plan["previous_package"]["selection"] = json!({"job":"early_aggregate","artifact_id":"142","run_id":"29","attempt":"2"});
+                }
+                for (field, suffix) in [
+                    ("run", "run"),
+                    ("artifact", "artifact"),
+                    ("release", "public"),
+                ] {
+                    plan["previous_package"][field] =
+                        json!(format!("selection/{platform}-{suffix}.json"));
+                }
+                let output = format!("manual-{platform}.json");
+                manual(&plan, &output, prefix, None);
+                let written = selection_record(&root, &output);
+                for key in [
+                    "schema",
+                    "current",
+                    "previous",
+                    "platform",
+                    "jobs",
+                    "validated_originals",
+                ] {
+                    assert_eq!(written[key], automatic[key], "{platform} {key}");
+                }
+                if platform == "test" {
+                    plan["previous_package"]["artifact"] = json!("selection/aa-artifact.json");
+                    manual(
+                        &plan,
+                        "wrong-platform.json",
+                        "12",
+                        Some("previous platform artifact differs from the fixed selection"),
+                    );
+                }
+            }
         }
     }
 
