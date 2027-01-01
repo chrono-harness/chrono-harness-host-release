@@ -2041,7 +2041,7 @@ mod native {
     }
 
     impl super::SnapshotText for Value {
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the named Serde string, treating other JSON types as absent.
+        // verus-boundary 89dbbbd7199410b795da9e377a7d5b7e20df250788406ec1dccbd2d78eccde23 Borrow the named Serde string, treating other JSON types as absent.
         fn text(&self, key: &str) -> Option<&str> {
             self[key].as_str()
         }
@@ -2050,7 +2050,7 @@ mod native {
     impl super::SnapshotProjects for Value {
         type Row = Value;
 
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the project's original Serde array in its given order.
+        // verus-boundary 422fe87071443ce0b04ac4718b91f2bc93e8ddceef5325e24ee6e6f9e55964e4 Borrow the project's original Serde array in its given order.
         fn projects(&self) -> Option<&[Value]> {
             self["projects"].as_array().map(Vec::as_slice)
         }
@@ -2067,7 +2067,7 @@ mod native {
     }
 
     impl Snapshot {
-        // verus-boundary bbfac669a49f5d1ae93605268e72e92afeb359797f6c1d1494e90e2b23c66632 Read the pinned Git snapshot and deserialize the registered recipe.
+        // verus-boundary 59ab738fe48c03dd1cb3bf677fec7728e305e511b1566e30673fc447799a752e Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
