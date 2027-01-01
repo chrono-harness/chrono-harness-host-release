@@ -2,10 +2,10 @@
 use super::delivery;
 #[cfg(verus_keep_ghost)]
 use super::native_delivery::package_name;
-#[cfg(not(verus_keep_ghost))]
-use crate::delivery::package_name;
 #[cfg(verus_keep_ghost)]
 use super::process::child_status;
+#[cfg(not(verus_keep_ghost))]
+use crate::delivery::package_name;
 #[cfg(not(verus_keep_ghost))]
 use crate::process::child_status;
 #[cfg(not(verus_keep_ghost))]
