@@ -9612,12 +9612,14 @@ fn landing_and_build_notes_keep_the_published_python_json_spelling() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifacts() {
+fn workflow_origin_fixture(
+    repo: &str,
+    macos_attempt: u64,
+    linux_attempt: u64,
+) -> serde_json::Value {
     use serde_json::json;
     let sha = "a".repeat(40);
     let workflow_sha = "b".repeat(40);
-    let repo = "owner/release";
     let build = |platform: &str, attempt: u64, id: u64| {
         let file = "c".repeat(64);
         let archive = "d".repeat(64);
@@ -9635,13 +9637,22 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
                 "workflow_run":{"id":5,"head_sha":workflow_sha},"digest":format!("sha256:{archive}")}
         })
     };
-    let valid = json!({"repository":repo,"binary":"product","source":sha,"workflow":"check.yml",
+    json!({"repository":repo,"binary":"product","source":sha,"workflow":"check.yml",
         "check_id":3,"check_attempt":2,"check":{"id":3,"run_attempt":2,"repository":{"full_name":repo},
         "head_repository":{"full_name":repo},"head_branch":"dev","head_sha":sha,"event":"push",
         "path":".github/workflows/check.yml","status":"completed","conclusion":"success"},
         "workflow_sha":workflow_sha,"run_id":5,"current_attempt":2,
-        "macos":build("macos-aarch64",2,21),"linux":build("linux-x86_64",1,20)});
-    let result = origins_from_workflow_metadata(&valid, &sha, &workflow_sha).unwrap();
+        "macos":build("macos-aarch64",macos_attempt,21),"linux":build("linux-x86_64",linux_attempt,20)})
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifacts() {
+    use serde_json::json;
+    let valid = workflow_origin_fixture("owner/release", 2, 1);
+    let sha = valid["source"].as_str().unwrap();
+    let workflow_sha = valid["workflow_sha"].as_str().unwrap();
+    let result = origins_from_workflow_metadata(&valid, sha, workflow_sha).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let out = cli(
         temp.path(),
@@ -9660,17 +9671,16 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
     let mut expired = valid.clone();
     expired["linux"]["artifact"]["expired"] = json!(true);
     assert!(
-        origins_from_workflow_metadata(&expired, &sha, &workflow_sha)
+        origins_from_workflow_metadata(&expired, sha, workflow_sha)
             .unwrap_err()
             .contains("different original build artifact")
     );
     // A reused earlier attempt has one run and one job listing, but two distinct
     // immutable artifacts. Neither the job nor the downloaded digest is shared.
-    let mut same = valid.clone();
-    same["macos"] = build("macos-aarch64", 1, 21);
+    let mut same = workflow_origin_fixture("owner/release", 1, 1);
     same["macos"]["file"] = json!("e".repeat(64));
     same["macos"]["downloaded"] = same["macos"]["file"].clone();
-    let accepted = origins_from_workflow_metadata(&same, &sha, &workflow_sha).unwrap();
+    let accepted = origins_from_workflow_metadata(&same, sha, workflow_sha).unwrap();
     assert_eq!(
         accepted,
         json!({
@@ -9683,10 +9693,8 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
             }
         })
     );
-    let mut swapped = valid.clone();
-    swapped["macos"] = build("macos-aarch64", 1, 21);
-    swapped["linux"] = build("linux-x86_64", 2, 20);
-    let accepted = origins_from_workflow_metadata(&swapped, &sha, &workflow_sha).unwrap();
+    let swapped = workflow_origin_fixture("owner/release", 1, 2);
+    let accepted = origins_from_workflow_metadata(&swapped, sha, workflow_sha).unwrap();
     assert_eq!(accepted["builds"]["product-macos-aarch64"]["attempt"], 1);
     assert_eq!(accepted["builds"]["product-linux-x86_64"]["attempt"], 2);
     for (path, bad, error) in [
@@ -9740,7 +9748,7 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
         let mut broken = valid.clone();
         *broken.pointer_mut(path).unwrap() = bad;
         assert_eq!(
-            origins_from_workflow_metadata(&broken, &sha, &workflow_sha).unwrap_err(),
+            origins_from_workflow_metadata(&broken, sha, workflow_sha).unwrap_err(),
             error,
             "{path}"
         );
@@ -9751,19 +9759,60 @@ fn workflow_fetches_both_selected_build_attempts_before_accepting_their_artifact
     failed["macos"]["jobs"].as_array_mut().unwrap().push(newer);
     failed["linux"]["selected_run"] = json!(6);
     assert_eq!(
-        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        origins_from_workflow_metadata(&failed, sha, workflow_sha).unwrap_err(),
         "missing successful product build or upload for macos-aarch64"
     );
     failed["check"]["id"] = json!(9);
     assert_eq!(
-        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        origins_from_workflow_metadata(&failed, sha, workflow_sha).unwrap_err(),
         "different check attempt"
     );
     failed["check"]["conclusion"] = json!("failure");
     assert_eq!(
-        origins_from_workflow_metadata(&failed, &sha, &workflow_sha).unwrap_err(),
+        origins_from_workflow_metadata(&failed, sha, workflow_sha).unwrap_err(),
         format!("unexpected GitHub run for .github/workflows/check.yml on dev at {sha}")
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn workflow_origin_replies(
+    fixture: &serde_json::Value,
+) -> (
+    std::collections::VecDeque<(String, serde_json::Value)>,
+    serde_json::Value,
+) {
+    use serde_json::json;
+    let mut data = std::collections::VecDeque::from([(
+        "actions/runs/3/attempts/2".to_string(),
+        fixture["check"].clone(),
+    )]);
+    let mut receipts = json!({});
+    let shared = fixture["macos"]["attempt"] == fixture["linux"]["attempt"];
+    for key in ["macos", "linux"] {
+        let row = &fixture[key];
+        let attempt = row["attempt"].as_u64().unwrap();
+        let id = row["artifact_id"].as_u64().unwrap();
+        if key == "macos" || !shared {
+            let run = format!("actions/runs/5/attempts/{attempt}");
+            data.push_back((run.clone(), row["run"].clone()));
+            let initial = vec![json!({"name":"unrelated"}); 100];
+            let mut jobs = row["jobs"].as_array().unwrap().clone();
+            if shared {
+                jobs.extend_from_slice(fixture["linux"]["jobs"].as_array().unwrap());
+            }
+            data.push_back((
+                format!("{run}/jobs?per_page=100"),
+                json!([{"jobs":initial},{"jobs":jobs}]),
+            ));
+        }
+        data.push_back((format!("actions/artifacts/{id}"), row["artifact"].clone()));
+        receipts[key] = json!(
+            json!({"run":row["selected_run"].to_string(),"attempt":attempt.to_string(),
+            "id":id.to_string(),"file":row["file"],"archive":row["archive"]})
+            .to_string()
+        );
+    }
+    (data, receipts)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -9807,37 +9856,17 @@ fn origins_from_workflow_metadata(
             Ok(Reply { exit: 0, stdout })
         }
     }
-    let mut data = VecDeque::from([(
-        "actions/runs/3/attempts/2".to_string(),
-        fixture["check"].clone(),
-    )]);
-    let mut receipts = json!({});
-    let mut digests = BTreeMap::new();
-    for (key, platform) in [("macos", "macos-aarch64"), ("linux", "linux-x86_64")] {
-        let row = &fixture[key];
-        let attempt = row["attempt"].as_u64().unwrap();
-        let id = row["artifact_id"].as_u64().unwrap();
-        let shared = fixture["macos"]["attempt"] == fixture["linux"]["attempt"];
-        if key == "macos" || !shared {
-            let run = format!("actions/runs/5/attempts/{attempt}");
-            data.push_back((run.clone(), row["run"].clone()));
-            let initial = vec![json!({"name":"unrelated"}); 100];
-            let mut jobs = row["jobs"].as_array().unwrap().clone();
-            if shared {
-                jobs.extend_from_slice(fixture["linux"]["jobs"].as_array().unwrap());
-            }
-            data.push_back((
-                format!("{run}/jobs?per_page=100"),
-                json!([{"jobs":initial},{"jobs":jobs}]),
-            ));
-        }
-        data.push_back((format!("actions/artifacts/{id}"), row["artifact"].clone()));
-        receipts[key]=json!(json!({"run":row["selected_run"].to_string(),"attempt":attempt.to_string(),"id":id.to_string(),"file":row["file"],"archive":row["archive"]}).to_string());
-        digests.insert(
-            format!("product-{platform}"),
-            row["downloaded"].as_str().unwrap().to_owned(),
-        );
-    }
+    let (data, receipts) = workflow_origin_replies(fixture);
+    let digests = BTreeMap::from([
+        (
+            "product-macos-aarch64".into(),
+            fixture["macos"]["downloaded"].as_str().unwrap().to_owned(),
+        ),
+        (
+            "product-linux-x86_64".into(),
+            fixture["linux"]["downloaded"].as_str().unwrap().to_owned(),
+        ),
+    ]);
     let temp = tempfile::tempdir().unwrap();
     let event = temp.path().join("event.json");
     std::fs::write(&event, br#"{"workflow_run":{"id":3,"run_attempt":2}}"#).unwrap();
@@ -10607,6 +10636,29 @@ mod dependency_landing {
             ));
         }
 
+        fn release_http(
+            &mut self,
+            method: &str,
+            path: &str,
+            status: &str,
+            reply: &Value,
+            body: Option<Value>,
+        ) {
+            let endpoint = format!("repos/{REPO}/{path}");
+            let mut args = vec!["api", "--method", method, &endpoint, "--include"];
+            if let Some(body) = body {
+                self.bodies.push_back(body);
+                args.extend(["--input", "mock-request"]);
+            }
+            let exit = i32::from(status.starts_with("404 "));
+            self.raw(
+                "gh",
+                &args,
+                exit,
+                &format!("HTTP/2 {status}\r\n\r\n{reply}"),
+            );
+        }
+
         fn pages(&mut self, path: &str, total: usize, rows: &[Value]) {
             self.split_pages(path, total, &[], rows);
         }
@@ -11088,26 +11140,7 @@ mod dependency_landing {
             json!({"id":10,"tag_name":TAG,"target_commitish":SHA,"name":TAG,
                 "draft":draft,"prerelease":true,"assets":[],"body":body})
         };
-        let http = |r: &mut Replay,
-                    method: &str,
-                    path: &str,
-                    status: &str,
-                    reply: &Value,
-                    body: Option<Value>| {
-            let endpoint = format!("repos/{REPO}/{path}");
-            let mut args = vec!["api", "--method", method, &endpoint, "--include"];
-            if let Some(body) = body {
-                r.bodies.push_back(body);
-                args.extend(["--input", "mock-request"]);
-            }
-            let exit = i32::from(status.starts_with("404 "));
-            r.raw(
-                "gh",
-                &args,
-                exit,
-                &format!("HTTP/2 {status}\r\n\r\n{reply}"),
-            );
-        };
+        let http = Replay::release_http;
 
         for (second_body, expected) in [
             (BODY.to_owned(), Ok(None)),
@@ -11182,6 +11215,209 @@ mod dependency_landing {
             assert_eq!(publish(&mut github, &env), expected);
             r.drained();
             assert!(std::fs::read_dir(dist.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn binary_preview_reads_back_the_exact_pretty_build_origins_before_publishing() {
+        use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+        use std::collections::BTreeMap;
+        use std::fs;
+
+        const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TAG: &str = "v1.2.3-alpha.7";
+        const MAC: &str = "product-macos-aarch64";
+        const LINUX: &str = "product-linux-x86_64";
+        const MAC_DIGEST: &str = "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e";
+        const LINUX_DIGEST: &str =
+            "caf90169eefa5f807d577486b9f795ab86ae2983c5c20806cff959117e90af18";
+        const MANIFEST_DIGEST: &str =
+            "1c920e02181edc213a8c77ea0d7609ad45f72d1780a21ecbc0f717fac48d30ea";
+        const BODY: &str = r#"Preview of aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+Build origins
+
+```json
+{
+  "builds": {
+    "product-linux-x86_64": {
+      "archive_sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "artifact": 20,
+      "attempt": 1,
+      "file_sha256": "caf90169eefa5f807d577486b9f795ab86ae2983c5c20806cff959117e90af18",
+      "job": 120,
+      "run": 5
+    },
+    "product-macos-aarch64": {
+      "archive_sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "artifact": 21,
+      "attempt": 1,
+      "file_sha256": "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e",
+      "job": 121,
+      "run": 5
+    }
+  },
+  "check": {
+    "attempt": 2,
+    "run": 3
+  },
+  "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```"#;
+
+        let mut fixture = super::workflow_origin_fixture(REPO, 1, 1);
+        fixture["macos"]["file"] = json!(MAC_DIGEST);
+        fixture["linux"]["file"] = json!(LINUX_DIGEST);
+        let (origin_replies, receipts) = super::workflow_origin_replies(&fixture);
+        let temp = tempfile::tempdir().unwrap();
+        let event = temp.path().join("event.json");
+        fs::write(&event, br#"{"workflow_run":{"id":3,"run_attempt":2}}"#).unwrap();
+        let tag_path = format!("git/ref/tags/{TAG}");
+        let tag_ref = format!("refs/tags/{TAG}");
+        let reference = json!({"ref":tag_ref,"object":{"type":"commit","sha":SHA}});
+        let uploaded = [
+            ("SHA256SUMS", MANIFEST_DIGEST),
+            (LINUX, LINUX_DIGEST),
+            (MAC, MAC_DIGEST),
+        ]
+        .map(|(name, digest)| json!({"name":name,"state":"uploaded","digest":format!("sha256:{digest}")}));
+        let release = |body: &str, draft: bool, assets: &[Value]| {
+            json!({"id":10,"tag_name":TAG,"target_commitish":SHA,"name":TAG,
+                "draft":draft,"prerelease":true,"assets":assets,"body":body})
+        };
+
+        for (second_body, expected) in [
+            (BODY.to_owned(), Ok(None)),
+            (
+                BODY.replacen("\n  \"builds\":", "\n\t \"builds\":", 1),
+                Err("different build origins on draft".to_owned()),
+            ),
+        ] {
+            let dist = tempfile::tempdir_in(temp.path()).unwrap();
+            fs::write(dist.path().join(MAC), b"mac").unwrap();
+            fs::write(dist.path().join(LINUX), b"linux").unwrap();
+            let env = Env(BTreeMap::from([
+                ("MODE".into(), "preview".into()),
+                ("TAG".into(), TAG.into()),
+                ("SOURCE_SHA".into(), SHA.into()),
+                ("DIST".into(), dist.path().to_str().unwrap().into()),
+                ("GITHUB_EVENT_PATH".into(), event.to_str().unwrap().into()),
+                ("GITHUB_RUN_ID".into(), "5".into()),
+                ("GITHUB_RUN_ATTEMPT".into(), "2".into()),
+                (
+                    "GITHUB_SHA".into(),
+                    fixture["workflow_sha"].as_str().unwrap().into(),
+                ),
+                ("BUILD_RECEIPTS".into(), receipts.to_string()),
+            ]));
+            let mut r = Replay::new();
+            r.read(
+                true,
+                format!("contents/.chrono-harness/release.json?ref={SHA}"),
+                &json!({"content":super::encode_content(br#"{"kind":"binary","binary":"product","check":{"file":"check.yml"}}"#)}),
+            );
+            r.release_http(
+                "GET",
+                &format!("releases/tags/{TAG}"),
+                "404 Not Found",
+                &json!({}),
+                None,
+            );
+            r.release_http(
+                "GET",
+                "releases?per_page=100&page=1",
+                "200 OK",
+                &json!([]),
+                None,
+            );
+            for (path, reply) in &origin_replies {
+                if path.ends_with("/jobs?per_page=100") {
+                    r.raw(
+                        "gh",
+                        &[
+                            "api",
+                            "--paginate",
+                            "--slurp",
+                            &format!("repos/{REPO}/{path}"),
+                        ],
+                        0,
+                        &reply.to_string(),
+                    );
+                } else {
+                    r.release_http("GET", path, "200 OK", reply, None);
+                }
+            }
+            r.release_http("GET", &tag_path, "404 Not Found", &json!({}), None);
+            r.release_http(
+                "POST",
+                "git/refs",
+                "201 Created",
+                &reference,
+                Some(json!({"ref":tag_ref,"sha":SHA})),
+            );
+            r.release_http(
+                "POST",
+                "releases",
+                "201 Created",
+                &release(BODY, true, &[]),
+                Some(json!({"tag_name":TAG,"target_commitish":SHA,"name":TAG,
+                    "body":BODY,"draft":true,"prerelease":true})),
+            );
+            r.release_http(
+                "GET",
+                "releases/10",
+                "200 OK",
+                &release(BODY, true, &[]),
+                None,
+            );
+            r.release_http("GET", &tag_path, "200 OK", &reference, None);
+            let sums = dist.path().join("SHA256SUMS");
+            let linux = dist.path().join(LINUX);
+            let mac = dist.path().join(MAC);
+            r.raw(
+                "gh",
+                &[
+                    "release",
+                    "upload",
+                    TAG,
+                    sums.to_str().unwrap(),
+                    linux.to_str().unwrap(),
+                    mac.to_str().unwrap(),
+                    "--repo",
+                    REPO,
+                ],
+                0,
+                "",
+            );
+            r.release_http(
+                "GET",
+                "releases/10",
+                "200 OK",
+                &release(&second_body, true, &uploaded),
+                None,
+            );
+            if expected.is_ok() {
+                r.release_http("GET", &tag_path, "200 OK", &reference, None);
+                r.release_http(
+                    "PATCH",
+                    "releases/10",
+                    "200 OK",
+                    &release(BODY, false, &uploaded),
+                    Some(json!({"draft":false})),
+                );
+            }
+            let mut github = Github {
+                commands: &mut r,
+                repo: REPO,
+            };
+            assert_eq!(publish(&mut github, &env), expected);
+            r.drained();
+            assert_eq!(
+                fs::read_to_string(sums).unwrap(),
+                format!("{MAC_DIGEST}  {MAC}\n{LINUX_DIGEST}  {LINUX}\n"),
+            );
+            assert_eq!(fs::read(mac).unwrap(), b"mac");
+            assert_eq!(fs::read(linux).unwrap(), b"linux");
         }
     }
 
