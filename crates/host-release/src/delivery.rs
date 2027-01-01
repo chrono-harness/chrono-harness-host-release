@@ -1869,6 +1869,9 @@ struct Executor<'a> {
     started: Instant,
     seconds: u64,
     report: Value,
+    // Starts at zero. Only run -> perform -> publication::publish writes
+    // bodies: one pending-tag lookup, at most one draft creation and at
+    // most one final PATCH. Each body enters at slot 0, 1, or 2.
     bodies: usize,
 }
 
