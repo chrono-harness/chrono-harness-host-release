@@ -8248,6 +8248,58 @@ fn workflow_reference_boundaries(repo: &[u8], path: &[u8], reference: &[u8], com
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn preview_original_stops_before_read_hash_or_decode() {
+    use policy::recipe::preview::landing_original;
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("x");
+        reveal_strlit(".chrono-harness/state/");
+        reveal_strlit(".chrono-harness/state/x");
+        assert(vstd::string::is_ascii("x"));
+        assert(vstd::string::is_ascii(".chrono-harness/state/"));
+        assert(vstd::string::is_ascii(".chrono-harness/state/x"));
+        assert(".chrono-harness/state/".spec_bytes().len() == 22);
+        assert(".chrono-harness/state/x".spec_bytes() =~=
+            ".chrono-harness/state/".spec_bytes() + seq![120u8]);
+        reveal_strlit("wrong");
+        reveal_strlit("actual");
+        reveal_strlit("landing original digest differs: ");
+        reveal_strlit("landing original digest differs: .chrono-harness/state/x");
+        assert("landing original digest differs: .chrono-harness/state/x"@ =~=
+            "landing original digest differs: "@ + ".chrono-harness/state/x"@);
+    }
+    let path = ".chrono-harness/state/x";
+    let no_hash = |_:&Vec<u8>| -> (s:String) requires false { String::new() };
+    let no_decode = |_:&Vec<u8>| -> (r:Result<u8,String>) requires false { Ok(0) };
+    let outside = landing_original("x","wrong",
+        |_:&str,_:usize| -> (r:Result<Vec<u8>,String>) requires false { Err(String::new()) },
+        no_hash,no_decode);
+    assert(outside matches Err(e) && e@ == "landing original outside collection state"@);
+    let missing = landing_original(path,"wrong",
+        |p:&str,n:usize| -> (r:Result<Vec<u8>,String>) requires p == path, n == 22,
+            ensures r matches Err(e) && e@ == "read failed"@ { Err("read failed".to_string()) },
+        no_hash,no_decode);
+    assert(missing matches Err(e) && e@ == "read failed"@);
+    let read = |p:&str,n:usize| -> (r:Result<Vec<u8>,String>) requires p == path, n == 22,
+        ensures r matches Ok(bytes) && bytes@ == seq![33u8] {
+            let bytes = vec![33u8];
+            assert(bytes@ =~= seq![33u8]);
+            Ok(bytes)
+        };
+    let hash = |bytes:&Vec<u8>| -> (s:String) requires bytes@ == seq![33u8],
+        ensures s@ == "actual"@ { "actual".to_string() };
+    let changed = landing_original(path,"wrong",read,hash,no_decode);
+    assert(changed matches Err(e) && e@ == "landing original digest differs: .chrono-harness/state/x"@);
+    let invalid = landing_original(path,"actual",read,hash,
+        |bytes:&Vec<u8>| -> (r:Result<u8,String>) requires bytes@ == seq![33u8],
+            ensures r matches Err(e) && e@ == "decode failed"@ { Err("decode failed".to_string()) });
+    assert(invalid matches Err(e) && e@ == "decode failed"@);
+    let valid = landing_original(path,"actual",read,hash,
+        |bytes:&Vec<u8>| -> (r:Result<u8,String>) requires bytes@ == seq![33u8],
+            ensures r == Ok(7u8) { Ok(7) });
+    assert(valid == Ok(7u8));
+}
+
 fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
     use policy::recipe::{Unit,preview::source_affected};
     let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),

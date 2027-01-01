@@ -879,6 +879,52 @@ pub(crate) fn recovery_consumer<'a>(job:&str, bindings:&[(&'a str,&str,&'a str)]
     Err("unregistered recovery consumer")
 }
 
+/// Strip only the collection prefix. Hash and decode the same read, with
+/// neither operation allowed to mask a path or I/O error.
+pub(crate) fn landing_original<'a,T,R,H,D>(path:&'a str, expected:&str, read:R, hash:H, decode:D)
+    -> (out:Result<T,String>)
+    where R:FnOnce(&'a str,usize)->Result<Vec<u8>,String>,
+        H:FnOnce(&Vec<u8>)->String, D:FnOnce(&Vec<u8>)->Result<T,String>,
+    requires
+        identity::segment(path.spec_bytes(),0,".chrono-harness/state/".spec_bytes())
+            ==> read.requires((path,".chrono-harness/state/".spec_bytes().len() as usize)),
+        forall|bytes:Vec<u8>| identity::segment(path.spec_bytes(),0,".chrono-harness/state/".spec_bytes())
+            && #[trigger] read.ensures((path,".chrono-harness/state/".spec_bytes().len() as usize),Ok(bytes))
+            ==> hash.requires((&bytes,)),
+        forall|bytes:Vec<u8>,digest:String| identity::segment(path.spec_bytes(),0,".chrono-harness/state/".spec_bytes())
+            && #[trigger] read.ensures((path,".chrono-harness/state/".spec_bytes().len() as usize),Ok(bytes))
+            && #[trigger] hash.ensures((&bytes,),digest) && digest@ == expected@
+            ==> decode.requires((&bytes,)),
+    ensures
+        if !identity::segment(path.spec_bytes(),0,".chrono-harness/state/".spec_bytes()) {
+            out matches Err(e) && e@ == "landing original outside collection state"@
+        } else {
+            let offset = ".chrono-harness/state/".spec_bytes().len() as usize;
+            (out matches Err(e) && read.ensures((path,offset),Err(e))) ||
+            exists|bytes:Vec<u8>,digest:String| #[trigger] read.ensures((path,offset),Ok(bytes))
+                && #[trigger] hash.ensures((&bytes,),digest)
+                && if digest@ != expected@ {
+                    out matches Err(e) && e@ == "landing original digest differs: "@ + path@
+                } else { decode.ensures((&bytes,),out) }
+        },
+{
+    let prefix = ".chrono-harness/state/".as_bytes();
+    if !identity::matches_at(path.as_bytes(),0,prefix) {
+        return Err("landing original outside collection state".to_string());
+    }
+    let result = read(path,prefix.len());
+    assert(read.ensures((path,prefix.len()),result));
+    let bytes = result?;
+    let digest = hash(&bytes);
+    assert(hash.ensures((&bytes,),digest));
+    if !same_text(digest.as_str(),expected) {
+        let mut error = "landing original digest differs: ".to_string();
+        error.push_str(path);
+        return Err(error);
+    }
+    decode(&bytes)
+}
+
 /// Select the frontend with the actual run and attempt before opening the
 /// package. A successful return carries the very bytes whose digest matched.
 pub(crate) fn pinned_plan<'a,'b,P,B,S,C,R>(platform:&'a str, frontend:&'a str,
@@ -1669,18 +1715,19 @@ mod native {
     }
 
     impl Original {
-        // verus-boundary f71c3b6883f318eeec3cf9c89c372bb981f318a1f8e80ebeb7088f879d5fbc3f Read or import retained preview files and their metadata.
+        // verus-boundary cd11cd5bc78a2253eb3cdb5b0b0cbee2420e8c44033b66897ba57ae6ce2cae2c Supply the checked collection read, SHA-256 and JSON codec to landing_original.
         fn read(&self, collection: &Path) -> Result<Value, String> {
-            let relative = self
-                .path
-                .strip_prefix(".chrono-harness/state/")
-                .ok_or("landing original outside collection state")?;
-            let file = crate::files::no_symlink_parents(collection, relative)?;
-            let bytes = fs::read(file).map_err(|e| e.to_string())?;
-            if crate::files::sha256(&bytes) != self.sha256 {
-                return Err(format!("landing original digest differs: {}", self.path));
-            }
-            crate::codec::json(&bytes)
+            super::landing_original(
+                &self.path,
+                &self.sha256,
+                |path, offset| {
+                    // The matched ASCII prefix ends on a UTF-8 boundary.
+                    let file = crate::files::no_symlink_parents(collection, &path[offset..])?;
+                    fs::read(file).map_err(|e| e.to_string())
+                },
+                |bytes| crate::files::sha256(bytes),
+                |bytes| crate::codec::json(bytes),
+            )
         }
     }
 
