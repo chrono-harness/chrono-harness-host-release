@@ -8808,4 +8808,76 @@ proof fn repeated_preview_head_preserves_the_exact_history(
         policy::recipe::preview::stopped(link,Some(head),visited,prior,after,error),
     ensures after == prior, error@ == "repeated intermediate landing"@,
 {}
+
+fn preview_discovery_keeps_the_head_and_stops_at_the_fixed_tag() {
+    use policy::recipe::preview::{discover_prior,PriorStep,Names};
+    let mut seen = FrontendTestOwners(Vec::new());
+    proof { assert(seen.keys() =~= Set::empty()); }
+    let found = discover_prior(&mut seen,"landing",3u8,
+        |session:u8,head:&str| -> (out:Result<(u8,Option<u8>),String>)
+            requires session == 3, head@ == "landing"@
+            ensures out == Ok((5,Some(7)))
+        { Ok((5,Some(7))) },
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) });
+    assert(found matches Ok((5,PriorStep::Found(7))));
+    let repeated = discover_prior(&mut seen,"landing",0u8,
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) },
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) });
+    assert(repeated matches Err(e) && e@ == "repeated intermediate landing"@);
+}
+
+fn preview_record_first_error_prevents_follow_up_writes() {
+    use policy::recipe::preview::{write_platform_selection,write_then_finish,package_for_plan};
+    let record = 13u8;
+    let occupied = write_platform_selection(&record,true,
+        |record:&u8| -> (out:Result<(),String>)
+            requires *record == 13
+            ensures out matches Err(e) && e@ == "occupied original"@
+        { Err("occupied original".to_string()) },
+        |_:&u8| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(occupied matches Err(e) && e@ == "occupied original"@);
+    let written = write_then_finish(Ok(23u8),&record,
+        |h:u8,value:&u8| -> (out:Result<u8,String>)
+            requires h == 23, *value == 13
+            ensures out == Ok(h)
+        { Ok(h) },
+        |h:u8| -> (out:Result<u8,String>) requires h == 23 ensures out == Ok(h) { Ok(h) });
+    assert(written == Ok(23));
+    let failed = write_then_finish(Ok(23u8),&record,
+        |h:u8,value:&u8| -> (out:Result<u8,String>)
+            requires h == 23, *value == 13
+            ensures out matches Err(e) && e@ == "partial write"@
+        { Err("partial write".to_string()) },
+        |_:u8| -> (out:Result<u8,String>) requires false { Ok(0) });
+    assert(failed matches Err(e) && e@ == "partial write"@);
+    let missing = package_for_plan(None::<u8>,Some(3u8),false);
+    assert(missing matches Err(e) && e@ == "previous package requires a previous release"@);
+    let reuse = package_for_plan(Some(2u8),Some(3u8),true);
+    assert(reuse == Ok(Some((2u8,3u8))));
+    let rebuild = package_for_plan(Some(2u8),Some(3u8),false);
+    assert(rebuild == Ok(None));
+}
+
+fn preview_package_records_bind_paths_and_stop_after_the_first_error() {
+    use policy::recipe::preview::write_package_records;
+    let written = write_package_records(("run",&1u8),("release",&2u8),("artifact",&3u8),
+        |name:&str,record:&u8| -> (out:Result<u8,String>)
+            requires (*record == 1 && name@ == "run"@)
+                || (*record == 2 && name@ == "release"@) || (*record == 3 && name@ == "artifact"@)
+            ensures out == Ok(*record)
+        { Ok(*record) });
+    assert(written == Ok((1,2,3)));
+    let failed = write_package_records(("run",&1u8),("release",&2u8),("artifact",&3u8),
+        |name:&str,record:&u8| -> (out:Result<u8,String>)
+            requires (*record == 1 && name@ == "run"@) || (*record == 2 && name@ == "release"@)
+            ensures if *record == 1 { out == Ok(1) }
+                else { out matches Err(e) && e@ == "release record occupied"@ }
+        {
+            if *record == 1 { Ok(1) } else { Err("release record occupied".to_string()) }
+        });
+    assert(failed matches Err(e) && e@ == "release record occupied"@);
+}
 }

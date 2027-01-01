@@ -1949,6 +1949,205 @@ pub(crate) fn predecessor<T,N: Names,L: Landings<T>>(links: &[T], first: Option<
     }
     Ok(head)
 }
+
+pub(crate) open spec fn tag_candidate(line: Seq<u8>, suffix: Seq<u8>) -> bool {
+    suffix.len() <= line.len()
+        && identity::segment(line,line.len()-suffix.len(),suffix)
+        && exists|i:int| #[trigger] roadmap::marker_at(line,"-dev.".spec_bytes(),i)
+}
+
+/// Choose a tag only when precisely one original line names this preview.
+/// Even two copies of the same line leave the predecessor unresolved.
+pub(crate) fn prior_tag_index(lines: &[&str], suffix: &str) -> (out: Option<usize>)
+    ensures match out {
+        Some(k) => k < lines.len()
+            && tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes())
+            && forall|i:int| 0 <= i < lines.len() && i != k ==>
+                !tag_candidate(lines[i].spec_bytes(),suffix.spec_bytes()),
+        None => (forall|i:int| 0 <= i < lines.len() ==>
+                !tag_candidate(lines[i].spec_bytes(),suffix.spec_bytes()))
+            || exists|a:int,b:int| 0 <= a < b < lines.len()
+                && tag_candidate(lines[a].spec_bytes(),suffix.spec_bytes())
+                && tag_candidate(lines[b].spec_bytes(),suffix.spec_bytes()),
+    },
+{
+    let suffix_bytes = suffix.as_bytes();
+    let mut first: Option<usize> = None;
+    let mut i = 0usize;
+    while i < lines.len()
+        invariant i <= lines.len(), suffix_bytes@ == suffix.spec_bytes(),
+            first matches Some(k) ==> k < i
+                && tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes()),
+            forall|j:int| 0 <= j < i && first != Some(j as usize) ==>
+                !tag_candidate(lines[j].spec_bytes(),suffix.spec_bytes()),
+        decreases lines.len()-i,
+    {
+        let line = lines[i].as_bytes();
+        let matches = if line.len() < suffix_bytes.len() {
+            false
+        } else if !identity::matches_at(line,line.len()-suffix_bytes.len(),suffix_bytes) {
+            false
+        } else {
+            let marker = "-dev.".as_bytes();
+            proof { reveal_strlit("-dev."); }
+            match roadmap::first_marker(line,marker) {
+                Some(at) => {
+                    assert(roadmap::marker_at(line@,marker@,at as int));
+                    assert(exists|j:int| #[trigger] roadmap::marker_at(line@,marker@,j));
+                    true
+                },
+                None => {
+                    assert(!(exists|j:int| #[trigger] roadmap::marker_at(line@,marker@,j)));
+                    false
+                },
+            }
+        };
+        assert(matches == tag_candidate(line@,suffix.spec_bytes()));
+        if matches {
+            if let Some(k) = first {
+                assert(tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes()));
+                assert(tag_candidate(lines[i as int].spec_bytes(),suffix.spec_bytes()));
+                assert(exists|a:int,b:int| 0 <= a < b < lines.len()
+                    && tag_candidate(lines[a].spec_bytes(),suffix.spec_bytes())
+                    && tag_candidate(lines[b].spec_bytes(),suffix.spec_bytes()));
+                return None;
+            }
+            first = Some(i);
+        }
+        i += 1;
+    }
+    first
+}
+
+pub(crate) enum PriorStep<I,B> {
+    Found(I),
+    Advance(B),
+    Stop,
+}
+
+/// Tag lookup and the optional bridge observe the same head in order.
+pub(crate) fn discover_prior<'a,C,I,B,N,P,A>(seen: &mut N, head: &'a str, session: C,
+    prior: P, bridge: A) -> (out: Result<(C,PriorStep<I,B>),String>)
+    where N: Names,
+        P: FnOnce(C,&'a str)->Result<(C,Option<I>),String>,
+        A: FnOnce(C,&'a str)->Result<(C,Option<B>),String>,
+    requires
+        !old(seen).keys().contains(head@) ==> prior.requires((session,head)),
+        forall|c:C| !old(seen).keys().contains(head@)
+            && #[trigger] prior.ensures((session,head),Ok((c,None))) ==> bridge.requires((c,head)),
+    ensures final(seen).keys() == old(seen).keys().insert(head@),
+        if old(seen).keys().contains(head@) {
+            out matches Err(e) && e@ == "repeated intermediate landing"@
+        } else {
+            (out matches Err(e) && prior.ensures((session,head),Err(e)))
+            || (out matches Ok((c,PriorStep::Found(i))) && prior.ensures((session,head),Ok((c,Some(i)))))
+            || exists|c:C| #[trigger] prior.ensures((session,head),Ok((c,None))) && match out {
+                Err(e) => bridge.ensures((c,head),Err(e)),
+                Ok((end,PriorStep::Advance(b))) => bridge.ensures((c,head),Ok((end,Some(b)))),
+                Ok((end,PriorStep::Stop)) => bridge.ensures((c,head),Ok((end,None))),
+                _ => false,
+            }
+        },
+{
+    if !seen.include(head) {
+        return Err("repeated intermediate landing".to_string());
+    }
+    let tag = prior(session,head);
+    assert(prior.ensures((session,head),tag));
+    let (session,found) = tag?;
+    if let Some(identity) = found {
+        return Ok((session,PriorStep::Found(identity)));
+    }
+    let result = bridge(session,head);
+    assert(bridge.ensures((session,head),result));
+    let (session,found) = result?;
+    Ok((session,match found {
+        Some(link) => PriorStep::Advance(link),
+        None => PriorStep::Stop,
+    }))
+}
+
+pub(crate) fn package_for_plan<I,P>(previous: Option<I>, package: Option<P>, needed: bool)
+    -> (out: Result<Option<(I,P)>,&'static str>)
+    ensures out == match (previous,package) {
+        (Some(prior),Some(original)) if needed => Ok(Some((prior,original))),
+        (None,Some(_)) => Err("previous package requires a previous release"),
+        _ => Ok(None),
+    },
+{
+    match (previous,package) {
+        (Some(prior),Some(original)) if needed => Ok(Some((prior,original))),
+        (None,Some(_)) => Err("previous package requires a previous release"),
+        _ => Ok(None),
+    }
+}
+
+/// Pass the one opened handle through serialization to its final consumer.
+pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &'a V, write: W, finish: F)
+    -> (out: Result<T,String>)
+    where W: FnOnce(H,&'a V)->Result<H,String>, F: FnOnce(H)->Result<T,String>,
+    requires
+        opened matches Ok(h) ==> write.requires((h,value)),
+        forall|h:H,ready:H| opened == Ok(h)
+            && #[trigger] write.ensures((h,value),Ok(ready)) ==> finish.requires((ready,)),
+    ensures match opened {
+        Err(e) => out == Err(e),
+        Ok(h) => (out matches Err(e) && write.ensures((h,value),Err(e)))
+            || exists|ready:H| #[trigger] write.ensures((h,value),Ok(ready)) && finish.ensures((ready,),out),
+    },
+{
+    let handle = opened?;
+    let wrote = write(handle,value);
+    assert(write.ensures((handle,value),wrote));
+    finish(wrote?)
+}
+
+/// A recovered package receives the same selection record first.
+pub(crate) fn write_platform_selection<'a,T,O,P>(record: &'a T, recovered: bool, original: O, platform: P)
+    -> (out: Result<(),String>)
+    where O: FnOnce(&'a T)->Result<(),String>, P: FnOnce(&'a T)->Result<(),String>,
+    requires
+        recovered ==> original.requires((record,)),
+        !recovered || original.ensures((record,),Ok(())) ==> platform.requires((record,)),
+    ensures
+        (out matches Err(e) && recovered && original.ensures((record,),Err(e)))
+        || ((!recovered || original.ensures((record,),Ok(()))) && platform.ensures((record,),out)),
+{
+    if recovered {
+        let wrote = original(record);
+        assert(original.ensures((record,),wrote));
+        wrote?;
+    }
+    platform(record)
+}
+
+/// Keep each original record's returned path with its observation.
+pub(crate) fn write_package_records<'a,V,R,F>(run: (&'a str,&'a V), release: (&'a str,&'a V),
+    artifact: (&'a str,&'a V), write: F) -> (out: Result<(R,R,R),String>)
+    where F: Fn(&'a str,&'a V)->Result<R,String>,
+    requires write.requires(run),
+        forall|p:R| #[trigger] write.ensures(run,Ok(p)) ==> write.requires(release),
+        forall|p:R,q:R| #[trigger] write.ensures(run,Ok(p))
+            && #[trigger] write.ensures(release,Ok(q)) ==> write.requires(artifact),
+    ensures
+        (out matches Err(e) && write.ensures(run,Err(e)))
+        || exists|p:R| #[trigger] write.ensures(run,Ok(p)) && (
+            (out matches Err(e) && write.ensures(release,Err(e)))
+            || exists|q:R| #[trigger] write.ensures(release,Ok(q)) && match out {
+                Err(e) => write.ensures(artifact,Err(e)),
+                Ok((a,b,c)) => a == p && b == q && write.ensures(artifact,Ok(c)),
+            }),
+{
+    let first = write(run.0,run.1);
+    assert(write.ensures(run,first));
+    let run_path = first?;
+    let second = write(release.0,release.1);
+    assert(write.ensures(release,second));
+    let release_path = second?;
+    let third = write(artifact.0,artifact.1);
+    assert(write.ensures(artifact,third));
+    Ok((run_path,release_path,third?))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2962,7 +3161,7 @@ mod native {
         )
     }
 
-    // verus-boundary 6dbed06c2efd7f715ee8787e64714867ee8476db4d3ae8f073ff2f279f8494fa Persist the original preview record on disk.
+    // verus-boundary 3589d7ef61e5a6fba5aaf1b922522491be13434d02ff7b283b2989f2327fae70 Persist the original preview record on disk.
     fn store_record(
         root: &Path,
         output: &Path,
@@ -2970,20 +3169,30 @@ mod native {
         value: &Value,
     ) -> Result<String, String> {
         let file = output.join(name);
-        let target = fs::OpenOptions::new()
+        let opened = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&file)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_writer(target, value).map_err(|e| e.to_string())?;
-        file.strip_prefix(root)
-            .ok()
-            .and_then(Path::to_str)
-            .map(str::to_owned)
-            .ok_or("selection output outside checkout".into())
+            .map_err(|e| e.to_string());
+        super::write_then_finish(
+            opened,
+            value,
+            |mut target, record| {
+                serde_json::to_writer(&mut target, record).map_err(|e| e.to_string())?;
+                Ok(target)
+            },
+            |target| {
+                drop(target);
+                file.strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned)
+                    .ok_or("selection output outside checkout".into())
+            },
+        )
     }
 
-    // verus-boundary 0d2f077b5d9dac5a41674a9a66d135a3cd8a3ab2bc26af3773ea1f2125220c9d Read prior Git tag and tree objects and decode the previous identity.
+    // verus-boundary b891ccee3279a78d62b70b27e399577a64644055ce7c50f8294a791f5588568f Read prior Git tag and tree objects and decode the previous identity.
     fn prior_tag(
         root: &Path,
         base: &str,
@@ -2997,15 +3206,11 @@ mod native {
         }
         let text = std::str::from_utf8(&reply.stdout).map_err(|e| e.to_string())?;
         let suffix = format!(".g{base}");
-        let mut versions = text
-            .lines()
-            .filter(|tag| tag.contains("-dev.") && tag.ends_with(&suffix));
-        let Some(version) = versions.next() else {
+        let versions: Vec<_> = text.lines().collect();
+        let Some(index) = super::prior_tag_index(&versions, &suffix) else {
             return Ok(None);
         };
-        if versions.next().is_some() {
-            return Ok(None);
-        }
+        let version = versions[index];
         let (core, ids) = version
             .strip_suffix(&suffix)
             .and_then(|v| v.split_once("-dev."))
@@ -3042,67 +3247,96 @@ mod native {
     }
 
     /// 逐个沿落地原件给出的 base 寻址，只跨越没有发布使用方的提交。
-    // verus-boundary 8c2b4a959b6df89f54d1bb608e4d64b408a1fc8f1afba411f9fbc9674b5121bf Follow recorded GitHub runs and download the prior landing for the unaffected check.
+    // verus-boundary f0cb98a81217dd9f58d4118e3c18437ca6a5effe50eed3e5cfe7fd24377de9dd Follow recorded GitHub runs and download the prior landing for the unaffected check.
     fn previous_release(
         root: &Path,
         output: &Path,
         config: &crate::publication::Config,
         evidence: Option<&Evidence>,
         environment: &Environment,
-        commands: &mut impl crate::publication::Commands,
+        mut commands: &mut impl crate::publication::Commands,
     ) -> Result<(Option<Identity>, Vec<InterveningLanding>), String> {
         let mut links = Vec::new();
         let mut visited = BTreeSet::new();
         let mut candidate = evidence.map(|impact| impact.base.clone());
         while let Some(head) = candidate {
-            if !visited.insert(head.clone()) {
-                return Err("repeated intermediate landing".into());
-            }
-            if let Some(previous) = prior_tag(root, &head, environment, commands)? {
-                return Ok((Some(previous), links));
-            }
-            let endpoint = format!(
-                "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
-                config.repository, config.workflow_id
-            );
-            let list = crate::publication::read_api(commands, endpoint)?;
-            let runs = list["workflow_runs"]
-                .as_array()
-                .ok_or("missing landing runs")?;
-            if list["total_count"] != 1 || runs.len() != 1 {
-                break;
-            }
-            let run = &runs[0];
-            if run["status"] != "completed" || run["conclusion"] != "success" {
-                break;
-            }
-            let run_id = run["id"].as_u64().ok_or("missing landing run id")?;
-            let attempt = run["run_attempt"]
-                .as_u64()
-                .ok_or("missing landing attempt")?;
-            crate::publication::verify_landing_run(config, run, &head, run_id, attempt)?;
-            let directory = output.join(format!("landing-{run_id}-{attempt}"));
-            let name = format!("chrono-collection-{run_id}-{attempt}");
-            if crate::delivery::promotion::download(
-                &config.repository,
-                run,
-                &name,
-                &directory,
-                None,
+            let (session, step) = super::discover_prior(
+                &mut visited,
+                &head,
                 commands,
-            )?
-            .is_none()
-            {
-                break;
+                |commands, head| {
+                    let prior = prior_tag(root, head, environment, commands)?;
+                    Ok((commands, prior))
+                },
+                |commands, head| {
+                    let bridge = read_bridge(root, output, config, head, commands)?;
+                    Ok((commands, bridge))
+                },
+            )?;
+            commands = session;
+            match step {
+                super::PriorStep::Found(prior) => return Ok((Some(prior), links)),
+                super::PriorStep::Advance((base, link)) => {
+                    links.push(link);
+                    candidate = Some(base);
+                }
+                super::PriorStep::Stop => break,
             }
-            let Some(bridge) = landing(&directory, &config.repository, run_id, attempt, &head)?
-            else {
-                break;
-            };
-            if !bridge.unaffected() {
-                break;
-            }
-            links.push(InterveningLanding {
+        }
+        Ok((None, Vec::new()))
+    }
+
+    // verus-boundary 21ad2d2917c1e16fcd5709568e7f8cdd80c1a3e6f2c112dac588cf6fd2713ba1 Read the original GitHub landing run and its pinned collection using the given head.
+    fn read_bridge(
+        root: &Path,
+        output: &Path,
+        config: &crate::publication::Config,
+        head: &str,
+        commands: &mut impl crate::publication::Commands,
+    ) -> Result<Option<(String, InterveningLanding)>, String> {
+        let endpoint = format!(
+            "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
+            config.repository, config.workflow_id
+        );
+        let list = crate::publication::read_api(commands, endpoint)?;
+        let runs = list["workflow_runs"]
+            .as_array()
+            .ok_or("missing landing runs")?;
+        if !super::delivery::single_original(list["total_count"].as_u64(), runs.len()) {
+            return Ok(None);
+        }
+        let run = &runs[0];
+        if run["status"] != "completed" || run["conclusion"] != "success" {
+            return Ok(None);
+        }
+        let run_id = run["id"].as_u64().ok_or("missing landing run id")?;
+        let attempt = run["run_attempt"]
+            .as_u64()
+            .ok_or("missing landing attempt")?;
+        crate::publication::verify_landing_run(config, run, head, run_id, attempt)?;
+        let directory = output.join(format!("landing-{run_id}-{attempt}"));
+        let name = format!("chrono-collection-{run_id}-{attempt}");
+        if crate::delivery::promotion::download(
+            &config.repository,
+            run,
+            &name,
+            &directory,
+            None,
+            commands,
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(bridge) = landing(&directory, &config.repository, run_id, attempt, head)? else {
+            return Ok(None);
+        };
+        if !bridge.unaffected() {
+            return Ok(None);
+        }
+        Ok(Some((
+            bridge.base,
+            InterveningLanding {
                 collection: directory
                     .strip_prefix(root)
                     .map_err(|e| e.to_string())?
@@ -3111,13 +3345,11 @@ mod native {
                     .into(),
                 run_id,
                 attempt,
-            });
-            candidate = Some(bridge.base);
-        }
-        Ok((None, Vec::new()))
+            },
+        )))
     }
 
-    // verus-boundary f2503dd5a732b76a61dabf0d817ca636783850d93bf67fb33f3e92dce7ea260f Supply platform snapshots and persist the workflow job selections.
+    // verus-boundary ee78d07035eec502d8b8bdfce6fa519830174298dd138f7de82bf78dcfbb59cd Supply platform snapshots and persist the workflow job selections.
     pub fn select_landing(
         root: &Path,
         output: &Path,
@@ -3177,26 +3409,24 @@ mod native {
             if let Some(prepared) = &origin {
                 let old = &prepared.identity;
                 let observation = &prepared.observation;
-                let metadata = PreviousPackage {
-                    selection: prepared.selections[platform].clone(),
-                    run: store_record(
-                        root,
-                        output,
-                        &format!("{platform}-run.json"),
-                        &observation["run"],
-                    )?,
-                    release: store_record(
-                        root,
-                        output,
+                let selection = prepared.selections[platform].clone();
+                let (run, release, artifact) = super::write_package_records(
+                    (&format!("{platform}-run.json"), &observation["run"]),
+                    (
                         &format!("{platform}-public.json"),
                         &observation["verified_publication"]["release"],
-                    )?,
-                    artifact: store_record(
-                        root,
-                        output,
+                    ),
+                    (
                         &format!("{platform}-artifact.json"),
                         &observation["package_artifacts"][platform],
-                    )?,
+                    ),
+                    |name, value| store_record(root, output, name, value),
+                )?;
+                let metadata = PreviousPackage {
+                    selection,
+                    run,
+                    release,
+                    artifact,
                 };
                 origins = retained_origins(
                     root,
@@ -3214,19 +3444,27 @@ mod native {
                 "platform":platform,"jobs":decision,"validated_originals":origins});
             let mut report = report;
             report["recovery_started_ns"] = serde_json::json!(started_ns);
-            if !origins.is_empty() {
-                let prepared = origin.as_ref().ok_or("missing recovered package")?;
-                let directory =
-                    crate::files::no_symlink_parents(root, &prepared.packages[platform].directory)?;
-                store_record(root, &directory, "preview.json", &report)?;
-            }
-            store_record(root, output, &format!("{platform}.json"), &report)?;
+            super::write_platform_selection(
+                &report,
+                !origins.is_empty(),
+                |record| {
+                    let prepared = origin.as_ref().ok_or("missing recovered package")?;
+                    let directory = crate::files::no_symlink_parents(
+                        root,
+                        &prepared.packages[platform].directory,
+                    )?;
+                    store_record(root, &directory, "preview.json", record).map(|_| ())
+                },
+                |record| {
+                    store_record(root, output, &format!("{platform}.json"), record).map(|_| ())
+                },
+            )?;
         }
         store_record(root, output, "skipped.json", &serde_json::json!(skipped))?;
         Ok(())
     }
 
-    // verus-boundary 27a5b32b09cc838322b84c60cdd8555c4cf22ae2023ef6700e3567df3ebc3ccb Serialize the selected preview plan and retained origins.
+    // verus-boundary 1c4ead01242235fdd9b64a71346199d9e9ff3b3aefc457ac8956b3354cee8b37 Serialize the selected preview plan and retained origins.
     pub fn write_plan(
         root: &Path,
         output: &Path,
@@ -3240,21 +3478,22 @@ mod native {
         let request: Request = serde_json::from_value(recipe::read_json(root, request_path)?)
             .map_err(|error| error.to_string())?;
         let result = plan(root, &config, &request, environment)?;
-        let originals = match (&request.previous_package, &request.previous) {
-            (Some(package), Some(previous)) if !result.needs_original.is_empty() => {
-                retained_origins(
-                    root,
-                    &config,
-                    &request.platform,
-                    previous,
-                    package,
-                    &result,
-                    environment,
-                    None,
-                )?
-            }
-            (Some(_), None) => return Err("previous package requires a previous release".into()),
-            _ => BTreeMap::new(),
+        let originals = match super::package_for_plan(
+            request.previous.as_ref(),
+            request.previous_package.as_ref(),
+            !result.needs_original.is_empty(),
+        )? {
+            Some((previous, package)) => retained_origins(
+                root,
+                &config,
+                &request.platform,
+                previous,
+                package,
+                &result,
+                environment,
+                None,
+            )?,
+            None => BTreeMap::new(),
         };
         let report = serde_json::json!({
             "schema": "chrono-release-preview-plan/v1", "current": request.current,
@@ -3263,14 +3502,22 @@ mod native {
             "validated_originals": originals,
         });
         let parent = output.parent().ok_or("missing preview output directory")?;
-        let mut staged =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        serde_json::to_writer(staged.as_file_mut(), &report).map_err(|error| error.to_string())?;
-        staged.flush().map_err(|error| error.to_string())?;
-        staged
-            .persist_noclobber(output)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        super::write_then_finish(
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string()),
+            &report,
+            |mut staged, record| {
+                serde_json::to_writer(staged.as_file_mut(), record)
+                    .map_err(|error| error.to_string())?;
+                staged.flush().map_err(|error| error.to_string())?;
+                Ok(staged)
+            },
+            |staged| {
+                staged
+                    .persist_noclobber(output)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            },
+        )
     }
 
     // verus-boundary 6c1450e9d951dc60f43dffff471103910204cb584a374081d03491df8e7a33c8 Read both committed registration views and project requires_build decisions onto native job names.
