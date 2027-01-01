@@ -2325,12 +2325,12 @@ mod native {
     impl super::FrontendProfile for Value {
         type Row = Value;
 
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the profile's original Serde operations array in its given order.
+        // verus-boundary 6c5af2f6fb925837d134614a80a7409b6996a9788d3333cc041abf81593b1760 Borrow the profile's original Serde operations array in its given order.
         fn operations(&self) -> Option<&[Value]> {
             self["operations"].as_array().map(Vec::as_slice)
         }
 
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Observe a single operation string from the original profile array.
+        // verus-boundary 6ff3d6de337bcd7c881802f90ece538312a3e46857962020ba45f277337d19fa Observe a single operation string from the original profile array.
         fn operation<'a>(&self, row: &'a Value) -> Option<&'a str> {
             row.as_str()
         }
@@ -2339,12 +2339,12 @@ mod native {
     impl super::FrontendRegistry for BTreeMap<String, Vec<Method>> {
         type Method = Method;
 
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the original method group by the exact selected operation name.
+        // verus-boundary cbb2431e06949635807b504102ac27d17a3e99988d297abe9ac022aeb1162a97 Borrow the original method group by the exact selected operation name.
         fn group(&self, name: &str) -> Option<&[Method]> {
             self.get(name).map(Vec::as_slice)
         }
 
-        // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Borrow the owner carried by the selected registration method.
+        // verus-boundary be2dce8a3a5849a0f2cdfb2e141f80852da6247e38d2668b3496096aa09309c7 Borrow the owner carried by the selected registration method.
         fn owner<'a>(&self, method: &'a Method) -> &'a str {
             &method.owner
         }
@@ -2361,7 +2361,7 @@ mod native {
     }
 
     impl Snapshot {
-        // verus-boundary 59ab738fe48c03dd1cb3bf677fec7728e305e511b1566e30673fc447799a752e Read the pinned Git snapshot and deserialize the registered recipe.
+        // verus-boundary 9364a64e0ea5b2a04c3ae6eb0517997a4cdf07c2c9352d87d68b50a9d27aaf9b Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
