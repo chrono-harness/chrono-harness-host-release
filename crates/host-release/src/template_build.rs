@@ -1,6 +1,10 @@
 //! Build steps shared by binary release workflows. GitHub supplies the job environment.
 use super::delivery;
 #[cfg(verus_keep_ghost)]
+use super::native_delivery::package_name;
+#[cfg(not(verus_keep_ghost))]
+use crate::delivery::package_name;
+#[cfg(verus_keep_ghost)]
 use super::process::child_status;
 #[cfg(not(verus_keep_ghost))]
 use crate::process::child_status;
@@ -772,7 +776,7 @@ pub(crate) fn record_artifact<P,H,F,M,E,O,W>(output:P, platform:&str, producer:[
                     || exists|h:H| #[trigger] open.ensures((output,),Ok(h)) && write.ensures((h,producer[0],json),out)))),
 {
     let b = binary()?;
-    let name = super::native_delivery::package_name(b.as_str(),platform);
+    let name = package_name(b.as_str(),platform);
     let digest = measure(name)?;
     let json = encode(producer[1],producer[2],&digest,producer[3],producer[4])?;
     let handle = open(output)?;
