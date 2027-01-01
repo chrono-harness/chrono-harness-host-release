@@ -18488,6 +18488,57 @@ mod preview_native {
     }
 
     #[test]
+    fn landing_checks_original_paths_then_reads_then_digests_before_json() {
+        for file in ["report.json", "stdout"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let request = inputs(&root, "file:notes", OLD, "file:notes");
+            let head = root.join("head");
+            let check = head.join("check.json");
+            let report = head.join("report.json");
+            let mut reference: Value = serde_json::from_slice(&fs::read(&check).unwrap()).unwrap();
+            let mut body: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            let mut declare = |path: &str, digest: &str| {
+                let original = json!({"path":path,"sha256":digest});
+                if file == "stdout" {
+                    body["judge"]["stdout_original"] = original;
+                    body["judge"]["stdout_sha256"] = json!(digest);
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    fs::write(&report, &bytes).unwrap();
+                    reference["original"]["sha256"] = json!(sha(&bytes));
+                } else {
+                    reference["original"] = original;
+                }
+                fs::write(&check, reference.to_string()).unwrap();
+            };
+            let path = format!(".chrono-harness/state/{file}");
+            let wrong = sha(b"{}");
+            fs::write(head.join(file), b"!").unwrap();
+            declare(".chrono-harness/state-other/file", &wrong);
+            rejected(
+                &root,
+                &request,
+                "landing original outside collection state",
+                "0",
+            );
+            declare(".chrono-harness/state/../file", &wrong);
+            rejected(&root, &request, "invalid relative path: \"../file\"", "0");
+            declare(".chrono-harness/state/missing", &wrong);
+            let missing = std::io::Error::from_raw_os_error(2).to_string();
+            rejected(&root, &request, &missing, "0");
+            declare(&path, &wrong);
+            rejected(
+                &root,
+                &request,
+                &format!("landing original digest differs: {path}"),
+                "0",
+            );
+            declare(&path, &sha(b"!"));
+            rejected(&root, &request, "expected value at line 1 column 1", "0");
+        }
+    }
+
+    #[test]
     fn landing_binds_the_sorted_target_set_before_selecting_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
