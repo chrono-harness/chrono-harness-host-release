@@ -8441,6 +8441,162 @@ fn preview_snapshot_reads_only_the_configured_workflow_after_the_bound_query() {
         && owners@["Cargo.toml"@]@ == "project:build"@);
 }
 
+struct FrontendTestProfile<'a> {
+    names: Option<&'a [Option<&'a str>]>,
+    projects: Option<&'a str>,
+    bindings: Option<&'a str>,
+}
+
+impl<'a> policy::recipe::preview::SnapshotText for FrontendTestProfile<'a> {
+    closed spec fn text_at(&self, key:Seq<char>) -> Option<&str> {
+        if key == "projects"@ { self.projects }
+        else if key == "tool_bindings_registry"@ { self.bindings }
+        else { None }
+    }
+
+    fn text(&self, key:&str) -> (out:Option<&str>) {
+        if policy::same_text(key,"projects") { self.projects }
+        else if policy::same_text(key,"tool_bindings_registry") { self.bindings }
+        else { None }
+    }
+}
+
+impl<'a> policy::recipe::preview::FrontendProfile for FrontendTestProfile<'a> {
+    type Row = Option<&'a str>;
+
+    closed spec fn operation_rows(&self) -> Option<&[Self::Row]> { self.names }
+    closed spec fn operation_name<'b>(&self, row:&'b Self::Row) -> Option<&'b str> { *row }
+    fn operations(&self) -> (out:Option<&[Self::Row]>) { self.names }
+    fn operation<'b>(&self, row:&'b Self::Row) -> (out:Option<&'b str>) { *row }
+}
+
+type FrontendTestMethod = (&'static str,u8);
+
+struct FrontendTestRegistry<'a> {
+    bootstrap: &'a [FrontendTestMethod],
+    sign: &'a [FrontendTestMethod],
+    duplicate: &'a [FrontendTestMethod],
+}
+
+impl<'a> policy::recipe::preview::FrontendRegistry for FrontendTestRegistry<'a> {
+    type Method = FrontendTestMethod;
+
+    closed spec fn group_at(&self, name:Seq<char>) -> Option<&[Self::Method]> {
+        if name == "bootstrap"@ { Some(self.bootstrap) }
+        else if name == "sign"@ { Some(self.sign) }
+        else if name == "duplicate"@ { Some(self.duplicate) }
+        else { None }
+    }
+
+    closed spec fn owner_at<'b>(&self, method:&'b Self::Method) -> &'b str { method.0 }
+
+    fn group(&self, name:&str) -> (out:Option<&[Self::Method]>) {
+        if policy::same_text(name,"bootstrap") { Some(self.bootstrap) }
+        else if policy::same_text(name,"sign") { Some(self.sign) }
+        else if policy::same_text(name,"duplicate") { Some(self.duplicate) }
+        else { None }
+    }
+
+    fn owner<'b>(&self, method:&'b Self::Method) -> (out:&'b str) { method.0 }
+}
+
+struct FrontendTestOwners(vstd::hash_map::StringHashMap<()>);
+
+impl FrontendTestOwners {
+    #[verifier::type_invariant]
+    spec fn valid(&self) -> bool { self.0.well_formed() }
+}
+
+impl policy::recipe::preview::Names for FrontendTestOwners {
+    closed spec fn keys(&self) -> Set<Seq<char>> { self.0@.dom() }
+
+    fn include(&mut self, key:&str) -> (fresh:bool) {
+        proof { use_type_invariant(&*self); }
+        self.0.insert(key.to_string(),()).is_none()
+    }
+
+    fn has(&self, key:&str) -> (found:bool) {
+        proof { use_type_invariant(self); }
+        self.0.get(key).is_some()
+    }
+}
+
+fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
+    use policy::recipe::preview::{frontend_prefix,select_frontend,Names};
+    proof {
+        reveal_strlit("bootstrap"); reveal_strlit("sign"); reveal_strlit("duplicate");
+        reveal_strlit("missing"); reveal_strlit("shared");
+    }
+    let bootstrap: &[FrontendTestMethod] = &[("shared",17)];
+    let sign: &[FrontendTestMethod] = &[("shared",41)];
+    let duplicate: &[FrontendTestMethod] = &[("other",53),("other",57)];
+    let registry = FrontendTestRegistry { bootstrap,sign,duplicate };
+
+    let rows: &[Option<&str>] = &[Some("sign"),Some("bootstrap"),Some("sign")];
+    let profile = FrontendTestProfile { names:Some(rows), projects:None, bindings:None };
+    assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
+    assert(frontend_prefix(&profile,&registry,rows@,1) == Ok(seq![&sign[0]]));
+    assert(frontend_prefix(&profile,&registry,rows@,2) == Ok(seq![&sign[0],&bootstrap[0]]));
+    assert(frontend_prefix(&profile,&registry,rows@,3) == Ok(seq![&sign[0],&bootstrap[0],&sign[0]]));
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
+    assert(out matches Ok((selected,owners)) && selected@ == seq![&sign[0],&bootstrap[0],&sign[0]]
+        && owners.keys() =~= set!["shared"@]);
+
+    let rows: &[Option<&str>] = &[None,Some("duplicate")];
+    let profile = FrontendTestProfile { names:Some(rows), projects:None, bindings:None };
+    assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
+    assert(frontend_prefix(&profile,&registry,rows@,1) == Err("invalid frontend operation"@));
+    assert(frontend_prefix(&profile,&registry,rows@,2) == Err("invalid frontend operation"@));
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
+    assert(out matches Err(e) && e@ == "invalid frontend operation"@);
+
+    let rows: &[Option<&str>] = &[Some("duplicate"),None];
+    let profile = FrontendTestProfile { names:Some(rows), projects:None, bindings:None };
+    assert(frontend_prefix(&profile,&registry,rows@,0) == Ok(Seq::empty()));
+    assert(frontend_prefix(&profile,&registry,rows@,1) == Err("missing or ambiguous frontend operation"@));
+    assert(frontend_prefix(&profile,&registry,rows@,2) == Err("missing or ambiguous frontend operation"@));
+    let out = select_frontend(&profile,&registry,FrontendTestOwners(vstd::hash_map::StringHashMap::new()));
+    assert(out matches Err(e) && e@ == "missing or ambiguous frontend operation"@);
+}
+
+fn preview_frontend_stops_before_bindings_when_registration_fails() {
+    use policy::recipe::preview::snapshot_frontend;
+    let profile_path = "profile";
+    let registry_path = "registry";
+    let binding_path = "bindings";
+    proof { reveal_strlit("projects"); reveal_strlit("tool_bindings_registry"); }
+    let failed = snapshot_frontend(profile_path,37,
+        FrontendTestOwners(vstd::hash_map::StringHashMap::new()),
+        |path:&str| -> (out:Result<FrontendTestProfile<'static>,String>)
+            requires path == profile_path || path == registry_path,
+            ensures out matches Ok(doc) && doc.names.is_none()
+                && doc.projects == (if path == profile_path { Some(registry_path) } else { None })
+                && doc.bindings == (if path == profile_path { Some(binding_path) } else { None }) {
+            Ok(if policy::same_text(path,profile_path) {
+                FrontendTestProfile { names:None, projects:Some(registry_path), bindings:Some(binding_path) }
+            } else { FrontendTestProfile { names:None, projects:None, bindings:None } })
+        },
+        |registry:&FrontendTestProfile, seconds:u64| -> (out:Result<FrontendTestRegistry<'static>,String>)
+            requires registry.projects.is_none(), seconds==37,
+            ensures out matches Err(e) && e@ == "frontend registration failed"@ {
+            Err("frontend registration failed".to_string())
+        },
+        |_:&FrontendTestProfile,_:&FrontendTestProfile,_:&[&FrontendTestMethod]|
+            -> (out:u8) requires false { 0 });
+    assert(failed matches Err(e) && e@ == "frontend registration failed"@);
+}
+
+fn preview_frontend_platforms_stop_at_the_first_reported_failure() {
+    use policy::recipe::preview::snapshot_frontends;
+    let rows = [("alpha","first"),("omega","later")];
+    let result = snapshot_frontends(&rows, |path:&str| -> (out:Result<u8,String>)
+        requires path == "first",
+        ensures out matches Err(e) && e@ == "first frontend failure"@ {
+        Err("first frontend failure".to_string())
+    });
+    assert(result matches Err(e) && e@ == "first frontend failure"@);
+}
+
 fn preview_binds_only_the_unit_key_after_the_frontend_misses() {
     use policy::recipe::{Unit,preview::source_affected};
     let build = Unit::Build { id:"compile".to_string(), manifest:"Cargo.toml".to_string(),

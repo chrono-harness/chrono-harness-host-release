@@ -18704,6 +18704,172 @@ mod preview_native {
     }
 
     #[test]
+    fn snapshot_frontends_read_the_ordered_platform_prefix_and_stop_at_the_first_error() {
+        for (operations, diagnostic, prefix) in [
+            (Value::Null, "missing frontend operations", "22"),
+            (
+                json!(["missing", false]),
+                "missing or ambiguous frontend operation",
+                "22",
+            ),
+            (
+                json!([false, "duplicate"]),
+                "invalid frontend operation",
+                "22",
+            ),
+            (
+                json!(["duplicate"]),
+                "missing or ambiguous frontend operation",
+                "22",
+            ),
+            (
+                json!(["bootstrap", "sign", "bootstrap"]),
+                "second platform registration failed",
+                "29",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let mut request = inputs(&root, "file:notes", OLD, "file:notes");
+            request["previous"] = Value::Null;
+            snapshots(&root, "test", "ubuntu-latest", false);
+            let mock_path = root.join("mock.json");
+            let mut script: Value = serde_json::from_slice(&fs::read(&mock_path).unwrap()).unwrap();
+
+            let git = |args: &[&str], stdout: Option<String>| {
+                let flags = [
+                    "--no-optional-locks",
+                    "--no-replace-objects",
+                    "--literal-pathspecs",
+                ];
+                let argv: Vec<_> = flags.iter().copied().chain(args.iter().copied()).collect();
+                let mut reply = if let Some(stdout) = stdout {
+                    json!({"program":"git","stdout":stdout,"exit":0,"stderr":""})
+                } else {
+                    script[serde_json::to_string(&argv).unwrap()].clone()
+                };
+                assert_eq!(reply["program"], "git");
+                reply["args"] = json!(argv);
+                reply
+            };
+            let blob = |name: &str, value: Option<&Value>| {
+                let mode = git(
+                    &["ls-tree", "--format=%(objectmode)", NEW_TREE, "--", name],
+                    value.map(|_| "100644\n".to_owned()),
+                );
+                let data = git(
+                    &["cat-file", "blob", &format!("{NEW_TREE}:{name}")],
+                    value.map(Value::to_string),
+                );
+                [mode, data]
+            };
+
+            let mut config: Value =
+                serde_json::from_str(blob(CONFIG, None)[1]["stdout"].as_str().unwrap()).unwrap();
+            config["native_jobs"]["zz"] = config["native_jobs"]["test"].clone();
+            let mut second_frontend = config["native_frontends"]["test"].clone();
+            let second_profile = ".chrono-harness/ci/second-profile.json";
+            second_frontend["job"] = json!("second_producer");
+            second_frontend["bootstrap_profile"] = json!(second_profile);
+            config["native_frontends"]["zz"] = second_frontend;
+
+            let registry = json!({"scripts":[{"id":"profile-owner"}]});
+            let second_registry = json!({"scripts":[{"id":"second-owner"}]});
+            let first_profile = json!({"tool_bindings_registry":"frontend-bindings",
+                "projects":"frontend-registry","operations":operations});
+            let second_profile_body = json!({"tool_bindings_registry":"second-bindings",
+                "projects":"second-registry","operations":[]});
+            let mut methods: Value =
+                serde_json::from_str(script["sequence"][5]["stdout"].as_str().unwrap()).unwrap();
+            let bootstrap = methods["bootstrap"][0].clone();
+            methods["duplicate"] = json!([bootstrap, bootstrap]);
+            methods["sign"] = json!([{"owner":"script:frontend","operation":"sign",
+                "tool":"check","argv":["sign"]}]);
+
+            let mut calls = vec![git(
+                &["rev-parse", "--verify", &format!("{CURRENT}^{{tree}}")],
+                None,
+            )];
+            calls.extend(blob(CONFIG, Some(&config)));
+            for name in ["plan", "host", "registry"] {
+                calls.extend(blob(name, None));
+            }
+            calls.push(script["sequence"][3].clone());
+            calls.extend(blob("registry", None));
+            calls.push(script["sequence"][4].clone());
+            for name in ["workflow.json", WORKFLOW] {
+                calls.extend(blob(name, None));
+            }
+            calls.extend(blob(PROFILE, Some(&first_profile)));
+            calls.extend(blob("frontend-registry", Some(&registry)));
+            calls.push(
+                json!({"program":"chrono-judge-registration","args":["execution-methods"],
+                "stdin":registry,"stdout":methods.to_string(),"stderr":"","exit":0}),
+            );
+            calls.extend(blob(
+                "frontend-bindings",
+                Some(&json!({"check":"selected"})),
+            ));
+            calls.extend(blob(second_profile, Some(&second_profile_body)));
+            calls.extend(blob("second-registry", Some(&second_registry)));
+            calls.push(json!({"program":"chrono-judge-registration","args":["execution-methods"],
+                "stdin":second_registry,"stdout":"","stderr":"second platform registration failed\n","exit":7}));
+            assert_eq!(calls.len(), 29);
+            script["ordered_snapshot_git"] = json!(true);
+            script["sequence"] = json!(calls);
+            fs::write(mock_path, script.to_string()).unwrap();
+            rejected(&root, &request, diagnostic, prefix);
+        }
+    }
+
+    #[test]
+    fn selected_frontend_methods_supply_contract_and_owner_impact() {
+        for (node, change_selected, required, originals) in [
+            ("file:notes", false, &[][..], &["compile", "verify_job"][..]),
+            ("file:notes", true, &["compile", "verify_job"][..], &[][..]),
+            (
+                "script:frontend",
+                false,
+                &["compile", "verify_job"][..],
+                &[][..],
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let request = inputs(&root, node, OLD, "file:notes");
+            snapshots(&root, "test", "ubuntu-latest", false);
+            let mock_path = root.join("mock.json");
+            let mut script: Value = serde_json::from_slice(&fs::read(&mock_path).unwrap()).unwrap();
+            for (tree, query) in [(OLD_TREE, 2), (NEW_TREE, 5)] {
+                let key = json!([
+                    "--no-optional-locks",
+                    "--no-replace-objects",
+                    "--literal-pathspecs",
+                    "cat-file",
+                    "blob",
+                    format!("{tree}:{PROFILE}")
+                ])
+                .to_string();
+                let mut profile: Value =
+                    serde_json::from_str(script[&key]["stdout"].as_str().unwrap()).unwrap();
+                profile["operations"] = json!(["bootstrap", "bootstrap"]);
+                script[&key]["stdout"] = json!(profile.to_string());
+                let mut methods: Value =
+                    serde_json::from_str(script["sequence"][query]["stdout"].as_str().unwrap())
+                        .unwrap();
+                let unrelated = json!({"owner":"script:unselected","operation":"other","tool":"check","argv":[tree]});
+                methods["other"] = json!([unrelated, unrelated]);
+                if change_selected && tree == NEW_TREE {
+                    methods["bootstrap"][0]["argv"] = json!(["selected-change"]);
+                }
+                script["sequence"][query]["stdout"] = json!(methods.to_string());
+            }
+            fs::write(mock_path, script.to_string()).unwrap();
+            assert_jobs(&root, &request, required, originals);
+        }
+    }
+
+    #[test]
     fn first_old_registration_error_survives_without_a_plan_or_later_queries() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
