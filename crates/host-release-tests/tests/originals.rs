@@ -18469,6 +18469,7 @@ mod preview_native {
     }
 
     fn mixed_preview_snapshots(root: &Path, owner_only: bool) -> Value {
+        const EARLY_PROFILE: &str = ".chrono-harness/ci/early-profile.json";
         let mut script = selection_record(root, "mock.json");
         let blob = |tree, path| {
             json!([
@@ -18488,7 +18489,7 @@ mod preview_native {
             let mut recipe = read(&script, tree, CONFIG);
             let mut early_frontend = recipe["native_frontends"]["test"].clone();
             early_frontend["job"] = json!("early_producer");
-            early_frontend["bootstrap_profile"] = json!("early-profile");
+            early_frontend["bootstrap_profile"] = json!(EARLY_PROFILE);
             recipe["native_frontends"]["aa"] = early_frontend;
             recipe["native_jobs"]["aa"] = json!({
                 "build":"early_compile","verify":"early_verify","collect":"early_aggregate"
@@ -18518,7 +18519,7 @@ mod preview_native {
                 (WORKFLOW, workflow),
                 ("workflow.json", publication),
                 (
-                    "early-profile",
+                    EARLY_PROFILE,
                     json!({"tool_bindings_registry":"early-bindings",
                     "projects":"registry","operations":["bootstrap-early"]}),
                 ),
