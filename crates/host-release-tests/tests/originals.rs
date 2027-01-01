@@ -11112,6 +11112,62 @@ mod dependency_landing {
     }
 
     #[test]
+    fn landing_preview_reads_the_named_ref_before_looking_up_the_release() {
+        use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
+        use std::collections::BTreeMap;
+
+        const SHA: &str = "1111111111111111111111111111111111111111";
+        let dist = tempfile::tempdir().unwrap();
+        let env = Env(BTreeMap::from([
+            ("MODE".into(), "preview".into()),
+            ("TAG".into(), "v1.2.3-alpha.7".into()),
+            ("SOURCE_SHA".into(), SHA.into()),
+            ("DIST".into(), dist.path().to_str().unwrap().into()),
+            ("LANDING".into(), json!({"sha": SHA}).to_string()),
+        ]));
+
+        for (reference, expected) in [
+            (json!(false), Err("missing ref".to_owned())),
+            (
+                json!("refs/tags/v1.2.3-alpha.6"),
+                Ok(Some(format!(
+                    "Dependency landing {SHA} already has preview v1.2.3-alpha.6"
+                ))),
+            ),
+        ] {
+            let mut r = Replay::new();
+            r.read(
+                true,
+                format!("contents/.chrono-harness/release.json?ref={SHA}"),
+                &json!({"content":super::encode_content(br#"{"kind":"copier"}"#)}),
+            );
+            r.release_http(
+                "GET",
+                "git/matching-refs/tags/v1.2.3-alpha.",
+                "200 OK",
+                &json!([{"ref":reference,"name":"refs/tags/v1.2.3-alpha.5",
+                    "object":{"type":"commit","sha":SHA}}]),
+                None,
+            );
+            if expected.is_ok() {
+                r.release_http(
+                    "GET",
+                    "releases/tags/v1.2.3-alpha.6",
+                    "200 OK",
+                    &json!({"tag_name":"v1.2.3-alpha.6","prerelease":true,"draft":false,"assets":[]}),
+                    None,
+                );
+            }
+            let mut github = Github {
+                commands: &mut r,
+                repo: REPO,
+            };
+            assert_eq!(publish(&mut github, &env), expected);
+            r.drained();
+        }
+    }
+
+    #[test]
     fn publication_reads_back_the_exact_landing_body_before_publishing() {
         use chrono_host_release::verified_recipe::template_publish::host::{Env, Github, publish};
         use std::collections::BTreeMap;
@@ -11314,7 +11370,7 @@ Build origins
             r.read(
                 true,
                 format!("contents/.chrono-harness/release.json?ref={SHA}"),
-                &json!({"content":super::encode_content(br#"{"kind":"binary","binary":"product","check":{"file":"check.yml"}}"#)}),
+                &json!({"content":super::encode_content(br#"{"kind":"binary","binary":"product","check":{"file":"check.yml","path":"decoy.yml"}}"#)}),
             );
             r.release_http(
                 "GET",
@@ -11495,7 +11551,7 @@ Build origins
             None,
             "invalid run_attempt",
         );
-        let missing = json!({"check":{"file":false}});
+        let missing = json!({"check":{"file":false,"path":"decoy.yml"}});
         env.0.remove("GITHUB_RUN_ID");
         verify(
             json!(3),
