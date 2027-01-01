@@ -9203,12 +9203,12 @@ fn script_dispatch_and_template_completion_keep_the_original_status() {
     use policy::template_build::{CargoStep,ScriptReason,script_invocation,script_launch_failure,template_completion};
     let short = script_invocation(&[1u8,2],false,
         || -> (r:Option<u8>) requires false { None },
-        |_: [&u8;5],_:Option<u8>,_:bool| -> (r:i32) requires false { 0 });
+        |_: (&u8,&u8,&u8,&u8,&u8),_:Option<u8>,_:bool| -> (r:i32) requires false { 0 });
     assert(short is Err);
     let valid = script_invocation(&[2u8,3,4,5,6],true,
         || -> (r:Option<u8>) ensures r == Some(7u8) { Some(7) },
-        |values:[&u8;5],target:Option<u8>,bash3:bool| -> (r:i32)
-            requires *values[0] == 2, *values[1] == 3, *values[2] == 4, *values[3] == 5, *values[4] == 6,
+        |values:(&u8,&u8,&u8,&u8,&u8),target:Option<u8>,bash3:bool| -> (r:i32)
+            requires *values.0 == 2, *values.1 == 3, *values.2 == 4, *values.3 == 5, *values.4 == 6,
                 target == Some(7u8), bash3,
             ensures r == 17 { 17 });
     assert(valid == Ok(17i32));

@@ -577,11 +577,11 @@ pub(crate) fn cargo_steps<C,P:Copy,B,X,W>(session:C, manifest:P, executable:Opti
     where B:FnOnce(C,P)->Result<(C,i32),TemplateFailure>, X:FnOnce(C,P)->Result<(C,i32),TemplateFailure>,
         W:FnOnce(C,P,P)->Result<i32,TemplateFailure>,
     requires compile.requires((session,manifest)),
-        forall|c:C,program:P| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
-            && executable == Some(program) ==> exercise.requires((c,program)),
-        forall|c:C,d:C,program:P| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
-            && executable == Some(program) && #[trigger] exercise.ensures((c,program),Ok((d,0i32)))
-            ==> copy.requires((d,program,artifact)),
+        forall|c:C| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
+            && executable is Some ==> exercise.requires((c,executable.unwrap())),
+        forall|c:C,d:C| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
+            && executable is Some && #[trigger] exercise.ensures((c,executable.unwrap()),Ok((d,0i32)))
+            ==> copy.requires((d,executable.unwrap(),artifact)),
     ensures (out matches Err(e) && compile.ensures((session,manifest),Err(e)))
         || exists|c:C,code:i32| #[trigger] compile.ensures((session,manifest),Ok((c,code))) && (
             if code != 0 { out == Ok(code) }
@@ -621,8 +621,13 @@ pub(crate) fn script_launch_failure<D:FnOnce()->bool>(step:CargoStep, missing:bo
             else { ScriptReason::Native },
 {
     let (line, missing_command, ordinary) = script_spawn_error(step,missing);
-    let directory = matches!(step,CargoStep::Exercise) && is_dir();
-    let status = if matches!(step,CargoStep::Exercise) { script_path_status(bash3,directory,ordinary) } else { ordinary };
+    let exercise = matches!(step,CargoStep::Exercise);
+    let directory = if exercise {
+        let observed = is_dir();
+        assert(is_dir.ensures((),observed));
+        observed
+    } else { false };
+    let status = if exercise { script_path_status(bash3,directory,ordinary) } else { ordinary };
     let reason = if directory && bash3 { ScriptReason::Bash3Directory }
         else if directory { ScriptReason::Directory }
         else if missing_command { ScriptReason::MissingCommand }
@@ -634,13 +639,13 @@ pub(crate) fn script_launch_failure<D:FnOnce()->bool>(step:CargoStep, missing:bo
 /// each OS operand and the original Bash mode.
 pub(crate) fn script_invocation<'a,P,T,R,D>(args:&'a [P], bash3:bool, read:R, dispatch:D)
     -> (out:Result<i32,String>)
-    where R:FnOnce()->Option<T>, D:FnOnce([&'a P;5],Option<T>,bool)->i32,
+    where R:FnOnce()->Option<T>, D:FnOnce((&'a P,&'a P,&'a P,&'a P,&'a P),Option<T>,bool)->i32,
     requires args.len() == 5 ==> read.requires(()),
         forall|target:Option<T>| args.len() == 5 && #[trigger] read.ensures((),target)
-            ==> dispatch.requires(([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3)),
+            ==> dispatch.requires(((&args[0],&args[1],&args[2],&args[3],&args[4]),target,bash3)),
     ensures if args.len() == 5 {
         exists|target:Option<T>,code:i32| #[trigger] read.ensures((),target)
-            && #[trigger] dispatch.ensures(([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3),code)
+            && #[trigger] dispatch.ensures(((&args[0],&args[1],&args[2],&args[3],&args[4]),target,bash3),code)
             && out == Ok(code)
     } else {
         out matches Err(e) && e@ == "expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION"@
@@ -650,7 +655,7 @@ pub(crate) fn script_invocation<'a,P,T,R,D>(args:&'a [P], bash3:bool, read:R, di
         return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".to_string());
     }
     let target = read();
-    Ok(dispatch([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3))
+    Ok(dispatch((&args[0],&args[1],&args[2],&args[3],&args[4]),target,bash3))
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
@@ -1185,7 +1190,7 @@ pub mod host {
             args,
             bash3,
             || env::var_os("CARGO_TARGET_DIR"),
-            |[launcher, manifest, binary, platform, destination], target, bash3| {
+            |(launcher, manifest, binary, platform, destination), target, bash3| {
                 script_build_for_bash(
                     launcher,
                     manifest,
