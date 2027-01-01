@@ -123,22 +123,52 @@ pub struct CapturedStream {
     pub complete: bool,
 }
 
+verus! {
+pub(crate) enum StreamPayload<'a> {
+    Path(&'a str),
+    Inline(&'a [String]),
+}
+
+impl CapturedStream {
+    /// Both the summary and any inline payload use the same captured bytes.
+    pub(crate) fn receipt_parts<'a>(&'a self)
+        -> (out: (&'a [u8], Option<&'static str>, StreamPayload<'a>))
+        ensures
+            out.0@ == self.bytes@,
+            out.1 == if !self.complete { Some("incomplete") }
+                else if self.path.is_none() { Some("unavailable") } else { None },
+            match self.path {
+                Some(path) => out.2 matches StreamPayload::Path(name) && name@ == path@,
+                None => out.2 matches StreamPayload::Inline(failures) && failures@ == self.failures@,
+            },
+    {
+        let payload = match &self.path {
+            Some(path) => StreamPayload::Path(path.as_str()),
+            None => StreamPayload::Inline(self.failures.as_slice()),
+        };
+        (self.bytes.as_slice(), stream_status(self.complete, self.path.is_some()), payload)
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
 impl CapturedStream {
     /// 路径只引用实际写成的文件；保留失败时继续提供已观察的原字节。
-    // verus-boundary 126fdd62dde783771792751e6e9f081c6cc19b5db2d2b954c4deaaadf8290549 Serialize the retained path or original bytes, diagnostics and verified stream status.
+    // verus-boundary af020c380ad63af2f92952739299645ad47d96289e80c4873084ac7321917235 Serialize the retained path or original bytes, diagnostics and verified stream status.
     pub fn receipt(&self) -> Value {
+        let (bytes, status, payload) = self.receipt_parts();
         let mut value = json!({
-            "size": self.bytes.len(),
-            "sha256": crate::files::sha256(&self.bytes),
+            "size": bytes.len(),
+            "sha256": crate::files::sha256(bytes),
         });
-        if let Some(path) = &self.path {
-            value["path"] = json!(path);
-        } else {
-            value["error"] = json!(self.failures.join("; "));
-            value["bytes"] = json!(self.bytes);
+        match payload {
+            StreamPayload::Path(path) => value["path"] = json!(path),
+            StreamPayload::Inline(failures) => {
+                value["error"] = json!(failures.join("; "));
+                value["bytes"] = json!(bytes);
+            }
         }
-        if let Some(status) = stream_status(self.complete, self.path.is_some()) {
+        if let Some(status) = status {
             value["status"] = json!(status);
         }
         value
