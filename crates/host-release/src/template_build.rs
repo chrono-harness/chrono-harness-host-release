@@ -284,10 +284,10 @@ fn release_environment_keys(publishing: bool) -> (keys: ReleaseKeys)
 }
 
 #[verifier::prophetic]
-pub(crate) open spec fn release_environment_ready<R>(
+pub(crate) open spec fn release_environment_ready<R,E>(
     keys: ReleaseKeys, read: R,
 ) -> bool
-    where R: Fn(&'static str) -> Result<String, String>,
+    where R: Fn(&'static str) -> Result<String, E>,
 {
     read.requires((keys.0,))
     && (forall|first: String| #[trigger] read.ensures((keys.0,), Ok(first))
@@ -299,10 +299,10 @@ pub(crate) open spec fn release_environment_ready<R>(
 }
 
 #[verifier::prophetic]
-pub(crate) open spec fn release_environment_values<R>(
+pub(crate) open spec fn release_environment_values<R,E>(
     keys: ReleaseKeys, read: R, values: ReleaseValues,
 ) -> bool
-    where R: Fn(&'static str) -> Result<String, String>,
+    where R: Fn(&'static str) -> Result<String, E>,
 {
     read.ensures((keys.0,), Ok(values.0))
         && read.ensures((keys.1,), Ok(values.1))
@@ -310,10 +310,10 @@ pub(crate) open spec fn release_environment_values<R>(
 }
 
 #[verifier::prophetic]
-pub(crate) open spec fn release_environment_error<R>(
-    keys: ReleaseKeys, read: R, error: String,
+pub(crate) open spec fn release_environment_error<R,E>(
+    keys: ReleaseKeys, read: R, error: E,
 ) -> bool
-    where R: Fn(&'static str) -> Result<String, String>,
+    where R: Fn(&'static str) -> Result<String, E>,
 {
     read.ensures((keys.0,), Err(error))
         || exists|first: String| #[trigger] read.ensures((keys.0,), Ok(first)) && (
@@ -323,13 +323,13 @@ pub(crate) open spec fn release_environment_error<R>(
 }
 
 /// The two release entry points share the ordered reads and the original error.
-fn read_release_environment<R>(keys: ReleaseKeys, read: R)
-    -> (out: Result<ReleaseValues, String>)
-    where R: Fn(&'static str) -> Result<String, String>,
-    requires release_environment_ready(keys, read),
+fn read_release_environment<R,E>(keys: ReleaseKeys, read: &R)
+    -> (out: Result<ReleaseValues, E>)
+    where R: Fn(&'static str) -> Result<String, E>,
+    requires release_environment_ready(keys, *read),
     ensures match out {
-        Err(e) => release_environment_error(keys, read, e),
-        Ok(values) => release_environment_values(keys, read, values),
+        Err(e) => release_environment_error(keys, *read, e),
+        Ok(values) => release_environment_values(keys, *read, values),
     },
 {
     let reply = read(keys.0);
@@ -361,7 +361,7 @@ pub(crate) fn publish_from_environment<'a, R, P>(names: &'a [String], read: R, p
         || exists|values: ReleaseValues| #[trigger] release_environment_values(release_keys(true), read, values)
             && publish.ensures((values.0, values.1, values.2, names), out),
 {
-    let values = read_release_environment(release_environment_keys(true), read)?;
+    let values = read_release_environment(release_environment_keys(true), &read)?;
     assert(release_environment_values(release_keys(true), read, values));
     publish(values.0, values.1, values.2, names)
 }
@@ -398,7 +398,7 @@ pub(crate) fn self_release_from_environment<R, S, P>(
             },
 {
     let publishing = super::same_text(operation, "publish-self-release");
-    let values = read_release_environment(release_environment_keys(publishing), read)?;
+    let values = read_release_environment(release_environment_keys(publishing), &read)?;
     assert(release_environment_values(release_keys(publishing), read, values));
     if publishing {
         publish(values.0, values.1, values.2)
@@ -570,6 +570,89 @@ pub fn script_path_status(bash3: bool, directory: bool, ordinary_status: i32) ->
     if directory { 126 } else if bash3 { 1 } else { ordinary_status }
 }
 
+/// Carry the same command session and executable from compilation through
+/// exercise to copy. The target is only required after a successful compile.
+pub(crate) fn cargo_steps<C,P:Copy,B,X,W>(session:C, manifest:P, executable:Option<P>, artifact:P,
+    compile:B, exercise:X, copy:W) -> (out:Result<i32,TemplateFailure>)
+    where B:FnOnce(C,P)->Result<(C,i32),TemplateFailure>, X:FnOnce(C,P)->Result<(C,i32),TemplateFailure>,
+        W:FnOnce(C,P,P)->Result<i32,TemplateFailure>,
+    requires compile.requires((session,manifest)),
+        forall|c:C,program:P| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
+            && executable == Some(program) ==> exercise.requires((c,program)),
+        forall|c:C,d:C,program:P| #[trigger] compile.ensures((session,manifest),Ok((c,0i32)))
+            && executable == Some(program) && #[trigger] exercise.ensures((c,program),Ok((d,0i32)))
+            ==> copy.requires((d,program,artifact)),
+    ensures (out matches Err(e) && compile.ensures((session,manifest),Err(e)))
+        || exists|c:C,code:i32| #[trigger] compile.ensures((session,manifest),Ok((c,code))) && (
+            if code != 0 { out == Ok(code) }
+            else { match executable {
+                None => out matches Err((1,e)) && e@ == "CARGO_TARGET_DIR: unbound variable"@,
+                Some(program) => (out matches Err(e) && exercise.ensures((c,program),Err(e)))
+                    || exists|d:C,status:i32| #[trigger] exercise.ensures((c,program),Ok((d,status))) &&
+                        if status != 0 { out == Ok(status) } else { copy.ensures((d,program,artifact),out) },
+            }}),
+{
+    let (session,status) = compile(session,manifest)?;
+    if let CargoStep::Finished(code) = after_cargo_step(CargoStep::Compile,status) { return Ok(code); }
+    let Some(program) = executable else { return Err((1,"CARGO_TARGET_DIR: unbound variable".to_string())); };
+    let (session,status) = exercise(session,program)?;
+    if let CargoStep::Finished(code) = after_cargo_step(CargoStep::Exercise,status) { return Ok(code); }
+    copy(session,program,artifact)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ScriptReason { Directory, Bash3Directory, MissingCommand, Native }
+
+/// Only an explicit exercise path may query the filesystem to distinguish
+/// a directory from the original native launch error.
+pub(crate) fn script_launch_failure<D:FnOnce()->bool>(step:CargoStep, missing:bool, bash3:bool, is_dir:D)
+    -> (out:(u8,i32,ScriptReason))
+    requires step is Exercise ==> is_dir.requires(()),
+    ensures exists|directory:bool| (if step is Exercise { is_dir.ensures((),directory) } else { !directory })
+        && out.0 == match step { CargoStep::Compile => 5u8, CargoStep::Exercise => 6u8, CargoStep::Copy => 7u8, _ => 0u8 }
+        && out.1 == match step {
+            CargoStep::Finished(code) => code,
+            CargoStep::Exercise => if directory { 126i32 } else if bash3 { 1i32 } else if missing { 127i32 } else { 126i32 },
+            _ => if missing { 127i32 } else { 126i32 },
+        }
+        && out.2 == if directory && bash3 { ScriptReason::Bash3Directory }
+            else if directory { ScriptReason::Directory }
+            else if missing && (step is Compile || step is Copy) { ScriptReason::MissingCommand }
+            else { ScriptReason::Native },
+{
+    let (line, missing_command, ordinary) = script_spawn_error(step,missing);
+    let directory = matches!(step,CargoStep::Exercise) && is_dir();
+    let status = if matches!(step,CargoStep::Exercise) { script_path_status(bash3,directory,ordinary) } else { ordinary };
+    let reason = if directory && bash3 { ScriptReason::Bash3Directory }
+        else if directory { ScriptReason::Directory }
+        else if missing_command { ScriptReason::MissingCommand }
+        else { ScriptReason::Native };
+    (line,status,reason)
+}
+
+/// Read the target only for an admitted five-argument invocation, retaining
+/// each OS operand and the original Bash mode.
+pub(crate) fn script_invocation<'a,P,T,R,D>(args:&'a [P], bash3:bool, read:R, dispatch:D)
+    -> (out:Result<i32,String>)
+    where R:FnOnce()->Option<T>, D:FnOnce([&'a P;5],Option<T>,bool)->i32,
+    requires args.len() == 5 ==> read.requires(()),
+        forall|target:Option<T>| args.len() == 5 && #[trigger] read.ensures((),target)
+            ==> dispatch.requires(([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3)),
+    ensures if args.len() == 5 {
+        exists|target:Option<T>,code:i32| #[trigger] read.ensures((),target)
+            && #[trigger] dispatch.ensures(([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3),code)
+            && out == Ok(code)
+    } else {
+        out matches Err(e) && e@ == "expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION"@
+    },
+{
+    if args.len() != 5 {
+        return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".to_string());
+    }
+    let target = read();
+    Ok(dispatch([&args[0],&args[1],&args[2],&args[3],&args[4]],target,bash3))
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
 pub struct Receipt<'a> { pub id: &'a str, pub archive: &'a str, pub file: &'a str, pub run: &'a str, pub attempt: &'a str }
 
@@ -578,11 +661,137 @@ pub fn receipt_fields<'a>(id: &'a str, archive: &'a str, file: &'a str, run: &'a
 {
     Receipt { id, archive, file, run, attempt }
 }
+
+pub(crate) type TemplateFailure = (i32, String);
+
+pub(crate) open spec fn output_keys() -> ReleaseKeys { ("GITHUB_OUTPUT", "OUTPUT_KEY", "ARTIFACT_ID") }
+pub(crate) open spec fn artifact_keys() -> ReleaseKeys { ("ARCHIVE_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT") }
+
+/// Each workflow entry gets only its original inputs. Resolving a missing
+/// optional Cargo target belongs to the build, after its compile succeeds.
+pub(crate) fn run_template<F,T,S,B,R>(operation:&str, read:F, target:T, bind:S, build:B, record:R)
+    -> (out:Result<i32,TemplateFailure>)
+    where F:Fn(&'static str)->Result<String,TemplateFailure>, T:FnOnce()->Option<String>,
+        S:FnOnce(String)->i32, B:FnOnce(String,String,Option<String>)->Result<i32,TemplateFailure>,
+        R:FnOnce(String,String,ReleaseValues,ReleaseValues)->Result<(),TemplateFailure>,
+    requires
+        if operation@ == "bind-template-source"@ { read.requires(("SOURCE_SHA",)) }
+        else { read.requires(("RUNNER_TEMP",)) },
+        forall|sha:String| operation@ == "bind-template-source"@ && #[trigger] read.ensures(("SOURCE_SHA",),Ok(sha))
+            ==> bind.requires((sha,)),
+        forall|temp:String| operation@ != "bind-template-source"@ && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp))
+            ==> read.requires(("PLATFORM",)),
+        forall|temp:String,platform:String| operation@ == "build-template-binary"@
+            && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && #[trigger] read.ensures(("PLATFORM",),Ok(platform))
+            ==> target.requires(()),
+        forall|temp:String,platform:String,cargo:Option<String>| operation@ == "build-template-binary"@
+            && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && #[trigger] read.ensures(("PLATFORM",),Ok(platform))
+            && #[trigger] target.ensures((),cargo) ==> build.requires((temp,platform,cargo)),
+        forall|temp:String,platform:String| operation@ != "bind-template-source"@ && operation@ != "build-template-binary"@
+            && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && #[trigger] read.ensures(("PLATFORM",),Ok(platform))
+            ==> release_environment_ready(output_keys(),read),
+        forall|temp:String,platform:String,dest:ReleaseValues| operation@ != "bind-template-source"@ && operation@ != "build-template-binary"@
+            && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && #[trigger] read.ensures(("PLATFORM",),Ok(platform))
+            && #[trigger] release_environment_values(output_keys(),read,dest) ==> release_environment_ready(artifact_keys(),read),
+        forall|temp:String,platform:String,dest:ReleaseValues,artifact:ReleaseValues|
+            operation@ != "bind-template-source"@ && operation@ != "build-template-binary"@
+            && #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && #[trigger] read.ensures(("PLATFORM",),Ok(platform))
+            && #[trigger] release_environment_values(output_keys(),read,dest)
+            && #[trigger] release_environment_values(artifact_keys(),read,artifact) ==> record.requires((temp,platform,dest,artifact)),
+    ensures if operation@ == "bind-template-source"@ {
+        (out matches Err(e) && read.ensures(("SOURCE_SHA",),Err(e)))
+        || exists|sha:String| #[trigger] read.ensures(("SOURCE_SHA",),Ok(sha))
+            && (out matches Ok(code) && bind.ensures((sha,),code))
+    } else {
+        (out matches Err(e) && read.ensures(("RUNNER_TEMP",),Err(e)))
+        || exists|temp:String| #[trigger] read.ensures(("RUNNER_TEMP",),Ok(temp)) && (
+            (out matches Err(e) && read.ensures(("PLATFORM",),Err(e)))
+            || exists|platform:String| #[trigger] read.ensures(("PLATFORM",),Ok(platform)) &&
+                if operation@ == "build-template-binary"@ {
+                    exists|cargo:Option<String>| #[trigger] target.ensures((),cargo)
+                        && build.ensures((temp,platform,cargo),out)
+                } else {
+                    (out matches Err(e) && release_environment_error(output_keys(),read,e))
+                    || exists|dest:ReleaseValues| #[trigger] release_environment_values(output_keys(),read,dest) && (
+                        (out matches Err(e) && release_environment_error(artifact_keys(),read,e))
+                        || exists|artifact:ReleaseValues| #[trigger] release_environment_values(artifact_keys(),read,artifact)
+                            && match out {
+                                Ok(code) => code == 0 && record.ensures((temp,platform,dest,artifact),Ok(())),
+                                Err(e) => record.ensures((temp,platform,dest,artifact),Err(e)),
+                            })
+                })
+    },
+{
+    if super::same_text(operation,"bind-template-source") {
+        let sha = read("SOURCE_SHA")?;
+        return Ok(bind(sha));
+    }
+    let temp = read("RUNNER_TEMP")?;
+    let platform = read("PLATFORM")?;
+    if super::same_text(operation,"build-template-binary") {
+        let cargo = target();
+        return build(temp,platform,cargo);
+    }
+    let dest = read_release_environment(("GITHUB_OUTPUT","OUTPUT_KEY","ARTIFACT_ID"),&read)?;
+    let artifact = read_release_environment(("ARCHIVE_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT"),&read)?;
+    record(temp,platform,dest,artifact)?;
+    Ok(0)
+}
+
+/// Bind the measured file to the producer. The append handle is opened only
+/// after both the measurement and JSON encoding succeed.
+pub(crate) fn record_artifact<P,H,F,M,E,O,W>(output:P, platform:&str, producer:[&str;5],
+    binary:F, measure:M, encode:E, open:O, write:W) -> (out:Result<(),TemplateFailure>)
+    where F:FnOnce()->Result<String,TemplateFailure>, M:FnOnce(String)->Result<String,TemplateFailure>,
+        E:FnOnce(&str,&str,&String,&str,&str)->Result<String,TemplateFailure>, O:FnOnce(P)->Result<H,TemplateFailure>,
+        W:FnOnce(H,&str,String)->Result<(),TemplateFailure>,
+    requires binary.requires(()),
+        forall|b:String,name:String| #[trigger] binary.ensures((),Ok(b)) && #[trigger] name@ == b@ + "-"@ + platform@
+            ==> measure.requires((name,)),
+        forall|b:String,name:String,digest:String| #[trigger] binary.ensures((),Ok(b)) && name@ == b@ + "-"@ + platform@
+            && #[trigger] measure.ensures((name,),Ok(digest))
+            ==> encode.requires((producer[1],producer[2],&digest,producer[3],producer[4])),
+        forall|b:String,name:String,digest:String,json:String| #[trigger] binary.ensures((),Ok(b)) && name@ == b@ + "-"@ + platform@
+            && #[trigger] measure.ensures((name,),Ok(digest))
+            && #[trigger] encode.ensures((producer[1],producer[2],&digest,producer[3],producer[4]),Ok(json))
+            ==> open.requires((output,)),
+        forall|b:String,name:String,digest:String,json:String,h:H| #[trigger] binary.ensures((),Ok(b)) && name@ == b@ + "-"@ + platform@
+            && #[trigger] measure.ensures((name,),Ok(digest))
+            && #[trigger] encode.ensures((producer[1],producer[2],&digest,producer[3],producer[4]),Ok(json))
+            && #[trigger] open.ensures((output,),Ok(h)) ==> write.requires((h,producer[0],json)),
+    ensures (out is Err && binary.ensures((),Err(out->Err_0)))
+        || exists|b:String,name:String| #[trigger] binary.ensures((),Ok(b)) && #[trigger] name@ == b@ + "-"@ + platform@ && (
+            (out is Err && measure.ensures((name,),Err(out->Err_0)))
+            || exists|digest:String| #[trigger] measure.ensures((name,),Ok(digest)) && (
+                (out is Err && encode.ensures((producer[1],producer[2],&digest,producer[3],producer[4]),Err(out->Err_0)))
+                || exists|json:String| #[trigger] encode.ensures((producer[1],producer[2],&digest,producer[3],producer[4]),Ok(json)) && (
+                    (out is Err && open.ensures((output,),Err(out->Err_0)))
+                    || exists|h:H| #[trigger] open.ensures((output,),Ok(h)) && write.ensures((h,producer[0],json),out)))),
+{
+    let b = binary()?;
+    let name = super::native_delivery::package_name(b.as_str(),platform);
+    let digest = measure(name)?;
+    let json = encode(producer[1],producer[2],&digest,producer[3],producer[4])?;
+    let handle = open(output)?;
+    write(handle,producer[0],json)
+}
+
+pub(crate) fn template_completion(result:Result<i32,TemplateFailure>) -> (out:(i32,Option<String>))
+    ensures out == match result {
+        Ok(code) => (code,None),
+        Err((code,message)) => (code,if message@.len() == 0 { None } else { Some(message) }),
+    },
+{
+    match result {
+        Ok(code) => (code,None),
+        Err((code,message)) => (code,if message.is_empty() { None } else { Some(message) }),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
-    use super::{CargoStep, after_cargo_step};
+    use super::{CargoStep, ScriptReason};
     use crate::{codec, files};
     use serde_json::Value;
     use std::{
@@ -840,7 +1049,7 @@ pub mod host {
         result
     }
 
-    // verus-boundary 416d3a897c1d008bc093ce4b57b440feccfda674a407507842326c3586bec714 Invoke the configured Cargo or shell process with platform-specific arguments.
+    // verus-boundary 5d9ce80457292edf51ff515d36ceef9744093e787356521bf6ddb14c9f2a9606 Invoke the configured Cargo or shell process with platform-specific arguments.
     fn cargo_build(
         manifest: &OsStr,
         binary: &OsStr,
@@ -850,11 +1059,6 @@ pub mod host {
         mut command: impl FnMut(CargoStep, &OsStr, &[&OsStr]) -> Result<i32, (i32, String)>,
     ) -> Result<i32, (i32, String)> {
         let executable = target.map(|target| joined(&[target, OsStr::new("/release/"), binary]));
-        let exercised = || {
-            executable
-                .as_deref()
-                .ok_or_else(|| (1, "CARGO_TARGET_DIR: unbound variable".into()))
-        };
         let artifact = joined(&[
             destination,
             OsStr::new("/"),
@@ -862,11 +1066,14 @@ pub mod host {
             OsStr::new("-"),
             platform,
         ]);
-        let mut step = CargoStep::Compile;
-        loop {
-            let status = match step {
-                CargoStep::Compile => command(
-                    step,
+        super::cargo_steps(
+            &mut command,
+            manifest,
+            executable.as_deref(),
+            artifact.as_os_str(),
+            |command, manifest| {
+                let code = command(
+                    CargoStep::Compile,
                     OsStr::new("cargo"),
                     &[
                         OsStr::new("build"),
@@ -875,13 +1082,17 @@ pub mod host {
                         OsStr::new("--manifest-path"),
                         manifest,
                     ],
-                )?,
-                CargoStep::Exercise => command(step, exercised()?, &[OsStr::new("--help")])?,
-                CargoStep::Copy => command(step, OsStr::new("cp"), &[exercised()?, &artifact])?,
-                CargoStep::Finished(status) => return Ok(status),
-            };
-            step = after_cargo_step(step, status);
-        }
+                )?;
+                Ok((command, code))
+            },
+            |command, program| {
+                let code = command(CargoStep::Exercise, program, &[OsStr::new("--help")])?;
+                Ok((command, code))
+            },
+            |command, program, output| {
+                command(CargoStep::Copy, OsStr::new("cp"), &[program, output])
+            },
+        )
     }
 
     // verus-boundary dd28f9846ee7a6c824fea159a685660760c8549da2a2487d2637db6744cb8d05 Invoke the configured Cargo or shell process with platform-specific arguments.
@@ -908,7 +1119,7 @@ pub mod host {
         )
     }
 
-    // verus-boundary 49701c3c2588910f505dc88b1d17357ffeb7871d1610b2ec32eca63f47261085 Invoke the configured Cargo or shell process with platform-specific arguments.
+    // verus-boundary 3bb07895946c4a4a7cc3c9ae760368bbbb5a745bdc208335941885936126a6ea Invoke the configured Cargo or shell process with platform-specific arguments.
     pub fn script_build_for_bash(
         launcher: &OsStr,
         manifest: &OsStr,
@@ -930,27 +1141,22 @@ pub mod host {
             |step, program, argv| {
                 invoke(program, argv).or_else(|error| {
                     let missing = error.kind() == io::ErrorKind::NotFound;
-                    let (line, missing_command, status) = super::script_spawn_error(step, missing);
-                    let path = matches!(step, CargoStep::Exercise);
-                    let directory = path && Path::new(program).is_dir();
-                    let status = if path {
-                        super::script_path_status(bash3, directory, status)
-                    } else {
-                        status
-                    };
-                    let reason = if directory && bash3 {
-                        "is a directory".to_owned()
-                    } else if directory {
-                        "Is a directory".to_owned()
-                    } else if missing_command {
-                        "command not found".to_owned()
-                    } else {
-                        let message = error.to_string();
-                        match error.raw_os_error() {
-                            Some(code) => message
-                                .trim_end_matches(&format!(" (os error {code})"))
-                                .to_owned(),
-                            None => message,
+                    let (line, status, reason) =
+                        super::script_launch_failure(step, missing, bash3, || {
+                            Path::new(program).is_dir()
+                        });
+                    let reason = match reason {
+                        ScriptReason::Bash3Directory => "is a directory".to_owned(),
+                        ScriptReason::Directory => "Is a directory".to_owned(),
+                        ScriptReason::MissingCommand => "command not found".to_owned(),
+                        ScriptReason::Native => {
+                            let message = error.to_string();
+                            match error.raw_os_error() {
+                                Some(code) => message
+                                    .trim_end_matches(&format!(" (os error {code})"))
+                                    .to_owned(),
+                                None => message,
+                            }
                         }
                     };
                     let _ = stderr.write_all(launcher.as_bytes());
@@ -973,27 +1179,29 @@ pub mod host {
         run_script_for_bash(args, false)
     }
 
-    // verus-boundary ff70cd2664614c07a199884cd19438400ab98488a025d23a49b807e34c22965c Bind template arguments and the host command implementation.
+    // verus-boundary 34d06e28e88cae639732983cbc575a0070e974046f2bbe9359524765f9246aa5 Bind template arguments and the host command implementation.
     pub fn run_script_for_bash(args: &[OsString], bash3: bool) -> Result<i32, String> {
-        let [launcher, manifest, binary, platform, destination] = args else {
-            return Err("expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION".into());
-        };
-        Ok(script_build_for_bash(
-            launcher,
-            manifest,
-            binary,
-            platform,
-            destination,
-            env::var_os("CARGO_TARGET_DIR").as_deref(),
+        super::script_invocation(
+            args,
             bash3,
-            &mut |program, argv| {
-                let status = Command::new(program).args(argv).status()?;
-                Ok(status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+            || env::var_os("CARGO_TARGET_DIR"),
+            |[launcher, manifest, binary, platform, destination], target, bash3| {
+                script_build_for_bash(
+                    launcher,
+                    manifest,
+                    binary,
+                    platform,
+                    destination,
+                    target.as_deref(),
+                    bash3,
+                    &mut |program, argv| {
+                        let status = Command::new(program).args(argv).status()?;
+                        Ok(super::build_status(status.code(), status.signal()))
+                    },
+                    &mut io::stderr().lock(),
+                )
             },
-            &mut io::stderr().lock(),
-        ))
+        )
     }
 
     // verus-boundary a5929919e0d60591226cefff07a6128856efe636d54eb04027806aee37e76552 Decode build configuration and invoke the program chosen by builder.
@@ -1059,73 +1267,88 @@ pub mod host {
         pub attempt: &'a str,
     }
 
-    // verus-boundary 265048db2ab03d16421e63796c1464178ae0b3014c697428e26ac45bb029e703 Serialize the original template build result.
+    // verus-boundary e7f53912050fd2e0cc84dd7c6c5e37e1e4c8e57f30f80c40b334e48dfa250b79 Supply the real config field, artifact digest, JSON encoder and output appender to record_artifact.
     pub fn receipt(
         config: &Path,
         dist: &Path,
         output: &Path,
         producer: Producer<'_>,
     ) -> Result<(), (i32, String)> {
-        let binary = field(&read_config(config)?, "binary")?;
-        let (file, _) = files::file_identity(&dist.join(format!("{binary}-{}", producer.platform)))
-            .map_err(|e| (1, e))?;
-        let row = super::receipt_fields(
-            producer.id,
-            producer.archive,
-            &file,
-            producer.run,
-            producer.attempt,
-        );
-        let json = serde_json::to_string(&row).map_err(|e| (1, e.to_string()))?;
-        let mut output = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(output)
-            .map_err(|e| (1, e.to_string()))?;
-        writeln!(output, "{}={json}", producer.key).map_err(|e| (1, e.to_string()))
+        super::record_artifact(
+            output,
+            producer.platform,
+            [
+                producer.key,
+                producer.id,
+                producer.archive,
+                producer.run,
+                producer.attempt,
+            ],
+            || field(&read_config(config)?, "binary"),
+            |name| {
+                files::file_identity(&dist.join(name))
+                    .map(|(digest, _)| digest)
+                    .map_err(|e| (1, e))
+            },
+            |id, archive, digest, run, attempt| {
+                serde_json::to_string(&super::receipt_fields(id, archive, digest, run, attempt))
+                    .map_err(|e| (1, e.to_string()))
+            },
+            |output| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(output)
+                    .map_err(|e| (1, e.to_string()))
+            },
+            |mut output, key, json| {
+                writeln!(output, "{key}={json}").map_err(|e| (1, e.to_string()))
+            },
+        )
     }
 
-    // verus-boundary 268c0d18500a8006ce4291c6fdf918506202a9d3f7256b77b1a37391abbc60e8 Read template inputs and write the resulting build receipt.
+    // verus-boundary b6a6e99897b39064d65951c9858429b54a83d959a1597ae0bbafb3976d63a7c6 Supply the template environment and real bind, build and artifact receipt handlers to run_template.
     fn run_inner(operation: &str) -> Result<i32, (i32, String)> {
         let env = |name: &str| env::var(name).map_err(|_| (1, format!("{name}: unbound variable")));
-        if operation == "bind-template-source" {
-            return Ok(bind(&env("SOURCE_SHA")?, &mut invoke));
-        }
-        let dist = Path::new(&env("RUNNER_TEMP")?).join("dist");
         let config = Path::new(".chrono-harness/release.json");
-        let platform = env("PLATFORM")?;
-        if operation == "build-template-binary" {
-            return build(
-                config,
-                &dist,
-                &platform,
-                env::var("CARGO_TARGET_DIR").ok().as_deref(),
-                &mut invoke,
-            );
-        }
-        receipt(
-            config,
-            &dist,
-            Path::new(&env("GITHUB_OUTPUT")?),
-            Producer {
-                platform: &platform,
-                key: &env("OUTPUT_KEY")?,
-                id: &env("ARTIFACT_ID")?,
-                archive: &env("ARCHIVE_SHA")?,
-                run: &env("GITHUB_RUN_ID")?,
-                attempt: &env("GITHUB_RUN_ATTEMPT")?,
+        super::run_template(
+            operation,
+            env,
+            || env::var("CARGO_TARGET_DIR").ok(),
+            |sha| bind(&sha, &mut invoke),
+            |temp, platform, target| {
+                build(
+                    config,
+                    &Path::new(&temp).join("dist"),
+                    &platform,
+                    target.as_deref(),
+                    &mut invoke,
+                )
             },
-        )?;
-        Ok(0)
+            |temp, platform, (output, key, id), (archive, run, attempt)| {
+                receipt(
+                    config,
+                    &Path::new(&temp).join("dist"),
+                    Path::new(&output),
+                    Producer {
+                        platform: &platform,
+                        key: &key,
+                        id: &id,
+                        archive: &archive,
+                        run: &run,
+                        attempt: &attempt,
+                    },
+                )
+            },
+        )
     }
 
-    // verus-boundary f53cc8a2c9f6349eca1e0f79fcab26a02ab5c37505a46e6ccf5def3c88b1e659 Bind template arguments and the host command implementation.
+    // verus-boundary 7dcee9a5393258761135e65003bc993ebf2ec2358fc7a9bcf014dedfa2100a3e Emit only the diagnostic selected by template_completion and return the original status.
     pub fn run(operation: &str) -> i32 {
-        run_inner(operation).unwrap_or_else(|(code, message)| {
-            if !message.is_empty() {
-                eprintln!("{message}");
-            }
-            code
-        })
+        let (code, message) = super::template_completion(run_inner(operation));
+        if let Some(message) = message {
+            eprintln!("{message}");
+        }
+        code
     }
 }

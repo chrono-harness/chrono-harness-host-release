@@ -9109,4 +9109,116 @@ fn promotion_reads_the_declared_workflow_and_binds_the_selected_input(fault:u8) 
     else if fault == 4 { assert(result matches Err(e) && e@ == "E_RELEASE_PROMOTION: required original preview run or artifact is unavailable"@); }
     else { assert(result == Ok(27u8)); }
 }
+
+fn template_binding_and_build_read_disjoint_inputs() {
+    use policy::template_build::{TemplateFailure,run_template};
+    let bind = run_template("bind-template-source",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>) requires key == "SOURCE_SHA"
+            ensures r matches Ok(sha) && sha@ == "pinned"@ { Ok("pinned".to_string()) },
+        || -> (r:Option<String>) requires false { None },
+        |sha:String| -> (r:i32) requires sha@ == "pinned"@ ensures r == 37 { 37 },
+        |_:String,_:String,_:Option<String>| -> (r:Result<i32,TemplateFailure>) requires false { Ok(0) },
+        |_:String,_:String,_:(String,String,String),_:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires false { Ok(()) });
+    assert(bind == Ok(37i32));
+    let build = run_template("build-template-binary",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>) requires key == "RUNNER_TEMP" || key == "PLATFORM"
+            ensures r matches Ok(value) && value@ == if key == "RUNNER_TEMP" { "runner"@ } else { "platform"@ }
+        { if str::eq(key,"RUNNER_TEMP") { Ok("runner".to_string()) } else { Ok("platform".to_string()) } },
+        || -> (r:Option<String>) ensures r matches Some(path) && path@ == "target"@ { Some("target".to_string()) },
+        |_:String| -> (r:i32) requires false { 0 },
+        |temp:String,platform:String,path:Option<String>| -> (r:Result<i32,TemplateFailure>)
+            requires temp@ == "runner"@, platform@ == "platform"@, path matches Some(p) && p@ == "target"@
+            ensures r == Ok(17i32) { Ok(17) },
+        |_:String,_:String,_:(String,String,String),_:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires false { Ok(()) });
+    assert(build == Ok(17i32));
+}
+
+fn template_receipt_reads_the_output_and_original_lineage_in_order(missing:bool) {
+    use policy::template_build::{TemplateFailure,run_template};
+    let recorded = run_template("record-template-artifact",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>)
+            requires key == "RUNNER_TEMP" || key == "PLATFORM" || key == "GITHUB_OUTPUT" || key == "OUTPUT_KEY"
+                || key == "ARTIFACT_ID" || key == "ARCHIVE_SHA" || (!missing && (key == "GITHUB_RUN_ID" || key == "GITHUB_RUN_ATTEMPT")),
+            ensures if missing && key == "ARCHIVE_SHA" { r matches Err((1,e)) && e@ == "archive missing"@ }
+                else { r matches Ok(value) && value@ == key@ },
+        { if missing && str::eq(key,"ARCHIVE_SHA") { Err((1,"archive missing".to_string())) } else { Ok(key.to_string()) } },
+        || -> (r:Option<String>) requires false { None },
+        |_:String| -> (r:i32) requires false { 0 },
+        |_:String,_:String,_:Option<String>| -> (r:Result<i32,TemplateFailure>) requires false { Ok(0) },
+        |temp:String,platform:String,d:(String,String,String),a:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires !missing, temp@ == "RUNNER_TEMP"@, platform@ == "PLATFORM"@,
+                d.0@ == "GITHUB_OUTPUT"@, d.1@ == "OUTPUT_KEY"@, d.2@ == "ARTIFACT_ID"@,
+                a.0@ == "ARCHIVE_SHA"@, a.1@ == "GITHUB_RUN_ID"@, a.2@ == "GITHUB_RUN_ATTEMPT"@
+            ensures r == Ok(()) { Ok(()) });
+    if missing { assert(recorded matches Err((1,e)) && e@ == "archive missing"@); }
+    else { assert(recorded == Ok(0i32)); }
+}
+
+fn template_receipt_fails_before_open_and_appends_the_measured_file(fault:u8) {
+    use policy::template_build::{TemplateFailure,record_artifact};
+    let receipt = record_artifact(13u8,"linux",["key","id","archive","run","try"],
+        || -> (r:Result<String,TemplateFailure>) ensures r matches Ok(binary) && binary@ == "tool"@ { Ok("tool".to_string()) },
+        |name:String| -> (r:Result<String,TemplateFailure>) requires name@ == "tool"@ + "-"@ + "linux"@
+            ensures if fault == 0 { r matches Err((1,e)) && e@ == "digest"@ } else { r matches Ok(digest) && digest@ == "file"@ }
+        { if fault == 0 { Err((1,"digest".to_string())) } else { Ok("file".to_string()) } },
+        |id:&str,archive:&str,digest:&String,run:&str,attempt:&str| -> (r:Result<String,TemplateFailure>)
+            requires fault != 0, id@ == "id"@, archive@ == "archive"@, digest@ == "file"@, run@ == "run"@, attempt@ == "try"@
+            ensures if fault == 1 { r matches Err((1,e)) && e@ == "encoding"@ } else { r matches Ok(json) && json@ == "json"@ }
+        { if fault == 1 { Err((1,"encoding".to_string())) } else { Ok("json".to_string()) } },
+        |output:u8| -> (r:Result<u8,TemplateFailure>) requires fault > 1, output == 13
+            ensures if fault == 2 { r matches Err((1,e)) && e@ == "open"@ } else { r == Ok(31u8) }
+        { if fault == 2 { Err((1,"open".to_string())) } else { Ok(31) } },
+        |handle:u8,key:&str,json:String| -> (r:Result<(),TemplateFailure>)
+            requires fault > 2, handle == 31, key@ == "key"@, json@ == "json"@
+            ensures r == Ok(()) { Ok(()) });
+    if fault == 0 { assert(receipt matches Err((1,e)) && e@ == "digest"@); }
+    else if fault == 1 { assert(receipt matches Err((1,e)) && e@ == "encoding"@); }
+    else if fault == 2 { assert(receipt matches Err((1,e)) && e@ == "open"@); }
+    else { assert(receipt == Ok(())); }
+}
+
+fn cargo_script_keeps_the_first_child_status_and_exercises_before_copy(fault:u8) {
+    use policy::template_build::{TemplateFailure,cargo_steps};
+    let binary = if fault == 1 { None } else { Some("binary") };
+    let result = cargo_steps(10u8,"manifest",binary,"asset",
+        |session:u8,manifest:&str| -> (r:Result<(u8,i32),TemplateFailure>)
+            requires session == 10, manifest == "manifest" ensures r == Ok((11u8,if fault == 0 { 47i32 } else { 0i32 }))
+        { Ok((11,if fault == 0 { 47 } else { 0 })) },
+        |session:u8,program:&str| -> (r:Result<(u8,i32),TemplateFailure>)
+            requires fault > 1, session == 11, program == "binary"
+            ensures r == Ok((19u8,if fault == 2 { 53i32 } else { 0i32 }))
+        { Ok((19,if fault == 2 { 53 } else { 0 })) },
+        |session:u8,program:&str,asset:&str| -> (r:Result<i32,TemplateFailure>)
+            requires fault > 2, session == 19, program == "binary", asset == "asset"
+            ensures r == Ok(59i32) { Ok(59) });
+    if fault == 0 { assert(result == Ok(47i32)); }
+    else if fault == 1 { assert(result matches Err((1,e)) && e@ == "CARGO_TARGET_DIR: unbound variable"@); }
+    else if fault == 2 { assert(result == Ok(53i32)); }
+    else { assert(result == Ok(59i32)); }
+}
+
+fn script_dispatch_and_template_completion_keep_the_original_status() {
+    use policy::template_build::{CargoStep,ScriptReason,script_invocation,script_launch_failure,template_completion};
+    let short = script_invocation(&[1u8,2],false,
+        || -> (r:Option<u8>) requires false { None },
+        |_: [&u8;5],_:Option<u8>,_:bool| -> (r:i32) requires false { 0 });
+    assert(short is Err);
+    let valid = script_invocation(&[2u8,3,4,5,6],true,
+        || -> (r:Option<u8>) ensures r == Some(7u8) { Some(7) },
+        |values:[&u8;5],target:Option<u8>,bash3:bool| -> (r:i32)
+            requires *values[0] == 2, *values[1] == 3, *values[2] == 4, *values[3] == 5, *values[4] == 6,
+                target == Some(7u8), bash3,
+            ensures r == 17 { 17 });
+    assert(valid == Ok(17i32));
+    let compile = script_launch_failure(CargoStep::Compile,true,false,|| -> (r:bool) requires false { false });
+    let exercise = script_launch_failure(CargoStep::Exercise,false,true,|| -> (r:bool) ensures r { true });
+    assert(compile == (5u8,127i32,ScriptReason::MissingCommand));
+    assert(exercise == (6u8,126i32,ScriptReason::Bash3Directory));
+    let silent = template_completion(Err((5,String::new())));
+    let diagnosed = template_completion(Err((1,"original".to_string())));
+    assert(silent == (5i32,None));
+    assert(diagnosed.0 == 1 && (diagnosed.1 matches Some(e) && e@ == "original"@));
+}
 }

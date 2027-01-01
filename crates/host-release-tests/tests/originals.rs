@@ -13693,6 +13693,84 @@ fn binary_template_binds_only_the_requested_ancestor_and_preserves_failures() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn template_binary_cli_reads_only_the_selected_environment_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("runner")).unwrap();
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/release.json"), br#"{"build":"build-probe","binary":"tool"}"#).unwrap();
+    let output = root.join("workflow-out");
+    fs::write(&output, b"prior=value\n").unwrap();
+    let vars = [
+        ("RUNNER_TEMP", "runner"), ("PLATFORM", "linux"), ("GITHUB_OUTPUT", "workflow-out"),
+        ("OUTPUT_KEY", "build_artifact"), ("ARTIFACT_ID", "31"), ("ARCHIVE_SHA", "archive-original"),
+        ("GITHUB_RUN_ID", "71"), ("GITHUB_RUN_ATTEMPT", "3"),
+    ];
+    for (command, key) in [("bind-template-source", "SOURCE_SHA"), ("build-template-binary", "RUNNER_TEMP")] {
+        let result = run_cli(&root, command, &[], b"", &[("PLATFORM", "unused")]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, format!("{key}: unbound variable\n").as_bytes());
+    }
+    for (index, (key, _)) in vars.iter().enumerate() {
+        let result = run_cli(&root, "record-template-artifact", &[], b"", &vars[..index]);
+        assert_eq!(result.status.code(), Some(1), "{key}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, format!("{key}: unbound variable\n").as_bytes());
+        assert_eq!(fs::read(&output).unwrap(), b"prior=value\n");
+        assert!(!root.join("runner/dist").exists());
+    }
+
+    mock(&root, "build-probe");
+    replies(&root, &[(&["linux", "runner/dist"], json!({"program":"build-probe","stdout":"built\n","stderr":"original\n","exit":37}))]);
+    let built = run_cli(&root, "build-template-binary", &[], b"", &vars[..2]);
+    assert_eq!(built.status.code(), Some(37), "{built:?}");
+    assert_eq!(built.stdout, b"built\n");
+    assert_eq!(built.stderr, b"original\n");
+    assert!(root.join("runner/dist").is_dir());
+    assert_eq!(fs::read(&output).unwrap(), b"prior=value\n");
+
+    let missing = run_cli(&root, "record-template-artifact", &[], b"", &vars);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stderr, format!("{}\n", std::io::Error::from_raw_os_error(2)).as_bytes());
+    assert_eq!(fs::read(&output).unwrap(), b"prior=value\n");
+    fs::write(root.join("runner/dist/tool-linux"), b"abc").unwrap();
+    let recorded = run_cli(&root, "record-template-artifact", &[], b"", &vars);
+    assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
+    assert!(recorded.stdout.is_empty() && recorded.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&output).unwrap(), concat!("prior=value\nbuild_artifact={\"id\":\"31\",\"archive\":\"archive-original\",",
+        "\"file\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"run\":\"71\",\"attempt\":\"3\"}\n"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_script_cli_validates_arity_then_keeps_the_first_build_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let short = run_cli(&root, "build-template-binary", &["--script", "launcher", "manifest"], b"", &[]);
+    assert_eq!(short.status.code(), Some(2));
+    assert!(short.stdout.is_empty());
+    assert_eq!(short.stderr, b"expected build-template-binary --script LAUNCHER MANIFEST BINARY PLATFORM DESTINATION\n");
+
+    mock(&root, "cargo");
+    let args = ["--script", "launcher", "manifest", "tool", "platform", "output"];
+    for (cargo, exit, stderr) in [
+        (17, 17, "original\n"),
+        (0, 1, "original\nlauncher: line 6: CARGO_TARGET_DIR: unbound variable\n"),
+    ] {
+        replies(&root, &[(&["build", "--release", "--locked", "--manifest-path", "manifest"],
+            json!({"program":"cargo","stdout":"compile\n","stderr":"original\n","exit":cargo}))]);
+        let result = run_cli(&root, "build-template-binary", &args, b"", &[]);
+        assert_eq!(result.status.code(), Some(exit), "{result:?}");
+        assert_eq!(result.stdout, b"compile\n");
+        assert_eq!(result.stderr, stderr.as_bytes());
+        assert!(!root.join("output").exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn binary_template_build_and_receipt_use_the_original_artifact() {
     use chrono_host_release::verified_recipe::template_build::host::{Producer, build, receipt};
     use std::fs;
