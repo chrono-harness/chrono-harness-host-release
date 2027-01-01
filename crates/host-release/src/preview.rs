@@ -1357,11 +1357,13 @@ pub(crate) open spec fn frontend_choices<'a,P:FrontendProfile,M:FrontendRegistry
 }
 
 pub(crate) open spec fn frontend_owner_keys<M:FrontendRegistry>(
-    registry:&M, ops:Seq<&M::Method>, n:int) -> Set<Seq<char>>
-    decreases n,
+    registry:&M, ops:Seq<&M::Method>) -> Set<Seq<char>>
+    decreases ops.len(),
 {
-    if n <= 0 || n > ops.len() { Set::empty() }
-    else { frontend_owner_keys(registry,ops,n-1).insert(registry.owner_at(ops[n-1])@) }
+    if ops.len() == 0 { Set::empty() }
+    else {
+        frontend_owner_keys(registry,ops.drop_last()).insert(registry.owner_at(ops.last())@)
+    }
 }
 
 /// Select only the names declared by the profile. Repeated names keep
@@ -1373,7 +1375,7 @@ pub(crate) fn select_frontend<'a,P:FrontendProfile,M:FrontendRegistry,S:Names>(
     ensures match frontend_choices(profile,registry) {
         Err(e) => out matches Err(error) && error@ == e,
         Ok(ops) => out matches Ok((bound,owners)) && bound@ == ops
-            && owners.keys() == frontend_owner_keys(registry,ops,ops.len() as int),
+            && owners.keys() == frontend_owner_keys(registry,ops),
     },
 {
     let Some(rows) = profile.operations() else {
@@ -1384,7 +1386,7 @@ pub(crate) fn select_frontend<'a,P:FrontendProfile,M:FrontendRegistry,S:Names>(
     while i < rows.len()
         invariant i <= rows.len(), operations.len() == i,
             frontend_prefix(profile,registry,rows@,i as int) == Ok(operations@),
-            owners.keys() == frontend_owner_keys(registry,operations@,i as int),
+            owners.keys() == frontend_owner_keys(registry,operations@),
         decreases rows.len()-i,
     {
         let Some(name) = profile.operation(&rows[i]) else {
@@ -1410,8 +1412,9 @@ pub(crate) fn select_frontend<'a,P:FrontendProfile,M:FrontendRegistry,S:Names>(
         operations.push(method);
         assert(operations@ =~= before.push(method));
         assert(frontend_prefix(profile,registry,rows@,i+1) == Ok(operations@));
-        assert(frontend_owner_keys(registry,operations@,i+1)
-            == frontend_owner_keys(registry,before,i as int).insert(owner@));
+        assert(operations@.drop_last() =~= before);
+        assert(frontend_owner_keys(registry,operations@)
+            == frontend_owner_keys(registry,before).insert(owner@));
         i += 1;
     }
     Ok((operations,owners))
@@ -1478,7 +1481,7 @@ pub(crate) fn snapshot_frontend<P,M,S,T,R,Q,K>(path:&str, seconds:u64, owners:S,
                                         && selected@ == ops
                                         && out matches Ok((value,selected_owners))
                                         && #[trigger] pack.ensures((&profile,&bound,selected),value)
-                                        && selected_owners.keys() == frontend_owner_keys(&methods,ops,ops.len() as int),
+                                        && selected_owners.keys() == frontend_owner_keys(&methods,ops),
                             }
                     ),
             },
@@ -1514,7 +1517,7 @@ pub(crate) open spec fn frontend_platform_prefix<'a,T,F>(platforms:&[(&'a str,&'
     where F:Fn(&'a str)->Result<T,String>,
 {
     &&& results.len() <= platforms.len()
-    &&& forall|j:int| 0 <= j < results.len() ==> #[trigger] results[j].0 == platforms[j].0
+    &&& forall|j:int| 0 <= j < results.len() ==> (#[trigger] results[j]).0 == platforms[j].0
         && read.ensures((platforms[j].1,),Ok(results[j].1))
 }
 
