@@ -8564,6 +8564,17 @@ impl policy::recipe::preview::Names for FrontendTestOwners {
         proof { frontend_test_key_membership(self.0@,key@); }
         false
     }
+
+    fn is_empty(&self) -> (empty:bool) {
+        let empty = self.0.len() == 0;
+        if empty {
+            assert(self.keys() =~= Set::empty());
+        } else {
+            proof { frontend_test_key_membership(self.0@,self.0@[0]@); }
+            assert(self.keys().contains(self.0@[0]@));
+        }
+        empty
+    }
 }
 
 fn preview_frontend_selects_only_named_methods_in_the_declared_order() {
@@ -8808,4 +8819,540 @@ proof fn repeated_preview_head_preserves_the_exact_history(
         policy::recipe::preview::stopped(link,Some(head),visited,prior,after,error),
     ensures after == prior, error@ == "repeated intermediate landing"@,
 {}
+
+fn preview_discovery_keeps_the_head_and_stops_at_the_fixed_tag() {
+    use policy::recipe::preview::{discover_prior,PriorStep,Names};
+    let mut seen = FrontendTestOwners(Vec::new());
+    proof { assert(seen.keys() =~= Set::empty()); }
+    let found = discover_prior(&mut seen,"landing",3u8,
+        |session:u8,head:&str| -> (out:Result<(u8,Option<u8>),String>)
+            requires session == 3, head@ == "landing"@
+            ensures out == Ok((5,Some(7)))
+        { Ok((5,Some(7))) },
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) });
+    assert(found matches Ok((5,PriorStep::Found(7))));
+    let repeated = discover_prior(&mut seen,"landing",0u8,
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) },
+        |_:u8,_:&str| -> (out:Result<(u8,Option<u8>),String>) requires false
+        { Ok((0,None)) });
+    assert(repeated matches Err(e) && e@ == "repeated intermediate landing"@);
+}
+
+fn preview_predecessor_keeps_the_first_marker_and_original_attempt() {
+    use policy::recipe::preview::{prior_fields,prior_identity};
+    use policy::workflow_identity::Channel;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.3.gsource"); reveal_strlit("-dev.17.3.gsource");
+        reveal_strlit(".gsource"); reveal_strlit("-dev."); reveal_strlit(".");
+        reveal_strlit("17"); reveal_strlit("3"); reveal_strlit("3.9");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.3.gsource"));
+        assert(vstd::string::is_ascii("-dev.17.3.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii("."));
+        assert(vstd::string::is_ascii("17") && vstd::string::is_ascii("3"));
+        let marker = "-dev.".spec_bytes();
+        let dot = ".".spec_bytes();
+        let prefix = "v1.2.3-dev.17.3.gsource".spec_bytes().take(15);
+        let short = "-dev.17.3.gsource".spec_bytes().take(9);
+        assert(prefix.subrange(6,11) =~= marker);
+        assert(short.subrange(0,5) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert(policy::roadmap::first_at(short,marker,0));
+        assert(prefix.skip(11) =~= short.skip(5));
+        let ids = prefix.skip(11);
+        assert(ids.subrange(2,3) =~= dot);
+        assert(ids.subrange(0,1)[0] != dot[0]);
+        assert(ids.subrange(1,2)[0] != dot[0]);
+        assert(policy::roadmap::first_at(ids,dot,2));
+        assert(prefix.skip(11).take(2) =~= "17".spec_bytes());
+        assert(prefix.skip(11).skip(3) =~= "3".spec_bytes());
+    }
+    let tag = "v1.2.3-dev.17.3.gsource";
+    let fields = prior_fields(tag.as_bytes(),".gsource".as_bytes());
+    let coreless = prior_fields("-dev.17.3.gsource".as_bytes(),".gsource".as_bytes());
+    assert(fields matches Ok((true,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
+    assert(coreless matches Ok((false,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
+    let matched = prior_identity(&Channel::Preview,tag,tag,true);
+    assert(matched == Ok(()));
+    let mismatch = prior_identity(&Channel::Preview,"v1.2.3-dev.17.7.gsource",tag,true);
+    assert(mismatch == Err("previous tag differs from its original release recipe"));
+}
+
+fn preview_predecessor_preserves_the_rest_of_the_attempt() {
+    use policy::recipe::preview::prior_fields;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.3.9.gsource"); reveal_strlit(".gsource");
+        reveal_strlit("-dev."); reveal_strlit("."); reveal_strlit("17"); reveal_strlit("3.9");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.3.9.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii(".") && vstd::string::is_ascii("17") && vstd::string::is_ascii("3.9"));
+        let prefix = "v1.2.3-dev.17.3.9.gsource".spec_bytes().take(17);
+        assert(policy::workflow_identity::segment("v1.2.3-dev.17.3.9.gsource".spec_bytes(),17,".gsource".spec_bytes()));
+        let marker = "-dev.".spec_bytes();
+        assert(prefix.subrange(6,11) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        let ids = prefix.skip(11);
+        assert(ids.subrange(2,3) =~= ".".spec_bytes());
+        assert(ids.subrange(0,1)[0] != ".".spec_bytes()[0]);
+        assert(ids.subrange(1,2)[0] != ".".spec_bytes()[0]);
+        assert(ids.take(2) =~= "17".spec_bytes());
+        assert(ids.skip(3) =~= "3.9".spec_bytes());
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert(policy::roadmap::first_at(ids,".".spec_bytes(),2));
+    }
+    let extra = prior_fields("v1.2.3-dev.17.3.9.gsource".as_bytes(),".gsource".as_bytes());
+    assert(extra matches Ok((true,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3.9".spec_bytes());
+}
+
+fn preview_predecessor_requires_a_separator_before_the_tree_read() {
+    use policy::recipe::preview::prior_fields;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.gsource"); reveal_strlit(".gsource");
+        reveal_strlit("-dev."); reveal_strlit(".");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii("."));
+        let prefix = "v1.2.3-dev.17.gsource".spec_bytes().take(13);
+        assert(policy::workflow_identity::segment("v1.2.3-dev.17.gsource".spec_bytes(),13,".gsource".spec_bytes()));
+        let marker = "-dev.".spec_bytes();
+        assert(prefix.subrange(6,11) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        let ids = prefix.skip(11);
+        assert(ids.subrange(0,1)[0] != ".".spec_bytes()[0]);
+        assert(ids.subrange(1,2)[0] != ".".spec_bytes()[0]);
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert forall|i:int| !policy::roadmap::marker_at(ids,".".spec_bytes(),i) by {
+            if 0 <= i < 2 { assert(i == 0 || i == 1); }
+        }
+        assert(policy::recipe::preview::missing_attempt(prefix,marker,".".spec_bytes()));
+    }
+    let missing = prior_fields("v1.2.3-dev.17.gsource".as_bytes(),".gsource".as_bytes());
+    assert(missing == Err("missing landing identity in preview tag"));
+}
+
+fn preview_hands_on_the_bridge_base_and_the_selected_attempt() {
+    use policy::recipe::preview::bridge_target;
+    let skipped = bridge_target(false,"base".to_string(),22,3,
+        || -> (out:Result<String,String>) requires false { Ok("missing".to_string()) });
+    assert(skipped == Ok(None));
+    let continued = bridge_target(true,"base".to_string(),22,3,
+        || -> (out:Result<String,String>)
+            ensures out matches Ok(path) && path@ == "landing-22-3"@
+        { Ok("landing-22-3".to_string()) });
+    assert(continued matches Ok(Some((base,link))) && base@ == "base"@
+        && link.run_id == 22 && link.attempt == 3 && link.collection@ == "landing-22-3"@);
+}
+
+fn preview_record_first_error_prevents_follow_up_writes() {
+    use policy::recipe::preview::{write_platform_selection,write_then_finish,package_for_plan,Names};
+    let record = 13u8;
+    let occupied = write_platform_selection(&record,&["compile"],
+        |record:&u8| -> (out:Result<(),String>)
+            requires *record == 13
+            ensures out matches Err(e) && e@ == "occupied original"@
+        { Err("occupied original".to_string()) },
+        |_:&u8| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(occupied matches Err(e) && e@ == "occupied original"@);
+    let written = write_then_finish(Ok(23u8),&record,
+        |h:u8,value:&u8| -> (out:Result<u8,String>)
+            requires h == 23, *value == 13
+            ensures out == Ok(h)
+        { Ok(h) },
+        |h:u8| -> (out:Result<u8,String>) requires h == 23 ensures out == Ok(h) { Ok(h) });
+    assert(written == Ok(23));
+    let failed = write_then_finish(Ok(23u8),&record,
+        |h:u8,value:&u8| -> (out:Result<u8,String>)
+            requires h == 23, *value == 13
+            ensures out matches Err(e) && e@ == "partial write"@
+        { Err("partial write".to_string()) },
+        |_:u8| -> (out:Result<u8,String>) requires false { Ok(0) });
+    assert(failed matches Err(e) && e@ == "partial write"@);
+    let flush_error = policy::recipe::preview::publish_plan(23u8,"plan.json",
+        |handle:u8| -> (out:Result<u8,String>)
+            requires handle == 23
+            ensures out matches Err(e) && e@ == "flush failed"@
+        { Err("flush failed".to_string()) },
+        |_:u8,_:&str| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(flush_error matches Err(e) && e@ == "flush failed"@);
+    let occupied_target = policy::recipe::preview::publish_plan(23u8,"plan.json",
+        |handle:u8| -> (out:Result<u8,String>) requires handle == 23 ensures out == Ok(29)
+        { Ok(29) },
+        |handle:u8,path:&str| -> (out:Result<(),String>)
+            requires handle == 29, path@ == "plan.json"@
+            ensures out matches Err(e) && e@ == "destination occupied"@
+        { Err("destination occupied".to_string()) });
+    assert(occupied_target matches Err(e) && e@ == "destination occupied"@);
+    let mut originals = FrontendTestOwners(Vec::new());
+    assert(originals.keys() =~= Set::empty());
+    let missing = package_for_plan(None::<u8>,Some(3u8),&originals);
+    assert(missing matches Err(e) && e@ == "previous package requires a previous release"@);
+    let rebuild = package_for_plan(Some(2u8),Some(3u8),&originals);
+    assert(rebuild == Ok(None));
+    originals.include("compile");
+    assert(originals.keys().contains("compile"@));
+    let reuse = package_for_plan(Some(2u8),Some(3u8),&originals);
+    assert(reuse == Ok(Some((2u8,3u8))));
+}
+
+fn preview_reuse_uses_later_platforms_actual_jobs_and_requires_a_prior() {
+    use policy::recipe::preview::{Names,Plan,prepare_platform_reuse,any_platform_needs_original,platform_needs_original};
+    let mut later = FrontendTestOwners(Vec::new());
+    later.include("compile");
+    let plans = [
+        ("first",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+        ("second",Plan { required:FrontendTestOwners(Vec::new()), needs_original:later }),
+    ];
+    assert(!platform_needs_original(&plans[0].1));
+    assert(platform_needs_original(&plans[1].1));
+    assert(any_platform_needs_original(plans@));
+    let recovered = prepare_platform_reuse(&plans,Some(29u64),
+        |prior:u64| -> (out:Result<Option<u64>,String>)
+            requires prior == 29
+            ensures out == Ok(Some(prior))
+        { Ok(Some(prior)) });
+    assert(recovered == Ok(Some(29)));
+    let no_prior = prepare_platform_reuse(&plans,None,
+        |_:u64| -> (out:Result<Option<u64>,String>) requires false { Ok(None) });
+    assert(no_prior == Ok(None));
+    let empty = [
+        ("first",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+        ("second",Plan { required:FrontendTestOwners(Vec::new()), needs_original:FrontendTestOwners(Vec::new()) }),
+    ];
+    assert forall|i:int| 0 <= i < empty.len() implies !platform_needs_original(&(#[trigger] empty@[i]).1) by {
+        assert(i == 0 || i == 1);
+    }
+    let no_jobs = prepare_platform_reuse(&empty,Some(29u64),
+        |_:u64| -> (out:Result<Option<u64>,String>) requires false { Ok(None) });
+    assert(no_jobs == Ok(None));
+}
+
+fn preview_package_records_bind_paths_and_stop_after_the_first_error() {
+    use policy::recipe::preview::write_package_records;
+    let written = write_package_records(("run",&1u8),("release",&2u8),("artifact",&3u8),
+        |name:&str,record:&u8| -> (out:Result<u8,String>)
+            requires (*record == 1 && name@ == "run"@)
+                || (*record == 2 && name@ == "release"@) || (*record == 3 && name@ == "artifact"@)
+            ensures out == Ok(*record)
+        { Ok(*record) });
+    assert(written == Ok((1,2,3)));
+    let failed = write_package_records(("run",&1u8),("release",&2u8),("artifact",&3u8),
+        |name:&str,record:&u8| -> (out:Result<u8,String>)
+            requires (*record == 1 && name@ == "run"@) || (*record == 2 && name@ == "release"@)
+            ensures if *record == 1 { out == Ok(1) }
+                else { out matches Err(e) && e@ == "release record occupied"@ }
+        {
+            if *record == 1 { Ok(1) } else { Err("release record occupied".to_string()) }
+        });
+    assert(failed matches Err(e) && e@ == "release record occupied"@);
+}
+
+fn preview_bridge_binds_the_one_completed_run_and_ignores_unselected_rows() {
+    use policy::recipe::preview::{bridge_run,BridgeRun};
+    let rows = [7u8,9u8];
+    let ambiguous = bridge_run(Some(1),Some(&rows),
+        |_:&u8| -> (out:BridgeRun) requires false { (None,None,None,None) });
+    assert(ambiguous == Ok(None));
+    let one = [7u8];
+    let missing = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("completed"),Some("success"),Some(22),None)
+        { (Some("completed"),Some("success"),Some(22),None) });
+    assert(missing matches Err(e) && e@ == "missing landing attempt"@);
+    let running = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("in_progress"),None,None,None)
+        { (Some("in_progress"),None,None,None) });
+    assert(running == Ok(None));
+    let ready = bridge_run(Some(1),Some(&one),
+        |row:&u8| -> (out:BridgeRun) requires *row == 7
+            ensures out == (Some("completed"),Some("success"),Some(22),Some(3))
+        { (Some("completed"),Some("success"),Some(22),Some(3)) });
+    assert(ready == Ok(Some((&one[0],22,3))));
+}
+
+fn preview_selection_uses_the_observed_checkout_and_requires_all_front_inputs() {
+    use policy::native_delivery::{delivery_environment,select_from_source};
+    proof {
+        reveal_strlit("");
+        reveal_strlit("configured");
+        reveal_strlit("E_RELEASE_DELIVERY: missing ");
+        reveal_strlit("PATH");
+        reveal_strlit("E_RELEASE_DELIVERY: missing PATH");
+        assert("E_RELEASE_DELIVERY: missing "@ + "PATH"@ =~= "E_RELEASE_DELIVERY: missing PATH"@);
+    }
+    let empty = delivery_environment(Some(""),"PATH");
+    assert(empty matches Err(e) && e@ == "E_RELEASE_DELIVERY: missing PATH"@);
+    let path = delivery_environment(Some("configured"),"PATH");
+    assert(path == Ok("configured"));
+    let bad:Result<Option<()>,String> = select_from_source(11u8,"collection",
+        |_:u8| -> (out:Result<(u8,String,String),String>)
+            ensures out matches Err(e) && e@ == "dirty"@ { Err("dirty".to_string()) },
+        |_:String,_:String| -> (out:Result<u8,String>) requires false { Ok(0) },
+        |_:u8,_:&str,_:u8| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(bad matches Err(e) && e@ == "dirty"@);
+    let selected:Result<Option<()>,String> = select_from_source(11u8,"collection",
+        |session:u8| -> (out:Result<(u8,String,String),String>) requires session == 11
+            ensures out matches Ok((13,c,t)) && c@ == "commit"@ && t@ == "tree"@
+        { Ok((13,"commit".to_string(),"tree".to_string())) },
+        |c:String,t:String| -> (out:Result<u8,String>) requires c@ == "commit"@ && t@ == "tree"@
+            ensures out == Ok(17) { Ok(17) },
+        |session:u8,collection:&str,identity:u8| -> (out:Result<(),String>)
+            requires session == 13 && collection@ == "collection"@ && identity == 17
+            ensures out == Ok(()) { Ok(()) });
+    assert(selected == Ok(None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn delivery_body_keeps_the_slot_and_first_failure(fault:u8) {
+    use policy::native_delivery::write_request;
+    let mut next = 7usize;
+    let result = write_request(&mut next,93u8,
+        |index:usize| -> (path:u8) requires index == 7 ensures path == 31 { 31 },
+        |value:u8| -> (r:Result<u8,String>) requires value == 93
+            ensures if fault == 0 { r matches Err(e) && e@ == "encode"@ } else { r == Ok(73u8) }
+        { if fault == 0 { Err("encode".to_string()) } else { Ok(73) } },
+        |path:&u8,bytes:u8| -> (r:Result<(),String>) requires *path == 31, bytes == 73, fault != 0
+            ensures if fault == 1 { r matches Err(e) && e@ == "write"@ } else { r == Ok(()) }
+        { if fault == 1 { Err("write".to_string()) } else { Ok(()) } },
+        |path:u8| -> (r:Result<String,String>) requires path == 31, fault > 1
+            ensures if fault == 2 { r matches Err(e) && e@ == "path text"@ }
+                else { r matches Ok(text) && text@ == "request-7.json"@ }
+        { if fault == 2 { Err("path text".to_string()) } else { Ok("request-7.json".to_string()) } });
+    assert(next == 8);
+    if fault == 0 { assert(result matches Err(e) && e@ == "encode"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "write"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "path text"@); }
+    else { assert(result matches Ok(text) && text@ == "request-7.json"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn workflow_receipt_binds_identity_or_failure_and_propagates_write_error(blocked:bool) {
+    use policy::native_delivery::record_workflow;
+    let accepted = record_workflow(Ok(73u8),
+        |status:&'static str,identity:Option<&u8>,error:Option<&String>| -> (r:Result<(),String>)
+            requires status@ == "passed"@, identity matches Some(value) && *value == 73, error is None
+            ensures r == Ok(()) { Ok(()) });
+    assert(accepted == Ok(73u8));
+    let failed = record_workflow(Err::<u8,String>("workflow".to_string()),
+        |status:&'static str,identity:Option<&u8>,error:Option<&String>| -> (r:Result<(),String>)
+            requires status@ == "failed"@, identity is None, error matches Some(e) && e@ == "workflow"@
+            ensures if blocked { r matches Err(e) && e@ == "receipt write"@ } else { r == Ok(()) }
+        { if blocked { Err("receipt write".to_string()) } else { Ok(()) } });
+    if blocked { assert(failed matches Err(e) && e@ == "receipt write"@); }
+    else { assert(failed matches Err(e) && e@ == "workflow"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn delivery_reads_one_lineage_before_delivering_and_finishing(fault:u8) {
+    use policy::native_delivery::run_delivery;
+    let result = run_delivery(
+        |key:&'static str| -> (r:Result<&'static str,String>)
+            requires key == "CHRONO_RELEASE_RUN" || (fault > 0 && key == "CHRONO_RELEASE_ATTEMPT")
+                || (fault > 1 && key == "CHRONO_RELEASE_JOB"),
+            ensures if key == "CHRONO_RELEASE_RUN" {
+                if fault == 0 { r matches Err(e) && e@ == "run"@ } else { r == Ok("42") }
+            } else if key == "CHRONO_RELEASE_ATTEMPT" {
+                if fault == 1 { r matches Err(e) && e@ == "attempt"@ } else { r == Ok("3") }
+            } else {
+                if fault == 2 { r matches Err(e) && e@ == "job"@ } else { r == Ok("deliver") }
+            },
+        {
+            if str::eq(key,"CHRONO_RELEASE_RUN") {
+                if fault == 0 { Err("run".to_string()) } else { Ok("42") }
+            } else if str::eq(key,"CHRONO_RELEASE_ATTEMPT") {
+                if fault == 1 { Err("attempt".to_string()) } else { Ok("3") }
+            } else if fault == 2 { Err("job".to_string()) } else { Ok("deliver") }
+        },
+        |lineage:[&'static str;3]| -> (r:(u8,Result<u8,String>))
+            requires fault > 2, lineage[0] == "42", lineage[1] == "3", lineage[2] == "deliver"
+            ensures r.0 == 51 && (if fault == 3 { r.1 matches Err(e) && e@ == "deliver"@ } else { r.1 == Ok(62u8) })
+        { (51,if fault == 3 { Err("deliver".to_string()) } else { Ok(62) }) },
+        |session:u8,receipt:Result<Option<u8>,String>| -> (r:Result<i32,String>)
+            requires session == 51, fault > 2,
+                if fault == 3 { receipt matches Err(e) && e@ == "deliver"@ } else { receipt == Ok(Some(62u8)) }
+            ensures if fault == 3 { r matches Err(e) && e@ == "deliver"@ } else { r == Ok(0i32) }
+        { match receipt { Err(e) => Err(e), Ok(_) => Ok(0) } });
+    if fault == 0 { assert(result matches Err(e) && e@ == "run"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "attempt"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "job"@); }
+    else if fault == 3 { assert(result matches Err(e) && e@ == "deliver"@); }
+    else { assert(result == Ok(0i32)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn promotion_reads_the_declared_workflow_and_binds_the_selected_input(fault:u8) {
+    use policy::native_delivery::{prepare_promotion,promotion_environment};
+    use policy::workflow_identity::Channel;
+    let empty = promotion_environment(Some(""),"CHRONO_RELEASE_PREVIEW_RUN");
+    assert(empty == Ok(""));
+    let absent = promotion_environment(None,"CHRONO_RELEASE_PREVIEW_RUN");
+    proof {
+        reveal_strlit("E_RELEASE_PROMOTION: missing ");
+        reveal_strlit("CHRONO_RELEASE_PREVIEW_RUN");
+        reveal_strlit("E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN");
+        assert("E_RELEASE_PROMOTION: missing "@ + "CHRONO_RELEASE_PREVIEW_RUN"@
+            =~= "E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN"@);
+    }
+    assert(absent matches Err(e) && e@ == "E_RELEASE_PROMOTION: missing CHRONO_RELEASE_PREVIEW_RUN"@);
+    let result = prepare_promotion(&Channel::Stable,Some((8,"workflow.json")),["version","commit","tree"],
+        |path:&'static str| -> (r:Result<u8,String>) requires path == "workflow.json"
+            ensures if fault == 0 { r matches Err(e) && e@ == "workflow"@ } else { r == Ok(15u8) }
+        { if fault == 0 { Err("workflow".to_string()) } else { Ok(15) } },
+        |key:&'static str| -> (r:Result<&'static str,String>)
+            requires fault > 0, key == "CHRONO_RELEASE_PREVIEW_RUN"
+                || (fault > 1 && key == "CHRONO_RELEASE_PREVIEW_ATTEMPT") || (fault > 2 && key == "CHRONO_RELEASE_RUN"),
+            ensures if key == "CHRONO_RELEASE_PREVIEW_RUN" {
+                if fault == 1 { r matches Err(e) && e@ == "run"@ } else { r == Ok("29") }
+            } else if key == "CHRONO_RELEASE_PREVIEW_ATTEMPT" {
+                if fault == 2 { r matches Err(e) && e@ == "attempt"@ } else { r == Ok("2") }
+            } else if fault == 3 { r == Ok("29") } else { r == Ok("30") },
+        {
+            if str::eq(key,"CHRONO_RELEASE_PREVIEW_RUN") {
+                if fault == 1 { Err("run".to_string()) } else { Ok("29") }
+            } else if str::eq(key,"CHRONO_RELEASE_PREVIEW_ATTEMPT") {
+                if fault == 2 { Err("attempt".to_string()) } else { Ok("2") }
+            } else if fault == 3 { Ok("29") } else { Ok("30") }
+        },
+        |source:[&'static str;3]| -> (r:Result<u8,String>)
+            requires fault > 3, source[0] == "version", source[1] == "commit", source[2] == "tree"
+            ensures r == Ok(21u8) { Ok(21) },
+        |workflow:u8,preview:u8,run:&'static str,attempt:&'static str| -> (r:Result<Option<u8>,String>)
+            requires fault > 3, workflow == 15, preview == 21, run == "29", attempt == "2"
+            ensures if fault == 4 { r == Ok(None) } else { r == Ok(Some(27u8)) }
+        { if fault == 4 { Ok(None) } else { Ok(Some(27)) } });
+    if fault == 0 { assert(result matches Err(e) && e@ == "workflow"@); }
+    else if fault == 1 { assert(result matches Err(e) && e@ == "run"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "attempt"@); }
+    else if fault == 3 { assert(result matches Err(e) && e@ == "E_RELEASE_PROMOTION: preview must be a completed earlier run"@); }
+    else if fault == 4 { assert(result matches Err(e) && e@ == "E_RELEASE_PROMOTION: required original preview run or artifact is unavailable"@); }
+    else { assert(result == Ok(27u8)); }
+}
+
+fn template_binding_and_build_read_disjoint_inputs() {
+    use policy::template_build::{TemplateFailure,run_template};
+    let bind = run_template("bind-template-source",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>) requires key == "SOURCE_SHA"
+            ensures r matches Ok(sha) && sha@ == "pinned"@ { Ok("pinned".to_string()) },
+        || -> (r:Option<String>) requires false { None },
+        |sha:String| -> (r:i32) requires sha@ == "pinned"@ ensures r == 37 { 37 },
+        |_:String,_:String,_:Option<String>| -> (r:Result<i32,TemplateFailure>) requires false { Ok(0) },
+        |_:String,_:String,_:(String,String,String),_:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires false { Ok(()) });
+    assert(bind == Ok(37i32));
+    let build = run_template("build-template-binary",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>) requires key == "RUNNER_TEMP" || key == "PLATFORM"
+            ensures r matches Ok(value) && value@ == if key == "RUNNER_TEMP" { "runner"@ } else { "platform"@ }
+        { if str::eq(key,"RUNNER_TEMP") { Ok("runner".to_string()) } else { Ok("platform".to_string()) } },
+        || -> (r:Option<String>) ensures r matches Some(path) && path@ == "target"@ { Some("target".to_string()) },
+        |_:String| -> (r:i32) requires false { 0 },
+        |temp:String,platform:String,path:Option<String>| -> (r:Result<i32,TemplateFailure>)
+            requires temp@ == "runner"@, platform@ == "platform"@, path matches Some(p) && p@ == "target"@
+            ensures r == Ok(17i32) { Ok(17) },
+        |_:String,_:String,_:(String,String,String),_:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires false { Ok(()) });
+    assert(build == Ok(17i32));
+}
+
+fn template_receipt_reads_the_output_and_original_lineage_in_order(missing:bool) {
+    use policy::template_build::{TemplateFailure,run_template};
+    let recorded = run_template("record-template-artifact",
+        |key:&'static str| -> (r:Result<String,TemplateFailure>)
+            requires key == "RUNNER_TEMP" || key == "PLATFORM" || key == "GITHUB_OUTPUT" || key == "OUTPUT_KEY"
+                || key == "ARTIFACT_ID" || key == "ARCHIVE_SHA" || (!missing && (key == "GITHUB_RUN_ID" || key == "GITHUB_RUN_ATTEMPT")),
+            ensures if missing && key == "ARCHIVE_SHA" { r matches Err((1,e)) && e@ == "archive missing"@ }
+                else { r matches Ok(value) && value@ == key@ },
+        { if missing && str::eq(key,"ARCHIVE_SHA") { Err((1,"archive missing".to_string())) } else { Ok(key.to_string()) } },
+        || -> (r:Option<String>) requires false { None },
+        |_:String| -> (r:i32) requires false { 0 },
+        |_:String,_:String,_:Option<String>| -> (r:Result<i32,TemplateFailure>) requires false { Ok(0) },
+        |temp:String,platform:String,d:(String,String,String),a:(String,String,String)| -> (r:Result<(),TemplateFailure>)
+            requires !missing, temp@ == "RUNNER_TEMP"@, platform@ == "PLATFORM"@,
+                d.0@ == "GITHUB_OUTPUT"@, d.1@ == "OUTPUT_KEY"@, d.2@ == "ARTIFACT_ID"@,
+                a.0@ == "ARCHIVE_SHA"@, a.1@ == "GITHUB_RUN_ID"@, a.2@ == "GITHUB_RUN_ATTEMPT"@
+            ensures r == Ok(()) { Ok(()) });
+    if missing { assert(recorded matches Err((1,e)) && e@ == "archive missing"@); }
+    else { assert(recorded == Ok(0i32)); }
+}
+
+fn template_receipt_fails_before_open_and_appends_the_measured_file(fault:u8) {
+    use policy::template_build::{TemplateFailure,record_artifact};
+    let receipt = record_artifact(13u8,"linux",["key","id","archive","run","try"],
+        || -> (r:Result<String,TemplateFailure>) ensures r matches Ok(binary) && binary@ == "tool"@ { Ok("tool".to_string()) },
+        |name:String| -> (r:Result<String,TemplateFailure>) requires name@ == "tool"@ + "-"@ + "linux"@
+            ensures if fault == 0 { r matches Err((1,e)) && e@ == "digest"@ } else { r matches Ok(digest) && digest@ == "file"@ }
+        { if fault == 0 { Err((1,"digest".to_string())) } else { Ok("file".to_string()) } },
+        |id:&str,archive:&str,digest:&String,run:&str,attempt:&str| -> (r:Result<String,TemplateFailure>)
+            requires fault != 0, id@ == "id"@, archive@ == "archive"@, digest@ == "file"@, run@ == "run"@, attempt@ == "try"@
+            ensures if fault == 1 { r matches Err((1,e)) && e@ == "encoding"@ } else { r matches Ok(json) && json@ == "json"@ }
+        { if fault == 1 { Err((1,"encoding".to_string())) } else { Ok("json".to_string()) } },
+        |output:u8| -> (r:Result<u8,TemplateFailure>) requires fault > 1, output == 13
+            ensures if fault == 2 { r matches Err((1,e)) && e@ == "open"@ } else { r == Ok(31u8) }
+        { if fault == 2 { Err((1,"open".to_string())) } else { Ok(31) } },
+        |handle:u8,key:&str,json:String| -> (r:Result<(),TemplateFailure>)
+            requires fault > 2, handle == 31, key@ == "key"@, json@ == "json"@
+            ensures r == Ok(()) { Ok(()) });
+    if fault == 0 { assert(receipt matches Err((1,e)) && e@ == "digest"@); }
+    else if fault == 1 { assert(receipt matches Err((1,e)) && e@ == "encoding"@); }
+    else if fault == 2 { assert(receipt matches Err((1,e)) && e@ == "open"@); }
+    else { assert(receipt == Ok(())); }
+}
+
+fn cargo_script_keeps_the_first_child_status_and_exercises_before_copy(fault:u8) {
+    use policy::template_build::{TemplateFailure,cargo_steps};
+    let binary = if fault == 1 { None } else { Some("binary") };
+    let result = cargo_steps(10u8,"manifest",binary,"asset",
+        |session:u8,manifest:&str| -> (r:Result<(u8,i32),TemplateFailure>)
+            requires session == 10, manifest == "manifest" ensures r == Ok((11u8,if fault == 0 { 47i32 } else { 0i32 }))
+        { Ok((11,if fault == 0 { 47 } else { 0 })) },
+        |session:u8,program:&str| -> (r:Result<(u8,i32),TemplateFailure>)
+            requires fault > 1, session == 11, program == "binary"
+            ensures r == Ok((19u8,if fault == 2 { 53i32 } else { 0i32 }))
+        { Ok((19,if fault == 2 { 53 } else { 0 })) },
+        |session:u8,program:&str,asset:&str| -> (r:Result<i32,TemplateFailure>)
+            requires fault > 2, session == 19, program == "binary", asset == "asset"
+            ensures r == Ok(59i32) { Ok(59) });
+    if fault == 0 { assert(result == Ok(47i32)); }
+    else if fault == 1 { assert(result matches Err((1,e)) && e@ == "CARGO_TARGET_DIR: unbound variable"@); }
+    else if fault == 2 { assert(result == Ok(53i32)); }
+    else { assert(result == Ok(59i32)); }
+}
+
+fn script_dispatch_and_template_completion_keep_the_original_status() {
+    use policy::template_build::{CargoStep,ScriptReason,script_invocation,script_launch_failure,template_completion};
+    let short = script_invocation(&[1u8,2],false,
+        || -> (r:Option<u8>) requires false { None },
+        |_: (&u8,&u8,&u8,&u8,&u8),_:Option<u8>,_:bool| -> (r:i32) requires false { 0 });
+    assert(short is Err);
+    let valid = script_invocation(&[2u8,3,4,5,6],true,
+        || -> (r:Option<u8>) ensures r == Some(7u8) { Some(7) },
+        |values:(&u8,&u8,&u8,&u8,&u8),target:Option<u8>,bash3:bool| -> (r:i32)
+            requires *values.0 == 2, *values.1 == 3, *values.2 == 4, *values.3 == 5, *values.4 == 6,
+                target == Some(7u8), bash3,
+            ensures r == 17 { 17 });
+    assert(valid == Ok(17i32));
+    let compile = script_launch_failure(CargoStep::Compile,true,false,|| -> (r:bool) requires false { false });
+    let exercise = script_launch_failure(CargoStep::Exercise,false,true,|| -> (r:bool) ensures r { true });
+    assert(compile == (5u8,127i32,ScriptReason::MissingCommand));
+    assert(exercise == (6u8,126i32,ScriptReason::Bash3Directory));
+    let silent = template_completion(Err((5,String::new())));
+    proof { reveal_strlit("original"); }
+    let diagnosed = template_completion(Err((1,"original".to_string())));
+    assert(silent == (5i32,None));
+    assert(diagnosed.0 == 1 && (diagnosed.1 matches Some(e) && e@ == "original"@));
+}
 }
