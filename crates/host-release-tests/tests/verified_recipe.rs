@@ -2472,7 +2472,13 @@ fn frontend_sources_stop_before_streams_and_use_the_actual_path_components() {
 
 #[cfg(verus_keep_ghost)]
 fn local_handoff_and_command_keep_ordered_failures_and_exact_budget() {
-    use policy::local::{check_handoff, local_budget, local_streams};
+    use policy::local::{check_handoff, local_budget, local_environment, local_streams};
+    let descriptor = local_environment(Some("CHRONO_PROCESS_FDS"), "CHRONO_PROCESS_FDS",
+        || -> Option<&str> requires false { None });
+    let bad_key = local_environment(None, "CHRONO_PROCESS_FDS",
+        || -> Option<&str> requires false { None });
+    assert(descriptor == Ok(None));
+    assert(bad_key matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment name"@);
     let expected = ("expected".to_string(), 7u64);
     let copy = ("expected".to_string(), 7u64);
     let target_failure = check_handoff(&expected,&copy,2u8,1u8,0o100755,

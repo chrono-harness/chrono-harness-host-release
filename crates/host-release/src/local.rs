@@ -155,13 +155,16 @@ pub(crate) fn local_budget(unit:u64, platform:u64, elapsed:u64, nanos:u32)
 }
 
 /// Preserve the descriptor exclusion ahead of the value observation.
-pub(crate) fn local_environment<'a>(key:Option<&'a str>, value:Option<&'a str>, descriptors:&str)
+pub(crate) fn local_environment<'a,V>(key:Option<&'a str>, descriptors:&str, value:V)
     -> (out:Result<Option<(&'a str,&'a str)>,String>)
+    where V:FnOnce()->Option<&'a str>,
+    requires key is Some && key.unwrap()@ != descriptors@ ==> value.requires(()),
     ensures match key {
         None => out matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment name"@,
-        Some(k) => if k@ == descriptors@ { out == Ok(None) } else { match value {
-            None => out matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment value"@,
-            Some(v) => out == Ok(Some((k,v))),
+        Some(k) => if k@ == descriptors@ { out == Ok(None) } else { match out {
+            Err(e) => value.ensures((),None) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment value"@,
+            Ok(None) => false,
+            Ok(Some((name,v))) => name == k && value.ensures((),Some(v)),
         }},
     },
 {
@@ -169,31 +172,18 @@ pub(crate) fn local_environment<'a>(key:Option<&'a str>, value:Option<&'a str>, 
         return Err("E_RELEASE_LOCAL: non UTF-8 environment name".to_string());
     };
     if str::eq(k,descriptors) { return Ok(None); }
-    let Some(v) = value else {
+    let Some(v) = value() else {
         return Err("E_RELEASE_LOCAL: non UTF-8 environment value".to_string());
     };
     Ok(Some((k,v)))
 }
 
-/// Keep Local's budget and environment diagnostics ahead of empty argv,
-/// then retain the two actual clock observations around the launched child.
-pub(crate) fn launch_local<'a,E,T,V,S,R,F>(budget:Result<super::execution::Budget,String>,
-    argv:&'a [String], environment:V, started:S, run:R, finished:F)
-    -> (out:Result<(u128,T,u128),String>)
-    where V:FnOnce()->Result<E,String>, S:FnOnce()->Result<u128,String>,
-        R:FnOnce(&'a String,&'a [String],&super::execution::Budget,E)->Result<T,String>,
-        F:FnOnce()->Result<u128,String>,
-    requires
-        budget is Ok ==> environment.requires(()),
-        forall|env:E| budget is Ok && argv.len() > 0
-            && #[trigger] environment.ensures((),Ok(env)) ==> started.requires(()),
-        forall|env:E,tail:&'a [String]| budget is Ok && argv.len() > 0
-            && environment.ensures((),Ok(env)) && tail@ == argv@.skip(1)
-            ==> #[trigger] run.requires((&argv@[0],tail,&budget.unwrap(),env)),
-        forall|env:E,tail:&'a [String],child:T| budget is Ok && argv.len() > 0
-            && environment.ensures((),Ok(env)) && tail@ == argv@.skip(1)
-            && #[trigger] run.ensures((&argv@[0],tail,&budget.unwrap(),env),Ok(child))
-            ==> finished.requires(()),
+/// Keep Local's budget and environment diagnostics ahead of empty argv.
+pub(crate) fn prepare_local<'a,E,V>(budget:Result<super::execution::Budget,String>,
+    argv:&'a [String], environment:V)
+    -> (out:Result<(&'a String,&'a [String],super::execution::Budget,E),String>)
+    where V:FnOnce()->Result<E,String>,
+    requires budget is Ok ==> environment.requires(()),
     ensures match budget {
         Err(e) => out == Err(e),
         Ok(b) => (out matches Err(e) && environment.ensures((),Err(e)))
@@ -201,16 +191,8 @@ pub(crate) fn launch_local<'a,E,T,V,S,R,F>(budget:Result<super::execution::Budge
                 if argv.len() == 0 {
                     out matches Err(e) && e@ == "E_RELEASE_LOCAL: empty local release command"@
                 } else {
-                    (out matches Err(e) && started.ensures((),Err(e)))
-                    || exists|from:u128, tail:&'a [String]| #[trigger] started.ensures((),Ok(from))
-                        && #[trigger] tail@
-                        == argv@.skip(1) && (
-                            (out matches Err(e) && run.ensures((&argv@[0],tail,&b,env),Err(e)))
-                            || exists|child:T| #[trigger] run.ensures((&argv@[0],tail,&b,env),Ok(child))
-                                && match out {
-                                    Err(e) => finished.ensures((),Err(e)),
-                                    Ok((a,t,z)) => a == from && t == child && finished.ensures((),Ok(z)),
-                                })
+                    out matches Ok((program,args,chosen,values)) && *program == argv@[0]
+                        && args@ == argv@.skip(1) && chosen == b && values == env
                 },
     },
 {
@@ -219,10 +201,31 @@ pub(crate) fn launch_local<'a,E,T,V,S,R,F>(budget:Result<super::execution::Budge
     if argv.len() == 0 {
         return Err("E_RELEASE_LOCAL: empty local release command".to_string());
     }
-    let from = started()?;
     let args = vstd::slice::slice_subrange(argv,1,argv.len());
     assert(args@ =~= argv@.skip(1));
-    let child = run(&argv[0],args,&budget,variables)?;
+    Ok((&argv[0],args,budget,variables))
+}
+
+/// Timestamp the prepared child before launch and only read the final clock
+/// after the child observation has returned.
+pub(crate) fn observe_local<T,R,F>(started:Result<u128,String>, run:R, finished:F)
+    -> (out:Result<(u128,T,u128),String>)
+    where R:FnOnce()->Result<T,String>, F:FnOnce()->Result<u128,String>,
+    requires started is Ok ==> run.requires(()),
+        forall|child:T| started is Ok && #[trigger] run.ensures((),Ok(child))
+            ==> finished.requires(()),
+    ensures match started {
+        Err(e) => out == Err(e),
+        Ok(from) => (out matches Err(e) && run.ensures((),Err(e)))
+            || exists|child:T| #[trigger] run.ensures((),Ok(child))
+                && match out {
+                    Err(e) => finished.ensures((),Err(e)),
+                    Ok((a,t,z)) => a == from && t == child && finished.ensures((),Ok(z)),
+                },
+    },
+{
+    let from = started?;
+    let child = run()?;
     let to = finished()?;
     Ok((from,child,to))
 }
@@ -575,7 +578,7 @@ struct Driver<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Driver<'_> {
-    // verus-boundary 462416a34c1bc3a6c90c5dc332f1ac74c3be01c8e3e1942e7117e02416019594 Launch the local child and record its streams and exit.
+    // verus-boundary 0c65fa79618bdd98d1fa8eec4743ec512df3a1336b5b216a6a5c6190771f86e9 Launch the local child and record its streams and exit.
     fn process(
         &self,
         root: &Path,
@@ -585,7 +588,7 @@ impl Driver<'_> {
         environment: &Environment,
     ) -> Result<Vec<u8>, String> {
         let elapsed = self.started.elapsed();
-        let (started, (observed, timeout_ns, output_limit_bytes), finished) = launch_local(
+        let (program, args, budget, env) = prepare_local(
             local_budget(
                 self.loaded.recipe.limits.unit_seconds,
                 self.loaded.recipe.limits.platform_seconds,
@@ -597,39 +600,38 @@ impl Driver<'_> {
                 environment
                     .iter()
                     .filter_map(|(key, value)| {
-                        local_environment(
-                            key.to_str(),
-                            value.to_str(),
-                            crate::observed::DESCRIPTORS,
-                        )
+                        local_environment(key.to_str(), crate::observed::DESCRIPTORS, || {
+                            value.to_str()
+                        })
                         .map(|entry| entry.map(|(key, value)| (key.to_owned(), value.to_owned())))
                         .transpose()
                     })
                     .collect()
             },
-            timestamp,
-            |program, args, budget, env| {
-                let timeout = Duration::new(budget.seconds, budget.nanos);
-                let spec = CommandSpec {
-                    program: program.clone(),
-                    args: args.to_vec(),
-                    env,
-                    timeout_seconds: budget.ceiling,
-                    output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
-                };
-                let observed = crate::observed::run_process_observed_for(
+        )?;
+        let timeout = Duration::new(budget.seconds, budget.nanos);
+        let spec = CommandSpec {
+            program: program.clone(),
+            args: args.to_vec(),
+            env,
+            timeout_seconds: budget.ceiling,
+            output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
+        };
+        let (started, observed, finished) = observe_local(
+            timestamp(),
+            || {
+                crate::observed::run_process_observed_for(
                     root,
                     &spec,
                     &[],
                     &file_identity(Path::new(program))?.0,
                     timeout,
-                )?;
-                Ok((observed, timeout.as_nanos(), spec.output_limit_bytes))
+                )
             },
             timestamp,
         )?;
         let index = records.len();
-        let mut record = json!({"argv":observed.argv,"cwd":observed.cwd,"pid":observed.child_pid,"launcher_pid":observed.launcher_pid,"executable":observed.executable,"sha256":observed.sha256,"environment_digest":observed.environment_digest,"started_ns":started,"finished_ns":finished,"exit_code":observed.exit_code,"failure":observed.failure,"timeout_ns":timeout_ns,"output_limit_bytes":output_limit_bytes});
+        let mut record = json!({"argv":observed.argv,"cwd":observed.cwd,"pid":observed.child_pid,"launcher_pid":observed.launcher_pid,"executable":observed.executable,"sha256":observed.sha256,"environment_digest":observed.environment_digest,"started_ns":started,"finished_ns":finished,"exit_code":observed.exit_code,"failure":observed.failure,"timeout_ns":timeout.as_nanos(),"output_limit_bytes":spec.output_limit_bytes});
         let retained = local_streams(
             &observed.stdout_bytes,
             &observed.stderr_bytes,
