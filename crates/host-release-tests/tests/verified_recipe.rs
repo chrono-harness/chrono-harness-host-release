@@ -2326,6 +2326,38 @@ fn publication_body_keeps_the_original_value_and_write_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_http_keeps_the_first_crlf_and_exact_request_inputs() {
+    use policy::template_publish::{http_args, http_separator, request_parts, Request};
+    let mixed = [10u8, 10, 65, 13, 10, 13, 10, 13, 10];
+    let lf = [65u8, 10, 10, 66, 10, 10];
+    let missing = [13u8, 10, 13];
+    assert(mixed@ =~= seq![10u8,10,65,13,10,13,10,13,10]);
+    assert(lf@ =~= seq![65u8,10,10,66,10,10]);
+    assert(missing@ =~= seq![13u8,10,13]);
+    let mixed_split = http_separator(&mixed);
+    let lf_split = http_separator(&lf);
+    let absent = http_separator(&missing);
+    assert(seq![10u8,10,65,13,10,13,10,13,10].subrange(3,7) == seq![13u8,10,13,10]) by (compute);
+    assert(seq![65u8,10,10,66,10,10].subrange(1,3) == seq![10u8,10]) by (compute);
+    assert(mixed@.subrange(3,7) == seq![13u8,10,13,10]);
+    assert(lf@.subrange(1,3) == seq![10u8,10]);
+    assert(policy::roadmap::marker_at(mixed@, seq![13u8,10,13,10], 3));
+    assert(policy::roadmap::marker_at(lf@, seq![10u8,10], 1));
+    assert(mixed_split == Some((3usize,4usize)));
+    assert(lf_split == Some((1usize,2usize)));
+    assert(absent.is_none());
+    let get = request_parts(Request::<u8>::Get);
+    let optional = request_parts(Request::<u8>::Optional);
+    let write = request_parts(Request::Write("PATCH", 9u8));
+    assert(get.0@ == "GET"@ && get.1.is_none() && !get.2);
+    assert(optional.0@ == "GET"@ && optional.1.is_none() && optional.2);
+    assert(write == ("PATCH", Some(9u8), false));
+    let argv = http_args(write.0, "org/project", "releases/91", Some("request.json".to_string()));
+    assert(argv@[2]@ == "PATCH"@ && argv@[3]@ == "repos/"@ + "org/project"@ + "/"@ + "releases/91"@);
+    assert(argv@[5]@ == "--input"@ && argv@[6]@ == "request.json"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn component_http_error_keeps_native_and_public_text() {
     use policy::component_cli::diagnostic::Failure;
     proof {
