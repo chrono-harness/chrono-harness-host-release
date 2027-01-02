@@ -53,6 +53,106 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn publication_declaration_precedes_the_original_path(sample:u8) {
+    use policy::publication::{config_scope, declared_path};
+    let repository = Some(("org","repo"));
+    let workflow = if sample == 0 { 0u64 } else { 11u64 };
+    let scope = config_scope(repository, workflow, true, "dev", "main");
+    let path = if sample < 2 { ".github/workflows/sub/../check.yml" } else { ".github/workflows/check.yml" };
+    let checked = declared_path(repository, workflow, true, "dev", "main", path,
+        || -> (out:String)
+            requires !scope,
+            ensures out@ == "declaration error"@,
+        { "declaration error".to_string() },
+        |original:&str| -> (out:Result<(),String>)
+            requires scope, original == path,
+            ensures if sample == 1 { out matches Err(e) && e@ == "path error"@ }
+                else { out == Ok(()) },
+        { if sample == 1 { Err("path error".to_string()) } else { Ok(()) } },
+    );
+    if !scope { assert(checked matches Err(e) && e@ == "declaration error"@); }
+    else if sample == 1 { assert(checked matches Err(e) && e@ == "path error"@); }
+    else { assert(checked == Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_ownership_sync_requires_the_successful_original_event(sample:u8) {
+    use policy::publication::append_ownership;
+    let event = 17u8;
+    let result = append_ownership(
+        if sample == 0 { None } else { Some(31u8) }, &event,
+        |writer:u8, value:&u8| -> (out:Result<u8,String>)
+            requires sample > 0, writer == 31, *value == 17,
+            ensures if sample == 1 { out matches Err(e) && e@ == "write error"@ }
+                else { out == Ok(37u8) },
+        { if sample == 1 { Err("write error".to_string()) } else { Ok(37) } },
+        |writer:u8| -> (out:Result<(),String>)
+            requires sample > 1, writer == 37,
+            ensures if sample == 2 { out matches Err(e) && e@ == "sync error"@ }
+                else { out == Ok(()) },
+        { if sample == 2 { Err("sync error".to_string()) } else { Ok(()) } },
+    );
+    if sample == 1 { assert(result matches Err(e) && e@ == "write error"@); }
+    else if sample == 2 { assert(result matches Err(e) && e@ == "sync error"@); }
+    else { assert(result == Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn plan_rows_keep_field_order_and_stop_at_the_first_line_error(fault:u8) {
+    use policy::roadmap::{visit, visited};
+    let fields = &[
+        ("mode", "preview".to_string()),
+        ("sha", "trusted".to_string()),
+        ("tag", "v1.2.3".to_string()),
+    ];
+    let fields = fields.as_slice();
+    let step = |writer:u8, field:&(&str,String)| -> (out:Result<u8,String>)
+        ensures
+            if writer == 0 && field.0@ == "mode"@ && field.1@ == "preview"@ {
+                out == Ok(1u8)
+            } else if writer == 1 && field.0@ == "sha"@ && field.1@ == "trusted"@ {
+                if fault == 1 { out matches Err(e) && e@ == "write sha"@ } else { out == Ok(2u8) }
+            } else if writer == 2 && field.0@ == "tag"@ && field.1@ == "v1.2.3"@ {
+                if fault == 2 { out matches Err(e) && e@ == "write tag"@ } else { out == Ok(3u8) }
+            } else { out matches Err(e) && e@ == "wrong field"@ },
+    {
+        let (key,value) = field;
+        if writer == 0 && policy::same_text(key,"mode") && policy::same_text(value.as_str(),"preview") {
+            Ok(1)
+        } else if writer == 1 && policy::same_text(key,"sha") && policy::same_text(value.as_str(),"trusted") {
+            if fault == 1 { Err("write sha".to_string()) } else { Ok(2) }
+        } else if writer == 2 && policy::same_text(key,"tag") && policy::same_text(value.as_str(),"v1.2.3") {
+            if fault == 2 { Err("write tag".to_string()) } else { Ok(3) }
+        } else { Err("wrong field".to_string()) }
+    };
+    let result = visit(0u8, fields, step);
+    assert forall|path:Seq<u8>, n:nat, last:u8|
+        #[trigger] visited(0u8,fields@,step,path,n,last)
+        implies last == n && (n >= 2 ==> fault != 1) && (n >= 3 ==> fault != 2) by {
+        assert forall|j:int| 0 <= j < n implies
+            #[trigger] step.ensures((path[j], &fields@[j]), Ok(path[j+1])) by {}
+        if n >= 1 {
+            let j = 0int;
+            assert(0 <= j < n);
+            assert(step.ensures((path[j], &fields@[j]), Ok(path[j+1])));
+        }
+        if n >= 2 {
+            let j = 1int;
+            assert(0 <= j < n);
+            assert(step.ensures((path[j], &fields@[j]), Ok(path[j+1])));
+        }
+        if n >= 3 {
+            let j = 2int;
+            assert(0 <= j < n);
+            assert(step.ensures((path[j], &fields@[j]), Ok(path[j+1])));
+        }
+    }
+    if fault == 1 { assert(result matches Err(e) && e@ == "write sha"@); }
+    else if fault == 2 { assert(result matches Err(e) && e@ == "write tag"@); }
+    else { assert(result == Ok(3u8)); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn install_input_uses_only_the_successfully_read_bytes(bad_read: bool, bad_json: bool) {
     use policy::template_run::decode_input;
     let mut bytes = Vec::new();
