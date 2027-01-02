@@ -595,7 +595,7 @@ pub(crate) open spec fn stage_result<C, T, F>(first: C, rows: Seq<T>, step: F, r
 
 /// Each callback receives the session left by the preceding row. On error,
 /// return that row's failure without starting the suffix.
-fn visit<C, T, F>(first: C, rows: &[T], step: F) -> (out: Result<C, String>)
+pub(crate) fn visit<C, T, F>(first: C, rows: &[T], step: F) -> (out: Result<C, String>)
     where F: Fn(C, &T) -> Result<C, String>,
     requires forall|c:C, row:&T| step.requires((c, row)),
     ensures stage_result(first, rows@, step, out),

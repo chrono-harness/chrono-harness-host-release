@@ -125,17 +125,59 @@ pub(crate) open spec fn legal_name(bytes: Seq<u8>) -> bool {
         && forall|i:int| 0 <= i < bytes.len() ==> policy::name_byte(#[trigger] bytes[i])
 }
 
-pub(crate) fn config_scope(repository: Option<(&str,&str)>, workflow: u64,
-    workflow_path: bool, branch: &str, stable: &str) -> (valid: bool)
-    ensures valid == (repository matches Some((owner,repo))
+pub(crate) open spec fn valid_scope(repository: Option<(&str,&str)>, workflow: u64,
+    workflow_path: bool, branch: &str, stable: &str) -> bool
+{
+    repository matches Some((owner,repo))
         && legal_name(owner.spec_bytes()) && legal_name(repo.spec_bytes())
         && workflow > 0 && workflow_path && branch@.len() > 0
-        && legal_name(stable.spec_bytes()) && branch@ != stable@),
+        && legal_name(stable.spec_bytes()) && branch@ != stable@
+}
+
+pub(crate) fn config_scope(repository: Option<(&str,&str)>, workflow: u64,
+    workflow_path: bool, branch: &str, stable: &str) -> (valid: bool)
+    ensures valid == valid_scope(repository, workflow, workflow_path, branch, stable),
 {
     let Some((owner, repo)) = repository else { return false; };
     policy::name(owner.as_bytes()) && policy::name(repo.as_bytes()) && workflow != 0
         && workflow_path && !branch.is_empty() && policy::name(stable.as_bytes())
         && !same_text(branch, stable)
+}
+
+/// Check the admitted declaration before passing its original path to the lexical check.
+pub(crate) fn declared_path<'a,D,P>(
+    repository:Option<(&str,&str)>, workflow:u64, shape:bool,
+    branch:&str, stable:&str, path:&'a str, invalid:D, check:P,
+) -> (out:Result<(),String>)
+    where D:FnOnce()->String, P:FnOnce(&'a str)->Result<(),String>,
+    requires
+        !valid_scope(repository,workflow,shape,branch,stable) ==> invalid.requires(()),
+        valid_scope(repository,workflow,shape,branch,stable) ==> check.requires((path,)),
+    ensures
+        if valid_scope(repository,workflow,shape,branch,stable) { check.ensures((path,),out) }
+        else { out matches Err(error) && invalid.ensures((),error) },
+{
+    if !config_scope(repository,workflow,shape,branch,stable) { return Err(invalid()); }
+    check(path)
+}
+
+/// An absent journal consumes no record. The opened journal and original
+/// event travel together through the append and sync observations.
+pub(crate) fn append_ownership<'a,W,T,A,S>(writer:Option<W>, event:&'a T, append:A, sync:S)
+    -> (out:Result<(),String>)
+    where A:FnOnce(W,&'a T)->Result<W,String>, S:FnOnce(W)->Result<(),String>,
+    requires
+        writer matches Some(w) ==> append.requires((w,event)),
+        forall|w:W,ready:W| writer == Some(w)
+            && #[trigger] append.ensures((w,event),Ok(ready)) ==> sync.requires((ready,)),
+    ensures match writer {
+        None => out == Ok(()),
+        Some(w) => (out matches Err(e) && append.ensures((w,event),Err(e)))
+            || exists|ready:W| #[trigger] append.ensures((w,event),Ok(ready)) && sync.ensures((ready,),out),
+    },
+{
+    let Some(w) = writer else { return Ok(()); };
+    super::recipe::preview::write_then_finish(Ok(w),event,append,sync)
 }
 
 pub(crate) fn configured_ci<C, T, E, L, V>(
@@ -433,31 +475,31 @@ fn matches_reference(fields: [Option<&str>;3], reference: &str, object: &str) ->
 }
 
 /// A successful readback after a failed request permits use, but cannot prove creation.
-fn record_reference<R,V>(created: Result<[Option<&str>;3],String>, reference:&str, object:&str,
+fn record_reference<C,R,V>(session:C, created: Result<[Option<&str>;3],String>, reference:&str, object:&str,
     record:R, verify:V) -> (out:Result<(),String>)
-    where R:FnOnce()->Result<(),String>, V:FnOnce()->Result<(),String>,
-    requires created is Err ==> verify.requires(()),
-        created is Ok && confirmed_reference(created->Ok_0,reference,object) ==> record.requires(()),
+    where R:FnOnce(C)->Result<(),String>, V:FnOnce(C)->Result<(),String>,
+    requires created is Err ==> verify.requires((session,)),
+        created is Ok && confirmed_reference(created->Ok_0,reference,object) ==> record.requires((session,)),
     ensures match created {
-        Ok(fields) => if confirmed_reference(fields,reference,object) { record.ensures((),out) }
+        Ok(fields) => if confirmed_reference(fields,reference,object) { record.ensures((session,),out) }
             else { out matches Err(e) && e@ == "E_RELEASE_PUBLICATION: tag creation response differs from the requested ref"@ },
         Err(original) => match out {
-            Ok(()) => verify.ensures((),out),
-            Err(e) => e == original && exists|ignored:String| verify.ensures((),Err(ignored)),
+            Ok(()) => verify.ensures((session,),out),
+            Err(e) => e == original && exists|ignored:String| verify.ensures((session,),Err(ignored)),
         },
     },
 {
     match created {
         Err(original) => {
-            let observed = verify();
-            assert(verify.ensures((),observed));
+            let observed = verify(session);
+            assert(verify.ensures((session,),observed));
             match observed {
                 Ok(_) => observed,
-                Err(_cause) => { assert(verify.ensures((),Err(_cause))); Err(original) },
+                Err(_cause) => { assert(verify.ensures((session,),Err(_cause))); Err(original) },
             }
         },
         Ok(fields) => {
-            if matches_reference(fields, reference, object) { record() }
+            if matches_reference(fields, reference, object) { record(session) }
             else { Err("E_RELEASE_PUBLICATION: tag creation response differs from the requested ref".to_string()) }
         },
     }
@@ -1497,20 +1539,19 @@ fn name(s: &str) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
-    // verus-boundary b1ec641f47df3bf5c123bd00ade29ebc498c407e239de0432a9c53b8029e22c1 Decode repository, asset and workflow names through the verified name grammar.
+    // verus-boundary b036aa92529407e7340009f6c3186fa6c6e7c11b9b97a1adfbe996d08b196da9 Decode repository, asset and workflow names through the verified name grammar.
     pub fn validate(&self) -> Result<(), String> {
-        if !config_scope(
+        declared_path(
             self.repository.split_once('/'),
             self.workflow_id,
             self.workflow_path.starts_with(".github/workflows/")
                 && self.workflow_path.ends_with(".yml"),
             &self.branch,
             &self.stable_branch,
-        ) {
-            return Err(error("invalid repository or landing workflow declaration"));
-        }
-        crate::files::relative_path(&self.workflow_path)?;
-        Ok(())
+            &self.workflow_path,
+            || error("invalid repository or landing workflow declaration"),
+            crate::files::relative_path,
+        )
     }
 }
 
@@ -2210,6 +2251,16 @@ pub mod content {
 
     pub trait AssetCommands: Commands {
         fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String>;
+
+        // verus-boundary bbadbd59f0a260073a5caacc666134b95719ffba14159be7e1232f0eb35916f5 Observe the native write on the opened ownership journal.
+        fn append_event(&mut self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            std::io::Write::write_all(file, bytes)
+        }
+
+        // verus-boundary 57df90e5672b2f280beecabde043503ffe71aa42c7b1b90c4e84ee2dcd4a6814 Observe native sync of the same ownership journal.
+        fn sync_events(&mut self, file: &fs::File) -> std::io::Result<()> {
+            file.sync_data()
+        }
     }
 
     struct Github(tempfile::TempDir);
@@ -2574,26 +2625,26 @@ pub mod content {
         publication_header(tag, fields.tag, fields.id, fields.draft).map_err(error)
     }
 
-    // verus-boundary b39b094bcc13ce5e5b9c104570c2e844434a359c2e5d15e4fe0828c36b0330fd Serialize an ownership observation to the event log.
-    fn record_event(file: &mut Option<fs::File>, event: Value) -> Result<(), String> {
-        use std::io::Write;
-        if let Some(file) = file {
-            crate::verified_recipe::roadmap::client::send_frame(
-                file,
-                |file| {
-                    let mut line = serde_json::to_vec(&event).map_err(error)?;
-                    line.push(b'\n');
-                    file.write_all(&line).map_err(error)?;
-                    Ok(file)
-                },
-                Ok,
-                |file| file.sync_data().map_err(error),
-            )?;
-        }
-        Ok(())
+    // verus-boundary 035508b0853ead461d64932477b846c227a0988653573a3390aca4bd1e06172a Serialize an ownership observation to the event log.
+    fn record_event<C: AssetCommands>(
+        commands: &mut C,
+        file: &mut Option<fs::File>,
+        event: Value,
+    ) -> Result<(), String> {
+        append_ownership(
+            file.as_mut().map(|file| (commands, file)),
+            &event,
+            |(commands, file), event| {
+                let mut line = serde_json::to_vec(event).map_err(error)?;
+                line.push(b'\n');
+                commands.append_event(file, &line).map_err(error)?;
+                Ok((commands, file))
+            },
+            |(commands, file)| commands.sync_events(file).map_err(error),
+        )
     }
 
-    // verus-boundary 3a3d9f1e9b19771c99536b6e4924a791c1f319bb2b4718de1fb223316984e110 Bind files, validator exit, GitHub headers, events and asset inventory to asset_creation, stable_validation, publish_validated, asset_patch and final_assets.
+    // verus-boundary bd5c7bf528a2336bce15393561bfb8858eb2fe23b97d671ee6c2dcc1a468f5d4 Bind files, validator exit, GitHub headers, events and asset inventory to asset_creation, stable_validation, publish_validated, asset_patch and final_assets.
     pub fn publish_assets(
         args: &[String],
         commands: &mut impl AssetCommands,
@@ -2714,6 +2765,7 @@ pub mod content {
                     "target_commitish": oid, "draft": true, "make_latest": "false"
                 }))?;
                 record_event(
+                    commands,
                     &mut events,
                     json!({
                         "event":"draft-create-requested","repository":repo,"tag":tag,"target_commit":oid
@@ -2741,6 +2793,7 @@ pub mod content {
                         error("creation response did not confirm the requested draft")
                     })?;
                     record_event(
+                        commands,
                         &mut events,
                         json!({
                             "event":"draft-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id
@@ -2914,14 +2967,14 @@ pub mod content {
         ))
     }
 
-    // verus-boundary 4673b4868b8952290c57c9150e34e4b701305b568e6c6c9042fcf4135bedc1ef Supply GitHub fields and record_event to claim_or_verify, annotation_oid and record_reference.
+    // verus-boundary 8a0a06400ade4b749e55c949d3169e713e984819d22c87faf7ed7bebd2d213e6 Supply GitHub fields and record_event to claim_or_verify, annotation_oid and record_reference.
     fn claim_tag(
         events: &mut Option<fs::File>,
         repo: &str,
         tag: &str,
         oid: &str,
         id: u64,
-        commands: &mut impl Commands,
+        commands: &mut impl AssetCommands,
     ) -> Result<(), String> {
         let reference = format!("refs/tags/{tag}");
         let endpoint = format!("repos/{repo}/git/ref/tags/{tag}");
@@ -2968,16 +3021,18 @@ pub mod content {
                     Err(original) => Err(original),
                 };
                 record_reference(
+                    commands,
                     fields,
                     &reference,
                     tag_oid,
-                    || {
+                    |commands| {
                         record_event(
+                            commands,
                             events,
                             json!({"event":"tag-created","repository":repo,"tag":tag,"target_commit":oid,"release_id":id,"ref_oid":tag_oid}),
                         )
                     },
-                    || verify_tag(repo, tag, oid, commands, false),
+                    |commands| verify_tag(repo, tag, oid, commands, false),
                 )
             },
         )

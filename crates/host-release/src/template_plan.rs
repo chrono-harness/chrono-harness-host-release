@@ -2621,11 +2621,28 @@ pub mod host {
                 .map_err(Failure::native)
         }
 
-        // verus-boundary 3e21773c3bedfb2cc2eb1bc74c755ece5271a5bdc5499e5448b5a3e12defe8fe Supply stdout, path, file and flush operations to emit_plan.
+        // verus-boundary 5024ed3fe7e0cac5a59168f852e27cf903148046ef9558c6a439d011e5a0d1cc Open the original output in append mode and buffer its writes.
         fn write_to(
+            &self,
+            stdout: impl Write,
+            output: impl FnOnce() -> Result<std::path::PathBuf, Failure>,
+        ) -> Result<(), Failure> {
+            self.write_to_with(stdout, output, |path| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map(BufWriter::new)
+            })
+        }
+
+        /// Write stdout before resolving and opening the workflow output.
+        // verus-boundary df90c12693239a3af3ce1673854b565bfdc273985ad1851d1e3509d3568bf185 Supply the ordered writes and the original formatter and flush observations to emit_plan.
+        pub fn write_to_with<W: Write>(
             &self,
             mut stdout: impl Write,
             output: impl FnOnce() -> Result<std::path::PathBuf, Failure>,
+            open: impl FnOnce(&Path) -> std::io::Result<W>,
         ) -> Result<(), Failure> {
             super::emit_plan(
                 &self.0,
@@ -2644,19 +2661,17 @@ pub mod host {
                     Ok(())
                 },
                 output,
-                |path| {
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .map(BufWriter::new)
-                        .map_err(|e| Failure::io(e, path).at("plan.open_output"))
-                },
-                |mut writer, fields| {
-                    for (key, value) in fields {
-                        writeln!(writer, "{key}={value}").map_err(|e| e.to_string())?;
-                    }
-                    Ok(writer)
+                |path| open(path).map_err(|e| Failure::io(e, path).at("plan.open_output")),
+                |writer, fields| {
+                    crate::verified_recipe::roadmap::visit(
+                        writer,
+                        fields,
+                        |mut writer, (key, value)| {
+                            writeln!(writer, "{key}={value}").map_err(|e| e.to_string())?;
+                            Ok(writer)
+                        },
+                    )
+                    .map_err(Failure::from)
                 },
                 |mut writer, path| writer.flush().map_err(|e| Failure::io(e, path)),
             )

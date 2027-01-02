@@ -5958,6 +5958,31 @@ fn recipe_cli_routes_exact_shapes_and_keeps_the_original_input_error() {
             "{args:?}"
         );
     }
+    let mut config = config;
+    let path = ".github/workflows/sub/../check.yml";
+    config["publication"]["workflow_path"] = json!(path);
+    for (id, message) in [
+        (
+            0,
+            "E_RELEASE_PUBLICATION: invalid repository or landing workflow declaration",
+        ),
+        (
+            1,
+            "invalid relative path: \".github/workflows/sub/../check.yml\"",
+        ),
+    ] {
+        config["publication"]["workflow_id"] = json!(id);
+        fs::write(host.join("config"), config.to_string()).unwrap();
+        let out = cli(
+            root,
+            command,
+            &["out", "--select-preview", "config", "absent-collection"],
+            request,
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(out.stderr, format!("{message}\n").as_bytes());
+        assert!(out.stdout.is_empty() && !root.join("out").exists());
+    }
     assert!(root.join("delivery").is_dir());
     let plan = cli(
         root,
@@ -7660,6 +7685,10 @@ mod content_assets {
         reference_reply: Option<Value>,
         lose_reference_reply: bool,
         tag_posts: Vec<String>,
+        journal_fault: Option<(&'static str, &'static str)>,
+        journal_calls: Vec<(&'static str, Value)>,
+        journal_descriptor: Option<std::os::fd::RawFd>,
+        journal_failed: bool,
     }
     #[test]
     fn temporary_qualification_uses_the_owned_public_asset_and_preserves_cleanup_after_failure() {
@@ -7941,10 +7970,15 @@ mod content_assets {
     }
     impl Commands for Github {
         fn body(&mut self, value: &Value) -> Result<String, String> {
+            assert!(
+                !self.journal_failed,
+                "built a request after an ownership error"
+            );
             self.request = value.clone();
             Ok("body.json".into())
         }
         fn execute(&mut self, p: &str, args: &[String]) -> Result<Reply, String> {
+            assert!(!self.journal_failed, "continued after an ownership error");
             if p == "validate" {
                 self.validations += 1;
                 assert_eq!(&args[1..], ["declared-manifest"]);
@@ -8189,6 +8223,7 @@ mod content_assets {
     }
     impl AssetCommands for Github {
         fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String> {
+            assert!(!self.journal_failed, "downloaded after an ownership error");
             let n = destination.file_name().unwrap().to_str().unwrap();
             let id = self.rows().iter().find(|row| row["name"] == n).unwrap()["id"]
                 .as_u64()
@@ -8201,6 +8236,40 @@ mod content_assets {
             };
             fs::write(destination, bytes).map_err(|e| e.to_string())
         }
+
+        fn append_event(&mut self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::fd::AsRawFd;
+            assert!(!self.journal_failed);
+            if let Some((failed_event, stage)) = self.journal_fault {
+                let line = bytes.strip_suffix(b"\n").expect("complete JSONL line");
+                assert!(!line.contains(&b'\n'));
+                let event: Value = serde_json::from_slice(line).unwrap();
+                self.journal_failed = stage == "write" && event["event"] == failed_event;
+                self.journal_calls.push(("write", event));
+                self.journal_descriptor = Some(file.as_raw_fd());
+                if self.journal_failed {
+                    return Err(std::io::Error::other("journal write first"));
+                }
+            }
+            file.write_all(bytes)
+        }
+
+        fn sync_events(&mut self, file: &fs::File) -> std::io::Result<()> {
+            use std::os::fd::AsRawFd;
+            assert!(!self.journal_failed, "synced after a failed append");
+            if let Some((failed_event, stage)) = self.journal_fault {
+                assert_eq!(self.journal_descriptor.take(), Some(file.as_raw_fd()));
+                let (op, event) = self.journal_calls.last().unwrap();
+                assert_eq!(*op, "write");
+                self.journal_failed = stage == "sync" && event["event"] == failed_event;
+                self.journal_calls.push(("sync", event.clone()));
+                if self.journal_failed {
+                    return Err(std::io::Error::other("journal sync first"));
+                }
+            }
+            file.sync_data()
+        }
     }
     fn request() -> (tempfile::TempDir, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
@@ -8212,6 +8281,58 @@ mod content_assets {
         }
         args.extend(["--", "validate", "{dir}", "declared-manifest"].map(String::from));
         (tmp, args)
+    }
+
+    #[test]
+    fn ownership_write_and_sync_failures_stop_the_actual_publication() {
+        let rows = [
+            json!({"event":"draft-create-requested","repository":"org/repo","tag":"content-123",
+                "target_commit":OID}),
+            json!({"event":"draft-created","repository":"org/repo","tag":"content-123",
+                "target_commit":OID,"release_id":7}),
+            json!({"event":"tag-created","repository":"org/repo","tag":"content-123",
+                "target_commit":OID,"release_id":7,"ref_oid":TAG_OID}),
+        ];
+        let events_names = ["draft-create-requested", "draft-created", "tag-created"];
+        for (i, event) in events_names.into_iter().enumerate() {
+            for stage in ["write", "sync"] {
+                let (dir, args) = request();
+                let (publish, clean) = event_request(dir.path(), &args, "events");
+                let mut gh = Github {
+                    journal_fault: Some((event, stage)),
+                    ..Default::default()
+                };
+                let failure = publish_assets(&publish, &mut gh).unwrap_err();
+                assert_eq!(
+                    failure,
+                    format!("E_RELEASE_PUBLICATION: journal {stage} first")
+                );
+                let mut calls = Vec::new();
+                for row in &rows[..i] {
+                    calls.extend([("write", row.clone()), ("sync", row.clone())]);
+                }
+                calls.push(("write", rows[i].clone()));
+                if stage == "sync" {
+                    calls.push(("sync", rows[i].clone()));
+                }
+                assert_eq!(gh.journal_calls, calls);
+                assert_eq!(events(&clean), rows[..i + usize::from(stage == "sync")]);
+                assert_eq!(gh.create_count, u32::from(i > 0));
+                assert_eq!(
+                    (gh.upload_count, gh.validations),
+                    if i == 2 { (2, 1) } else { (0, 0) }
+                );
+                assert_eq!(
+                    gh.tag_posts.as_slice(),
+                    if i == 2 {
+                        &["annotation", "ref"][..]
+                    } else {
+                        &[]
+                    }
+                );
+                assert_eq!(gh.patches + gh.deletions + gh.ref_deletions, 0);
+            }
+        }
     }
     #[test]
     fn creates_and_reuses_validated_downloads_even_after_the_source_moves() {
@@ -11955,6 +12076,52 @@ fn release_plan_selects_only_the_producers_published_preview() {
         json!({"mode":"stable","sha":SHA,"tag":"v0.1.0","preview":TAG})
     );
 
+    struct FailingOutput<'a> {
+        bytes: &'a mut Vec<u8>,
+        remaining: usize,
+        failed: &'a mut bool,
+    }
+    impl std::io::Write for FailingOutput<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(
+                !*self.failed,
+                "attempted another fragment after the first write error"
+            );
+            if self.remaining == 0 {
+                *self.failed = true;
+                return Err(std::io::Error::other("output row first"));
+            }
+            let size = bytes.len().min(self.remaining);
+            self.bytes.extend_from_slice(&bytes[..size]);
+            self.remaining -= size;
+            Ok(size)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("flushed after the first row error")
+        }
+    }
+    let mut prefix = b"prior=kept\n".to_vec();
+    let mut failed = false;
+    let mut printed = Vec::new();
+    let error = plan
+        .write_to_with(
+            &mut printed,
+            || Ok(output.clone()),
+            |path| {
+                assert_eq!(path, output);
+                Ok(FailingOutput {
+                    bytes: &mut prefix,
+                    remaining: b"mode=stable\nsha=aaa".len(),
+                    failed: &mut failed,
+                })
+            },
+        )
+        .unwrap_err();
+    assert_eq!(String::from(error), "output row first");
+    assert!(failed);
+    assert_eq!(prefix, b"prior=kept\nmode=stable\nsha=aaa");
+    assert_eq!(printed, stdout);
+
     struct PartialStdout(Vec<u8>);
     impl std::io::Write for PartialStdout {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -11980,6 +12147,17 @@ fn release_plan_selects_only_the_producers_published_preview() {
     );
     assert_eq!(partial.0, b"{");
     assert!(!untouched.exists());
+
+    let mut partial = PartialStdout(Vec::new());
+    let error = plan
+        .write_to_with(
+            &mut partial,
+            || panic!("looked up the output path after the stdout error"),
+            |_| -> std::io::Result<Vec<u8>> { panic!("opened output after the stdout error") },
+        )
+        .unwrap_err();
+    assert_eq!(String::from(error), "stdout failed");
+    assert_eq!(partial.0, b"{");
 
     let mut printed = Vec::new();
     assert_eq!(
