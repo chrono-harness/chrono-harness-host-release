@@ -345,8 +345,8 @@ fn main() -> ExitCode {
             }
             if let Some(fixture) = reply["assemble_fixture"].as_str() {
                 assert_eq!(args[0], "assemble");
-                assert_eq!(args[3], "--output");
-                fs::rename(fixture, &args[4]).unwrap();
+                let output = args.iter().position(|arg| arg == "--output").unwrap();
+                fs::rename(fixture, &args[output + 1]).unwrap();
             }
             if let Some(expected) = reply["input_bytes"].as_str() {
                 assert_eq!(name, "gh");
@@ -468,9 +468,6 @@ fn main() -> ExitCode {
             if reply["fault"] == "stage-mode" {
                 fs::set_permissions("out/tool", fs::Permissions::from_mode(0o700)).unwrap();
             }
-            if let Some(path) = reply["block_receipt"].as_str() {
-                fs::create_dir(path).unwrap();
-            }
             if let Some(file) = reply["installed_tool"].as_str() {
                 let file = std::path::Path::new(file);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -559,6 +556,9 @@ fn main() -> ExitCode {
             }
             reply
         };
+        if let Some(path) = reply["block_receipt"].as_str() {
+            fs::create_dir(path).unwrap();
+        }
         if let Some(path) = reply["occupied_archive"].as_str() {
             fs::write(path, b"prior").unwrap();
         }
