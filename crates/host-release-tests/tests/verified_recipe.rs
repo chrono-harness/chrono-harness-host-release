@@ -2337,6 +2337,10 @@ fn publication_http_keeps_the_first_crlf_and_exact_request_inputs() {
     let mixed_split = http_separator(&mixed);
     let lf_split = http_separator(&lf);
     let absent = http_separator(&missing);
+    assert(seq![10u8,10,65,13,10,13,10,13,10].subrange(3,7) == seq![13u8,10,13,10]) by (compute);
+    assert(seq![65u8,10,10,66,10,10].subrange(1,3) == seq![10u8,10]) by (compute);
+    assert(mixed@.subrange(3,7) == seq![13u8,10,13,10]);
+    assert(lf@.subrange(1,3) == seq![10u8,10]);
     assert(policy::roadmap::marker_at(mixed@, seq![13u8,10,13,10], 3));
     assert(policy::roadmap::marker_at(lf@, seq![10u8,10], 1));
     assert(mixed_split == Some((3usize,4usize)));
