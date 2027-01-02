@@ -15,4 +15,8 @@ shopt -s noexpand_translation 2>/dev/null || :
 messages=($" line " "%s: "$"line %d: " $"command not found" $"%s: not found")
 TEXTDOMAIN=$saved_domain
 LANG=$saved_lang
+# A fresh native scratch target cannot reuse incremental data across checks.
+if [[ $# == 1 && $1 == --native && -z ${CARGO_TARGET_DIR-} && -z ${CARGO_BUILD_BUILD_DIR-} && -z ${CARGO_INCREMENTAL+x} ]]; then
+    export CARGO_INCREMENTAL=0
+fi
 exec ".chrono-harness/ci/seeds/$asset" component-check-v1 "$0" "${BASH_VERSINFO[0]}" --bash-messages "${messages[@]}" .chrono-harness/ci/native-check.json "$@"
