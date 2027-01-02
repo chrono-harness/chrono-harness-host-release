@@ -189,6 +189,65 @@ fn http_observations_keep_the_signed_magnitude_and_first_line() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn http_response_keeps_the_original_failure<H: policy::release_document::ResponseHeaders>(
+    headers: H, raw: &[u8], fault: u8,
+)
+    requires
+        raw@ == (if fault == 0 { Seq::<u8>::empty() }
+            else if fault == 3 { seq![83u8, 10u8] }
+            else { seq![83u8, 10u8, 88u8, 10u8, 10u8, 89u8, 10u8] }),
+{
+    use policy::release_document::{decoded_header, empty_header_line, exact_line, read_response};
+    let ghost initial = headers.observed();
+    let decode = |line: &[u8]| -> (result: Result<(String, &str), String>)
+        ensures result matches Err(e) && e@ == if line.len() > 0 && line@[0] == 88u8 {
+            "first header error"@
+        } else { "later header error"@ },
+    {
+        if !line.is_empty() && line[0] == b'X' { Err("first header error".to_string()) }
+        else { Err("later header error".to_string()) }
+    };
+    let (out, Ghost(trace)) = read_response(
+        raw, headers,
+        |_: &[u8]| -> (result: Result<u16, String>)
+            ensures if fault == 1 { result matches Err(e) && e@ == "status error"@ }
+                else { result == Ok(200u16) },
+        { if fault == 1 { Err("status error".to_string()) } else { Ok(200) } },
+        decode,
+    );
+    proof {
+        if let Some((first, status)) = trace.status {
+            assert(first.len() == 2) by {
+                assert(exact_line(raw@, 0, first));
+                assert(raw@.skip(0) =~= raw@);
+                if first.len() == 1 { assert(raw@[0] != 10); }
+                if first.len() > 2 { assert(raw@[1] == 10); }
+            }
+            if status is Ok {
+                assert(trace.rows.len() == 0) by {
+                    if trace.rows.len() > 0 {
+                        assert(decoded_header::<H, _>(raw@, decode, trace.rows[0], 2, initial));
+                    }
+                }
+                if let Some(last) = trace.stop {
+                    assert(exact_line(raw@, 2, last));
+                    assert(fault == 2 || fault >= 4);
+                    assert(last.len() == 2) by {
+                        assert(raw@.skip(2)[0] == 88 && raw@.skip(2)[1] == 10);
+                    }
+                    assert(last@[0] == 88);
+                    assert(!empty_header_line(last@));
+                }
+            }
+        }
+        assert(out matches Err(e) && e@ == if fault == 0 { "missing GitHub response"@ }
+            else if fault == 1 { "status error"@ }
+            else if fault == 3 { "incomplete GitHub response headers"@ }
+            else { "first header error"@ });
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_origins_query_keeps_the_check_prefix_and_original_values(fault: u8) {
     use policy::component_cli::diagnostic::Failure;
     use policy::template_publish::{OriginsQuery, read_origins_query};

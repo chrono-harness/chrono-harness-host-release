@@ -87,59 +87,196 @@ pub(crate) trait ResponseHeaders {
 }
 
 pub(crate) fn remember_header<H: ResponseHeaders>(headers: &mut H, key: String, raw: &str)
-    ensures final(headers).observed() == if old(headers).observed().contains_key(key@) {
-        old(headers).observed()
-    } else {
-        old(headers).observed().insert(key@, H::trimmed(raw))
-    },
+    ensures final(headers).observed() == first_value::<H>(old(headers).observed(), key, raw),
 {
     if !headers.has(key.as_str()) { headers.insert(key, raw); }
 }
 
-pub(crate) fn read_response<'a, H, S, D>(raw: &'a [u8], mut headers: H, status: S, decode: D)
-    -> (out: Result<(u16, H, (usize, Ghost<(&'a [u8], usize)>)), String>)
+pub(crate) open spec fn first_value<H: ResponseHeaders>(
+    table: Map<Seq<char>, String>, key: String, raw: &str,
+) -> Map<Seq<char>, String> {
+    if table.contains_key(key@) { table } else { table.insert(key@, H::trimmed(raw)) }
+}
+
+/// Successful observations in byte order, with the table after each insertion.
+pub(crate) ghost struct HeaderRow<'a> {
+    pub(crate) line: &'a [u8],
+    pub(crate) end: int,
+    pub(crate) key: String,
+    pub(crate) value: &'a str,
+    pub(crate) table: Map<Seq<char>, String>,
+}
+
+pub(crate) ghost struct ResponseTrace<'a> {
+    pub(crate) status: Option<(&'a [u8], Result<u16, String>)>,
+    pub(crate) rows: Seq<HeaderRow<'a>>,
+    pub(crate) stop: Option<&'a [u8]>,
+}
+
+pub(crate) open spec fn exact_line(raw: Seq<u8>, start: int, line: &[u8]) -> bool {
+    0 <= start <= raw.len()
+        && line_boundary(raw.skip(start), line.len() as int)
+        && line@ == raw.subrange(start, start + line.len())
+}
+
+pub(crate) open spec fn header_offset<'a>(rows: Seq<HeaderRow<'a>>, first: int, n: int) -> int {
+    if n == 0 { first } else { rows[n - 1].end }
+}
+
+pub(crate) open spec fn header_table<'a>(
+    rows: Seq<HeaderRow<'a>>, initial: Map<Seq<char>, String>, n: int,
+) -> Map<Seq<char>, String> {
+    if n == 0 { initial } else { rows[n - 1].table }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn decoded_header<'a, H: ResponseHeaders, D>(
+    raw: Seq<u8>, decode: D, row: HeaderRow<'a>, start: int, table: Map<Seq<char>, String>,
+) -> bool
+    where D: Fn(&'a [u8]) -> Result<(String, &'a str), String>,
+{
+    exact_line(raw, start, row.line) && !empty_header_line(row.line@)
+        && row.end == start + row.line.len()
+        && decode.ensures((row.line,), Ok((row.key, row.value)))
+        && row.table == first_value::<H>(table, row.key, row.value)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn header_prefix<'a, H: ResponseHeaders, D>(
+    raw: Seq<u8>, decode: D, rows: Seq<HeaderRow<'a>>, first: int, initial: Map<Seq<char>, String>,
+) -> bool
+    where D: Fn(&'a [u8]) -> Result<(String, &'a str), String>,
+{
+    forall|i: int| 0 <= i < rows.len() ==> decoded_header::<H, D>(
+        raw, decode, #[trigger] rows[i], header_offset(rows, first, i), header_table(rows, initial, i),
+    )
+}
+
+#[verifier::prophetic]
+/// The first line and every accepted header determine the only place to stop.
+pub(crate) open spec fn response_result<'a, H: ResponseHeaders, S, D>(
+    raw: Seq<u8>, initial: Map<Seq<char>, String>, status: S, decode: D,
+    result: Result<(u16, H, usize), String>, trace: ResponseTrace<'a>,
+) -> bool
+    where S: FnOnce(&'a [u8]) -> Result<u16, String>,
+        D: Fn(&'a [u8]) -> Result<(String, &'a str), String>,
+{
+    match trace.status {
+        None => raw.len() == 0 && trace.rows.len() == 0 && trace.stop.is_none()
+            && (result matches Err(e) && e@ == "missing GitHub response"@),
+        Some((line, outcome)) => exact_line(raw, 0, line) && status.ensures((line,), outcome)
+            && match outcome {
+                Err(e) => trace.rows.len() == 0 && trace.stop.is_none() && result == Err(e),
+                Ok(code) => {
+                    let rows = trace.rows;
+                    let next = header_offset(rows, line.len() as int, rows.len() as int);
+                    header_prefix::<H, D>(raw, decode, rows, line.len() as int, initial)
+                        && match trace.stop {
+                            Some(last) => exact_line(raw, next, last) && (
+                                if empty_header_line(last@) {
+                                    result matches Ok((observed, headers, end))
+                                        && observed == code && end == next + last.len()
+                                        && headers.observed() == header_table(rows, initial, rows.len() as int)
+                                } else {
+                                    result matches Err(e) && decode.ensures((last,), Err(e))
+                                }
+                            ),
+                            None => next == raw.len()
+                                && (result matches Err(e) && e@ == "incomplete GitHub response headers"@),
+                        }
+                },
+            },
+    }
+}
+
+pub(crate) fn read_response<'a, H, S, D>(raw: &'a [u8], initial_headers: H, status: S, decode: D)
+    -> (out: (Result<(u16, H, usize), String>, Ghost<ResponseTrace<'a>>))
     where H: ResponseHeaders,
         S: FnOnce(&'a [u8]) -> Result<u16, String>,
         D: Fn(&'a [u8]) -> Result<(String, &'a str), String>,
     requires
-        forall|line: &'a [u8]| #[trigger] status.requires((line,)),
-        forall|line: &'a [u8]| #[trigger] decode.requires((line,)),
-    ensures out matches Ok((code, _, (end, span))) ==> (
-        line_boundary(raw@, span@.0.len() as int)
-        && span@.0@ == raw@.take(span@.0.len() as int)
-        && status.ensures((span@.0,), Ok(code))
-        && span@.0.len() <= span@.1 < end <= raw.len()
-        && empty_header_line(raw@.subrange(span@.1 as int, end as int))
-    ),
+        forall|line: &'a [u8]| #[trigger] exact_line(raw@, 0, line) ==> status.requires((line,)),
+        forall|at: int, line: &'a [u8]| #[trigger] exact_line(raw@, at, line)
+            && !empty_header_line(line@) ==> decode.requires((line,)),
+    ensures response_result(raw@, initial_headers.observed(), status, decode, out.0, out.1@),
 {
-    if raw.is_empty() { return Err("missing GitHub response".to_string()); }
+    let ghost initial = initial_headers.observed();
+    let mut headers = initial_headers;
+    let ghost mut rows = Seq::<HeaderRow<'a>>::empty();
+    if raw.is_empty() {
+        return (Err("missing GitHub response".to_string()),
+            Ghost(ResponseTrace { status: None, rows, stop: None }));
+    }
     let first = http_line(raw);
     let first_line = slice_subrange(raw, 0, first);
+    assert(exact_line(raw@, 0, first_line));
     let observed = status(first_line);
     assert(status.ensures((first_line,), observed));
-    let code = observed?;
-    assert(first_line@ =~= raw@.take(first as int));
+    let code = match observed {
+        Ok(code) => code,
+        Err(e) => return (Err(e), Ghost(ResponseTrace {
+            status: Some((first_line, Err(e))), rows, stop: None,
+        })),
+    };
+    let ghost found = Some((first_line, Ok(code)));
     let mut offset = first;
     while offset < raw.len()
         invariant
-            first <= offset <= raw.len(), line_boundary(raw@, first as int),
-            first_line@ == raw@.take(first as int), status.ensures((first_line,), Ok(code)),
-            forall|line: &'a [u8]| #[trigger] decode.requires((line,)),
+            first <= offset <= raw.len(), first_line.len() == first,
+            initial == initial_headers.observed(),
+            exact_line(raw@, 0, first_line), status.ensures((first_line,), Ok(code)),
+            found == Some((first_line, Ok(code))),
+            header_prefix::<H, D>(raw@, decode, rows, first as int, initial),
+            offset == header_offset(rows, first as int, rows.len() as int),
+            headers.observed() == header_table(rows, initial, rows.len() as int),
+            forall|at: int, line: &'a [u8]| #[trigger] exact_line(raw@, at, line)
+                && !empty_header_line(line@) ==> decode.requires((line,)),
         decreases raw.len() - offset,
     {
         let remaining = slice_subrange(raw, offset, raw.len());
         let count = http_line(remaining);
         let end = offset + count;
         let line = slice_subrange(raw, offset, end);
+        assert(remaining@ =~= raw@.skip(offset as int));
+        assert(exact_line(raw@, offset as int, line));
         if header_break(line) {
-            assert(line@ == raw@.subrange(offset as int, end as int));
-            return Ok((code, headers, (end, Ghost((first_line, offset)))));
+            let ghost trace = ResponseTrace { status: found, rows, stop: Some(line) };
+            let result = Ok((code, headers, end));
+            assert(end == header_offset(rows, first as int, rows.len() as int) + line.len());
+            assert(response_result(raw@, initial, status, decode, result, trace));
+            return (result, Ghost(trace));
         }
-        let (key, value) = decode(line)?;
+        let decoded = decode(line);
+        assert(decode.ensures((line,), decoded));
+        let (key, value) = match decoded {
+            Ok(pair) => pair,
+            Err(e) => {
+                let ghost trace = ResponseTrace { status: found, rows, stop: Some(line) };
+                let result = Err(e);
+                assert(response_result::<H, S, D>(raw@, initial, status, decode, result, trace));
+                return (result, Ghost(trace));
+            },
+        };
+        let ghost original_key = key;
+        let ghost before = headers.observed();
         remember_header(&mut headers, key, value);
+        proof {
+            let row = HeaderRow { line, end: end as int, key: original_key, value, table: headers.observed() };
+            assert(decoded_header::<H, D>(raw@, decode, row, offset as int, before));
+            let next = rows.push(row);
+            assert forall|i: int| 0 <= i < next.len() implies decoded_header::<H, D>(
+                raw@, decode, #[trigger] next[i], header_offset(next, first as int, i), header_table(next, initial, i)
+            ) by {
+                if i < rows.len() {
+                    assert(next[i] == rows[i]);
+                }
+            }
+            rows = next;
+        }
         offset = end;
     }
-    Err("incomplete GitHub response headers".to_string())
+    (Err("incomplete GitHub response headers".to_string()),
+        Ghost(ResponseTrace { status: found, rows, stop: None }))
 }
 
 pub fn seconds_field(raw: &[u8]) -> (valid: bool)
@@ -458,10 +595,10 @@ mod native {
         Ok((key.to_ascii_lowercase(), value))
     }
 
-    // verus-boundary a5e617cfffd2ae6c42f3c006cd04fb3f4324e21f83b6bfa3f3f96e8633e7cea7 Supply native header decoding and retain the original body bytes.
+    // verus-boundary 53b32a947168112acd4bcbf0c32d77bb503cdd351d8aeb79cec061e1d7c780eb Supply native header decoding and retain the original body bytes.
     pub(crate) fn split(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>, &[u8]), String> {
-        let (status, headers, (end, _)) =
-            super::read_response(raw, BTreeMap::new(), status_line, header)?;
+        let (parsed, _) = super::read_response(raw, BTreeMap::new(), status_line, header);
+        let (status, headers, end) = parsed?;
         Ok((status, headers, &raw[end..]))
     }
 
