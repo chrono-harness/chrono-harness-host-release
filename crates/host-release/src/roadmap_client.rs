@@ -102,6 +102,195 @@ impl Method {
 
 #[derive(Clone, Copy)]
 pub enum Completion { Done, Rejected, Failed }
+pub(crate) enum Fields {
+    Empty, Pages, Milestones, OpenIssues, History, Run(u64), Issue(u64), Milestone(u64), Label,
+}
+
+impl Method {
+    pub(crate) fn octokit_request(self) -> (out:(&'static str,&'static str,Fields))
+        ensures out == match self {
+            Self::Releases => ("repos","listReleases",Fields::Pages),
+            Self::Milestones => ("issues","listMilestones",Fields::Milestones),
+            Self::OpenIssues => ("issues","listForRepo",Fields::OpenIssues),
+            Self::History => ("issues","listForRepo",Fields::History),
+            Self::Run(id) => ("actions","getWorkflowRun",Fields::Run(id)),
+            Self::CreateIssue => ("issues","create",Fields::Empty),
+            Self::UpdateIssue(id) => ("issues","update",Fields::Issue(id)),
+            Self::CreateMilestone => ("issues","createMilestone",Fields::Empty),
+            Self::GetMilestone(id) => ("issues","getMilestone",Fields::Milestone(id)),
+            Self::UpdateMilestone(id) => ("issues","updateMilestone",Fields::Milestone(id)),
+            Self::GetLabel => ("issues","getLabel",Fields::Label),
+            Self::CreateLabel => ("issues","createLabel",Fields::Empty),
+        },
+    {
+        match self {
+            Self::Releases => ("repos","listReleases",Fields::Pages),
+            Self::Milestones => ("issues","listMilestones",Fields::Milestones),
+            Self::OpenIssues => ("issues","listForRepo",Fields::OpenIssues),
+            Self::History => ("issues","listForRepo",Fields::History),
+            Self::Run(id) => ("actions","getWorkflowRun",Fields::Run(id)),
+            Self::CreateIssue => ("issues","create",Fields::Empty),
+            Self::UpdateIssue(id) => ("issues","update",Fields::Issue(id)),
+            Self::CreateMilestone => ("issues","createMilestone",Fields::Empty),
+            Self::GetMilestone(id) => ("issues","getMilestone",Fields::Milestone(id)),
+            Self::UpdateMilestone(id) => ("issues","updateMilestone",Fields::Milestone(id)),
+            Self::GetLabel => ("issues","getLabel",Fields::Label),
+            Self::CreateLabel => ("issues","createLabel",Fields::Empty),
+        }
+    }
+
+    pub(crate) fn rest_request(self) -> (out:(&'static str,&'static str,Option<u64>))
+        ensures out == match self {
+            Self::Releases => ("GET","releases?per_page=100",None),
+            Self::Milestones => ("GET","milestones?state=all&per_page=100",None),
+            Self::OpenIssues => ("GET","issues?state=open&milestone=none&per_page=100",None),
+            Self::History => ("GET","issues?labels=release-failure&state=all&per_page=100",None),
+            Self::Run(id) => ("GET","actions/runs/",Some(id)),
+            Self::CreateIssue => ("POST","issues",None),
+            Self::UpdateIssue(id) => ("PATCH","issues/",Some(id)),
+            Self::CreateMilestone => ("POST","milestones",None),
+            Self::GetMilestone(id) => ("GET","milestones/",Some(id)),
+            Self::UpdateMilestone(id) => ("PATCH","milestones/",Some(id)),
+            Self::GetLabel => ("GET","labels/release-failure",None),
+            Self::CreateLabel => ("POST","labels",None),
+        },
+    {
+        match self {
+            Self::Releases => ("GET","releases?per_page=100",None),
+            Self::Milestones => ("GET","milestones?state=all&per_page=100",None),
+            Self::OpenIssues => ("GET","issues?state=open&milestone=none&per_page=100",None),
+            Self::History => ("GET","issues?labels=release-failure&state=all&per_page=100",None),
+            Self::Run(id) => ("GET","actions/runs/",Some(id)),
+            Self::CreateIssue => ("POST","issues",None),
+            Self::UpdateIssue(id) => ("PATCH","issues/",Some(id)),
+            Self::CreateMilestone => ("POST","milestones",None),
+            Self::GetMilestone(id) => ("GET","milestones/",Some(id)),
+            Self::UpdateMilestone(id) => ("PATCH","milestones/",Some(id)),
+            Self::GetLabel => ("GET","labels/release-failure",None),
+            Self::CreateLabel => ("POST","labels",None),
+        }
+    }
+}
+
+pub(crate) fn label_action(step:super::LabelStep)
+    -> (out:(Method,Option<(&'static str,&'static str,&'static str)>))
+    ensures out == if step is Post {
+        (Method::CreateLabel,Some(("release-failure","b60205","Failed product release run")))
+    } else { (Method::GetLabel,None) },
+{
+    if matches!(step,super::LabelStep::Post) {
+        (Method::CreateLabel,Some(("release-failure","b60205","Failed product release run")))
+    } else { (Method::GetLabel,None) }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
+enum Response<T> {
+    Data(T),
+    Error { status:Option<u16> },
+}
+
+fn response_data<T>(response:Response<T>) -> (out:Result<T,String>)
+    ensures match response {
+        Response::Data(value) => out == Ok(value),
+        Response::Error{..} => out matches Err(error) && error@ == "GitHub client rejected request"@,
+    },
+{
+    match response {
+        Response::Data(value) => Ok(value),
+        Response::Error{..} => Err("GitHub client rejected request".to_string()),
+    }
+}
+
+fn response_status<T>(response:Response<T>) -> (out:(i32,u16))
+    ensures out == match response {
+        Response::Data(_) => (0i32,200u16),
+        Response::Error{status:Some(status)} => (1i32,status),
+        Response::Error{status:None} => (1i32,0u16),
+    },
+{
+    match response {
+        Response::Data(_) => (0,200),
+        Response::Error{status} => (1,status.unwrap_or(0)),
+    }
+}
+
+pub(crate) fn read_frame<T,D>(read:Result<(usize,String),String>, decode:D) -> (out:Result<T,String>)
+    where D:FnOnce(String)->Result<T,String>,
+    requires match read {
+        Ok((n,line)) if n > 0 => decode.requires((line,)),
+        _ => true,
+    },
+    ensures match read {
+        Err(error) => out == Err(error),
+        Ok((n,line)) => if n == 0 {
+            out matches Err(e) && e@ == "roadmap client closed the response stream"@
+        } else { decode.ensures((line,),out) },
+    },
+{
+    let (count,line) = read?;
+    if count == 0 { return Err("roadmap client closed the response stream".to_string()); }
+    decode(line)
+}
+
+/// Keep one writer through encoding, line termination and flushing.
+pub(crate) fn send_frame<W,E,N,F>(writer:W, encode:E, newline:N, flush:F)
+    -> (out:Result<(),String>)
+    where E:FnOnce(W)->Result<W,String>, N:FnOnce(W)->Result<W,String>, F:FnOnce(W)->Result<(),String>,
+    requires encode.requires((writer,)),
+        forall|w:W| #[trigger] encode.ensures((writer,),Ok(w)) ==> newline.requires((w,)),
+        forall|w:W,next:W| #[trigger] encode.ensures((writer,),Ok(w)) && #[trigger] newline.ensures((w,),Ok(next))
+            ==> flush.requires((next,)),
+    ensures (out matches Err(e) && encode.ensures((writer,),Err(e))) ||
+        exists|w:W| #[trigger] encode.ensures((writer,),Ok(w)) && (
+            (out matches Err(e) && newline.ensures((w,),Err(e))) ||
+            exists|next:W| #[trigger] newline.ensures((w,),Ok(next)) && flush.ensures((next,),out)
+        ),
+{
+    let encoded = encode(writer);
+    assert(encode.ensures((writer,),encoded));
+    let w = encoded?;
+    assert(encode.ensures((writer,),Ok(w)));
+    let terminated = newline(w);
+    assert(newline.ensures((w,),terminated));
+    let next = terminated?;
+    assert(newline.ensures((w,),Ok(next)));
+    let result = flush(next);
+    assert(flush.ensures((next,),result));
+    result
+}
+
+/// A diagnostic frame is secondary to the decision error it describes.
+pub(crate) fn report_decision<T,F>(result:Result<T,String>, command:&'static str, report:F) -> (out:Result<T,String>)
+    where F:FnOnce(&'static str)->Result<(),String>,
+    requires result is Err ==> report.requires((command,)),
+    ensures out == result,
+        result is Err ==> exists|written:Result<(),String>| #[trigger] report.ensures((command,),written),
+{
+    if result.is_err() {
+        let written = report(command);
+        assert(report.ensures((command,),written));
+    }
+    result
+}
+
+pub(crate) fn label_observation<T,D>(reply:Result<(i32,T),String>, decode:D) -> (out:Result<(i32,u16),String>)
+    where D:FnOnce(T)->Result<u16,String>,
+    requires match reply {
+        Ok((_,bytes)) => decode.requires((bytes,)),
+        Err(_) => true,
+    },
+    ensures match reply {
+        Err(e) => out == Err(e),
+        Ok((exit,bytes)) => match out {
+            Ok((code,http)) => code==exit && decode.ensures((bytes,),Ok(http)),
+            Err(e) => decode.ensures((bytes,),Err(e)),
+        },
+    },
+{
+    let (exit,bytes) = reply?;
+    Ok((exit,decode(bytes)?))
+}
 
 pub fn completion(succeeded: bool, last_rejected: bool) -> (action: Completion)
     ensures (action is Done) == succeeded,
@@ -127,62 +316,37 @@ mod native {
     use std::io::{BufRead, Write};
 
     impl Method {
-        // verus-boundary 5c106f39e9bac330e93e5f3870f5312839b87e2735360b0b5cda4a83cf3da410 Encode the GitHub method, resource path and request fields.
+        // verus-boundary 365d65de10eb36f8c7be66378c8195acc03a5da3e3609feb188f4d497be045a2 Encode the GitHub method, resource path and request fields.
         fn octokit(self) -> (&'static str, &'static str, Value) {
-            match self {
-                Self::Releases => ("repos", "listReleases", json!({"per_page":100})),
-                Self::Milestones => (
-                    "issues",
-                    "listMilestones",
-                    json!({"state":"all","per_page":100}),
-                ),
-                Self::OpenIssues => (
-                    "issues",
-                    "listForRepo",
-                    json!({"state":"open","milestone":"none","per_page":100}),
-                ),
-                Self::History => (
-                    "issues",
-                    "listForRepo",
-                    json!({"labels":"release-failure","state":"all","per_page":100}),
-                ),
-                Self::Run(id) => ("actions", "getWorkflowRun", json!({"run_id":id})),
-                Self::CreateIssue => ("issues", "create", json!({})),
-                Self::UpdateIssue(id) => ("issues", "update", json!({"issue_number":id})),
-                Self::CreateMilestone => ("issues", "createMilestone", json!({})),
-                Self::GetMilestone(id) => {
-                    ("issues", "getMilestone", json!({"milestone_number":id}))
+            let (namespace, name, fields) = self.octokit_request();
+            let params = match fields {
+                super::Fields::Empty => json!({}),
+                super::Fields::Pages => json!({"per_page":100}),
+                super::Fields::Milestones => json!({"state":"all","per_page":100}),
+                super::Fields::OpenIssues => {
+                    json!({"state":"open","milestone":"none","per_page":100})
                 }
-                Self::UpdateMilestone(id) => {
-                    ("issues", "updateMilestone", json!({"milestone_number":id}))
+                super::Fields::History => {
+                    json!({"labels":"release-failure","state":"all","per_page":100})
                 }
-                Self::GetLabel => ("issues", "getLabel", json!({"name":"release-failure"})),
-                Self::CreateLabel => ("issues", "createLabel", json!({})),
-            }
+                super::Fields::Run(id) => json!({"run_id":id}),
+                super::Fields::Issue(id) => json!({"issue_number":id}),
+                super::Fields::Milestone(id) => json!({"milestone_number":id}),
+                super::Fields::Label => json!({"name":"release-failure"}),
+            };
+            (namespace, name, params)
         }
 
-        // verus-boundary 0f1e9618eff7d1a0d18b84b92eb638cd18c89b6e8566aadbca146e154b475491 Encode the GitHub method, resource path and request fields.
+        // verus-boundary 0ff74a43525cb7e66fd68a384322d01eba535e89810c9f5b1674e1f1db009477 Encode the GitHub method, resource path and request fields.
         fn route(self) -> (&'static str, String) {
-            match self {
-                Self::Releases => ("GET", "releases?per_page=100".into()),
-                Self::Milestones => ("GET", "milestones?state=all&per_page=100".into()),
-                Self::OpenIssues => (
-                    "GET",
-                    "issues?state=open&milestone=none&per_page=100".into(),
-                ),
-                Self::History => (
-                    "GET",
-                    "issues?labels=release-failure&state=all&per_page=100".into(),
-                ),
-                Self::Run(id) => ("GET", format!("actions/runs/{id}")),
-                Self::CreateIssue => ("POST", "issues".into()),
-                Self::UpdateIssue(id) => ("PATCH", format!("issues/{id}")),
-                Self::CreateMilestone => ("POST", "milestones".into()),
-                Self::GetMilestone(id) => ("GET", format!("milestones/{id}")),
-                Self::UpdateMilestone(id) => ("PATCH", format!("milestones/{id}")),
-                Self::GetLabel => ("GET", "labels/release-failure".into()),
-                Self::CreateLabel => ("POST", "labels".into()),
-            }
+            let (verb, suffix, id) = self.rest_request();
+            (
+                verb,
+                match id {
+                    Some(id) => format!("{suffix}{id}"),
+                    None => suffix.into(),
+                },
+            )
         }
     }
 
@@ -199,18 +363,10 @@ mod native {
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String>;
     }
 
-    // verus-boundary cfac30ae053c096c8b0b069af08ff54284e487eca2ea42f379255e2ec64d9f1b Encode the GitHub method, resource path and request fields.
+    // verus-boundary 0c357cec73bf7b53e5ac73b0cb4f8a5a488c5b054071fd729d2e750f180beb82 Encode the GitHub method, resource path and request fields.
     fn label_request(step: LabelStep) -> (Method, Option<Value>) {
-        if matches!(step, LabelStep::Post) {
-            (
-                Method::CreateLabel,
-                Some(
-                    json!({"name":"release-failure","color":"b60205","description":"Failed product release run"}),
-                ),
-            )
-        } else {
-            (Method::GetLabel, None)
-        }
+        let (method, fields) = super::label_action(step);
+        (method, fields.map(|(name,color,description)| json!({"name":name,"color":color,"description":description})))
     }
 
     pub struct Gh<'a, C> {
@@ -273,7 +429,7 @@ mod native {
             }
             Ok(value)
         }
-        // verus-boundary 471e655095b87e5649998c6ed3814d899c9589db151cf0c451d171c32135d891 Exchange issue and label requests with the native GitHub client.
+        // verus-boundary 1bd4802429dc312443d5de9b76bc824a9f5a722b26618055283bed1284809cbf Exchange issue and label requests with the native GitHub client.
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String> {
             let (method, body) = label_request(step);
             let (verb, suffix) = method.route();
@@ -287,9 +443,15 @@ mod native {
             if let Some(body) = body {
                 args.extend(["--input".into(), self.commands.body(&body)?]);
             }
-            let reply = self.commands.execute("gh", &args)?;
-            let (status, _, _) = super::super::super::release_document::split(&reply.stdout)?;
-            Ok((reply.exit, status))
+            super::label_observation(
+                self.commands
+                    .execute("gh", &args)
+                    .map(|reply| (reply.exit, reply.stdout)),
+                |bytes| {
+                    super::super::super::release_document::split(&bytes)
+                        .map(|(status, _, _)| status)
+                },
+            )
         }
     }
 
@@ -310,29 +472,37 @@ mod native {
         },
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Response {
-        Data(Value),
-        Error { status: Option<u16> },
-    }
+    use super::Response;
 
-    // verus-boundary a93d08aecec6adfdee50c7a4aacc147a0866739eb7e4c04df25785498d6c119d Read and write the roadmap client wire protocol.
+    // verus-boundary 03be8908f77f97fcaa9351f76f53c2cee33a26d8a526a8887d1b075bdc62b3cb Read and write the roadmap client wire protocol.
     fn read<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
         let mut line = String::new();
-        if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("roadmap client closed the response stream".into());
-        }
-        serde_json::from_str(&line).map_err(|e| e.to_string())
+        let read = input
+            .read_line(&mut line)
+            .map(|count| (count, line))
+            .map_err(|e| e.to_string());
+        super::read_frame(read, |line| {
+            serde_json::from_str(&line).map_err(|e| e.to_string())
+        })
     }
 
-    // verus-boundary 0a8534e238a75a78b555fc2ec1fcd00fade5d738168849e0e19226dc81a98816 Read and write the roadmap client wire protocol.
+    // verus-boundary 932aad04b7e436031b6679ad406278660aca34e78da85f334c36276f26ba016d Read and write the roadmap client wire protocol.
     fn send(output: &mut impl Write, value: &Value) -> Result<(), String> {
-        serde_json::to_writer(&mut *output, value).map_err(|e| e.to_string())?;
-        output
-            .write_all(b"\n")
-            .and_then(|_| output.flush())
-            .map_err(|e| e.to_string())
+        super::send_frame(
+            output,
+            |writer| {
+                serde_json::to_writer(&mut *writer, value)
+                    .map(|()| writer)
+                    .map_err(|e| e.to_string())
+            },
+            |writer| {
+                writer
+                    .write_all(b"\n")
+                    .map(|()| writer)
+                    .map_err(|e| e.to_string())
+            },
+            |writer| writer.flush().map_err(|e| e.to_string()),
+        )
     }
 
     struct Octokit<'a, R, W> {
@@ -343,8 +513,12 @@ mod native {
     }
 
     impl<R: BufRead, W: Write> Octokit<'_, R, W> {
-        // verus-boundary 36e665693529f03046c7c1e8fab43e3704f1a26ee3b89108a89291b1d700933f Read and write the roadmap client wire protocol.
-        fn exchange(&mut self, method: Method, body: Option<Value>) -> Result<Response, String> {
+        // verus-boundary c967f5a729bdb31334ff93378a3847f0b65f9937498597903483591352966b41 Read and write the roadmap client wire protocol.
+        fn exchange(
+            &mut self,
+            method: Method,
+            body: Option<Value>,
+        ) -> Result<Response<Value>, String> {
             self.rejected = false;
             let (namespace, name, extra) = method.octokit();
             let mut params = self.repo.clone();
@@ -367,38 +541,31 @@ mod native {
     }
 
     impl<R: BufRead, W: Write> Client for Octokit<'_, R, W> {
-        // verus-boundary 6732678f497c729bef66382e8bc415145a745853ac81bebb57abeae2f906c592 Translate the API response to the registered roadmap decision.
+        // verus-boundary df189028bbf6258ebf9589f681ea2193b8cc4e31675c38328aa8c2075c851946 Translate the API response to the registered roadmap decision.
         fn decision<T>(
             &mut self,
             command: &'static str,
             result: Result<T, String>,
         ) -> Result<T, String> {
-            if result.is_err() {
+            super::report_decision(result, command, |command| {
                 send(
                     self.output,
                     &json!({"failed_command":command,"error":{
                         "message":format!("Command failed: chrono-host-release {command}"),
                         "status":2,"signal":null,"output":[null,"",null],"stdout":"","stderr":null
                     }}),
-                )?;
-            }
-            result
+                )
+            })
         }
-        // verus-boundary cf34d69cd4ad444399af36a386248fe70e0663d080bd5e1d3d9262931da101f2 Exchange issue and label requests with the native GitHub client.
+        // verus-boundary 12236843db871a2c7896e14231e1aba5c583a7aa4223087fc4040be1addc919e Exchange issue and label requests with the native GitHub client.
         fn call(&mut self, method: Method, body: Option<Value>) -> Result<Value, String> {
-            match self.exchange(method, body)? {
-                Response::Data(value) => Ok(value),
-                Response::Error { .. } => Err("GitHub client rejected request".into()),
-            }
+            self.exchange(method, body).and_then(super::response_data)
         }
 
-        // verus-boundary b773b06e1e99811523a76df6b1f6ec844de85b79455f76a229663967de2e36d5 Exchange issue and label requests with the native GitHub client.
+        // verus-boundary bc34cb829153f736dac7afce87c5323d20c7f4c944ecd66d9bace7431f34070a Exchange issue and label requests with the native GitHub client.
         fn label(&mut self, step: LabelStep) -> Result<(i32, u16), String> {
             let (method, body) = label_request(step);
-            match self.exchange(method, body)? {
-                Response::Data(_) => Ok((0, 200)),
-                Response::Error { status } => Ok((1, status.unwrap_or(0))),
-            }
+            self.exchange(method, body).map(super::response_status)
         }
     }
 

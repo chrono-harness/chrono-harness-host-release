@@ -6684,6 +6684,75 @@ fn roadmap_failed_history_never_decodes(bytes: &[u8]) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn roadmap_frame_requires_a_complete_line_and_preserves_writer_errors(fault:u8) {
+    use policy::roadmap::client::{read_frame,send_frame};
+    let end = read_frame(Ok((0,"".to_string())),
+        |_:String| -> (r:Result<u8,String>) requires false { Ok(9) });
+    assert(end matches Err(e) && e@ == "roadmap client closed the response stream"@);
+    let present = read_frame(Ok((3,"row".to_string())),
+        |line:String| -> (r:Result<u8,String>) requires line@ == "row"@ ensures r == Ok(11u8) { Ok(11) });
+    assert(present == Ok(11u8));
+    let sent = send_frame(15u8,
+        |w:u8| -> (r:Result<u8,String>) requires w == 15
+            ensures if fault==0 { r matches Err(e) && e@=="encode"@ } else { r==Ok(16u8) }
+        { if fault==0 { Err("encode".to_string()) } else { Ok(16) } },
+        |w:u8| -> (r:Result<u8,String>) requires fault>0 && w==16
+            ensures if fault==1 { r matches Err(e) && e@=="newline"@ } else { r==Ok(17u8) }
+        { if fault==1 { Err("newline".to_string()) } else { Ok(17) } },
+        |w:u8| -> (r:Result<(),String>) requires fault>1 && w==17
+            ensures if fault==2 { r matches Err(e) && e@=="flush"@ } else { r==Ok(()) }
+        { if fault==2 { Err("flush".to_string()) } else { Ok(()) } });
+    if fault==0 { assert(sent matches Err(e) && e@=="encode"@); }
+    else if fault==1 { assert(sent matches Err(e) && e@=="newline"@); }
+    else if fault==2 { assert(sent matches Err(e) && e@=="flush"@); }
+    else { assert(sent==Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_report_failure_keeps_the_original_decision_and_label_exit() {
+    use policy::roadmap::client::{label_observation,report_decision};
+    let failure = report_decision(Err::<u8,String>("original".to_string()),"roadmap-v1",
+        |command:&'static str| -> (r:Result<(),String>) requires command == "roadmap-v1"
+            ensures r matches Err(e) && e@ == "write loss"@
+        { Err("write loss".to_string()) });
+    assert(failure matches Err(e) && e@=="original"@);
+    let success = report_decision(Ok(5u8),"roadmap-v1",
+        |_:&'static str| -> (r:Result<(),String>) requires false { Ok(()) });
+    assert(success == Ok(5u8));
+    let label = label_observation(Ok((1i32,22u8)),
+        |bytes:u8| -> (r:Result<u16,String>) requires bytes==22 ensures r==Ok(422u16) { Ok(422) });
+    assert(label == Ok((1i32,422u16)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_requires_the_opened_plan_before_dispatching(fault:u8) {
+    use policy::roadmap::reconcile_plan;
+    let file = if fault==0 { Err("open first".to_string()) } else if fault==1 { Ok(None) } else { Ok(Some(9u8)) };
+    let result = reconcile_plan(file,
+        |file:u8| -> (r:Result<Option<u8>,String>) requires fault>1 && file==9
+            ensures if fault==2 { r matches Err(e) && e@=="parse first"@ } else { r==Ok(Some(12u8)) }
+        { if fault==2 { Err("parse first".to_string()) } else { Ok(Some(12)) } },
+        |plan:Option<u8>| -> (r:Result<(),String>) requires (fault==1 && plan is None) || (fault>2 && plan==Some(12u8))
+            ensures r==Ok(()) { Ok(()) });
+    if fault==0 { assert(result matches Err(e) && e@=="open first"@); }
+    else if fault==2 { assert(result matches Err(e) && e@=="parse first"@); }
+    else { assert(result==Ok(())); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn roadmap_request_numbers_and_label_creation_use_the_selected_operation() {
+    use policy::roadmap::{LabelStep,client::{Fields,Method,label_action}};
+    let update = Method::UpdateMilestone(47).octokit_request();
+    assert(update == ("issues","updateMilestone",Fields::Milestone(47)));
+    let get = Method::Run(32).rest_request();
+    assert(get == ("GET","actions/runs/",Some(32u64)));
+    let label = label_action(LabelStep::Post);
+    assert(label == (Method::CreateLabel,Some(("release-failure","b60205","Failed product release run"))));
+    let recheck = label_action(LabelStep::Recheck);
+    assert(recheck == (Method::GetLabel,None));
+}
+
+#[cfg(verus_keep_ghost)]
 fn roadmap_failed_issue_list_stops_before_writes() {
     use policy::roadmap::{client::Method, reconcile_issues};
     let failed = reconcile_issues(3u8,
