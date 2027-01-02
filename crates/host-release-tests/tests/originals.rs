@@ -16892,11 +16892,18 @@ mod preview_native {
                 node,
                 (&[], &sha(b"[]")),
             );
-            let run = json!({"id":22,"run_attempt":1,"workflow_id":1,"path":".github/workflows/check.yml",
+            let mut context = selection_record(&root, "bridge-download/collection/context.json");
+            context["native_run"]["run_attempt"] = json!(3);
+            fs::write(
+                root.join("bridge-download/collection/context.json"),
+                context.to_string(),
+            )
+            .unwrap();
+            let run = json!({"id":22,"run_attempt":3,"workflow_id":1,"path":".github/workflows/check.yml",
                 "repository":{"full_name":"x/y"},"event":"push","head_sha":MIDDLE,
                 "head_branch":"dev","status":"completed","conclusion":"success"});
             let artifact = json!({"total_count":1,"artifacts":[{"id":94,"expired":false,
-                "name":"chrono-collection-22-1","size_in_bytes":19,
+                "name":"chrono-collection-22-3","size_in_bytes":19,
                 "workflow_run":{"id":22,"head_sha":MIDDLE}}]});
             assert_selection(&root, None, |calls, snapshots| {
                 let tags = if ambiguous {
@@ -16915,11 +16922,11 @@ mod preview_native {
                     &json!({"total_count":1,"workflow_runs":[run]}),
                 ));
                 let list =
-                    "repos/x/y/actions/runs/22/artifacts?name=chrono-collection-22-1&per_page=100";
+                    "repos/x/y/actions/runs/22/artifacts?name=chrono-collection-22-3&per_page=100";
                 calls.push(gh_get(list.into(), &artifact));
                 calls.push(
                     json!({"program":"gh","args":["run","download","22","--repo","x/y",
-                    "--name","chrono-collection-22-1","--dir",root.join("selection/landing-22-1")],
+                    "--name","chrono-collection-22-3","--dir",root.join("selection/landing-22-3")],
                     "stdout":"","stderr":"","exit":0,"download_fixture":"bridge-download"}),
                 );
                 calls.push(gh_get(list.into(), &artifact));
@@ -16936,7 +16943,7 @@ mod preview_native {
             });
             let report = selection_record(&root, "selection/test.json");
             assert!(
-                root.join("selection/landing-22-1/collection/context.json")
+                root.join("selection/landing-22-3/collection/context.json")
                     .is_file()
             );
             assert_eq!(report["validated_originals"], json!({}));
@@ -16949,6 +16956,10 @@ mod preview_native {
             } else {
                 assert_eq!(report["previous"]["source_commit"], OLD);
                 assert_eq!(report["previous"]["source_tree"], OLD_TREE);
+                assert_eq!(
+                    report["previous"]["verified_ci"],
+                    json!({"run_id":11,"attempt":1})
+                );
                 assert_eq!(
                     report["jobs"],
                     json!({"required":[],"needs_original":["compile","verify_job"]})
@@ -16966,6 +16977,18 @@ mod preview_native {
                     &["--no-replace-objects", "tag", "--points-at", OLD],
                     &format!("v1.0.0-dev.11.g{OLD}"),
                 ));
+            },
+        );
+    }
+
+    #[test]
+    fn predecessor_tag_must_match_the_rebuilt_identity_before_planning() {
+        select_with_history(
+            Some("previous tag differs from its original release recipe"),
+            |calls, snapshots| {
+                fixed_previous(calls, snapshots);
+                // The run and attempt are valid. The pinned recipe owns the core.
+                calls[4]["stdout"] = json!(format!("v7.4.2-dev.11.3.g{OLD}"));
             },
         );
     }
@@ -19895,6 +19918,35 @@ mod preview_native {
             "{out:?}"
         );
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        assert_eq!(fs::read(root.join(OUTPUT)).unwrap(), b"previous output\n");
+        assert_eq!(names(), before);
+
+        fs::write(root.join("not-a-directory"), b"parent bytes").unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let before = names();
+        let out = cli(
+            &root,
+            ".",
+            &[
+                "not-a-directory/plan.json",
+                "--plan-preview",
+                "config",
+                "request",
+            ],
+            b"",
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let error = std::io::Error::from_raw_os_error(20).to_string();
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&error),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "6");
+        assert_eq!(
+            fs::read(root.join("not-a-directory")).unwrap(),
+            b"parent bytes"
+        );
         assert_eq!(fs::read(root.join(OUTPUT)).unwrap(), b"previous output\n");
         assert_eq!(names(), before);
     }

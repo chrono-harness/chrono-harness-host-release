@@ -8840,6 +8840,39 @@ fn preview_discovery_keeps_the_head_and_stops_at_the_fixed_tag() {
     assert(repeated matches Err(e) && e@ == "repeated intermediate landing"@);
 }
 
+fn preview_predecessor_keeps_the_first_marker_and_original_attempt() {
+    use policy::recipe::preview::{prior_fields,prior_identity};
+    use policy::workflow_identity::Channel;
+    let tag = "v1.2.3-dev.17.3.gsource";
+    let fields = prior_fields(tag.as_bytes(),".gsource".as_bytes());
+    let coreless = prior_fields("-dev.17.3.gsource".as_bytes(),".gsource".as_bytes());
+    let extra = prior_fields("v1.2.3-dev.17.3.9.gsource".as_bytes(),".gsource".as_bytes());
+    assert(fields matches Ok((true,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
+    assert(coreless matches Ok((false,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
+    assert(extra matches Ok((true,run,attempt))
+        && run@ == "17".spec_bytes() && attempt@ == "3.9".spec_bytes());
+    assert(prior_fields("v1.2.3-dev.17.gsource".as_bytes(),".gsource".as_bytes())
+        matches Err(e) && e@ == "missing landing identity in preview tag"@);
+    assert(prior_identity(&Channel::Preview,tag,tag,true) == Ok(()));
+    assert(prior_identity(&Channel::Preview,"v1.2.3-dev.17.7.gsource",tag,true)
+        matches Err(e) && e@ == "previous tag differs from its original release recipe"@);
+}
+
+fn preview_hands_on_the_bridge_base_and_the_selected_attempt() {
+    use policy::recipe::preview::bridge_target;
+    let skipped = bridge_target(false,"base".to_string(),22,3,
+        || -> (out:Result<String,String>) requires false { Ok("missing".to_string()) });
+    assert(skipped == Ok(None));
+    let continued = bridge_target(true,"base".to_string(),22,3,
+        || -> (out:Result<String,String>)
+            ensures out matches Ok(path) && path@ == "landing-22-3"@
+        { Ok("landing-22-3".to_string()) });
+    assert(continued matches Ok(Some((base,link))) && base@ == "base"@
+        && link.run_id == 22 && link.attempt == 3 && link.collection@ == "landing-22-3"@);
+}
+
 fn preview_record_first_error_prevents_follow_up_writes() {
     use policy::recipe::preview::{write_platform_selection,write_then_finish,package_for_plan,Names};
     let record = 13u8;
@@ -8864,6 +8897,21 @@ fn preview_record_first_error_prevents_follow_up_writes() {
         { Err("partial write".to_string()) },
         |_:u8| -> (out:Result<u8,String>) requires false { Ok(0) });
     assert(failed matches Err(e) && e@ == "partial write"@);
+    let flush_error = policy::recipe::preview::publish_plan(23u8,"plan.json",
+        |handle:u8| -> (out:Result<u8,String>)
+            requires handle == 23
+            ensures out matches Err(e) && e@ == "flush failed"@
+        { Err("flush failed".to_string()) },
+        |_:u8,_:&str| -> (out:Result<(),String>) requires false { Ok(()) });
+    assert(flush_error matches Err(e) && e@ == "flush failed"@);
+    let occupied_target = policy::recipe::preview::publish_plan(23u8,"plan.json",
+        |handle:u8| -> (out:Result<u8,String>) requires handle == 23 ensures out == Ok(29)
+        { Ok(29) },
+        |handle:u8,path:&str| -> (out:Result<(),String>)
+            requires handle == 29, path@ == "plan.json"@
+            ensures out matches Err(e) && e@ == "destination occupied"@
+        { Err("destination occupied".to_string()) });
+    assert(occupied_target matches Err(e) && e@ == "destination occupied"@);
     let mut originals = FrontendTestOwners(Vec::new());
     assert(originals.keys() =~= Set::empty());
     let missing = package_for_plan(None::<u8>,Some(3u8),&originals);

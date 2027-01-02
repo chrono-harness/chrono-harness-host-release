@@ -2028,6 +2028,61 @@ pub(crate) fn prior_tag_index(lines: &[&str], suffix: &str) -> (out: Option<usiz
     first
 }
 
+/// Split the selected line at its first preview marker and then its first dot.
+/// Numeric validation still belongs to identity resolution after the tree read.
+pub(crate) fn prior_fields<'a>(line:&'a [u8], suffix:&[u8])
+    -> (out:Result<(bool,&'a [u8],&'a [u8]),&'static str>)
+    ensures {
+        let end = line.len() - suffix.len();
+        let prefix = line@.take(end);
+        let marker = "-dev.".spec_bytes();
+        let dot = ".".spec_bytes();
+        let valid = identity::segment(line@,end,suffix@);
+        match out {
+            Err(e) => if e@ == "invalid preview tag"@ {
+                !valid || forall|i:int| !roadmap::marker_at(prefix,marker,i)
+            } else {
+                e@ == "missing landing identity in preview tag"@ && valid
+                && exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+                    && forall|j:int| !roadmap::marker_at(prefix.skip(i+marker.len()),dot,j)
+            },
+            Ok((nonempty,run,attempt)) => valid && exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+                && nonempty == (i > 0)
+                && roadmap::first_at(prefix.skip(i+marker.len()),dot,run.len() as int)
+                && run@ == prefix.skip(i+marker.len()).take(run.len() as int)
+                && attempt@ == prefix.skip(i+marker.len()+run.len()+1),
+        }
+    },
+{
+    if line.len() < suffix.len() { return Err("invalid preview tag"); }
+    let end = line.len()-suffix.len();
+    if !identity::matches_at(line,end,suffix) { return Err("invalid preview tag"); }
+    let prefix = slice_subrange(line,0,end);
+    let marker = "-dev.".as_bytes();
+    let dot = ".".as_bytes();
+    proof { reveal_strlit("-dev."); reveal_strlit("."); }
+    let Some(i) = roadmap::first_marker(prefix,marker) else { return Err("invalid preview tag"); };
+    let ids = slice_subrange(prefix,i+marker.len(),end);
+    assert(ids@ =~= prefix@.skip(i+marker.len()));
+    let Some(j) = roadmap::first_marker(ids,dot) else { return Err("missing landing identity in preview tag"); };
+    let run = slice_subrange(ids,0,j);
+    let attempt = slice_subrange(ids,j+1,ids.len());
+    assert(attempt@ =~= prefix@.skip(i+marker.len()+run.len()+1));
+    Ok((i>0,run,attempt))
+}
+
+pub(crate) fn prior_identity(channel:&identity::Channel, actual:&str, tag:&str, nonempty:bool)
+    -> (out:Result<(),&'static str>)
+    ensures out == if channel is Preview && actual@ == tag@ && nonempty { Ok(()) }
+        else { Err("previous tag differs from its original release recipe") },
+{
+    if matches!(channel,identity::Channel::Preview) && same_text(actual,tag) && nonempty {
+        Ok(())
+    } else {
+        Err("previous tag differs from its original release recipe")
+    }
+}
+
 pub(crate) enum PriorStep<I,B> {
     Found(I),
     Advance(B),
@@ -2195,6 +2250,31 @@ pub(crate) fn prepare_reuse<I,T,F>(needed:bool, previous:Option<I>, prepare:F)
     }
 }
 
+/// A bridge supplies its own predecessor. Only an unaffected bridge may
+/// resolve a collection path and carry the original run and attempt onward.
+pub(crate) fn bridge_target<F>(unaffected:bool, base:String, run:u64, attempt:u64, path:F)
+    -> (out:Result<Option<(String,InterveningLanding)>,String>)
+    where F:FnOnce()->Result<String,String>,
+    requires unaffected ==> path.requires(()),
+    ensures if !unaffected { out == Ok(None) } else {
+        (out matches Err(e) && path.ensures((),Err(e)))
+        || (out matches Ok(Some((next,link))) && next == base && link.run_id == run
+            && link.attempt == attempt && path.ensures((),Ok(link.collection)))
+    },
+{
+    if !unaffected { return Ok(None); }
+    let collection = path()?;
+    Ok(Some((base,InterveningLanding { collection, run_id:run, attempt })))
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub(crate) struct InterveningLanding {
+    pub collection: String,
+    pub run_id: u64,
+    pub attempt: u64,
+}
+
 /// Pass the one opened handle through serialization to its final consumer.
 pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &'a V, write: W, finish: F)
     -> (out: Result<T,String>)
@@ -2213,6 +2293,20 @@ pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &
     let wrote = write(handle,value);
     assert(write.ensures((handle,value),wrote));
     finish(wrote?)
+}
+
+/// Publishing is possible only after flushing the serialized handle.
+pub(crate) fn publish_plan<H,P,F,W>(handle:H, destination:P, flush:F, persist:W)
+    -> (out:Result<(),String>)
+    where F:FnOnce(H)->Result<H,String>, W:FnOnce(H,P)->Result<(),String>,
+    requires flush.requires((handle,)),
+        forall|ready:H| #[trigger] flush.ensures((handle,),Ok(ready)) ==> persist.requires((ready,destination)),
+    ensures (out matches Err(e) && flush.ensures((handle,),Err(e)))
+        || exists|ready:H| #[trigger] flush.ensures((handle,),Ok(ready)) && persist.ensures((ready,destination),out),
+{
+    let flushed = flush(handle);
+    assert(flush.ensures((handle,),flushed));
+    persist(flushed?,destination)
 }
 
 /// A recovered package receives the same selection record first.
@@ -2352,6 +2446,7 @@ pub use native::{Recovery, select_landing, write_plan};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::InterveningLanding;
     use crate::committed::Committed;
     use crate::registrations::Method;
     use crate::{
@@ -2946,14 +3041,6 @@ mod native {
 
     type Plan = super::Plan<BTreeSet<String>>;
 
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct InterveningLanding {
-        collection: String,
-        run_id: u64,
-        attempt: u64,
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
@@ -3378,13 +3465,13 @@ mod native {
             .open(&file)
             .map_err(|e| e.to_string());
         super::write_then_finish(
-            opened,
+            opened.map(|target| (target, file)),
             value,
-            |mut target, record| {
+            |(mut target, file), record| {
                 serde_json::to_writer(&mut target, record).map_err(|e| e.to_string())?;
-                Ok(target)
+                Ok((target, file))
             },
-            |target| {
+            |(target, file)| {
                 drop(target);
                 file.strip_prefix(root)
                     .ok()
@@ -3414,13 +3501,9 @@ mod native {
             return Ok(None);
         };
         let version = versions[index];
-        let (core, ids) = version
-            .strip_suffix(&suffix)
-            .and_then(|v| v.split_once("-dev."))
-            .ok_or("invalid preview tag")?;
-        let (run, attempt) = ids
-            .split_once('.')
-            .ok_or("missing landing identity in preview tag")?;
+        let (nonempty, run, attempt) = super::prior_fields(version.as_bytes(), suffix.as_bytes())?;
+        let run = std::str::from_utf8(run).map_err(|e| e.to_string())?;
+        let attempt = std::str::from_utf8(attempt).map_err(|e| e.to_string())?;
         let tree_reply = commands.execute(
             "git",
             &[
@@ -3443,9 +3526,7 @@ mod native {
         original.insert("CHRONO_RELEASE_CI_RUN_ID".into(), run.into());
         original.insert("CHRONO_RELEASE_CI_ATTEMPT".into(), attempt.into());
         let id = crate::identity::resolve(&loaded.plan.version, base, tree, &original)?;
-        if id.channel != Channel::Preview || id.version != version || core.is_empty() {
-            return Err("previous tag differs from its original release recipe".into());
-        }
+        super::prior_identity(&id.channel, &id.version, version, nonempty)?;
         Ok(Some(id))
     }
 
@@ -3540,20 +3621,13 @@ mod native {
                     .map(|bridge| bridge.map(|bridge| (directory, bridge)))
             },
             |(directory, bridge), run_id, attempt| {
-                super::prepare_reuse(bridge.unaffected(), Some(bridge), |bridge| {
-                    Ok(Some((
-                        bridge.base,
-                        InterveningLanding {
-                            collection: directory
-                                .strip_prefix(root)
-                                .map_err(|e| e.to_string())?
-                                .to_str()
-                                .ok_or("invalid landing path")?
-                                .into(),
-                            run_id,
-                            attempt,
-                        },
-                    )))
+                super::bridge_target(bridge.unaffected(), bridge.base, run_id, attempt, || {
+                    directory
+                        .strip_prefix(root)
+                        .map_err(|e| e.to_string())?
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or("invalid landing path".into())
                 })
             },
         )
@@ -3721,14 +3795,23 @@ mod native {
             |mut staged, record| {
                 serde_json::to_writer(staged.as_file_mut(), record)
                     .map_err(|error| error.to_string())?;
-                staged.flush().map_err(|error| error.to_string())?;
                 Ok(staged)
             },
             |staged| {
-                staged
-                    .persist_noclobber(output)
-                    .map_err(|error| error.to_string())?;
-                Ok(())
+                super::publish_plan(
+                    staged,
+                    output,
+                    |mut staged| {
+                        staged.flush().map_err(|error| error.to_string())?;
+                        Ok(staged)
+                    },
+                    |staged, output| {
+                        staged
+                            .persist_noclobber(output)
+                            .map_err(|error| error.to_string())?;
+                        Ok(())
+                    },
+                )
             },
         )
     }
