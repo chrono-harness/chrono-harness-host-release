@@ -41,7 +41,20 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let program = env::current_exe().unwrap();
     let program = program.file_name().unwrap().to_str().unwrap();
-    assert!(matches!(program, "git" | "gh" | "sha256sum"));
+    let program = if program == "tool"
+        && env::current_exe()
+            .unwrap()
+            .parent()
+            .is_some_and(|p| p.ends_with("payload"))
+    {
+        "payload/tool"
+    } else {
+        program
+    };
+    assert!(matches!(
+        program,
+        "git" | "gh" | "sha256sum" | "payload/tool"
+    ));
     let directory = if args.first().is_some_and(|arg| arg == "-C") {
         let dir = Path::new(&args[1]).canonicalize().unwrap();
         assert!(dir.is_dir());
@@ -56,6 +69,15 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         }
         args[1] = "<history>".into();
         Some(dir)
+    } else if program == "git" && args.len() == 4 && args[..3] == ["init", "--quiet", "--bare"] {
+        let dir = Path::new(&args[3]).canonicalize().unwrap();
+        assert_eq!(
+            dir.parent().unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        fs::write("history", dir.to_str().unwrap()).unwrap();
+        args[3] = "<history>".into();
+        Some(dir)
     } else {
         None
     };
@@ -68,7 +90,7 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
                 *path = "<input>".to_owned();
                 bytes
             };
-            Some(serde_json::from_slice::<Value>(&bytes).unwrap())
+            Some(bytes)
         }
         _ => None,
     };
@@ -79,7 +101,29 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         assert!(input.is_empty());
     }
     if let Some(body) = body {
-        assert_eq!(body, reply["input"]);
+        if let Some(expected) = reply["input_bytes"].as_str() {
+            assert_eq!(body, expected.as_bytes());
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                reply["input"]
+            );
+        }
+    }
+    if let Some(path) = reply["created_file"].as_str() {
+        fs::write(path, reply["created_bytes"].as_str().unwrap()).unwrap();
+    }
+    if reply["block_request_file"] == true {
+        let tmp = Path::new(&env::var_os("TMPDIR").unwrap())
+            .canonicalize()
+            .unwrap();
+        let mut dirs = fs::read_dir(tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_dir());
+        let request_dir = dirs.next().unwrap().path();
+        assert!(dirs.next().is_none());
+        fs::create_dir(request_dir.join("request.json")).unwrap();
     }
     if let Some(boundary) = reply["shallow"].as_str() {
         fs::write(directory.unwrap().join("shallow"), boundary).unwrap();
@@ -94,6 +138,13 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         print!("{}", reply["stdout"].as_str().unwrap());
     }
     eprint!("{}", reply["stderr"].as_str().unwrap_or_default());
+    if let Some(seconds) = reply["hold_seconds"].as_u64() {
+        std::io::stdout().flush().unwrap();
+        std::io::stderr().flush().unwrap();
+        fs::write("waiting-child", std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        fs::write("child-returned", b"yes").unwrap();
+    }
     if reply["abort"] == true {
         assert!(reply["exit"].is_null());
         std::io::stdout().flush().unwrap();

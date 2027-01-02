@@ -57,11 +57,11 @@ fn release_headers_keep_the_original_positive_id(id: u64, draft: bool)
     let preview = ReleaseHeader { tag:Some("v2-pre"), target:Some("sha"),
         prerelease:Some(true), draft:Some(draft), id:Some(id) };
     let preview_id = release_header_id(preview, "v2-pre", "sha", &Channel::Preview);
-    assert(preview_id == Ok(id));
+    assert(preview_id == Ok((id, draft)));
     let stable = ReleaseHeader { tag:Some("v2"), target:Some("sha"),
         prerelease:Some(false), draft:Some(draft), id:Some(id) };
     let stable_id = release_header_id(stable, "v2", "sha", &Channel::Stable);
-    assert(stable_id == Ok(id));
+    assert(stable_id == Ok((id, draft)));
 }
 
 #[cfg(verus_keep_ghost)]

@@ -1105,7 +1105,7 @@ pub mod host {
         }
     }
 
-    // verus-boundary 3f50733e9398039c74e3c405779988d91df27a40946445a404c72a307eb3017c Exchange serialized requests and exit details with the requested component.
+    // verus-boundary dc370f2e3bde69c3fde12ec388266af1eab62077ef8153a80d0b8c1dd55e348e Exchange serialized requests and exit details with the requested component.
     fn execute(args: &[String], body: Option<&Value>, patch: bool) -> Result<Output, Failure> {
         // File-backed pipes keep the 60-second deadline independent of buffer size.
         let temporary = |error| Failure::io(error, &std::env::temp_dir());
@@ -1143,14 +1143,16 @@ pub mod host {
             })
             .spawn()
             .map_err(|e| Failure::io(e, Path::new("gh")))?;
+        let seconds =
+            crate::publication::command_seconds(crate::publication::CommandProfile::Component);
         let status =
-            crate::publication::content::wait_for_child(&mut child, Duration::from_secs(60))
+            crate::publication::content::wait_for_child(&mut child, Duration::from_secs(seconds))
                 .map_err(|e| Failure::io(e, Path::new("gh")))?
                 .ok_or_else(|| {
                     Failure::typed(
                         "subprocess.TimeoutExpired",
                         format!(
-                            "Command '{}' timed out after 60 seconds",
+                            "Command '{}' timed out after {seconds} seconds",
                             command_text(args)
                         ),
                     )
