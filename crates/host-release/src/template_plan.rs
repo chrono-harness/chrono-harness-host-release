@@ -2648,7 +2648,7 @@ pub mod host {
             })
         }
 
-        // verus-boundary 7dd9b528f89eb3490dd5355b89d9b4f2584c530745f310afdd58dd15f222689d Supply the ordered writes and the original formatter and flush observations to emit_plan.
+        // verus-boundary b3ec34cb602a758becd8e8f87d2dad33bdd0356fe3ef7ccb2bb8275eba08ec40 Supply the ordered writes and the original formatter and flush observations to emit_plan.
         fn write_to_with<W: Write>(
             &self,
             mut stdout: impl Write,
@@ -2682,6 +2682,7 @@ pub mod host {
                             Ok(writer)
                         },
                     )
+                    .map_err(Failure::from)
                 },
                 |mut writer, path| writer.flush().map_err(|e| Failure::io(e, path)),
             )
