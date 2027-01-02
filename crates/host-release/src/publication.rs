@@ -2553,11 +2553,11 @@ pub mod content {
         .map_err(error)
     }
 
-    // verus-boundary cc9b201d507f50b473dc3fbc57eace6d9439148b97c0f58c03e78c4ba30c249f Serialize an ownership observation to the event log.
+    // verus-boundary b39b094bcc13ce5e5b9c104570c2e844434a359c2e5d15e4fe0828c36b0330fd Serialize an ownership observation to the event log.
     fn record_event(file: &mut Option<fs::File>, event: Value) -> Result<(), String> {
         use std::io::Write;
         if let Some(file) = file {
-            super::super::verified_recipe::roadmap_client::send_frame(
+            crate::verified_recipe::roadmap::client::send_frame(
                 file,
                 |file| {
                     let mut line = serde_json::to_vec(&event).map_err(error)?;
