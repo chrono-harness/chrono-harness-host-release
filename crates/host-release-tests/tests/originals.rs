@@ -5118,6 +5118,7 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
         ("job", "build"),
         ("extra", "verify"),
         ("exit", "verify"),
+        ("handoff-link", "verify"),
         ("none", ""),
     ] {
         let out = root.join(change);
@@ -5134,7 +5135,7 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
             } else {
                 json!([dir, dest, "--unit", id])
             };
-            let fault = if id == failed {
+            let fault = if id == failed && change != "handoff-link" {
                 change
             } else if id == "collect" && !failed.is_empty() {
                 "exit"
@@ -5144,6 +5145,9 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
             let exit = if fault == "exit" { 37 } else { 0 };
             let mut child = json!({"program":executable,"args":args,"child":id,"needs":needs,
                 "change":fault,"stdout":"diagnostic","stderr":"original","exit":exit});
+            if change == "handoff-link" && id == "build" {
+                child["handoff_link"] = json!(true);
+            }
             if change == "exit" && id == "verify" {
                 child["block_receipt"] = json!(out.join("driver-processes/verify/2.stderr"));
             }
@@ -5197,6 +5201,22 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
                 "{change} {id}: {unit}"
             );
             assert_eq!(checkout.exists(), rejected);
+            if change == "handoff-link" && id == "verify" {
+                assert_eq!(unit["processes"].as_array().unwrap().len(), 2);
+                assert_eq!(unit["outputs"], json!({}));
+                assert_eq!(unit["retained_root"], json!(checkout));
+                assert_eq!(
+                    unit["error"],
+                    "E_RELEASE_LOCAL: release handoff contains a link or non-regular member"
+                );
+                assert_eq!(
+                    fs::read(checkout.join("build-out/00-files/original")).unwrap(),
+                    b"original\0local\n"
+                );
+                assert!(!checkout.join("build-out/01-link").exists());
+                assert!(!checkout.join("build-out/receipt.json").exists());
+                continue;
+            }
             assert_eq!(
                 unit["processes"].as_array().unwrap().len(),
                 3,

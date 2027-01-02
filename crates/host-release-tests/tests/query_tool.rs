@@ -254,6 +254,15 @@ fn local_child(reply: &Value, env: &Value) {
     } else {
         assert!(!Path::new("metadata").exists());
     }
+    if id == "verify" && expected["build"] == "success" {
+        use std::os::unix::fs::PermissionsExt;
+        let carried = Path::new("build-out/00-files/original");
+        assert_eq!(fs::read(carried).unwrap(), b"original\0local\n");
+        assert_eq!(
+            fs::metadata(carried).unwrap().permissions().mode() & 0o777,
+            0o711
+        );
+    }
     let out = Path::new(reply["args"][1].as_str().unwrap());
     fs::create_dir_all(out.parent().unwrap()).unwrap();
     fs::create_dir(out).unwrap();
@@ -267,6 +276,17 @@ fn local_child(reply: &Value, env: &Value) {
         other => panic!("unexpected child result {other}"),
     }
     fs::write(out.join("receipt.json"), record.to_string()).unwrap();
+    if id == "build" {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = out.join("00-files");
+        fs::create_dir(&dir).unwrap();
+        let carried = dir.join("original");
+        fs::write(&carried, b"original\0local\n").unwrap();
+        fs::set_permissions(carried, fs::Permissions::from_mode(0o711)).unwrap();
+        if reply["handoff_link"] == true {
+            std::os::unix::fs::symlink("00-files/original", out.join("01-link")).unwrap();
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

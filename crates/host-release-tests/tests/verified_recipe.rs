@@ -2369,7 +2369,7 @@ fn frontend_metadata_checks_the_named_original_before_inserting_or_copying() {
 #[cfg(verus_keep_ghost)]
 fn file_publication_and_local_process_keep_the_earlier_failure() {
     use policy::execution::persist_file;
-    use policy::local::{ProcessResult, process_result};
+    use policy::local::{HandoffMember, ProcessResult, handoff_member, process_result};
     let out = persist_file(17u8, Some(11u8),
         |parent:u8| -> (out:Result<(),String>)
             requires parent == 11u8
@@ -2387,6 +2387,10 @@ fn file_publication_and_local_process_keep_the_earlier_failure() {
     assert(retention is RetentionFailure);
     let pass = process_result(0, false, false);
     assert(pass is Passed);
+    let folder = handoff_member(true, false);
+    let file = handoff_member(false, true);
+    let link = handoff_member(false, false);
+    assert(folder is Directory && file is File && link is Unsupported);
 }
 
 #[cfg(verus_keep_ghost)]

@@ -35,6 +35,19 @@ pub(crate) fn process_result(exit: i32, engine_failed: bool, retention_failed: b
     else { ProcessResult::Passed }
 }
 
+pub(crate) enum HandoffMember { Directory, File, Unsupported }
+
+pub(crate) fn handoff_member(directory: bool, regular: bool) -> (out: HandoffMember)
+    ensures
+        (out is Directory) == directory,
+        (out is File) == (!directory && regular),
+        (out is Unsupported) == (!directory && !regular),
+{
+    if directory { HandoffMember::Directory }
+    else if regular { HandoffMember::File }
+    else { HandoffMember::Unsupported }
+}
+
 pub fn worker_slot(index: usize, pending: usize, active: usize, limit: usize) -> (start: bool)
     ensures start == (index < pending && active < limit),
 { index < pending && active < limit }
@@ -222,7 +235,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// 只运输本次实际产生的普通文件；复制原字节、权限并核对原始摘要。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c6851cf25d658c1141d0e9a0bd55f4698e4be5071fb8356dbb729f621ddc6598 Copy filesystem entries into the local handoff directory.
+// verus-boundary 1cce65db441da374c4a8a8906842feb90700a45a6407a289afa20a3121ee4ee2 Copy filesystem entries into the local handoff directory.
 fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(source).map_err(error)?;
     if !metadata.is_dir() {
@@ -238,31 +251,33 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
         let source = entry.path();
         let target = target.join(entry.file_name());
         let metadata = fs::symlink_metadata(&source).map_err(error)?;
-        if metadata.is_dir() {
-            copy_tree(&source, &target)?;
-        } else if metadata.is_file() {
-            let expected = file_identity(&source)?;
-            let input = fs::File::open(&source).map_err(error)?;
-            let mut output = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&target)
-                .map_err(error)?;
-            let actual = crate::files::copy_hashed(input, &mut output)?;
-            output.flush().map_err(error)?;
-            fs::set_permissions(&target, metadata.permissions()).map_err(error)?;
-            if actual != expected
-                || file_identity(&target)? != expected
-                || file_identity(&source)? != expected
-                || fs::metadata(&source).map_err(error)?.permissions().mode()
-                    != metadata.permissions().mode()
-            {
-                return Err(error("local release handoff changed during transport"));
+        match handoff_member(metadata.is_dir(), metadata.is_file()) {
+            HandoffMember::Directory => copy_tree(&source, &target)?,
+            HandoffMember::File => {
+                let expected = file_identity(&source)?;
+                let input = fs::File::open(&source).map_err(error)?;
+                let mut output = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&target)
+                    .map_err(error)?;
+                let actual = crate::files::copy_hashed(input, &mut output)?;
+                output.flush().map_err(error)?;
+                fs::set_permissions(&target, metadata.permissions()).map_err(error)?;
+                if actual != expected
+                    || file_identity(&target)? != expected
+                    || file_identity(&source)? != expected
+                    || fs::metadata(&source).map_err(error)?.permissions().mode()
+                        != metadata.permissions().mode()
+                {
+                    return Err(error("local release handoff changed during transport"));
+                }
             }
-        } else {
-            return Err(error(
-                "release handoff contains a link or non-regular member",
-            ));
+            HandoffMember::Unsupported => {
+                return Err(error(
+                    "release handoff contains a link or non-regular member",
+                ));
+            }
         }
     }
     Ok(())
