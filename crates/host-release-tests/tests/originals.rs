@@ -3415,6 +3415,11 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
             ("CHRONO_RELEASE_ATTEMPT", "3"),
             ("CHRONO_RELEASE_JOB", "producer"),
         ];
+        if dir == "empty-run" {
+            vars[0].1 = "";
+        } else if dir == "wrong-job" {
+            vars[2].1 = "not-producer";
+        }
         if let Some(fault) = preflight {
             let commit = source["commit"].as_str().unwrap();
             let exit = if fault.starts_with("git-error") {
@@ -3458,6 +3463,21 @@ fn export_binds_the_installed_mode_and_rechecks_source_before_writing_the_manife
         }
         out
     };
+    for (folder, message) in [
+        (
+            "empty-run",
+            "E_RELEASE_FRONTEND: missing CHRONO_RELEASE_RUN",
+        ),
+        (
+            "wrong-job",
+            "E_RELEASE_FRONTEND: unregistered frontend producing job",
+        ),
+    ] {
+        let out = run(folder, &checkout, &source, "1", None);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.stderr, format!("{message}\n").as_bytes());
+        assert!(!root.join(folder).exists());
+    }
     let out = run("valid", &checkout, &source, "4", Some(""));
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     let dir = root.join("valid");
@@ -3784,7 +3804,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 calls.push(call(
                     "rustup",
                     &["which", "--toolchain", "1.100.1", name],
-                    root.join(name).to_str().unwrap(),
+                    &format!(" {}\n", root.join(name).display()),
                 ));
             }
             for name in ["cargo", "rustc"] {
@@ -3905,6 +3925,17 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             }
             calls.extend([clean, id, tree]);
         }
+        if dir == "empty-run-binding" {
+            calls.truncate(3);
+        }
+        if matches!(dir, "selector-failed" | "selector-blocked-receipt") {
+            calls.truncate(5);
+            calls[4]["exit"] = json!(37);
+            calls[4]["stderr"] = json!("original selector failure");
+            if dir == "selector-blocked-receipt" {
+                calls[4]["occupied_archive"] = json!(format!("{dir}/receipt.json"));
+            }
+        }
         let path =
             std::env::join_paths([root.join("first"), root.clone(), root.join("last")]).unwrap();
         let path = path.to_str().unwrap();
@@ -3916,7 +3947,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         let deps = dependencies.to_string();
         let vars = [
             ("CHRONO_RELEASE_LOCAL", "1"),
-            ("CHRONO_RELEASE_RUN", "42"),
+            (
+                "CHRONO_RELEASE_RUN",
+                if dir == "empty-run-binding" { "" } else { "42" },
+            ),
             ("CHRONO_RELEASE_ATTEMPT", "1"),
             ("CHRONO_RELEASE_JOB", job),
             ("CHRONO_RELEASE_DEPENDENCIES", &deps),
@@ -3942,6 +3976,35 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         }
         let out = run_cli(&root, ".", &args, b"", &vars);
         let err = String::from_utf8(out.stderr).unwrap();
+        if dir == "selector-blocked-receipt" {
+            let target = root.join(dir).join("receipt.json");
+            let io = fs::File::create_new(&target).unwrap_err();
+            let failure = format!("E_RELEASE_EXECUTION: {io}");
+            assert_eq!(out.status.code(), Some(37));
+            assert_eq!(fs::read(target).unwrap(), b"prior");
+            assert_eq!(fs::read(root.join("calls")).unwrap(), b"5");
+            assert_eq!(
+                fs::read(root.join(dir).join("processes/4.stderr")).unwrap(),
+                b"original selector failure"
+            );
+            let stdout: String = calls
+                .iter()
+                .map(|c| c["stdout"].as_str().unwrap())
+                .collect();
+            assert_eq!(out.stdout, stdout.as_bytes());
+            let argv = [
+                root.join("rustup").to_str().unwrap().to_owned(),
+                "which".into(),
+                "--toolchain".into(),
+                "1.100.1".into(),
+                "cargo".into(),
+            ];
+            let main = format!(
+                "E_RELEASE_EXECUTION: original compiler-executable process exited 37: {argv:?}"
+            );
+            assert!(err.contains(&format!("{main}\nrelease unit receipt publication failed: {failure}\ncannot retain release unit evidence: {failure}\n")), "{err}");
+            return (Value::Null, Value::Null);
+        }
         let bytes = fs::read(root.join(dir).join("receipt.json"))
             .unwrap_or_else(|_| panic!("{dir}: {err}"));
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
@@ -3981,6 +4044,33 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
         )
     };
+    let (empty, _) = run("build", "empty-run-binding", &json!({}), "0", 2, false);
+    assert_eq!(empty["failure"]["phase"], "source-clean");
+    assert_eq!(
+        empty["failure"]["message"],
+        "E_RELEASE_EXECUTION: missing original CHRONO_RELEASE_RUN binding"
+    );
+    assert!(
+        !root
+            .join("empty-run-binding/dependency-context.json")
+            .exists()
+    );
+    let (bad, _) = run("build", "selector-failed", &json!({}), "0", 37, false);
+    assert_eq!(bad["failure"]["phase"], "compiler-executable");
+    assert_eq!(bad["failure"]["exit_code"], 37);
+    assert_eq!(
+        fs::read(root.join("selector-failed/processes/4.stderr")).unwrap(),
+        b"original selector failure"
+    );
+    assert!(!root.join("selector-failed/executable.tar").exists());
+    run(
+        "build",
+        "selector-blocked-receipt",
+        &json!({}),
+        "0",
+        37,
+        false,
+    );
     let (blocked, _) = run("build", "occupied", &json!({}), "0", 2, false);
     let path = root.join("occupied/executable.tar");
     let error = fs::File::create_new(&path).unwrap_err();
@@ -3993,6 +4083,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     assert!(blocked.get("transport").is_none());
     assert_eq!(fs::read(path).unwrap(), b"prior");
     let (first_receipt, first) = run("build", "build-out", &json!({}), "0", 0, false);
+    let raw_receipt = fs::read(root.join("build-out/receipt.json")).unwrap();
+    let mut expected_receipt = serde_json::to_vec_pretty(&first_receipt).unwrap();
+    expected_receipt.push(b'\n');
+    assert_eq!(raw_receipt, expected_receipt);
     let archive = fs::read(root.join("build-out/executable.tar")).unwrap();
     assert_eq!(
         first_receipt["assets"],
@@ -5020,6 +5114,67 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn unit_and_collect_stop_before_opening_a_scope_on_load_or_output_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut loaded = release_inputs();
+    loaded.recipe.tools.insert("git".into(), "git".into());
+    let methods = recipe_files(&root, loaded);
+    mock(&root, "chrono-judge-registration");
+    mock(&root, "git");
+    mock(&root, "unused");
+    let query = json!({"sequence":[{"program":"chrono-judge-registration",
+        "args":["execution-methods"], "stdin":{}, "stdout":methods.to_string(), "stderr":"", "exit":0}]});
+    fs::write(root.join("mock.json"), query.to_string()).unwrap();
+
+    for (id, mode) in [
+        ("unit", &["--unit", "verify"][..]),
+        ("collect", &["--collect"][..]),
+    ] {
+        let missing = format!("{id}-before-load");
+        let occupied = format!("{id}-before-context");
+        let prior = root.join(&occupied);
+        fs::create_dir(&prior).unwrap();
+        fs::write(prior.join("prior"), b"original\x00output\n").unwrap();
+        let run = |output| {
+            fs::write(root.join("calls"), "0").unwrap();
+            let args = [output]
+                .into_iter()
+                .chain(mode.iter().copied())
+                .collect::<Vec<_>>();
+            let out = run_cli(&root, ".", &args, b"", &[]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            out
+        };
+
+        fs::rename(root.join("registry"), root.join("held-registry")).unwrap();
+        let absent = run(&missing);
+        let missing_registry = fs::read(root.join("registry")).unwrap_err();
+        assert_eq!(
+            absent.stderr,
+            format!("E_RELEASE_RECIPE: ./registry: {missing_registry}\n").as_bytes(),
+        );
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"0");
+        assert!(!root.join(&missing).exists());
+        fs::rename(root.join("held-registry"), root.join("registry")).unwrap();
+
+        let blocked = run(&occupied);
+        assert_eq!(
+            blocked.stderr,
+            b"E_RELEASE_EXECUTION: release output already exists\n"
+        );
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"1");
+        assert_eq!(
+            fs::read(prior.join("prior")).unwrap(),
+            b"original\x00output\n"
+        );
+        assert_eq!(fs::read_dir(prior).unwrap().count(), 1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) -> Value {
     loaded.recipe.tools.insert("check".into(), "unused".into());
     for id in ["build", "verify", "collect"] {
@@ -5046,6 +5201,7 @@ fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) ->
 #[test]
 fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
     use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -5063,6 +5219,7 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
         ("job", "build"),
         ("extra", "verify"),
         ("exit", "verify"),
+        ("handoff-link", "verify"),
         ("none", ""),
     ] {
         let out = root.join(change);
@@ -5079,7 +5236,7 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
             } else {
                 json!([dir, dest, "--unit", id])
             };
-            let fault = if id == failed {
+            let fault = if id == failed && change != "handoff-link" {
                 change
             } else if id == "collect" && !failed.is_empty() {
                 "exit"
@@ -5087,11 +5244,18 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
                 "none"
             };
             let exit = if fault == "exit" { 37 } else { 0 };
+            let mut child = json!({"program":executable,"args":args,"child":id,"needs":needs,
+                "change":fault,"stdout":"diagnostic","stderr":"original","exit":exit});
+            if change == "handoff-link" && id == "build" {
+                child["handoff_link"] = json!(true);
+            }
+            if change == "exit" && id == "verify" {
+                child["block_receipt"] = json!(out.join("driver-processes/verify/2.stderr"));
+            }
             calls.push(json!({"program":"git","args":["clone","--no-hardlinks","--no-checkout",root,dir],
                 "stdout":"","stderr":"","exit":0,"clone":{"checkout":true,"units":[
                     {"program":root.join("git"),"args":["checkout","--detach",commit],"stdout":"","stderr":"","exit":0},
-                    {"program":executable,"args":args,"child":id,"needs":needs,"change":fault,
-                     "stdout":"diagnostic","stderr":"original","exit":exit}
+                    child
                 ]}}));
             needs[id] = json!(if id == failed { "failure" } else { "success" });
         }
@@ -5100,7 +5264,15 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
             json!({"stdin":{},"stdout":methods.to_string(),"stderr":"","exit":0});
         fs::write(root.join("mock.json"), script.to_string()).unwrap();
         fs::write(root.join("calls"), "0").unwrap();
+        let instant = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = instant();
         let result = run_cli(&root, ".", &[change], b"", &[]);
+        let after = instant();
         let ok = failed.is_empty();
         assert_eq!(
             result.status.code(),
@@ -5115,6 +5287,11 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
         let report: Value =
             serde_json::from_slice(&fs::read(out.join("local.json")).unwrap()).unwrap();
         assert_eq!(report["status"], if ok { "passed" } else { "failed" });
+        if ok {
+            let started = report["started_ns"].as_u64().unwrap() as u128;
+            let finished = report["finished_ns"].as_u64().unwrap() as u128;
+            assert!(before <= started && started <= finished && finished <= after);
+        }
         for id in ["build", "verify", "collect"] {
             let unit = &report["units"][id];
             let rejected = id == failed || (id == "collect" && !ok);
@@ -5125,6 +5302,22 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
                 "{change} {id}: {unit}"
             );
             assert_eq!(checkout.exists(), rejected);
+            if change == "handoff-link" && id != "build" {
+                assert_eq!(unit["processes"].as_array().unwrap().len(), 2);
+                assert_eq!(unit["outputs"], json!({}));
+                assert_eq!(unit["retained_root"], json!(checkout));
+                assert_eq!(
+                    unit["error"],
+                    "E_RELEASE_LOCAL: release handoff contains a link or non-regular member"
+                );
+                assert_eq!(
+                    fs::read(checkout.join("build-out/00-files/original")).unwrap(),
+                    b"original\0local\n"
+                );
+                assert!(!checkout.join("build-out/01-link").exists());
+                assert!(!checkout.join("build-out/receipt.json").exists());
+                continue;
+            }
             assert_eq!(
                 unit["processes"].as_array().unwrap().len(),
                 3,
@@ -5132,6 +5325,17 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
             );
             let last = &unit["processes"][2];
             for (stream, bytes) in [("stdout", "diagnostic"), ("stderr", "original")] {
+                if change == "exit" && id == "verify" && stream == "stderr" {
+                    assert_eq!(last[stream]["status"], "unavailable");
+                    assert_eq!(last[stream]["bytes"], json!(bytes.as_bytes()));
+                    assert_eq!(last["retention_failures"].as_array().unwrap().len(), 1);
+                    assert!(out.join("driver-processes/verify/2.stderr").is_dir());
+                    assert_eq!(
+                        unit["error"],
+                        "E_RELEASE_LOCAL: original local release process failed: exit 37, None"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     fs::read(out.join(last[stream]["path"].as_str().unwrap())).unwrap(),
                     bytes.as_bytes()
@@ -21065,6 +21269,7 @@ mod preview_native {
         use std::{os::unix::fs::PermissionsExt, process::Command};
         let rejected_plan = fault.starts_with("plan-");
         let mixed = matches!(fault, "mixed" | "overdue");
+        let metadata_fault = fault.starts_with("metadata-");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (request, report) = prior_receipts(&root, "ok");
@@ -21096,11 +21301,12 @@ mod preview_native {
                 .unwrap();
         let source = json!({"commit":CURRENT,"tree":NEW_TREE,"dirty":false,"error":null});
         let platform = json!({"system":"Linux","machine":"x64"});
+        let raw = if metadata_fault { "{\n }\n" } else { "{}" };
         let manifest = json!({"schema":"chrono-release-frontend/v1",
             "lineage":{"kind":"github","job":"producer","run_id":"42","attempt":"1"},
             "system":"Linux","machine":"x64","source":source,
             "executable":packed.executable.receipt("release"),"archive":packed.archive.receipt(),
-            "bootstrap":super::installation_original(&front,"original.json",b"{}")});
+            "bootstrap":super::installation_original(&front,"original.json",raw.as_bytes())});
         fs::write(front.join("frontend.json"), manifest.to_string()).unwrap();
         let path = ".chrono-harness/bin/chrono-host-release";
         let summary = json!({"destinations":[path],"installed":[{"path":path,"sha256":packed.executable.sha256}],"streams":[]});
@@ -21108,6 +21314,35 @@ mod preview_native {
             json!({"program":"chrono-host-bootstrap","args":["original-report-v1"],
             "stdin":input,"stdout":output.to_string(),"stderr":"","exit":0})
         };
+        let frames = [
+            ("a-stream", &b"original\0stdout\n"[..]),
+            ("z-stream", &b"original stderr\n"[..]),
+        ];
+        let mut streams = if metadata_fault || mixed {
+            frames
+                .map(|(path, bytes)| super::installation_original(&front, path, bytes))
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        match fault {
+            "metadata-missing" => {
+                streams[0]["path"] = json!(17);
+                streams[0]["other"] = json!("a-stream");
+            }
+            "metadata-duplicate" => streams[0] = manifest["bootstrap"].clone(),
+            "metadata-original" => {
+                streams[0] = manifest["bootstrap"].clone();
+                streams[0]["sha256"] = json!("0".repeat(64));
+            }
+            "metadata-changed" => streams[0]["extra"] = json!("not emitted by retention"),
+            _ => {}
+        }
+        let mut stream_reply =
+            bootstrap(json!({"operation":"streams","report":raw}), json!(streams));
+        if fault == "metadata-occupied" {
+            stream_reply["block_receipt"] = json!("../result/frontend");
+        }
         fs::copy(
             root.join("chrono-host-bootstrap"),
             front.join("chrono-host-bootstrap"),
@@ -21115,8 +21350,7 @@ mod preview_native {
         .unwrap();
         fs::write(
             front.join("mock.json"),
-            json!({"sequence":[bootstrap(json!({"operation":"streams","report":"{}"}),json!([]))]})
-                .to_string(),
+            json!({"sequence":[stream_reply]}).to_string(),
         )
         .unwrap();
         fs::write(front.join("calls"), "0").unwrap();
@@ -21138,11 +21372,11 @@ mod preview_native {
             bootstrap(json!({"operation":"platform"}), platform.clone()),
             bootstrap(
                 json!({"operation":"retained","profile":PROFILE,"platform":platform,"source":source,
-                "report":"{}","directory":front,"revision":null}),
+                "report":raw,"directory":front,"revision":null}),
                 summary,
             ),
         ];
-        if collection || error.is_none() {
+        if !metadata_fault && (collection || error.is_none()) {
             calls.push(git(
                 &["--literal-pathspecs", "ls-files", "-z", "--", "bin/tool"],
                 "",
@@ -21161,9 +21395,21 @@ mod preview_native {
             calls.truncate(3);
         }
         let script_streams = |dir: &Path| {
-            for name in ["chrono-host-bootstrap", "mock.json"] {
-                fs::copy(front.join(name), dir.join(name)).unwrap();
-            }
+            fs::copy(
+                front.join("chrono-host-bootstrap"),
+                dir.join("chrono-host-bootstrap"),
+            )
+            .unwrap();
+            let reply = if dir == root.join("verify-out/frontend") {
+                stream_reply.clone()
+            } else {
+                bootstrap(json!({"operation":"streams","report":"{}"}), json!([]))
+            };
+            fs::write(
+                dir.join("mock.json"),
+                json!({"sequence":[reply]}).to_string(),
+            )
+            .unwrap();
             fs::write(dir.join("calls"), "0").unwrap();
         };
         if fault == "clock" || fault == "late-copy" || mixed {
@@ -21385,6 +21631,41 @@ mod preview_native {
         // The CLI streams the original Git observations and, on success,
         // the verification command followed by the final source readings.
         let source_output = format!("{CURRENT}{NEW_TREE}");
+        if metadata_fault {
+            let output = root.join("result/frontend");
+            let diagnostic = match fault {
+                "metadata-occupied" => format!(
+                    "E_RELEASE_FRONTEND: {}",
+                    fs::create_dir(&output).unwrap_err()
+                ),
+                _ => error.unwrap().to_owned(),
+            };
+            assert_eq!(out.status.code(), Some(2), "{fault}: {out:?}");
+            assert_eq!(out.stdout, source_output.as_bytes(), "{fault}: {out:?}");
+            assert_eq!(
+                out.stderr,
+                format!("{diagnostic}\n").as_bytes(),
+                "{fault}: {out:?}"
+            );
+            assert_eq!(
+                got["failure"],
+                json!({"phase":"frontend-source","message":diagnostic,"exit_code":null})
+            );
+            assert!(got.get("frontend_input").is_none());
+            assert!(root.join("result/dependency-context.json").is_file());
+            assert_eq!(fs::read(root.join("calls")).unwrap(), b"5");
+            assert_eq!(fs::read(front.join("calls")).unwrap(), b"1");
+            match fault {
+                "metadata-occupied" => assert_eq!(fs::read_dir(&output).unwrap().count(), 0),
+                "metadata-changed" => {
+                    assert_eq!(fs::read(output.join("a-stream")).unwrap(), frames[0].1);
+                    assert!(!output.join("frontend.json").exists());
+                }
+                _ => assert!(!output.exists()),
+            }
+            assert!(!output.join("z-stream").exists());
+            return;
+        }
         let stdout = if mixed {
             format!("{source_output}packed{source_output}")
         } else if error.is_none() {
@@ -21489,6 +21770,21 @@ mod preview_native {
             let received =
                 verify_package(&root, &release_inputs(), &package, &selection, &identity).unwrap();
             assert_eq!(received, got);
+            for (name, bytes) in frames {
+                let expected = format!("frontend/{name}");
+                assert_eq!(
+                    fs::read(root.join("verify-out").join(&expected)).unwrap(),
+                    bytes
+                );
+                assert_eq!(
+                    fs::read(root.join("result/originals/verify").join(&expected)).unwrap(),
+                    bytes,
+                );
+                assert_eq!(
+                    got["originals"]["verify"][&expected],
+                    json!({"path":expected,"size":bytes.len(),"sha256":sha(bytes)})
+                );
+            }
         }
         let dest = root.join("out/tool");
         if error.is_none() || collection {
@@ -21507,6 +21803,28 @@ mod preview_native {
     #[test]
     fn mixed_collector_keeps_the_earlier_current_verifier_and_delivers_its_span() {
         recover_unit("mixed", true, None);
+    }
+
+    #[test]
+    fn frontend_metadata_stops_at_the_original_error_and_only_retains_the_written_prefix() {
+        for (fault, diagnostic) in [
+            ("metadata-missing", "E_RELEASE_FRONTEND: missing path"),
+            (
+                "metadata-duplicate",
+                "E_RELEASE_FRONTEND: duplicate frontend metadata path",
+            ),
+            (
+                "metadata-original",
+                "E_RELEASE_RECEIPT: original process/input bytes changed",
+            ),
+            ("metadata-occupied", ""),
+            (
+                "metadata-changed",
+                "E_RELEASE_FRONTEND: frontend metadata changed during retention",
+            ),
+        ] {
+            recover_unit(fault, false, Some(diagnostic));
+        }
     }
 
     #[test]

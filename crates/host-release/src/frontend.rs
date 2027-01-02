@@ -7,12 +7,300 @@ use super::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{same_content, same_executable, same_text};
+use std::collections::VecDeque;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
+pub(crate) fn required_frontend_text<'a>(value: Option<&'a str>, key: &str, nonempty: bool)
+    -> (out: Result<&'a str, String>)
+    ensures match value {
+        Some(text) if !nonempty || text@.len() > 0 => out == Ok(text),
+        _ => out matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing "@ + key@,
+    },
+{
+    if let Some(text) = value {
+        if !nonempty || !text.is_empty() { return Ok(text); }
+    }
+    let mut message = "E_RELEASE_FRONTEND: missing ".to_string();
+    message.push_str(key);
+    Err(message)
+}
+
+/// Registration order matters when traversing the configured rows.
+pub(crate) fn frontend_job<'a, T>(rows: &[(&str, &'a T)], job: &str) -> (out: Option<&'a T>)
+    ensures match out {
+        None => forall|i:int| 0 <= i < rows.len() ==> (#[trigger] rows@[i]).0@ != job@,
+        Some(found) => exists|i:int| 0 <= i < rows.len()
+            && (#[trigger] rows@[i]).0@ == job@ && rows@[i].1 == found
+            && (forall|j:int| 0 <= j < i ==> (#[trigger] rows@[j]).0@ != job@),
+    },
+{
+    let mut index = 0;
+    while index < rows.len()
+        invariant index <= rows.len(),
+            forall|i:int| 0 <= i < index ==> (#[trigger] rows@[i]).0@ != job@,
+        decreases rows.len() - index,
+    {
+        let (name, declaration) = rows[index];
+        if same_text(name, job) { return Some(declaration); }
+        index += 1;
+    }
+    None
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn metadata_record<M,T,N,V,I>(
+    files:M, row:T, name:N, validate:V, insert:I, out:Result<M,String>) -> bool
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+{
+    match out {
+        Ok(next) => exists|key:String| #[trigger] name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(())) && insert.ensures((files,key,row),(next,true)),
+        Err(e) => (name.ensures((&row,),None) && e@ == "E_RELEASE_FRONTEND: missing path"@)
+            || exists|key:String| #[trigger] name.ensures((&row,),Some(key)) && (
+                validate.ensures((&row,),Err(e))
+                || (validate.ensures((&row,),Ok(()))
+                    && e@ == "E_RELEASE_FRONTEND: duplicate frontend metadata path"@
+                    && exists|next:M| #[trigger] insert.ensures((files,key,row),(next,false)))),
+    }
+}
+
+/// An original is validated before it can claim its destination name.
+pub(crate) fn record_metadata<M,T,N,V,I>(files:M, row:T, name:&N, validate:&V, insert:&I)
+    -> (out: Result<M, String>)
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+    requires
+        name.requires((&row,)),
+        forall|key:String| #[trigger] name.ensures((&row,),Some(key))
+            ==> validate.requires((&row,)),
+        forall|key:String| #[trigger] name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(()))
+            ==> insert.requires((files,key,row)),
+    ensures metadata_record(files,row,*name,*validate,*insert,out),
+{
+    let Some(expected) = name(&row) else {
+        return Err("E_RELEASE_FRONTEND: missing path".to_string());
+    };
+    assert(name.ensures((&row,),Some(expected)));
+    let checked = validate(&row);
+    assert(validate.ensures((&row,),checked));
+    checked?;
+    let (next, inserted) = insert(files,expected,row);
+    assert(insert.ensures((files,expected,row),(next,inserted)));
+    if inserted { Ok(next) }
+    else { Err("E_RELEASE_FRONTEND: duplicate frontend metadata path".to_string()) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn metadata_prefix<M,T,N,V,I>(
+    rows:Seq<T>, states:Seq<M>, name:N, validate:V, insert:I) -> bool
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+{
+    states.len() > 0 && states.len() <= rows.len() + 1
+        && forall|i:int| 0 <= i < states.len() - 1 ==>
+            #[trigger] metadata_record(states[i],rows[i],name,validate,insert,Ok(states[i+1]))
+}
+
+/// Traverse the actual bootstrap row and then each stream in response order.
+/// Move records through the table and stop on the first failed record.
+pub(crate) fn collect_metadata<M,T,N,V,I>(seed:M, bootstrap:T, streams:VecDeque<T>,
+    name:N, validate:V, insert:I) -> (out:Result<M,String>)
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+    requires
+        forall|row:&T| #[trigger] name.requires((row,)),
+        forall|row:&T,key:String| #[trigger] name.ensures((row,),Some(key))
+            ==> validate.requires((row,)),
+        forall|files:M,key:String,row:T| name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(())) ==> #[trigger] insert.requires((files,key,row)),
+    ensures
+        exists|states:Seq<M>| #[trigger] metadata_prefix(seq![bootstrap] + streams@,states,name,validate,insert)
+            && states[0] == seed
+            && match out {
+                Ok(files) => states.len() as int == streams@.len() as int + 2 && states.last() == files,
+                Err(e) => states.len() as int <= streams@.len() as int + 1
+                    && metadata_record(states.last(),(seq![bootstrap] + streams@)[states.len()-1],
+                        name,validate,insert,Err(e)),
+            },
+{
+    let ghost rows = seq![bootstrap] + streams@;
+    let ghost count = streams@.len();
+    let ghost mut prefix = seq![seed];
+    let first = record_metadata(seed,bootstrap,&name,&validate,&insert);
+    let mut files = match first {
+        Ok(next) => next,
+        Err(e) => {
+            assert(metadata_prefix(rows,prefix,name,validate,insert));
+            assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+            return Err(e);
+        },
+    };
+    proof {
+        prefix = prefix.push(files);
+        assert(metadata_prefix(rows,prefix,name,validate,insert));
+    }
+    let mut pending = streams;
+    while pending.len() != 0
+        invariant
+            metadata_prefix(rows,prefix,name,validate,insert),
+            prefix[0] == seed, prefix.last() == files,
+            rows == seq![bootstrap] + streams@,
+            count == streams@.len(),
+            pending@ == rows.skip(prefix.len() - 1),
+            forall|row:&T| #[trigger] name.requires((row,)),
+            forall|row:&T,key:String| #[trigger] name.ensures((row,),Some(key))
+                ==> validate.requires((row,)),
+            forall|state:M,key:String,row:T| name.ensures((&row,),Some(key))
+                && validate.ensures((&row,),Ok(())) ==> #[trigger] insert.requires((state,key,row)),
+        decreases pending.len(),
+    {
+        let ghost i = prefix.len() - 1;
+        let row = pending.pop_front().unwrap();
+        assert(row == rows[i]);
+        let result = record_metadata(files,row,&name,&validate,&insert);
+        assert(metadata_record(files,row,name,validate,insert,result));
+        let next = match result {
+            Ok(next) => next,
+            Err(e) => {
+                assert(metadata_prefix(rows,prefix,name,validate,insert));
+                assert(prefix.len() <= count + 1);
+                assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+                let failed = Err(e);
+                assert(exists|states:Seq<M>| #[trigger] metadata_prefix(seq![bootstrap] + streams@,states,name,validate,insert)
+                    && states[0] == seed && match failed {
+                        Ok(files) => states.len() as int == streams@.len() as int + 2 && states.last() == files,
+                        Err(diagnostic) => states.len() as int <= streams@.len() as int + 1
+                            && metadata_record(states.last(),(seq![bootstrap] + streams@)[states.len()-1],
+                                name,validate,insert,Err(diagnostic)),
+                    }) by {
+                    assert(rows == seq![bootstrap] + streams@);
+                    assert(failed == Err(e));
+                    assert(metadata_prefix(seq![bootstrap] + streams@,prefix,name,validate,insert));
+                    assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+                }
+                return failed;
+            },
+        };
+        proof {
+            let more = prefix.push(next);
+            assert forall|j:int| 0 <= j < more.len() - 1 implies
+                #[trigger] metadata_record(more[j],rows[j],name,validate,insert,Ok(more[j+1])) by {
+                if j < i {
+                    assert(metadata_record(prefix[j],rows[j],name,validate,insert,Ok(prefix[j+1])));
+                }
+            }
+            prefix = more;
+            assert(pending@ =~= rows.skip(prefix.len()-1));
+        }
+        files = next;
+    }
+    assert(metadata_prefix(rows,prefix,name,validate,insert));
+    assert(prefix.len() == count + 2);
+    Ok(files)
+}
+
+/// The manifest must be identified before decoding it, and the original
+/// bootstrap bytes are the only input permitted to supply its stream list.
+pub(crate) fn metadata_sources<H,T,M,B,Q>(identity:Result<H,String>, manifest:M, bootstrap:B, query:Q)
+    -> (out:Result<(H,T,VecDeque<T>),String>)
+    where M:FnOnce()->Result<T,String>, B:FnOnce(&T)->Result<Vec<u8>,String>,
+        Q:FnOnce(Vec<u8>)->Result<VecDeque<T>,String>,
+    requires
+        identity is Ok ==> manifest.requires(()),
+        forall|row:T| identity is Ok && #[trigger] manifest.ensures((),Ok(row))
+            ==> bootstrap.requires((&row,)),
+        forall|row:T,raw:Vec<u8>| identity is Ok && #[trigger] manifest.ensures((),Ok(row))
+            && #[trigger] bootstrap.ensures((&row,),Ok(raw)) ==> query.requires((raw,)),
+    ensures match identity {
+        Err(e) => out == Err(e),
+        Ok(id) => (out matches Err(e) && manifest.ensures((),Err(e)))
+            || exists|row:T| #[trigger] manifest.ensures((),Ok(row))
+                && ((out matches Err(e) && bootstrap.ensures((&row,),Err(e)))
+                    || exists|raw:Vec<u8>| #[trigger] bootstrap.ensures((&row,),Ok(raw))
+                        && match out {
+                            Err(e) => query.ensures((raw,),Err(e)),
+                            Ok(triple) => triple.0 == id && triple.1 == row
+                                && query.ensures((raw,),Ok(triple.2)),
+                        }),
+    },
+{
+    let id = identity?;
+    let manifest = manifest();
+    let row = manifest?;
+    let raw = bootstrap(&row);
+    assert(bootstrap.ensures((&row,),raw));
+    let raw = raw?;
+    let streams = query(raw);
+    assert(query.ensures((raw,),streams));
+    Ok((id,row,streams?))
+}
+
+/// A missing parent wins before inspecting the filename. No filesystem
+/// identity may be observed without both components of the original path.
+pub(crate) fn observe_frontend<P,N,T,F,R>(parent:Option<P>, name:F, read:R)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Option<N>, R:FnOnce(P,N)->Result<T,String>,
+    requires
+        parent is Some ==> name.requires(()),
+        forall|n:N| parent is Some && #[trigger] name.ensures((),Some(n))
+            ==> read.requires((parent.unwrap(),n)),
+    ensures match parent {
+        None => out matches Err(e) && e@ == "missing frontend parent"@,
+        Some(parent) => (name.ensures((),None) && (out matches Err(e) && e@ == "invalid frontend filename"@))
+            || exists|n:N| #[trigger] name.ensures((),Some(n)) && read.ensures((parent,n),out),
+    },
+{
+    let Some(parent) = parent else {
+        return Err("missing frontend parent".to_string());
+    };
+    let name = name();
+    let Some(name) = name else {
+        return Err("invalid frontend filename".to_string());
+    };
+    read(parent,name)
+}
+
+pub(crate) fn retain_list<T, D, C>(listed: Result<T,String>, create: D, copy: C)
+    -> (out: Result<T,String>)
+    where D: FnOnce() -> Result<(),String>, C: FnOnce(&T) -> Result<(),String>,
+    requires listed is Ok ==> create.requires(()),
+        listed is Ok && create.ensures((),Ok(())) ==> copy.requires((&listed.unwrap(),)),
+    ensures match listed {
+        Err(e) => out == Err(e),
+        Ok(files) => (out matches Err(e) && create.ensures((),Err(e)))
+            || (create.ensures((),Ok(())) && (
+                (out == Ok(files) && copy.ensures((&files,),Ok(())))
+                || (out matches Err(e) && copy.ensures((&files,),Err(e))))),
+    },
+{
+    let listed = listed?;
+    let made = create();
+    assert(create.ensures((),made));
+    made?;
+    let copied = copy(&listed);
+    assert(copy.ensures((&listed,),copied));
+    copied?;
+    Ok(listed)
+}
+
+pub(crate) fn retained_record<T: super::receipt::Field>(expected: &T, written: Result<T,String>)
+    -> (out: Result<(),String>)
+    ensures match written {
+        Err(e) => out == Err(e),
+        Ok(actual) => if actual.equals(expected) { out == Ok(()) }
+            else { out matches Err(e) && e@ == "E_RELEASE_FRONTEND: frontend metadata changed during retention"@ },
+    },
+{
+    if written?.agrees(expected) { Ok(()) }
+    else { Err("E_RELEASE_FRONTEND: frontend metadata changed during retention".to_string()) }
+}
+
 pub fn artifact_paths(executable: &str, expected_executable: &str, report: &str, expected_report: &str, archive: &str) -> (valid: bool)
     ensures valid == (executable@ == expected_executable@ && report@ == expected_report@ && archive@ == "executable.tar"@),
 {
@@ -186,21 +474,19 @@ fn error(message: impl std::fmt::Display) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 07ed79143c964f86a972efaa66aaacf3cff5dac0cf3f6fa3fc806f675154d373 Extract required environment and bootstrap report fields.
+// verus-boundary 1361e303f0cc6500d43e56ffa929e2f987488dc01755aaad445f408e813e5a97 Extract required environment and bootstrap report fields.
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
-    value[field]
-        .as_str()
-        .ok_or_else(|| error(format!("missing {field}")))
+    required_frontend_text(value[field].as_str(), field, false)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eb860f0e21e7d0ba7acc126158579382e6b0b51c72a045e1051e4465cb4fb70e Extract required environment and bootstrap report fields.
+// verus-boundary 012f5c1bb248a14a2487f5b3d1f92decdd098f0cc40701cacb8983c785500f46 Extract required environment and bootstrap report fields.
 fn variable<'a>(environment: &'a Environment, name: &str) -> Result<&'a str, String> {
-    environment
-        .get(OsStr::new(name))
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| error(format!("missing {name}")))
+    required_frontend_text(
+        environment.get(OsStr::new(name)).and_then(|s| s.to_str()),
+        name,
+        true,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -224,35 +510,43 @@ fn qualify(report: &Summary, identity: &ExecutableIdentity) -> Result<(), String
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4489ae59d112874cd9d2e7b5c6f982b96601b0f331d6bfcc48058e779582f371 Serialize frontend evidence to its registered file.
+// verus-boundary 793455aa77a8099f6453b34dfb6acf3f74aefdeec4d69dcac7de91abb684c6e9 Serialize frontend evidence to its registered file.
 fn write(directory: &Path, relative: &str, raw: &[u8]) -> Result<Value, String> {
     let path = crate::files::no_symlink_parents(directory, relative)?;
-    fs::create_dir_all(path.parent().ok_or("missing original parent")?).map_err(error)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(error)?;
-    file.write_all(raw)
-        .and_then(|()| file.flush())
-        .map_err(error)?;
+    let parent = path.parent().ok_or("missing original parent")?;
+    super::execution::persist_file(
+        path.as_path(),
+        Some(parent),
+        |parent| fs::create_dir_all(parent).map_err(error),
+        |path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(error)
+        },
+        |mut file| {
+            file.write_all(raw)
+                .and_then(|()| file.flush())
+                .map_err(error)
+        },
+    )?;
     Ok(json!({"path":relative,"size":raw.len(),"sha256":crate::files::sha256(raw)}))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ee83a98f16b86f32ce7a1f39c7d01ceedcaf666d69fe3390fa5da0e9a3e15523 Read the installed executable metadata from disk.
+// verus-boundary a7e69439901b8c936f5bd37058ffa7a7af42f0d083e3c6a438b43a903ce6aca9 Read the installed executable metadata from disk.
 fn actual(path: &Path) -> Result<ExecutableIdentity, String> {
-    let parent = path.parent().ok_or("missing frontend parent")?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("invalid frontend filename")?;
-    transport::observe(parent, name)
+    observe_frontend(
+        path.parent(),
+        || path.file_name().and_then(|s| s.to_str()),
+        transport::observe,
+    )
 }
 
 /// 只导出已经成功构建并安装、且实际正在执行的工具；最后才发布清单。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d90f3d345a2c35d01aa1d7f6b9622db81ac15d9e780bf45ceed864d5627d09d3 Read the registered producer and installation and supply the native export operations.
+// verus-boundary d7ffcd254f05e6c40426ca4248fa5fd6afdbd4855d59b2669a05fcf082a27f45 Read the registered producer and installation and supply the native export operations.
 pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(), String> {
     let root = fs::canonicalize(root).map_err(error)?;
     let loaded = Loaded::load(&root)?;
@@ -263,11 +557,7 @@ pub fn export(root: &Path, output: &Path, environment: &Environment) -> Result<(
         job: variable(environment, "CHRONO_RELEASE_JOB")?.into(),
     };
     lineage.validate()?;
-    let declared = loaded
-        .recipe
-        .native_frontends
-        .values()
-        .find(|f| f.job == lineage.job)
+    let declared = declared_for_job(&loaded, &lineage.job)
         .ok_or_else(|| error("unregistered frontend producing job"))?;
     let Checkout {
         platform: native,
@@ -399,16 +689,24 @@ impl Export<(NativePlatform, Lineage), Option<crate::identity::WorkflowIdentity>
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b22de16ab177ada0d85185de0c493aec83eb9f8b1adc68855634a4fd2c884de1 Decode the frontend registration associated with the native platform.
+// verus-boundary f6e4079f0f57a3789eb41c1d83726fde6d88483b85ff3fc67b7d10608ffd19f7 Project registered frontend job names and rows for frontend_job.
+fn declared_for_job<'a>(loaded: &'a Loaded, job: &str) -> Option<&'a NativeFrontend> {
+    let rows: Vec<_> = loaded
+        .recipe
+        .native_frontends
+        .values()
+        .map(|row| (row.job.as_str(), row))
+        .collect();
+    frontend_job(&rows, job)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b4f6fe59d69c9a43a64388fd1fed5213dbf13ad389c200e8440bf3068fa323c8 Decode the frontend registration associated with the native platform.
 pub fn declaration<'a>(
     loaded: &'a Loaded,
     selected: &Selection,
 ) -> Result<&'a NativeFrontend, String> {
-    loaded
-        .recipe
-        .native_frontends
-        .values()
-        .find(|f| f.job == selected.job)
+    declared_for_job(loaded, &selected.job)
         .ok_or_else(|| error("unregistered selected frontend job"))
 }
 
@@ -557,55 +855,62 @@ pub fn validate(
 
 /// 逐个列出原元数据；不扫描目录，也不复制二进制或其归档。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5a34731b434173cffdee29dccef21c39fc1d7ea23f3b8af179449503ada06e5d Read and copy the retained frontend metadata files.
+// verus-boundary c972aacbfcd1d2154f5972ab5bf24cce9f10b291574c406d3d826cd44ea45666 Read and copy the retained frontend metadata files.
 pub fn metadata_files(
     directory: &Path,
     timeout_seconds: u64,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let path = crate::files::no_symlink_parents(directory, "frontend.json")?;
-    let (sha256, size) = crate::files::file_identity(&path)?;
-    let manifest = crate::recipe::read_json(directory, "frontend.json")?;
-    let raw = fs::read(receipt::original(directory, &manifest["bootstrap"])?).map_err(error)?;
-    let streams: Vec<Value> = bootstrap::query(
-        directory,
-        &std::env::vars_os().collect(),
-        &json!({"operation":"streams","report":std::str::from_utf8(&raw).map_err(error)?}),
-        timeout_seconds,
+    let ((sha256, size), original, streams) = metadata_sources(
+        crate::files::no_symlink_parents(directory, "frontend.json")
+            .and_then(|path| crate::files::file_identity(&path)),
+        || {
+            crate::recipe::read_json(directory, "frontend.json")
+                .map(|manifest| manifest["bootstrap"].clone())
+        },
+        |row| fs::read(receipt::original(directory, row)?).map_err(error),
+        |raw| {
+            bootstrap::query(
+                directory,
+                &std::env::vars_os().collect(),
+                &json!({"operation":"streams","report":std::str::from_utf8(&raw).map_err(error)?}),
+                timeout_seconds,
+            )
+        },
     )?;
-    let mut files = BTreeMap::from([(
+    let files = BTreeMap::from([(
         "frontend.json".into(),
         json!({"path":"frontend.json","sha256":sha256,"size":size}),
     )]);
-    let mut insert = |value: Value| -> Result<(), String> {
-        let name = text(&value, "path")?.to_owned();
-        receipt::original(directory, &value)?;
-        if files.insert(name, value).is_some() {
-            return Err(error("duplicate frontend metadata path"));
-        }
-        Ok(())
-    };
-    insert(manifest["bootstrap"].clone())?;
-    for stream in streams {
-        insert(stream)?;
-    }
-    Ok(files)
+    collect_metadata(
+        files,
+        original,
+        streams,
+        |record: &Value| record["path"].as_str().map(str::to_owned),
+        |row| receipt::original(directory, row).map(drop),
+        |mut files, name, row| {
+            let new = files.insert(name, row).is_none();
+            (files, new)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0c23d07142d01a5f4d5f2318f300bd230add03cc349fd356730075689e84f1e1 Read and copy the retained frontend metadata files.
+// verus-boundary 24799d59dae06645a90cbf3bf758e5657b449d71cc5e937d0be32d6fc37f1c08 Read and copy the retained frontend metadata files.
 pub fn retain_metadata(
     directory: &Path,
     output: &Path,
     timeout_seconds: u64,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let files = metadata_files(directory, timeout_seconds)?;
-    fs::create_dir(output).map_err(error)?;
-    for (name, declaration) in &files {
-        let path = receipt::original(directory, declaration)?;
-        let retained = write(output, name, &fs::read(path).map_err(error)?)?;
-        if retained != *declaration {
-            return Err(error("frontend metadata changed during retention"));
-        }
-    }
-    Ok(files)
+    retain_list(
+        metadata_files(directory, timeout_seconds),
+        || fs::create_dir(output).map_err(error),
+        |files| {
+            let rows: Vec<_> = files.iter().collect();
+            crate::recipe::check_rows(&rows, |_, &(name, declaration)| {
+                let path = receipt::original(directory, declaration)?;
+                let bytes = fs::read(path).map_err(error)?;
+                retained_record(declaration, write(output, name, &bytes))
+            })
+        },
+    )
 }

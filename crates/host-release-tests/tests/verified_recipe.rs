@@ -2326,6 +2326,212 @@ fn publication_body_keeps_the_original_value_and_write_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn frontend_metadata_checks_the_named_original_before_inserting_or_copying() {
+    use policy::frontend::{frontend_job, record_metadata, required_frontend_text, retain_list};
+    proof {
+        reveal_strlit("producer");
+        reveal_strlit("other");
+        reveal_strlit("unknown");
+        reveal_strlit("");
+        reveal_strlit("CHRONO_RELEASE_RUN");
+        assert(""@.len() == 0);
+    }
+    let rows = [("other", &2u8), ("producer", &7u8), ("producer", &9u8)];
+    assert(rows@ =~= seq![("other", &2u8), ("producer", &7u8), ("producer", &9u8)]);
+    let chosen = frontend_job(&rows, "producer");
+    assert(chosen == Some(&7u8));
+    let missing = frontend_job(&rows, "unknown");
+    assert(missing == None);
+    let empty = required_frontend_text(Some(""), "path", false);
+    assert(empty == Ok(""));
+    let empty = required_frontend_text(Some(""), "CHRONO_RELEASE_RUN", true);
+    assert(empty matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing "@ + "CHRONO_RELEASE_RUN"@);
+    let name = |_: &u8| -> (out:Option<String>)
+        ensures out matches Some(s) && s@ == "metadata"@
+        { Some("metadata".to_string()) };
+    let validate = |_: &u8| -> (result: Result<(),String>)
+        ensures result matches Err(e) && e@ == "failed original"@
+        { Err("failed original".to_string()) };
+    let insert = |_: u8, _: String, _: u8| -> (out:(u8,bool))
+        ensures out == (42u8,true)
+        { (42u8,true) };
+    let out = record_metadata(0u8, 7u8, &name, &validate, &insert);
+    assert(out matches Err(e) && e@ == "failed original"@);
+    let missing_name = |_: &u8| -> (out:Option<String>) ensures out is None { None };
+    let no_validate = |_: &u8| -> Result<(),String> requires false { Ok(()) };
+    let no_insert = |_: u8, _: String, _: u8| -> (u8,bool) requires false { (0,false) };
+    let unnamed = record_metadata(0u8, 7u8, &missing_name, &no_validate, &no_insert);
+    assert(unnamed matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing path"@);
+
+    let no_create = || -> Result<(),String> requires false { Ok(()) };
+    let no_copy = |_: &u8| -> Result<(),String> requires false { Ok(()) };
+    let out = retain_list(Err::<u8,String>("bad listing".to_string()), no_create, no_copy);
+    assert(out matches Err(e) && e@ == "bad listing"@);
+    let out = retain_list(Ok(7u8),
+        || -> (result:Result<(),String>)
+            ensures result matches Err(e) && e@ == "occupied destination"@
+            { Err("occupied destination".to_string()) },
+        no_copy);
+    assert(out matches Err(e) && e@ == "occupied destination"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn file_publication_and_local_process_keep_the_earlier_failure() {
+    use policy::execution::persist_file;
+    use policy::local::{HandoffMember, ProcessResult, handoff_member, process_result};
+    let out = persist_file(17u8, Some(11u8),
+        |parent:u8| -> (out:Result<(),String>)
+            requires parent == 11u8
+            ensures out == Ok(())
+            { Ok(()) },
+        |path:u8| -> (out:Result<u16,String>)
+            requires path == 17u8
+            ensures out matches Err(e) && e@ == "already exists"@
+            { Err("already exists".to_string()) },
+        |_:u16| -> Result<(),String> requires false { Ok(()) });
+    assert(out matches Err(e) && e@ == "already exists"@);
+    let child = process_result(37, false, true);
+    assert(child is ChildFailure);
+    let retention = process_result(0, false, true);
+    assert(retention is RetentionFailure);
+    let pass = process_result(0, false, false);
+    assert(pass is Passed);
+    let folder = handoff_member(true, false);
+    let file = handoff_member(false, true);
+    let link = handoff_member(false, false);
+    assert(folder is Directory && file is File && link is Unsupported);
+}
+
+#[cfg(verus_keep_ghost)]
+fn unit_scope_passes_the_actual_context_or_its_error_to_completion() {
+    use policy::execution::{loaded_scope, run_scope};
+    let unloaded = loaded_scope(Err::<u8,String>("registry".to_string()),
+        |_:u8| -> Result<i32,String> requires false { Ok(99) });
+    assert(unloaded matches Err(e) && e@ == "registry"@);
+    let occupied = run_scope(Err::<u8,String>("occupied".to_string()),
+        |_:u8| -> (u8, Result<u8,String>) requires false { (99,Ok(99)) },
+        |_:u8,_:u8| -> (u8,Result<(),String>) requires false { (99,Ok(())) },
+        |_:u8,_:Result<(),String>| -> i32 requires false { 99 });
+    assert(occupied matches Err(e) && e@ == "occupied"@);
+    let bad_context = run_scope(Ok(1u8),
+        |s:u8| -> (out:(u8,Result<u8,String>)) requires s == 1 ensures
+            out.0 == 2 && (out.1 matches Err(e) && e@ == "context"@)
+        { (2,Err("context".to_string())) },
+        |_:u8,_:u8| -> (u8,Result<(),String>) requires false { (99,Ok(())) },
+        |s:u8,result:Result<(),String>| -> (out:i32)
+            requires s == 2, result matches Err(e) && e@ == "context"@
+            ensures out == 2
+        { 2 });
+    assert(bad_context == Ok(2));
+    let bad_units = run_scope(Ok(1u8),
+        |s:u8| -> (out:(u8,Result<u8,String>)) requires s == 1 ensures out == (2,Ok(7)) { (2,Ok(7)) },
+        |s:u8,l:u8| -> (out:(u8,Result<(),String>)) requires s == 2, l == 7
+            ensures out.0 == 3 && (out.1 matches Err(e) && e@ == "unit"@)
+        { (3,Err("unit".to_string())) },
+        |s:u8,result:Result<(),String>| -> (out:i32)
+            requires s == 3, result matches Err(e) && e@ == "unit"@
+            ensures out == 37
+        { 37 });
+    assert(bad_units == Ok(37));
+}
+
+#[cfg(verus_keep_ghost)]
+fn secondary_receipt_is_absent_until_the_first_ordered_failure() {
+    use policy::execution::SecondaryFailures;
+    let mut failures = SecondaryFailures::new();
+    let empty = failures.take();
+    assert(empty is None);
+    failures.append("verify".to_string(), "capture".to_string(), "first".to_string());
+    failures.append("verify".to_string(), "retain".to_string(), "second".to_string());
+    let saved = failures.take();
+    assert(saved matches Some(rows) && rows.len() == 2
+        && rows@[0].phase@ == "verify"@ && rows@[0].component@ == "capture"@
+        && rows@[0].message@ == "first"@ && rows@[1].component@ == "retain"@
+        && rows@[1].message@ == "second"@);
+    let remaining = failures.take();
+    assert(remaining is None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn frontend_sources_stop_before_streams_and_use_the_actual_path_components() {
+    use policy::frontend::{metadata_sources, observe_frontend};
+    use std::collections::VecDeque;
+    let unreadable = metadata_sources(Ok(1u8),
+        || -> (out:Result<u8,String>) ensures out == Ok(2) { Ok(2) },
+        |row:&u8| -> (out:Result<Vec<u8>,String>) requires *row == 2
+            ensures out matches Err(e) && e@ == "bootstrap read"@
+        { Err("bootstrap read".to_string()) },
+        |_:Vec<u8>| -> Result<VecDeque<u8>,String> requires false { Ok(VecDeque::new()) });
+    assert(unreadable matches Err(e) && e@ == "bootstrap read"@);
+    let missing_parent = observe_frontend(None::<u8>,
+        || -> Option<u8> requires false { None },
+        |_:u8,_:u8| -> Result<u8,String> requires false { Ok(0) });
+    assert(missing_parent matches Err(e) && e@ == "missing frontend parent"@);
+    let observed = observe_frontend(Some(17u8),
+        || -> (out:Option<u8>) ensures out == Some(23) { Some(23) },
+        |parent:u8,name:u8| -> (out:Result<u8,String>) requires parent == 17, name == 23
+            ensures out == Ok(37)
+        { Ok(37) });
+    assert(observed == Ok(37));
+}
+
+#[cfg(verus_keep_ghost)]
+fn local_handoff_and_command_keep_ordered_failures_and_exact_budget() {
+    use policy::local::{check_handoff, local_budget, local_environment, local_streams};
+    let descriptor = local_environment(Some("CHRONO_PROCESS_FDS"), "CHRONO_PROCESS_FDS",
+        || -> Option<&str> requires false { None });
+    let bad_key = local_environment(None, "CHRONO_PROCESS_FDS",
+        || -> Option<&str> requires false { None });
+    assert(descriptor == Ok(None));
+    assert(bad_key matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment name"@);
+    let expected = ("expected".to_string(), 7u64);
+    let copy = ("expected".to_string(), 7u64);
+    let target_failure = check_handoff(&expected,&copy,2u8,1u8,0o100755,
+        |p:u8| -> (out:Result<(String,u64),String>) requires p == 2
+            ensures out matches Err(e) && e@ == "target read"@
+        { Err("target read".to_string()) },
+        |_:u8| -> Result<(String,u64),String> requires false { Err("source read".to_string()) },
+        |_:u8| -> Result<u32,String> requires false { Ok(0o100755) });
+    assert(target_failure matches Err(e) && e@ == "target read"@);
+    let changed_mode = check_handoff(&expected,&copy,2u8,1u8,0o100755,
+        |p:u8| -> (out:Result<(String,u64),String>) requires p == 2
+            ensures out matches Ok(id) && id.0@ == "expected"@ && id.1 == 7
+        { Ok(("expected".to_string(),7)) },
+        |p:u8| -> (out:Result<(String,u64),String>) requires p == 1
+            ensures out matches Ok(id) && id.0@ == "expected"@ && id.1 == 7
+        { Ok(("expected".to_string(),7)) },
+        |p:u8| -> (out:Result<u32,String>) requires p == 1 ensures out == Ok(0o100644)
+        { Ok(0o100644) });
+    assert(changed_mode matches Err(e) && e@ == "E_RELEASE_LOCAL: local release handoff changed during transport"@);
+    let edge = local_budget(4,10,10,0);
+    let exceeded = local_budget(4,10,10,1);
+    let fractional = local_budget(4,10,9,300000000);
+    assert(edge matches Err(e) && e@ == "E_RELEASE_LOCAL: registered local release span exhausted"@);
+    assert(exceeded matches Err(e) && e@ == "E_RELEASE_LOCAL: registered local release platform span exceeded"@);
+    assert(fractional matches Ok(b) && b.seconds == 0 && b.nanos == 700000000 && b.ceiling == 1);
+
+    let out = [1u8];
+    let err = [2u8];
+    proof {
+        reveal_strlit("stdout");
+        reveal_strlit("stderr");
+        assert(out@ =~= seq![1u8]);
+        assert(err@ =~= seq![2u8]);
+    }
+    let streams = local_streams(&out,&err, |stream:&'static str, bytes:&[u8]| -> (out:Result<(u8,Option<String>),String>)
+        requires (stream@ == "stdout"@ && bytes@ == seq![1u8]) || (stream@ == "stderr"@ && bytes@ == seq![2u8])
+        ensures if stream@ == "stdout"@ { out matches Ok((1,Some(e))) && e@ == "first write"@ }
+            else { out matches Ok((2,Some(e))) && e@ == "second write"@ }
+        {
+            proof { reveal_strlit("stdout"); reveal_strlit("stderr"); }
+            if policy::same_text(stream,"stdout") { Ok((1,Some("first write".to_string()))) }
+            else { Ok((2,Some("second write".to_string()))) }
+        });
+    assert(streams matches Ok(((1,2),failures)) && failures.len() == 2
+        && failures@[0]@ == "first write"@ && failures@[1]@ == "second write"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_http_keeps_the_first_crlf_and_exact_request_inputs() {
     use policy::template_publish::{http_args, http_separator, request_parts, Request};
     let mixed = [10u8, 10, 65, 13, 10, 13, 10, 13, 10];

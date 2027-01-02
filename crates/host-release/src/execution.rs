@@ -1876,6 +1876,129 @@ pub(crate) fn execution_path(value: Option<&str>) -> (out: Result<String, String
     }
 }
 
+/// Loading failure does not open an execution scope.
+pub(crate) fn loaded_scope<L, R>(loaded: Result<L, String>, run: R) -> (out: Result<i32, String>)
+    where R: FnOnce(L) -> Result<i32, String>,
+    requires loaded is Ok ==> run.requires((loaded.unwrap(),)),
+    ensures match loaded {
+        Err(e) => out == Err(e),
+        Ok(recipe) => run.ensures((recipe,), out),
+    },
+{
+    run(loaded?)
+}
+
+/// Beginning creates the state that owns completion. Context failure still
+/// reaches completion on that state, but cannot start the selected units.
+pub(crate) fn run_scope<S, L, C, U, F>(begun: Result<S, String>, context: C, units: U, finish: F)
+    -> (out: Result<i32, String>)
+    where C: FnOnce(S) -> (S, Result<L, String>),
+        U: FnOnce(S, L) -> (S, Result<(), String>),
+        F: FnOnce(S, Result<(), String>) -> i32,
+    requires
+        begun is Ok ==> context.requires((begun.unwrap(),)),
+        forall|s:S, l:L| begun is Ok && #[trigger] context.ensures((begun.unwrap(),), (s, Ok(l)))
+            ==> units.requires((s, l)),
+        forall|s:S, e:String| begun is Ok && #[trigger] context.ensures((begun.unwrap(),), (s, Err(e)))
+            ==> finish.requires((s, Err(e))),
+        forall|s:S, l:L, next:S, result:Result<(),String>| begun is Ok
+            && #[trigger] context.ensures((begun.unwrap(),), (s, Ok(l)))
+            && #[trigger] units.ensures((s,l), (next,result)) ==> finish.requires((next,result)),
+    ensures match begun {
+        Err(e) => out == Err(e),
+        Ok(start) => out matches Ok(code) && (
+            (exists|s:S, e:String| #[trigger] context.ensures((start,), (s,Err(e)))
+                && finish.ensures((s,Err(e)), code))
+            || (exists|s:S, l:L, next:S, result:Result<(),String>|
+                #[trigger] context.ensures((start,), (s,Ok(l)))
+                && #[trigger] units.ensures((s,l), (next,result))
+                && finish.ensures((next,result), code))),
+    },
+{
+    let start = begun?;
+    let (state, lineage) = context(start);
+    assert(context.ensures((start,), (state,lineage)));
+    match lineage {
+        Err(e) => {
+            let code = finish(state, Err(e));
+            assert(finish.ensures((state,Err(e)), code));
+            Ok(code)
+        },
+        Ok(lineage) => {
+            let (next, outcome) = units(state, lineage);
+            assert(units.ensures((state,lineage), (next,outcome)));
+            let code = finish(next, outcome);
+            assert(finish.ensures((next,outcome), code));
+            Ok(code)
+        },
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub(crate) struct SecondaryFailure {
+    pub(crate) phase: String,
+    pub(crate) component: String,
+    pub(crate) message: String,
+}
+
+pub(crate) struct SecondaryFailures {
+    pub(crate) rows: Vec<SecondaryFailure>,
+}
+
+impl SecondaryFailures {
+    pub(crate) fn new() -> (out: Self)
+        ensures out.rows@ == Seq::<SecondaryFailure>::empty(),
+    {
+        Self { rows: Vec::new() }
+    }
+
+    pub(crate) fn append(&mut self, phase: String, component: String, message: String)
+        ensures final(self).rows@ == old(self).rows@.push(SecondaryFailure { phase, component, message }),
+    {
+        self.rows.push(SecondaryFailure { phase, component, message });
+    }
+
+    pub(crate) fn take(&mut self) -> (out: Option<Vec<SecondaryFailure>>)
+        ensures
+            final(self).rows@.len() == 0,
+            match out {
+                None => old(self).rows@.len() == 0,
+                Some(rows) => rows.len() > 0 && rows@ == old(self).rows@,
+            },
+    {
+        if self.rows.len() == 0 {
+            return None;
+        }
+        let mut rows = Vec::new();
+        std::mem::swap(&mut rows, &mut self.rows);
+        Some(rows)
+    }
+}
+
+/// A failed parent creation or exclusive open prevents writing the file.
+pub(crate) fn persist_file<P, F, D, O, W>(path: P, parent: Option<P>, create: D, open: O, write: W)
+    -> (out: Result<(), String>)
+    where D: FnOnce(P) -> Result<(),String>, O: FnOnce(P) -> Result<F,String>,
+        W: FnOnce(F) -> Result<(),String>,
+    requires parent is Some ==> create.requires((parent.unwrap(),)),
+        (parent is None || create.ensures((parent.unwrap(),),Ok(()))) ==> open.requires((path,)),
+        forall|file:F| (parent is None || create.ensures((parent.unwrap(),),Ok(())))
+            && open.ensures((path,),Ok(file)) ==> #[trigger] write.requires((file,)),
+    ensures (parent is Some && (out matches Err(e) && create.ensures((parent.unwrap(),),Err(e))))
+        || ((parent is None || create.ensures((parent.unwrap(),),Ok(()))) && (
+            (out matches Err(e) && open.ensures((path,),Err(e))) ||
+            exists|file:F| #[trigger] open.ensures((path,),Ok(file)) && write.ensures((file,),out))),
+{
+    if let Some(directory) = parent {
+        let made = create(directory);
+        assert(create.ensures((directory,),made));
+        made?;
+    }
+    let opened = open(path);
+    assert(open.ensures((path,),opened));
+    write(opened?)
+}
+
 /// An observation error takes precedence over conversion to the receipt width.
 pub(crate) fn receipt_timestamp(observed: Result<u128, String>) -> (out: Result<u64, String>)
     ensures match observed {
@@ -1978,20 +2101,26 @@ fn path_text(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2beba41046cd9a2b056e9bbfd21b293c3208059adfd9ac5ee348b90728f4de49 Serialize the unit report to the filesystem.
+// verus-boundary 42bebc9dd371ee64bd130de9197974d820e692781fc44536f916dbbc96634c2f Serialize the unit report to the filesystem.
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(error)?;
-    serde_json::to_writer_pretty(&mut file, value).map_err(error)?;
-    file.write_all(b"\n")
-        .and_then(|()| file.flush())
-        .map_err(error)
+    persist_file(
+        path,
+        path.parent(),
+        |parent| fs::create_dir_all(parent).map_err(error),
+        |path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(error)
+        },
+        |mut file| {
+            serde_json::to_writer_pretty(&mut file, value).map_err(error)?;
+            file.write_all(b"\n")
+                .and_then(|()| file.flush())
+                .map_err(error)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2018,6 +2147,7 @@ struct Execution<'a> {
     tools: BTreeMap<String, PathBuf>,
     environment: Environment,
     report: Value,
+    secondary_failures: SecondaryFailures,
     recovery: Option<recipe::preview::Recovery>,
     phase: String,
     child_failure: Option<(String, i32, String)>,
@@ -2089,7 +2219,7 @@ impl SourceRead for Execution<'_> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Execution<'a> {
-    // verus-boundary e4a13ac97caf0b235d448f7db5b8aba2a51acee546bd42bb65867e994ce77e93 Open the native output and receipt files and resolve the selected tools.
+    // verus-boundary 02e46d7dd3b167e623c54b3940f74862a5ec4f8a2ba694fb9b986e93e896390a Open the native output and receipt files and resolve the selected tools.
     fn begin(
         root: &Path,
         output: &Path,
@@ -2192,6 +2322,7 @@ impl<'a> Execution<'a> {
             tools,
             environment,
             report,
+            secondary_failures: SecondaryFailures::new(),
             recovery: None,
             phase: "source-identity".into(),
             child_failure: None,
@@ -2199,17 +2330,11 @@ impl<'a> Execution<'a> {
         })
     }
 
-    // verus-boundary fe9dbeac34f0e808fd65ac363d968c651b5de9205056c5fc116c351b4d85f7b1 Append auxiliary error details to the native receipt.
+    // verus-boundary e66279ddd2a6c217e3da935df9f9ee62f3f2cc2dc9aded1fa64de6a236c7343a Append auxiliary error details to the native receipt.
     fn secondary(&mut self, component: &str, message: impl std::fmt::Display) {
         let message = message.to_string();
-        let record = json!({"phase":self.phase,"component":component,"message":message});
-        if self.report.get("secondary_failures").is_none() {
-            self.report["secondary_failures"] = json!([]);
-        }
-        self.report["secondary_failures"]
-            .as_array_mut()
-            .expect("producer-owned secondary failures")
-            .push(record);
+        self.secondary_failures
+            .append(self.phase.clone(), component.to_owned(), message.clone());
         let _ = writeln!(
             std::io::stderr(),
             "release unit {component} failed: {message}"
@@ -2508,7 +2633,7 @@ impl<'a> Execution<'a> {
         )
     }
 
-    // verus-boundary 96668474589fb4bbfd32faef6fb3a4bb3e931bc55a012fbfcd4bc8a3c8314f24 Read the clock, serialize receipt_completion fields, format diagnostics and publish the receipt for unit_exit.
+    // verus-boundary 8a441ac15f41a1152cb811282230fe959b68b0b3e474c7a013d7838f6a0833fe Read the clock, serialize receipt_completion fields, format diagnostics and publish the receipt for unit_exit.
     fn finish(mut self, outcome: Result<(), String>) -> i32 {
         let operation_failure = outcome.err();
         let child_failure = self.child_failure.take();
@@ -2569,6 +2694,9 @@ impl<'a> Execution<'a> {
             self.report["failure"] =
                 json!({"phase":self.phase,"message":message,"exit_code":child});
             let _ = writeln!(std::io::stderr(), "{message}");
+        }
+        if let Some(records) = self.secondary_failures.take() {
+            self.report["secondary_failures"] = json!(records);
         }
         let retained = write_json(&self.output.join("receipt.json"), &self.report);
         if let Err(failure) = &retained {
@@ -3042,17 +3170,25 @@ impl Pipeline<Value, Input, Staging> for Selected<'_, '_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0976d0154e670464e1b6248e12583b56e50c5c119a7031829571bcbfe0968c5d Adapt the selected unit and host environment to the native runner.
+// verus-boundary 5f175cd451dd585fc938fa14eaa8eb4157a6aa1e725fc38d00791807b85aea16 Adapt the selected unit and host environment to the native runner.
 pub fn scoped(
     root: &Path,
     output: &Path,
     scope: Scope<'_>,
     environment: Environment,
 ) -> Result<i32, String> {
-    let loaded = Loaded::load(root)?;
-    let mut execution = Execution::begin(root, output, &loaded, scope, environment)?;
-    let outcome = execution
-        .context()
-        .and_then(|lineage| units(&mut execution, &lineage));
-    Ok(execution.finish(outcome))
+    loaded_scope(Loaded::load(root), |loaded| {
+        run_scope(
+            Execution::begin(root, output, &loaded, scope, environment),
+            |mut execution| {
+                let lineage = execution.context();
+                (execution, lineage)
+            },
+            |mut execution, lineage| {
+                let outcome = units(&mut execution, &lineage);
+                (execution, outcome)
+            },
+            Execution::finish,
+        )
+    })
 }
