@@ -2201,6 +2201,115 @@ fn component_tag_mismatch_stops_before_plan_access() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_profiles_select_timeouts_and_reap_only_unconfirmed_children() {
+    use policy::publication::{CommandMode, CommandProfile, command_mode, finish_child, read_child, template_profile};
+    let no_http = ["api".to_string(), "--include-other".to_string()];
+    let included = ["api".to_string(), "--include".to_string()];
+    proof {
+        reveal_strlit("api"); reveal_strlit("--include"); reveal_strlit("--include-other");
+        assert("api"@.len() != "--include"@.len());
+        assert("--include-other"@.len() != "--include"@.len());
+    }
+    expect_recipe(command_mode(template_profile(true),&no_http) matches CommandMode::Direct);
+    expect_recipe(command_mode(template_profile(false),&included)
+        matches CommandMode::Timed {seconds:45,quiet:false});
+    expect_recipe(command_mode(template_profile(true),&included)
+        matches CommandMode::Timed {seconds:45,quiet:true});
+    expect_recipe(command_mode(CommandProfile::Landing,&no_http)
+        matches CommandMode::Timed {seconds:30,quiet:false});
+    expect_recipe(command_mode(CommandProfile::Component,&no_http)
+        matches CommandMode::Timed {seconds:60,quiet:false});
+
+    let exited = finish_child(Ok(Some(7u8)), || -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(exited == Ok(Some(7u8)));
+    let expired = finish_child(Ok(None::<u8>), || -> (out:Result<(),u8>)
+        ensures out == Ok(()), { Ok(()) });
+    assert(expired == Ok(None));
+    let broken_wait = finish_child(Err::<Option<u8>,u8>(13), || -> (out:Result<(),u8>)
+        ensures out == Ok(()), { Ok(()) });
+    assert(broken_wait == Err(13u8));
+    let broken_join = finish_child(Ok(None::<u8>), || -> (out:Result<(),u8>)
+        ensures out == Err(19u8), { Err(19) });
+    assert(broken_join == Err(19u8));
+    let read = read_child(None, || -> (out:Result<u8,u8>) ensures out==Ok(12u8) { Ok(12) });
+    assert(read == Ok((-1i32,12u8)));
+    let read = read_child(Some(17), || -> (out:Result<u8,u8>) ensures out==Err(23u8) { Err(23) });
+    assert(read == Err(23u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_ci_preserves_config_failure_and_original_run_attempt() {
+    use policy::publication::{config_scope, configured_ci};
+    broadcast use vstd::string::is_ascii_spec_bytes;
+    proof {
+        reveal_strlit("org"); reveal_strlit("repo"); reveal_strlit("other/project");
+        reveal_strlit("dev"); reveal_strlit("main");
+        assert("dev"@.len() != "main"@.len());
+        assert(vstd::string::is_ascii("org") && vstd::string::is_ascii("repo")
+            && vstd::string::is_ascii("main") && vstd::string::is_ascii("other/project"));
+        assert("org".spec_bytes() =~= seq![111u8,114,103]);
+        assert("repo".spec_bytes() =~= seq![114u8,101,112,111]);
+        assert("main".spec_bytes() =~= seq![109u8,97,105,110]);
+        assert forall|i:int| 0<=i<3 implies policy::delivery::name_byte("org".spec_bytes()[i]) by {}
+        assert forall|i:int| 0<=i<4 implies policy::delivery::name_byte("repo".spec_bytes()[i]) by {}
+        assert forall|i:int| 0<=i<4 implies policy::delivery::name_byte("main".spec_bytes()[i]) by {}
+        assert(!policy::delivery::name_byte("other/project".spec_bytes()[5]));
+    }
+    expect_recipe(config_scope(Some(("org","repo")),52,true,"dev","main"));
+    expect_recipe(!config_scope(Some(("org","other/project")),52,true,"dev","main"));
+    expect_recipe(!config_scope(Some(("org","repo")),52,true,"main","main"));
+    let rejected = configured_ci(Err::<u8,u8>(4),Some((17,9)),8u8,
+        |_:u8,_:u64,_:u64| -> (out:Result<u8,u8>) requires false { Err(0) },
+        |_:&u8,_:u64,_:u64| -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(rejected==Err(4u8));
+    let absent = configured_ci(Ok(6u8),None,8u8,
+        |_:u8,_:u64,_:u64| -> (out:Result<u8,u8>) requires false { Err(0) },
+        |_:&u8,_:u64,_:u64| -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(absent==Err(8u8));
+    let run = configured_ci(Ok(6u8),Some((17,9)),8u8,
+        |session:u8,id:u64,attempt:u64| -> (out:Result<u8,u8>)
+            requires session==6,id==17,attempt==9, ensures out==Ok(41u8) { Ok(41) },
+        |data:&u8,id:u64,attempt:u64| -> (out:Result<(),u8>)
+            requires *data==41,id==17,attempt==9, ensures out==Err(29u8) { Err(29) });
+    assert(run==Err(29u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_reads_the_owned_inventory_before_the_tag() {
+    use policy::publication::{inspect_public, publication_header, transfer_asset};
+    proof {
+        reveal_strlit("selected"); reveal_strlit("other");
+        assert("selected"@.len() != "other"@.len());
+    }
+    expect_recipe(publication_header("selected",Some("other"),Some(0),None)==Err("different release tag"));
+    expect_recipe(publication_header("selected",Some("selected"),Some(0),None)==Err("invalid release ID"));
+    expect_recipe(publication_header("selected",Some("selected"),Some(71),None)==Err("invalid release visibility"));
+    expect_recipe(publication_header("selected",Some("selected"),Some(71),Some(false))==Ok((71u64,false)));
+    let draft = inspect_public(Ok((17u8,31u8,73u64,true)),81u8,
+        |_:u8,_:u64| -> (out:Result<(u8,usize),u8>) requires false { Ok((0,0)) },
+        |_:u8| -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(draft==Err(81u8));
+    let missing = inspect_public(Ok((17u8,31u8,73u64,false)),81u8,
+        |c:u8,id:u64| -> (out:Result<(u8,usize),u8>)
+            requires c==17,id==73, ensures out==Ok((22u8,1usize)), { Ok((22,1)) },
+        |_:u8| -> (out:Result<(),u8>) requires false { Ok(()) });
+    assert(missing==Err(81u8));
+    let tag_error = inspect_public(Ok((17u8,31u8,73u64,false)),81u8,
+        |c:u8,id:u64| -> (out:Result<(u8,usize),u8>)
+            requires c==17,id==73, ensures out==Ok((22u8,0usize)), { Ok((22,0)) },
+        |c:u8| -> (out:Result<(),u8>) requires c==22, ensures out==Err(37u8) { Err(37) });
+    assert(tag_error==Err(37u8));
+    let failed = transfer_asset(Err::<u8,u8>(19),
+        |_:u8| -> (out:Result<(u8,bool),u8>) requires false { Ok((0,true)) },
+        |_:u8| -> (out:u8) requires false { 0 });
+    assert(failed==Err(19u8));
+    let failed = transfer_asset(Ok(41u8),
+        |file:u8| -> (out:Result<(u8,bool),u8>) requires file==41, ensures out==Ok((23u8,false)) { Ok((23,false)) },
+        |code:u8| -> (out:u8) requires code==23, ensures out==code { code });
+    assert(failed==Err(23u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn component_http_error_keeps_native_and_public_text() {
     use policy::component_cli::diagnostic::Failure;
     proof {

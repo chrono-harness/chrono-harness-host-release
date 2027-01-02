@@ -68,7 +68,7 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
                 *path = "<input>".to_owned();
                 bytes
             };
-            Some(serde_json::from_slice::<Value>(&bytes).unwrap())
+            Some(bytes)
         }
         _ => None,
     };
@@ -79,7 +79,17 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         assert!(input.is_empty());
     }
     if let Some(body) = body {
-        assert_eq!(body, reply["input"]);
+        if let Some(expected) = reply["input_bytes"].as_str() {
+            assert_eq!(body, expected.as_bytes());
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                reply["input"]
+            );
+        }
+    }
+    if let Some(path) = reply["created_file"].as_str() {
+        fs::write(path, reply["created_bytes"].as_str().unwrap()).unwrap();
     }
     if let Some(boundary) = reply["shallow"].as_str() {
         fs::write(directory.unwrap().join("shallow"), boundary).unwrap();
@@ -94,6 +104,13 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         print!("{}", reply["stdout"].as_str().unwrap());
     }
     eprint!("{}", reply["stderr"].as_str().unwrap_or_default());
+    if let Some(seconds) = reply["hold_seconds"].as_u64() {
+        std::io::stdout().flush().unwrap();
+        std::io::stderr().flush().unwrap();
+        fs::write("waiting-child", std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        fs::write("child-returned", b"yes").unwrap();
+    }
     if reply["abort"] == true {
         assert!(reply["exit"].is_null());
         std::io::stdout().flush().unwrap();

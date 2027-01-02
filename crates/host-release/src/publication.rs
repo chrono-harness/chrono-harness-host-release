@@ -13,6 +13,266 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+#[derive(Clone, Copy)]
+pub(crate) enum CommandProfile { Component, Landing, Template, QuietTemplate }
+
+pub(crate) fn command_seconds(profile: CommandProfile) -> (seconds: u64)
+    ensures seconds == match profile {
+        CommandProfile::Component => 60u64,
+        CommandProfile::Landing => 30u64,
+        _ => 45u64,
+    },
+{
+    match profile {
+        CommandProfile::Component => 60,
+        CommandProfile::Landing => 30,
+        _ => 45,
+    }
+}
+
+pub(crate) fn template_profile(quiet: bool) -> (profile: CommandProfile)
+    ensures if quiet { profile is QuietTemplate } else { profile is Template },
+{
+    if quiet { CommandProfile::QuietTemplate } else { CommandProfile::Template }
+}
+
+pub(crate) enum CommandMode { Direct, Timed { seconds: u64, quiet: bool } }
+
+pub(crate) fn command_mode(profile: CommandProfile, args: &[String]) -> (mode: CommandMode)
+    ensures match profile {
+        CommandProfile::Component => mode matches CommandMode::Timed { seconds: 60, quiet: false },
+        CommandProfile::Landing => mode matches CommandMode::Timed { seconds: 30, quiet: false },
+        _ => if exists|i:int| 0 <= i < args.len() && (#[trigger] args@[i])@ == "--include"@ {
+            mode matches CommandMode::Timed { seconds: 45, quiet }
+                && quiet == (profile is QuietTemplate)
+        } else {
+            mode is Direct
+        },
+    },
+{
+    if matches!(profile, CommandProfile::Template | CommandProfile::QuietTemplate) {
+        let mut i = 0;
+        while i < args.len()
+            invariant
+                i <= args.len(),
+                forall|j:int| 0 <= j < i ==> (#[trigger] args@[j])@ != "--include"@,
+            decreases args.len() - i,
+        {
+            if same_text(args[i].as_str(), "--include") {
+                return CommandMode::Timed { seconds: command_seconds(profile), quiet: matches!(profile, CommandProfile::QuietTemplate) };
+            }
+            i += 1;
+        }
+        CommandMode::Direct
+    } else {
+        CommandMode::Timed { seconds: command_seconds(profile), quiet: false }
+    }
+}
+
+/// A child with no observed exit must be joined before the result is returned.
+pub(crate) fn finish_child<T, E, R>(first: Result<Option<T>, E>, reap: R) -> (out: Result<Option<T>, E>)
+    where R: FnOnce() -> Result<(), E>,
+    requires !(first matches Ok(Some(_))) ==> reap.requires(()),
+    ensures if first matches Ok(Some(_)) { out == first } else {
+        (out == first && reap.ensures((), Ok(())))
+            || (out matches Err(error) && reap.ensures((), Err(error)))
+    },
+{
+    if !matches!(first, Ok(Some(_))) {
+        let finished = reap();
+        assert(reap.ensures((), finished));
+        finished?;
+    }
+    Ok(first?)
+}
+
+/// The command is already joined when its capture is read. Keep a signalled
+/// child's result distinct from a successful capture.
+pub(crate) fn read_child<T, E, F>(exit: Option<i32>, read: F) -> (out: Result<(i32, T), E>)
+    where F: FnOnce() -> Result<T, E>,
+    requires read.requires(()),
+    ensures match out {
+        Ok((code, bytes)) => code == exit.unwrap_or(-1i32) && read.ensures((), Ok(bytes)),
+        Err(error) => read.ensures((), Err(error)),
+    },
+{
+    let code = exit.unwrap_or(-1);
+    let output = read();
+    assert(read.ensures((), output));
+    Ok((code, output?))
+}
+
+pub(crate) open spec fn legal_name(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && bytes != seq![46u8] && bytes != seq![46u8,46]
+        && forall|i:int| 0 <= i < bytes.len() ==> policy::name_byte(#[trigger] bytes[i])
+}
+
+pub(crate) fn config_scope(repository: Option<(&str,&str)>, workflow: u64,
+    workflow_path: bool, branch: &str, stable: &str) -> (valid: bool)
+    ensures valid == (repository matches Some((owner,repo))
+        && legal_name(owner.spec_bytes()) && legal_name(repo.spec_bytes())
+        && workflow > 0 && workflow_path && branch@.len() > 0
+        && legal_name(stable.spec_bytes()) && branch@ != stable@),
+{
+    let Some((owner, repo)) = repository else { return false; };
+    policy::name(owner.as_bytes()) && policy::name(repo.as_bytes()) && workflow != 0
+        && workflow_path && !branch.is_empty() && policy::name(stable.as_bytes())
+        && !same_text(branch, stable)
+}
+
+pub(crate) fn configured_ci<C, T, E, L, V>(
+    valid: Result<C, E>, original: Option<(u64,u64)>, missing: E, load: L, verify: V,
+) -> (out: Result<T,E>)
+    where L: FnOnce(C,u64,u64) -> Result<T,E>, V: FnOnce(&T,u64,u64) -> Result<(),E>,
+    requires valid is Ok && original is Some
+            ==> load.requires((valid->Ok_0,original.unwrap().0,original.unwrap().1)),
+        forall|run:T| valid is Ok && original is Some
+            && #[trigger] load.ensures((valid->Ok_0,original.unwrap().0,original.unwrap().1),Ok(run))
+            ==> verify.requires((&run,original.unwrap().0,original.unwrap().1)),
+    ensures if valid is Err { out == Err(valid->Err_0) }
+        else if original is None { out == Err(missing) }
+        else {
+            let (id, attempt) = original.unwrap();
+            (out matches Err(error) && load.ensures((valid->Ok_0,id,attempt),Err(error)))
+            || exists|run:T| #[trigger] load.ensures((valid->Ok_0,id,attempt),Ok(run)) &&
+                match out {
+                    Err(error) => verify.ensures((&run,id,attempt),Err(error)),
+                    Ok(checked) => checked == run && verify.ensures((&run,id,attempt),Ok(())),
+                }
+        },
+{
+    let command = valid?;
+    let Some((id, attempt)) = original else { return Err(missing); };
+    let received = load(command,id,attempt);
+    assert(load.ensures((command,id,attempt),received));
+    let run = received?;
+    assert(load.ensures((command,id,attempt),Ok(run)));
+    let checked = verify(&run,id,attempt);
+    assert(verify.ensures((&run,id,attempt),checked));
+    checked?;
+    Ok(run)
+}
+
+pub(crate) fn publication_header(tag: &str, observed: Option<&str>, id: Option<u64>,
+    draft: Option<bool>) -> (out: Result<(u64,bool),&'static str>)
+    ensures out == (if !policy::text_pair((observed,tag)) { Err("different release tag") }
+        else if id is None || id.unwrap() == 0 { Err("invalid release ID") }
+        else if draft is None { Err("invalid release visibility") }
+        else { Ok((id.unwrap(),draft.unwrap())) }),
+{
+    if !policy::text_fields(&[(observed, tag)]) { return Err("different release tag"); }
+    let Some(id) = id else { return Err("invalid release ID"); };
+    if id == 0 { return Err("invalid release ID"); }
+    let Some(draft) = draft else { return Err("invalid release visibility"); };
+    Ok((id,draft))
+}
+
+pub(crate) fn digest_prefix(bytes: &[u8]) -> (found: bool)
+    ensures found == (bytes.len() >= 7 && bytes@.take(7) == seq![115u8,104,97,50,53,54,58]),
+{
+    let prefix = [115u8,104,97,50,53,54,58];
+    if bytes.len() < 7 { return false; }
+    assert(prefix@ =~= seq![115u8,104,97,50,53,54,58]);
+    let mut i = 0;
+    while i < 7
+        invariant bytes.len() >= 7, i <= 7, prefix@ == seq![115u8,104,97,50,53,54,58],
+            forall|j:int| 0 <= j < i ==> #[trigger] bytes@[j] == prefix@[j],
+        decreases 7 - i,
+    {
+        if bytes[i] != prefix[i] {
+            assert(bytes@.take(7)[i as int] != prefix@[i as int]);
+            assert(bytes@.take(7) != seq![115u8,104,97,50,53,54,58]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(bytes@.take(7) =~= prefix@);
+    true
+}
+
+pub(crate) fn inspect_public<C,T,E,I,V>(
+    source: Result<(C,T,u64,bool),E>, incomplete: E, inventory: I, tag: V,
+) -> (out: Result<T,E>)
+    where I: FnOnce(C,u64) -> Result<(C,usize),E>, V: FnOnce(C) -> Result<(),E>,
+    requires
+        source matches Ok((commands,_,id,false)) ==> inventory.requires((commands,id)),
+        forall|next:C| #![trigger tag.requires((next,))]
+            source matches Ok((commands,_,id,false)) && inventory.ensures((commands,id),Ok((next,0usize)))
+            ==> tag.requires((next,)),
+    ensures match source {
+        Err(error) => out == Err(error),
+        Ok((commands,release,id,draft)) => if draft { out == Err(incomplete) }
+            else { (out matches Err(error) && inventory.ensures((commands,id),Err(error)))
+                || exists|next:C,n:usize| #[trigger] inventory.ensures((commands,id),Ok((next,n))) &&
+                    if n != 0 { out == Err(incomplete) }
+                    else { match out {
+                        Err(error) => tag.ensures((next,),Err(error)),
+                        Ok(document) => document == release && tag.ensures((next,),Ok(())),
+                    } }
+            },
+    },
+{
+    let (commands,release,id,draft) = source?;
+    if draft { return Err(incomplete); }
+    let read = inventory(commands,id);
+    assert(inventory.ensures((commands,id),read));
+    let (next,missing) = read?;
+    assert(inventory.ensures((commands,id),Ok((next,missing))));
+    if missing != 0 { return Err(incomplete); }
+    let checked = tag(next);
+    assert(tag.ensures((next,),checked));
+    checked?;
+    Ok(release)
+}
+
+pub(crate) fn transfer_asset<F,S,E,R,D>(destination: Result<F,E>, transfer: R, failure: D)
+    -> (out: Result<(),E>)
+    where R: FnOnce(F) -> Result<(S,bool),E>, D: FnOnce(S) -> E,
+    requires
+        destination is Ok ==> transfer.requires((destination->Ok_0,)),
+        forall|status:S| destination is Ok && #[trigger] transfer.ensures((destination->Ok_0,),Ok((status,false)))
+            ==> failure.requires((status,)),
+    ensures match destination {
+        Err(error) => out == Err(error),
+        Ok(file) => (out matches Err(error) && transfer.ensures((file,),Err(error)))
+            || exists|status:S, success:bool| #[trigger] transfer.ensures((file,),Ok((status,success))) &&
+                if success { out == Ok(()) } else {
+                    out matches Err(error) && failure.ensures((status,),error)
+                },
+    },
+{
+    let file = destination?;
+    let received = transfer(file);
+    assert(transfer.ensures((file,),received));
+    let (status,success) = received?;
+    assert(transfer.ensures((file,),Ok((status,success))));
+    if success { Ok(()) } else { Err(failure(status)) }
+}
+
+pub(crate) fn asset_post_args(repo: &str, release: &str, name: &str, size: &str, path: &str)
+    -> (args: [String; 10])
+    ensures
+        args@[0]@ == "api"@ && args@[1]@ == "--method"@ && args@[2]@ == "POST"@,
+        args@[3]@ == "https://uploads.github.com/repos/"@ + repo@ + "/releases/"@ + release@ + "/assets?name="@ + name@,
+        args@[4]@ == "-H"@ && args@[5]@ == "Content-Type: application/octet-stream"@,
+        args@[6]@ == "-H"@ && args@[7]@ == "Content-Length: "@ + size@,
+        args@[8]@ == "--input"@ && args@[9]@ == path@,
+{
+    let mut endpoint = "https://uploads.github.com/repos/".to_string();
+    endpoint.push_str(repo);
+    endpoint.push_str("/releases/");
+    endpoint.push_str(release);
+    endpoint.push_str("/assets?name=");
+    endpoint.push_str(name);
+    let mut length = "Content-Length: ".to_string();
+    length.push_str(size);
+    [
+        "api".to_string(), "--method".to_string(), "POST".to_string(), endpoint,
+        "-H".to_string(), "Content-Type: application/octet-stream".to_string(),
+        "-H".to_string(), length, "--input".to_string(), path.to_string(),
+    ]
+}
+
 fn line_break(character: char) -> (split: bool)
     ensures split == (10 <= character as u32 <= 13 || 28 <= character as u32 <= 30
         || character as u32 == 133 || character as u32 == 8232 || character as u32 == 8233),
@@ -1217,18 +1477,16 @@ fn name(s: &str) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
-    // verus-boundary 1a1f028174fa48782892daefd0659e767c2fe5549baf78cab169d4041403a956 Decode repository, asset and workflow names through the verified name grammar.
+    // verus-boundary b1ec641f47df3bf5c123bd00ade29ebc498c407e239de0432a9c53b8029e22c1 Decode repository, asset and workflow names through the verified name grammar.
     pub fn validate(&self) -> Result<(), String> {
-        let parts: Vec<_> = self.repository.split('/').collect();
-        if parts.len() != 2
-            || !parts.into_iter().all(name)
-            || self.workflow_id == 0
-            || !self.workflow_path.starts_with(".github/workflows/")
-            || !self.workflow_path.ends_with(".yml")
-            || self.branch.is_empty()
-            || !name(&self.stable_branch)
-            || self.stable_branch == self.branch
-        {
+        if !config_scope(
+            self.repository.split_once('/'),
+            self.workflow_id,
+            self.workflow_path.starts_with(".github/workflows/")
+                && self.workflow_path.ends_with(".yml"),
+            &self.branch,
+            &self.stable_branch,
+        ) {
             return Err(error("invalid repository or landing workflow declaration"));
         }
         crate::files::relative_path(&self.workflow_path)?;
@@ -1372,30 +1630,34 @@ pub(crate) fn original_absence(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ad4275fb9b6ba88fb5eb0ec11c7b145ae3d8186c681b81528c8689cb03e75d44 Fetch the GitHub check, run or branch and expose the recorded workflow fields.
+// verus-boundary f6ef0ab09fb230f5dc15586ab7f5c27293461c9406dcc8e381caad781b2a91fc Fetch the GitHub check, run or branch and expose the recorded workflow fields.
 pub fn verify_ci(
     config: &Config,
     identity: &Identity,
     commands: &mut impl Commands,
 ) -> Result<Value, String> {
-    config.validate()?;
-    let ci = identity
-        .verified_ci
-        .as_ref()
-        .ok_or_else(|| error("publication needs original CI identity"))?;
-    let run = api(
-        commands,
-        "GET",
-        format!(
-            "repos/{}/actions/runs/{}/attempts/{}",
-            config.repository, ci.run_id, ci.attempt
-        ),
-        None,
-        false,
-    )?
-    .ok_or("missing CI run")?;
-    verify_landing_run(config, &run, &identity.source_commit, ci.run_id, ci.attempt)?;
-    Ok(run)
+    configured_ci(
+        config.validate().map(|()| commands),
+        identity
+            .verified_ci
+            .as_ref()
+            .map(|ci| (ci.run_id, ci.attempt)),
+        error("publication needs original CI identity"),
+        |commands, id, attempt| {
+            api(
+                commands,
+                "GET",
+                format!(
+                    "repos/{}/actions/runs/{id}/attempts/{attempt}",
+                    config.repository
+                ),
+                None,
+                false,
+            )?
+            .ok_or_else(|| "missing CI run".to_owned())
+        },
+        |run, id, attempt| verify_landing_run(config, run, &identity.source_commit, id, attempt),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1477,14 +1739,15 @@ fn release_header(release: &Value, identity: &Identity) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83c23c9ac41dab9f041b0f270e60acd8f8f13eff87e779099ff7e48d6508945c Project optional GitHub asset fields into ObservedAsset.
+// verus-boundary 8677da3694f99f2b56e61b0a77fa02d86adb95c9acedc093d48edc7b879a73c3 Project optional GitHub asset fields into ObservedAsset.
 pub(crate) fn observed_asset(asset: &Value) -> policy::ObservedAsset<'_> {
     (
         asset["name"].as_str(),
         asset["state"].as_str(),
         asset["digest"]
             .as_str()
-            .and_then(|s| s.strip_prefix("sha256:")),
+            .filter(|s| digest_prefix(s.as_bytes()))
+            .map(|s| &s[7..]),
     )
 }
 
@@ -1669,7 +1932,7 @@ pub(crate) fn peel_tag<E: From<String>>(
 
 /// 对已公开版本只读复核；晋升不得续传或修补作为来源的测试版。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4cdba826b1b484cdc7766a8f28577187b63ccf0bbf80cc74b7398f3322085edd Fetch the released tag and record for the publication readback.
+// verus-boundary e6434c1672f1a05cf84eb6da41498eeda21f6ca1ea2b1df005e0cd438f0f8fca Fetch the released tag and record for the publication readback.
 pub(crate) fn verify_published(
     config: &Config,
     identity: &Identity,
@@ -1685,15 +1948,23 @@ pub(crate) fn verify_published(
         ),
     )?;
     let id = release_header(&release, identity)?;
-    if release["draft"] != false || !remote_assets(config, id, assets, commands)?.is_empty() {
-        return Err(error("origin must remain a complete public release"));
-    }
-    verify_tag(
-        &config.repository,
-        &identity.version,
-        &identity.source_commit,
-        commands,
-        false,
+    let draft = release["draft"] != false;
+    let release = inspect_public(
+        Ok((commands, release, id, draft)),
+        error("origin must remain a complete public release"),
+        |commands, id| {
+            let missing = remote_assets(config, id, assets, commands)?.len();
+            Ok((commands, missing))
+        },
+        |commands| {
+            verify_tag(
+                &config.repository,
+                &identity.version,
+                &identity.source_commit,
+                commands,
+                false,
+            )
+        },
     )?;
     Ok(json!({"release":release,"verified_ci":ci,"assets":assets}))
 }
@@ -1919,28 +2190,22 @@ pub mod content {
 
     pub struct TimedCommands {
         github: Github,
-        seconds: u64,
-        http_only: bool,
-        quiet_http: bool,
+        profile: CommandProfile,
     }
 
-    // verus-boundary 1ebc111f15c4a1c32e58cb90f62eb49bcaa10dff3b75b37ceba7e129d1a1902a Bind the command adapter to the native executable and timeout.
+    // verus-boundary c87e836b616aa7a464656bc96fe4bb39a14ef0fa2cf36b63b9bbc72c67b2bc44 Bind the command adapter to the native executable and timeout.
     pub fn component_commands() -> Result<TimedCommands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
-            seconds: 60,
-            http_only: false,
-            quiet_http: false,
+            profile: CommandProfile::Component,
         })
     }
 
-    // verus-boundary 20f079d7716a17f125e1ec1e25a8f4f50b29069955133825d697c6761f7d9c61 Bind the command adapter to the native executable and timeout.
+    // verus-boundary 9156f6c0650145d1890866cbb90679bd93f6220b0fdc3f40594b333c573b9591 Bind the command adapter to the native executable and timeout.
     pub fn landing_commands() -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
-            seconds: 30,
-            http_only: false,
-            quiet_http: false,
+            profile: CommandProfile::Landing,
         })
     }
 
@@ -1949,28 +2214,25 @@ pub mod content {
         template_commands_for(false)
     }
 
-    // verus-boundary bddb0975f486b628ec5f1cd22e04108a6bb501a12179062482a45ca4ac9beaf5 Bind the command adapter to the native executable and timeout.
+    // verus-boundary 2daa2c65f866f669a79579667fee1b0734f8953f2f3587a7d7aa98563f03a71f Bind the command adapter to the native executable and timeout.
     pub fn template_commands_for(quiet_http: bool) -> Result<impl Commands, String> {
         Ok(TimedCommands {
             github: Github(tempfile::tempdir().map_err(error)?),
-            seconds: 45,
-            http_only: true,
-            quiet_http,
+            profile: template_profile(quiet_http),
         })
     }
 
-    // verus-boundary e04bd7fd80dfe9148bcebbf931a2edc0a9038869e3b8442bfddeb6a267a601e2 Run the child process with its request body and capture exit and output.
+    // verus-boundary 22e11f9422362254264fa9dfaf0812e0eb85c3dcf8e40f0656e70643c2372a19 Run the child process with its request body and capture exit and output.
     pub(crate) fn wait_for_child(
         child: &mut std::process::Child,
         timeout: std::time::Duration,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
         use wait_timeout::ChildExt;
         let result = child.wait_timeout(timeout);
-        if !matches!(result, Ok(Some(_))) {
+        finish_child(result, || {
             let _ = child.kill();
-            child.wait()?;
-        }
-        result
+            child.wait().map(drop)
+        })
     }
 
     impl Commands for TimedCommands {
@@ -1979,11 +2241,11 @@ pub mod content {
             self.github.body(value)
         }
 
-        // verus-boundary 2dc63eb7b416843f3c777e254cbfa426b5376a22323e431faa8d239e9c8a0b80 Run the child process with its request body and capture exit and output.
+        // verus-boundary ef7ece2b5db00da7a36709aa0c3eeb9806a154d0d70b6af2db520f4c81f96ca5 Run the child process with its request body and capture exit and output.
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
-            if self.http_only && !args.iter().any(|arg| arg == "--include") {
+            let CommandMode::Timed { seconds, quiet } = command_mode(self.profile, args) else {
                 return self.github.execute(program, args);
-            }
+            };
             use std::io::{Read, Seek};
 
             let mut capture = tempfile::tempfile_in(self.github.0.path()).map_err(error)?;
@@ -1991,28 +2253,28 @@ pub mod content {
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(capture.try_clone().map_err(error)?)
-                .stderr(if self.quiet_http {
+                .stderr(if quiet {
                     Stdio::null()
                 } else {
                     Stdio::inherit()
                 })
                 .spawn()
                 .map_err(error)?;
-            let status = wait_for_child(&mut child, std::time::Duration::from_secs(self.seconds))
+            let status = wait_for_child(&mut child, std::time::Duration::from_secs(seconds))
                 .map_err(error)?
                 .ok_or_else(|| {
                     error(format!(
                         "GitHub command timed out after {} seconds",
-                        self.seconds
+                        seconds
                     ))
                 })?;
-            capture.rewind().map_err(error)?;
-            let mut stdout = Vec::new();
-            capture.read_to_end(&mut stdout).map_err(error)?;
-            Ok(Reply {
-                exit: status.code().unwrap_or(-1),
-                stdout,
-            })
+            let (exit, stdout) = read_child(status.code(), || {
+                capture.rewind().map_err(error)?;
+                let mut stdout = Vec::new();
+                capture.read_to_end(&mut stdout).map_err(error)?;
+                Ok::<_, String>(stdout)
+            })?;
+            Ok(Reply { exit, stdout })
         }
     }
 
@@ -2022,17 +2284,16 @@ pub mod content {
     }
 
     impl Commands for Github {
-        // verus-boundary 1b778398a35c4b507ab8aa1b007510a59544ac257e44e24ac128f0cd0f701d9e Run the child process with its request body and capture exit and output.
+        // verus-boundary 04562b5646f88667f224b6b74a92e430126a3dc6a6f011e6c954aba518648b5b Run the child process with its request body and capture exit and output.
         fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
             let result = Command::new(program)
                 .args(args)
                 .stderr(Stdio::inherit())
                 .output()
                 .map_err(error)?;
-            Ok(Reply {
-                exit: result.status.code().unwrap_or(-1),
-                stdout: result.stdout,
-            })
+            let (exit, stdout) =
+                read_child(result.status.code(), || Ok::<_, String>(result.stdout))?;
+            Ok(Reply { exit, stdout })
         }
 
         // verus-boundary afbfd1bab5265de0ee263c92d403e26869bbbc14535653b303d83dcc33099c17 Run the child process with its request body and capture exit and output.
@@ -2044,22 +2305,24 @@ pub mod content {
     }
 
     impl AssetCommands for Github {
-        // verus-boundary 0a6582cd0dec180a00e9505d7a18381c0fd0bd5b9a3caee3d11c6388cf42f4f7 Transfer binary asset data through the GitHub client.
+        // verus-boundary a5f871aa7859f77fee4c2cff57614018c9b1306c417a45a879bbbc14fdc1d171 Transfer binary asset data through the GitHub client.
         fn download(&mut self, endpoint: &str, destination: &Path) -> Result<(), String> {
-            let file = fs::File::create_new(destination).map_err(error)?;
-            let status = Command::new("gh")
-                .args(["api", endpoint, "-H", "Accept: application/octet-stream"])
-                .stdout(file)
-                .status()
-                .map_err(error)?;
-            if !status.success() {
-                return Err(error(format!("asset download failed: {status}")));
-            }
-            Ok(())
+            transfer_asset(
+                fs::File::create_new(destination).map_err(error),
+                |file| {
+                    let status = Command::new("gh")
+                        .args(["api", endpoint, "-H", "Accept: application/octet-stream"])
+                        .stdout(file)
+                        .status()
+                        .map_err(error)?;
+                    Ok((status, status.success()))
+                },
+                |status| error(format!("asset download failed: {status}")),
+            )
         }
     }
 
-    // verus-boundary a3b392fc0c02b33df4996dbc62730c7f11a64ff818500e01ba54d8639d13e28c Transfer binary asset data through the GitHub client.
+    // verus-boundary 21f4ad0d8e9ac28e38b754407562cf6b60381d3977bdaae54f01cb6f1b881d23 Transfer binary asset data through the GitHub client.
     fn post_asset(
         commands: &mut impl Commands,
         repo: &str,
@@ -2070,20 +2333,7 @@ pub mod content {
     ) -> Result<Reply, String> {
         commands.execute(
             "gh",
-            &[
-                "api".into(),
-                "--method".into(),
-                "POST".into(),
-                format!(
-                    "https://uploads.github.com/repos/{repo}/releases/{release}/assets?name={name}"
-                ),
-                "-H".into(),
-                "Content-Type: application/octet-stream".into(),
-                "-H".into(),
-                format!("Content-Length: {size}"),
-                "--input".into(),
-                path.into(),
-            ],
+            &asset_post_args(repo, &release.to_string(), name, &size.to_string(), path),
         )
     }
 
@@ -2292,32 +2542,32 @@ pub mod content {
         Ok(entries)
     }
 
-    // verus-boundary e709cd4931ccdcc869b6cd2bb788a518f712c6d7cff01029d9d9fd17398ec019 Decode the required tag, numeric ID and draft flag from a release response.
+    // verus-boundary 52bf7282d7fbf9be576dc0fa79c3329623cdb2b490f9bad3cce27ebb6ec7e5f4 Decode the required tag, numeric ID and draft flag from a release response.
     fn header(record: &Value, tag: &str) -> Result<(u64, bool), String> {
-        if record["tag_name"].as_str() != Some(tag) {
-            return Err(error("different release tag"));
-        }
-        let id = record["id"]
-            .as_u64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| error("invalid release ID"))?;
-        Ok((
-            id,
-            record["draft"]
-                .as_bool()
-                .ok_or_else(|| error("invalid release visibility"))?,
-        ))
+        publication_header(
+            tag,
+            record["tag_name"].as_str(),
+            record["id"].as_u64(),
+            record["draft"].as_bool(),
+        )
+        .map_err(error)
     }
 
-    // verus-boundary 1fb46f71bab63d56c3c483e4f97a5a7cb227f4630f9d532f7c1af80963d93b9a Serialize an ownership observation to the event log.
+    // verus-boundary cc9b201d507f50b473dc3fbc57eace6d9439148b97c0f58c03e78c4ba30c249f Serialize an ownership observation to the event log.
     fn record_event(file: &mut Option<fs::File>, event: Value) -> Result<(), String> {
         use std::io::Write;
         if let Some(file) = file {
-            let mut line = serde_json::to_vec(&event).map_err(error)?;
-            line.push(b'\n');
-            file.write_all(&line)
-                .and_then(|()| file.sync_data())
-                .map_err(error)?;
+            super::super::verified_recipe::roadmap_client::send_frame(
+                file,
+                |file| {
+                    let mut line = serde_json::to_vec(&event).map_err(error)?;
+                    line.push(b'\n');
+                    file.write_all(&line).map_err(error)?;
+                    Ok(file)
+                },
+                Ok,
+                |file| file.sync_data().map_err(error),
+            )?;
         }
         Ok(())
     }

@@ -8522,6 +8522,297 @@ fn scripted_cli(
     out
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn assert_publication_child_reaped(root: &Path) {
+    let pid = fs::read_to_string(root.join("waiting-child"))
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    // Signal 0 observes process existence without sending a signal. A zombie
+    // remains visible until the child is joined.
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    assert!(pid > 0);
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "child {pid} still exists");
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(3));
+    assert!(!root.join("child-returned").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_command_deadlines_reap_both_component_children_and_keep_the_first_error() {
+    use std::time::{Duration, Instant};
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TAG: &str = "v1.2.3";
+    const REPO: &str = "org/repo";
+    let endpoint = "repos/org/repo/git/ref/tags/v1.2.3";
+    let explicit = [
+        "--repository",
+        REPO,
+        "--source-sha",
+        SHA,
+        "--tag",
+        TAG,
+        "--binary",
+        "chrono-tool",
+        "--action-template",
+        "unused",
+    ];
+    let copier = [
+        "--copier-cli",
+        "pin.py",
+        "80",
+        "--repository",
+        REPO,
+        "--source-sha",
+        SHA,
+        "--tag",
+        TAG,
+    ];
+    let replay = |args: &[&str], argv: Value, stderr: &str, code: i32| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mock(root, "gh");
+        let calls = [
+            json!({"program":"gh","args":argv,"stdout":"{still incomplete",
+            "stderr":"child stderr before timeout\n","hold_seconds":73}),
+        ];
+        let start = Instant::now();
+        let out = scripted_cli(root, "publish-component-action", args, b"", &calls);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(59) && elapsed < Duration::from_secs(72),
+            "{elapsed:?}: {out:?}"
+        );
+        assert_eq!(out.status.code(), Some(code));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, stderr.as_bytes());
+        assert_publication_child_reaped(root);
+        eprintln!(
+            "publication child reaped in {:.2}s, CLI exit {code}",
+            elapsed.as_secs_f64()
+        );
+    };
+    std::thread::scope(|scope| {
+        let native = scope.spawn(|| replay(&explicit, json!(["api","--method","GET",endpoint]),
+            "child stderr before timeout\nE_RELEASE_PUBLICATION: GitHub command timed out after 60 seconds\n", 2));
+        replay(
+            &copier,
+            json!(["api", endpoint]),
+            "subprocess.TimeoutExpired: Command '['gh', 'api', 'repos/org/repo/git/ref/tags/v1.2.3']' timed out after 60 seconds\n",
+            1,
+        );
+        native.join().unwrap();
+    });
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_landing_deadline_stops_the_read_only_classifier_before_output() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(
+        root.join("event"),
+        br#"{"pull_request":{"head":{"sha":"0123456789abcdef0123456789abcdef01234567"}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("output"), b"existing=value\n").unwrap();
+    let calls = [
+        json!({"program":"gh", "args":["api","repos/org/repo/commits/0123456789abcdef0123456789abcdef01234567"],
+        "stdout":"{incomplete", "stderr":"original commit diagnostic\n", "hold_seconds":43}),
+    ];
+    fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let start = Instant::now();
+    let out = run_cli(
+        root,
+        "classify-compatible-update",
+        &[],
+        b"",
+        &[
+            ("GITHUB_REPOSITORY", "org/repo"),
+            ("GITHUB_EVENT_PATH", "event"),
+            ("UPDATES", "[]"),
+            ("GITHUB_OUTPUT", "output"),
+        ],
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(29) && elapsed < Duration::from_secs(42),
+        "{elapsed:?}: {out:?}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"original commit diagnostic\nE_RELEASE_PUBLICATION: GitHub command timed out after 30 seconds\n");
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"1");
+    assert_eq!(fs::read(root.join("output")).unwrap(), b"existing=value\n");
+    assert_publication_child_reaped(root);
+    eprintln!(
+        "read-only commit child reaped in {:.2}s",
+        elapsed.as_secs_f64()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_template_routes_http_diagnostics_and_preserves_a_signalled_child() {
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    let run = |args: &[&str], calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let vars = [
+            ("MODE", "preview"),
+            ("TAG", "v1.2.3-alpha.1"),
+            ("SOURCE_SHA", SHA),
+            ("GITHUB_REPOSITORY", "org/repo"),
+            ("GH_TOKEN", "fixture"),
+            ("DIST", "dist"),
+        ];
+        let out = run_cli(root, "publish-template-release", args, b"", &vars);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        out
+    };
+    let config = json!({"program":"gh","args":["api",format!("repos/org/repo/contents/.chrono-harness/release.json?ref={SHA}")],
+        "stdout":json!({"content":encode_content(br#"{"kind":"copier"}"#)}).to_string(),"stderr":"original config diagnostic\n"});
+    let reply = json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/tags/v1.2.3-alpha.1","--include"],
+        "stdout":"HTTP/2 403 Forbidden\r\n\r\n{\"message\":\"different access\"}","stderr":"original HTTP diagnostic\n","exit":1});
+    let direct = run(&[], &[config.clone(), reply.clone()]);
+    let quiet = run(&["--copier-cli"], &[config.clone(), reply]);
+    for (out, code, expected) in [
+        (
+            direct,
+            2,
+            concat!(
+                "original config diagnostic\noriginal HTTP diagnostic\n",
+                "HTTP/2 403 Forbidden (GET releases/tags/v1.2.3-alpha.1): \"{\\\"message\\\":\\\"different access\\\"}\"\n"
+            ),
+        ),
+        (
+            quiet,
+            1,
+            concat!(
+                "original config diagnostic\n",
+                "urllib.error.HTTPError: HTTP Error 403: Forbidden (GET releases/tags/v1.2.3-alpha.1): '{\"message\":\"different access\"}'\n"
+            ),
+        ),
+    ] {
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), expected);
+    }
+    let mut signal = config;
+    signal["abort"] = json!(true);
+    signal["stdout"] = json!("bad JSON does not replace the exit");
+    let out = run(&["--copier-cli"], &[signal]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "original config diagnostic\nsubprocess.CalledProcessError: Command '['gh', 'api', 'repos/org/repo/contents/.chrono-harness/release.json?ref={SHA}']' returned non-zero exit status -1.\n"
+        )
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_asset_and_qualification_cli_keep_their_payloads_and_owned_target() {
+    const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PIN: &str = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(root.join("asset"), b"fixture").unwrap();
+    let staged = json!({"id":47,"name":"pack.zip","state":"uploaded","size":7,"digest":format!("sha256:{PIN}"),"checksum":"decoy"});
+    let upload = json!({"program":"gh","args":["api","--method","POST",
+        "https://uploads.github.com/repos/org/repo/releases/73/assets?name=pack.zip",
+        "-H","Content-Type: application/octet-stream","-H","Content-Length: 7","--input","<input>"],
+        "input_bytes":"fixture","stdout":staged.to_string()});
+    let args = ["org/repo", "73", "pack.zip", PIN, "asset"];
+    let out = scripted_cli(root, "stage-release-asset", &args, b"", &[upload]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        staged
+    );
+    fs::write(root.join("asset"), b"changed").unwrap();
+    let out = scripted_cli(root, "stage-release-asset", &args, b"", &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_PUBLICATION: local asset SHA-256 differs\n"
+    );
+
+    let download = json!({"program":"gh","args":["release","download","v0.2.1","--repo","org/repo","--pattern","tool","--dir","./payload"],
+        "created_file":"payload/tool","created_bytes":"fixture","stdout":"download stdout\n","stderr":"download stderr\n"});
+    fs::write(root.join("github.env"), b"kept=value\n").unwrap();
+    fs::write(
+        root.join("mock.json"),
+        serde_json::to_vec(&[download]).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let vars = [
+        ("GITHUB_REPOSITORY", "org/repo"),
+        ("ASSET", "tool"),
+        ("PREFIX", "qualify"),
+        ("VERSION", "v0.2.1"),
+        ("SHA256", PIN),
+        ("GITHUB_RUN_ID", "123"),
+        ("GITHUB_RUN_ATTEMPT", "7"),
+        ("GITHUB_ENV", "github.env"),
+    ];
+    let out = run_cli(root, "qualify-publication", &["prepare"], b"", &vars);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"download stdout\npayload/tool: OK\n");
+    assert_eq!(out.stderr, b"download stderr\n");
+    assert_eq!(
+        fs::read(root.join("github.env")).unwrap(),
+        b"kept=value\nTAG=qualify-123-7\n"
+    );
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"1");
+    assert_eq!(fs::read(root.join("payload/tool")).unwrap(), b"fixture");
+
+    let started = format!("{SOURCE}");
+    let tag = "qualify-123-7";
+    let intent = json!({"event":"draft-create-requested","repository":"org/repo","tag":tag,"target_commit":SOURCE});
+    let created = json!({"event":"draft-created","repository":"org/repo","tag":tag,"target_commit":SOURCE,"release_id":47});
+    let log = format!("{intent}\n{created}\n");
+    fs::write(root.join("ownership.jsonl"), log.as_bytes()).unwrap();
+    let lookup = json!({"program":"gh","args":["api","--method","POST","graphql","--input","<input>"],
+        "input":{"query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+            "variables":{"owner":"org","repo":"repo","tag":tag}},
+        "stdout":"{\"data\":{\"repository\":{\"release\":{\"databaseId\":51}}}}"});
+    let new_release = json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/51"],
+        "stdout":json!({"id":51,"tag_name":tag,"target_commitish":SOURCE,"draft":false}).to_string()});
+    let args = ["ownership.jsonl", "org/repo", "qualify", started.as_str()];
+    let out = scripted_cli(
+        root,
+        "cleanup-created-assets",
+        &args,
+        b"",
+        &[lookup, new_release],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(
+        fs::read(root.join("ownership.jsonl")).unwrap(),
+        log.as_bytes()
+    );
+}
+
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries() {
