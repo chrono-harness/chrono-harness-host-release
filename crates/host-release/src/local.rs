@@ -9,6 +9,32 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub(crate) fn local_path(value: Option<&str>) -> (out: Result<String,String>)
+    ensures match value {
+        Some(text) => out matches Ok(path) && path@ == text@,
+        None => out matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 local release path"@,
+    },
+{
+    match value {
+        Some(text) => Ok(text.to_string()),
+        None => Err("E_RELEASE_LOCAL: non UTF-8 local release path".to_string()),
+    }
+}
+
+pub(crate) enum ProcessResult { ChildFailure, RetentionFailure, Passed }
+
+pub(crate) fn process_result(exit: i32, engine_failed: bool, retention_failed: bool)
+    -> (result: ProcessResult)
+    ensures
+        (result is ChildFailure) == (exit != 0 || engine_failed),
+        (result is RetentionFailure) == (exit == 0 && !engine_failed && retention_failed),
+        (result is Passed) == (exit == 0 && !engine_failed && !retention_failed),
+{
+    if exit != 0 || engine_failed { ProcessResult::ChildFailure }
+    else if retention_failed { ProcessResult::RetentionFailure }
+    else { ProcessResult::Passed }
+}
+
 pub fn worker_slot(index: usize, pending: usize, active: usize, limit: usize) -> (start: bool)
     ensures start == (index < pending && active < limit),
 { index < pending && active < limit }
@@ -159,11 +185,9 @@ fn error(value: impl std::fmt::Display) -> String {
     format!("E_RELEASE_LOCAL: {value}")
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b25d3d2071fa7806a64cdd57430b8ac3ac9e029aa19baa22c43a4e601c8c7b04 Read text from the local process configuration.
+// verus-boundary e5de7765698f835244c9af1e3edc0158151f56c3a6460823b04f30a2aed37825 Read text from the local process configuration.
 fn text(path: &Path) -> Result<String, String> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| error("non UTF-8 local release path"))
+    local_path(path.to_str())
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary fe05d44c901d3eb90d70da264e640b8d432a1635c056440701168f7f7a8f9e34 Read the clock to timestamp local execution.
@@ -175,19 +199,25 @@ fn timestamp() -> Result<u128, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7fa843a786e3dfb9bea00be709f63025df9924cc45be71921037099ffa7a8b29 Persist the local execution report.
+// verus-boundary 1abec28135d769d4f86203fc33828668e9a55b67c038340cd5936e4618af274e Persist the local execution report.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(error)?;
-    file.write_all(bytes)
-        .and_then(|()| file.flush())
-        .map_err(error)
+    super::execution::persist_file(
+        path,
+        path.parent(),
+        |parent| fs::create_dir_all(parent).map_err(error),
+        |path| {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+                .map_err(error)
+        },
+        |mut file| {
+            file.write_all(bytes)
+                .and_then(|()| file.flush())
+                .map_err(error)
+        },
+    )
 }
 
 /// 只运输本次实际产生的普通文件；复制原字节、权限并核对原始摘要。
@@ -253,7 +283,7 @@ struct Driver<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Driver<'_> {
-    // verus-boundary 26de63f8891909dce1fcab0643c1446ca1108ba80d77e4e2236c4a689f8950f3 Launch the local child and record its streams and exit.
+    // verus-boundary d53e83992cc429a5c7e17e8b0b8cdee97351858c98a184618203739220a14476 Launch the local child and record its streams and exit.
     fn process(
         &self,
         root: &Path,
@@ -329,16 +359,18 @@ impl Driver<'_> {
         }
         record["retention_failures"] = json!(failures);
         records.push(record);
-        if observed.exit_code != 0 || observed.failure.is_some() {
-            return Err(error(format!(
+        match process_result(
+            observed.exit_code,
+            observed.failure.is_some(),
+            !failures.is_empty(),
+        ) {
+            ProcessResult::ChildFailure => Err(error(format!(
                 "original local release process failed: exit {}, {:?}",
                 observed.exit_code, observed.failure
-            )));
+            ))),
+            ProcessResult::RetentionFailure => Err(error(failures.join("; "))),
+            ProcessResult::Passed => Ok(observed.stdout_bytes),
         }
-        if !failures.is_empty() {
-            return Err(error(failures.join("; ")));
-        }
-        Ok(observed.stdout_bytes)
     }
 
     // verus-boundary 6db38b24a3a47ca3ce00e446031674f43dcf21e9001173ac613e0bea0576d56f Supply paths and JSON fields for checkout_args, stage_handoff, child_environment, write_dependencies, child_command and child_receipt. Record processes and apply finish_child to the owned checkout.

@@ -1876,6 +1876,30 @@ pub(crate) fn execution_path(value: Option<&str>) -> (out: Result<String, String
     }
 }
 
+/// A failed parent creation or exclusive open prevents writing the file.
+pub(crate) fn persist_file<P, F, D, O, W>(path: P, parent: Option<P>, create: D, open: O, write: W)
+    -> (out: Result<(), String>)
+    where D: FnOnce(P) -> Result<(),String>, O: FnOnce(P) -> Result<F,String>,
+        W: FnOnce(F) -> Result<(),String>,
+    requires parent is Some ==> create.requires((parent.unwrap(),)),
+        (parent is None || create.ensures((parent.unwrap(),),Ok(()))) ==> open.requires((path,)),
+        forall|file:F| (parent is None || create.ensures((parent.unwrap(),),Ok(())))
+            && open.ensures((path,),Ok(file)) ==> #[trigger] write.requires((file,)),
+    ensures (parent is Some && (out matches Err(e) && create.ensures((parent.unwrap(),),Err(e))))
+        || ((parent is None || create.ensures((parent.unwrap(),),Ok(()))) && (
+            (out matches Err(e) && open.ensures((path,),Err(e))) ||
+            exists|file:F| #[trigger] open.ensures((path,),Ok(file)) && write.ensures((file,),out))),
+{
+    if let Some(directory) = parent {
+        let made = create(directory);
+        assert(create.ensures((directory,),made));
+        made?;
+    }
+    let opened = open(path);
+    assert(open.ensures((path,),opened));
+    write(opened?)
+}
+
 /// An observation error takes precedence over conversion to the receipt width.
 pub(crate) fn receipt_timestamp(observed: Result<u128, String>) -> (out: Result<u64, String>)
     ensures match observed {
@@ -1978,20 +2002,26 @@ fn path_text(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2beba41046cd9a2b056e9bbfd21b293c3208059adfd9ac5ee348b90728f4de49 Serialize the unit report to the filesystem.
+// verus-boundary 42bebc9dd371ee64bd130de9197974d820e692781fc44536f916dbbc96634c2f Serialize the unit report to the filesystem.
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(error)?;
-    serde_json::to_writer_pretty(&mut file, value).map_err(error)?;
-    file.write_all(b"\n")
-        .and_then(|()| file.flush())
-        .map_err(error)
+    persist_file(
+        path,
+        path.parent(),
+        |parent| fs::create_dir_all(parent).map_err(error),
+        |path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(error)
+        },
+        |mut file| {
+            serde_json::to_writer_pretty(&mut file, value).map_err(error)?;
+            file.write_all(b"\n")
+                .and_then(|()| file.flush())
+                .map_err(error)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

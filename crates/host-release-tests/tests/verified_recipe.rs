@@ -2326,6 +2326,70 @@ fn publication_body_keeps_the_original_value_and_write_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn frontend_metadata_checks_the_named_original_before_inserting_or_copying() {
+    use policy::frontend::{frontend_job, record_metadata, required_frontend_text, retain_list};
+    proof {
+        reveal_strlit("producer");
+        reveal_strlit("other");
+        reveal_strlit("unknown");
+        reveal_strlit("");
+        reveal_strlit("CHRONO_RELEASE_RUN");
+        assert(""@.len() == 0);
+    }
+    let rows = [("other", &2u8), ("producer", &7u8), ("producer", &9u8)];
+    assert(rows@ =~= seq![("other", &2u8), ("producer", &7u8), ("producer", &9u8)]);
+    let chosen = frontend_job(&rows, "producer");
+    assert(chosen == Some(&7u8));
+    let missing = frontend_job(&rows, "unknown");
+    assert(missing == None);
+    let empty = required_frontend_text(Some(""), "path", false);
+    assert(empty == Ok(""));
+    let empty = required_frontend_text(Some(""), "CHRONO_RELEASE_RUN", true);
+    assert(empty matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing "@ + "CHRONO_RELEASE_RUN"@);
+    let validate = |row: &u8| -> (result: Result<(),String>)
+        requires *row == 7u8
+        ensures result matches Err(e) && e@ == "failed original"@
+        { Err("failed original".to_string()) };
+    let no_insert = |_: &str, _: &u8| -> bool requires false { false };
+    let out = record_metadata(Some("metadata"), &7u8, validate, no_insert);
+    assert(out matches Err(e) && e@ == "failed original"@);
+
+    let no_create = || -> Result<(),String> requires false { Ok(()) };
+    let no_copy = |_: &u8| -> Result<(),String> requires false { Ok(()) };
+    let out = retain_list(Err::<u8,String>("bad listing".to_string()), no_create, no_copy);
+    assert(out matches Err(e) && e@ == "bad listing"@);
+    let out = retain_list(Ok(7u8),
+        || -> (result:Result<(),String>)
+            ensures result matches Err(e) && e@ == "occupied destination"@
+            { Err("occupied destination".to_string()) },
+        no_copy);
+    assert(out matches Err(e) && e@ == "occupied destination"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn file_publication_and_local_process_keep_the_earlier_failure() {
+    use policy::execution::persist_file;
+    use policy::local::{ProcessResult, process_result};
+    let out = persist_file(17u8, Some(11u8),
+        |parent:u8| -> (out:Result<(),String>)
+            requires parent == 11u8
+            ensures out == Ok(())
+            { Ok(()) },
+        |path:u8| -> (out:Result<u16,String>)
+            requires path == 17u8
+            ensures out matches Err(e) && e@ == "already exists"@
+            { Err("already exists".to_string()) },
+        |_:u16| -> Result<(),String> requires false { Ok(()) });
+    assert(out matches Err(e) && e@ == "already exists"@);
+    let child = process_result(37, false, true);
+    assert(child is ChildFailure);
+    let retention = process_result(0, false, true);
+    assert(retention is RetentionFailure);
+    let pass = process_result(0, false, false);
+    assert(pass is Passed);
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_http_keeps_the_first_crlf_and_exact_request_inputs() {
     use policy::template_publish::{http_args, http_separator, request_parts, Request};
     let mixed = [10u8, 10, 65, 13, 10, 13, 10, 13, 10];
