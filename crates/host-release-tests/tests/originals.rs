@@ -5151,12 +5151,10 @@ fn unit_and_collect_stop_before_opening_a_scope_on_load_or_output_failure() {
 
         fs::rename(root.join("registry"), root.join("held-registry")).unwrap();
         let absent = run(&missing);
-        assert!(
-            String::from_utf8_lossy(&absent.stderr).starts_with(&format!(
-                "E_RELEASE_RECIPE: {}: ",
-                root.join("registry").display()
-            )),
-            "{absent:?}"
+        let missing_registry = fs::read(root.join("registry")).unwrap_err();
+        assert_eq!(
+            absent.stderr,
+            format!("E_RELEASE_RECIPE: ./registry: {missing_registry}\n").as_bytes(),
         );
         assert_eq!(fs::read(root.join("calls")).unwrap(), b"0");
         assert!(!root.join(&missing).exists());
