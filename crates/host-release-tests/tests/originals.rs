@@ -12103,18 +12103,21 @@ fn release_plan_selects_only_the_producers_published_preview() {
     let mut prefix = b"prior=kept\n".to_vec();
     let mut failed = false;
     let mut printed = Vec::new();
-    assert_eq!(
-        plan.write_with_output(&mut printed, &output, |path| {
-            assert_eq!(path, output);
-            Ok(FailingOutput {
-                bytes: &mut prefix,
-                remaining: b"mode=stable\nsha=aaa".len(),
-                failed: &mut failed,
-            })
-        })
-        .unwrap_err(),
-        "output row first"
-    );
+    let error = plan
+        .write_to_with(
+            &mut printed,
+            || Ok(output.clone()),
+            |path| {
+                assert_eq!(path, output);
+                Ok(FailingOutput {
+                    bytes: &mut prefix,
+                    remaining: b"mode=stable\nsha=aaa".len(),
+                    failed: &mut failed,
+                })
+            },
+        )
+        .unwrap_err();
+    assert_eq!(String::from(error), "output row first");
     assert!(failed);
     assert_eq!(prefix, b"prior=kept\nmode=stable\nsha=aaa");
     assert_eq!(printed, stdout);
@@ -12144,6 +12147,17 @@ fn release_plan_selects_only_the_producers_published_preview() {
     );
     assert_eq!(partial.0, b"{");
     assert!(!untouched.exists());
+
+    let mut partial = PartialStdout(Vec::new());
+    let error = plan
+        .write_to_with(
+            &mut partial,
+            || panic!("looked up the output path after the stdout error"),
+            |_| -> std::io::Result<Vec<u8>> { panic!("opened output after the stdout error") },
+        )
+        .unwrap_err();
+    assert_eq!(String::from(error), "stdout failed");
+    assert_eq!(partial.0, b"{");
 
     let mut printed = Vec::new();
     assert_eq!(

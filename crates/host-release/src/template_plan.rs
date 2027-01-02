@@ -2621,18 +2621,6 @@ pub mod host {
                 .map_err(Failure::native)
         }
 
-        /// Write the selected plan to the workflow's supplied writer.
-        // verus-boundary cdb882bf502ef35b5dbf694faaf056ec65d807a22b401be8b5887be9c283e277 Supply the caller's path and writer to the same plan output path.
-        pub fn write_with_output<W: Write>(
-            &self,
-            stdout: impl Write,
-            output: &Path,
-            open: impl FnOnce(&Path) -> std::io::Result<W>,
-        ) -> Result<(), String> {
-            self.write_to_with(stdout, || Ok(output.to_owned()), open)
-                .map_err(Failure::native)
-        }
-
         // verus-boundary 5024ed3fe7e0cac5a59168f852e27cf903148046ef9558c6a439d011e5a0d1cc Open the original output in append mode and buffer its writes.
         fn write_to(
             &self,
@@ -2648,8 +2636,9 @@ pub mod host {
             })
         }
 
-        // verus-boundary b3ec34cb602a758becd8e8f87d2dad33bdd0356fe3ef7ccb2bb8275eba08ec40 Supply the ordered writes and the original formatter and flush observations to emit_plan.
-        fn write_to_with<W: Write>(
+        /// Write stdout before resolving and opening the workflow output.
+        // verus-boundary df90c12693239a3af3ce1673854b565bfdc273985ad1851d1e3509d3568bf185 Supply the ordered writes and the original formatter and flush observations to emit_plan.
+        pub fn write_to_with<W: Write>(
             &self,
             mut stdout: impl Write,
             output: impl FnOnce() -> Result<std::path::PathBuf, Failure>,
