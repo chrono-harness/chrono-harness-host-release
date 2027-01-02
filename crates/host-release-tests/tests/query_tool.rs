@@ -337,6 +337,25 @@ fn main() -> ExitCode {
                 fs::write(directory.join("mock.json"), checkout.to_string()).unwrap();
                 fs::write(directory.join("calls"), "0").unwrap();
             }
+            if let Some(fixture) = reply["download_fixture"].as_str() {
+                assert_eq!(name, "gh");
+                assert_eq!(args[..2], ["run", "download"]);
+                assert_eq!(args[7], "--dir");
+                fs::rename(fixture, &args[8]).unwrap();
+            }
+            if let Some(fixture) = reply["assemble_fixture"].as_str() {
+                assert_eq!(args[0], "assemble");
+                let output = args.iter().position(|arg| arg == "--output").unwrap();
+                fs::rename(fixture, &args[output + 1]).unwrap();
+            }
+            if let Some(expected) = reply["input_bytes"].as_str() {
+                assert_eq!(name, "gh");
+                let [.., flag, path] = args.as_slice() else {
+                    panic!("missing input path")
+                };
+                assert_eq!(flag, "--input");
+                assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+            }
             if reply["child"].is_string() {
                 local_child(reply, &spec["env"]);
             } else if !bootstrap {
@@ -449,9 +468,6 @@ fn main() -> ExitCode {
             if reply["fault"] == "stage-mode" {
                 fs::set_permissions("out/tool", fs::Permissions::from_mode(0o700)).unwrap();
             }
-            if let Some(path) = reply["block_receipt"].as_str() {
-                fs::create_dir(path).unwrap();
-            }
             if let Some(file) = reply["installed_tool"].as_str() {
                 let file = std::path::Path::new(file);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -540,6 +556,9 @@ fn main() -> ExitCode {
             }
             reply
         };
+        if let Some(path) = reply["block_receipt"].as_str() {
+            fs::create_dir(path).unwrap();
+        }
         if let Some(path) = reply["occupied_archive"].as_str() {
             fs::write(path, b"prior").unwrap();
         }

@@ -1288,6 +1288,15 @@ pub(crate) trait Names {
 
     fn has(&self, key: &str) -> (found: bool)
         ensures found == self.keys().contains(key@);
+
+    fn is_empty(&self) -> (empty: bool)
+        ensures empty == (self.keys() == Set::<Seq<char>>::empty());
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub(crate) struct Plan<N> {
+    pub required: N,
+    pub needs_original: N,
 }
 
 /// Observe the profile's original operations array and its individual strings.
@@ -1949,6 +1958,507 @@ pub(crate) fn predecessor<T,N: Names,L: Landings<T>>(links: &[T], first: Option<
     }
     Ok(head)
 }
+
+pub(crate) open spec fn tag_candidate(line: Seq<u8>, suffix: Seq<u8>) -> bool {
+    suffix.len() <= line.len()
+        && identity::segment(line,line.len()-suffix.len(),suffix)
+        && exists|i:int| #[trigger] roadmap::marker_at(line,"-dev.".spec_bytes(),i)
+}
+
+/// Choose a tag only when precisely one original line names this preview.
+/// Even two copies of the same line leave the predecessor unresolved.
+pub(crate) fn prior_tag_index(lines: &[&str], suffix: &str) -> (out: Option<usize>)
+    ensures match out {
+        Some(k) => k < lines.len()
+            && tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes())
+            && forall|i:int| 0 <= i < lines.len() && i != k ==>
+                !tag_candidate(lines[i].spec_bytes(),suffix.spec_bytes()),
+        None => (forall|i:int| 0 <= i < lines.len() ==>
+                !tag_candidate(lines[i].spec_bytes(),suffix.spec_bytes()))
+            || exists|a:int,b:int| 0 <= a < b < lines.len()
+                && tag_candidate(lines[a].spec_bytes(),suffix.spec_bytes())
+                && tag_candidate(lines[b].spec_bytes(),suffix.spec_bytes()),
+    },
+{
+    let suffix_bytes = suffix.as_bytes();
+    let mut first: Option<usize> = None;
+    let mut i = 0usize;
+    while i < lines.len()
+        invariant i <= lines.len(), suffix_bytes@ == suffix.spec_bytes(),
+            first matches Some(k) ==> k < i
+                && tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes()),
+            forall|j:int| 0 <= j < i && first != Some(j as usize) ==>
+                !tag_candidate(lines[j].spec_bytes(),suffix.spec_bytes()),
+        decreases lines.len()-i,
+    {
+        let line = lines[i].as_bytes();
+        let matches = if line.len() < suffix_bytes.len() {
+            false
+        } else if !identity::matches_at(line,line.len()-suffix_bytes.len(),suffix_bytes) {
+            false
+        } else {
+            let marker = "-dev.".as_bytes();
+            proof { reveal_strlit("-dev."); }
+            match roadmap::first_marker(line,marker) {
+                Some(at) => {
+                    assert(roadmap::marker_at(line@,marker@,at as int));
+                    assert(exists|j:int| #[trigger] roadmap::marker_at(line@,marker@,j));
+                    true
+                },
+                None => {
+                    assert(!(exists|j:int| #[trigger] roadmap::marker_at(line@,marker@,j)));
+                    false
+                },
+            }
+        };
+        assert(matches == tag_candidate(line@,suffix.spec_bytes()));
+        if matches {
+            if let Some(k) = first {
+                assert(tag_candidate(lines[k as int].spec_bytes(),suffix.spec_bytes()));
+                assert(tag_candidate(lines[i as int].spec_bytes(),suffix.spec_bytes()));
+                assert(exists|a:int,b:int| 0 <= a < b < lines.len()
+                    && tag_candidate(lines[a].spec_bytes(),suffix.spec_bytes())
+                    && tag_candidate(lines[b].spec_bytes(),suffix.spec_bytes()));
+                return None;
+            }
+            first = Some(i);
+        }
+        i += 1;
+    }
+    first
+}
+
+pub(crate) open spec fn missing_attempt(prefix:Seq<u8>, marker:Seq<u8>, dot:Seq<u8>) -> bool {
+    exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+        && forall|j:int| !#[trigger] roadmap::marker_at(prefix.skip(i+marker.len()),dot,j)
+}
+
+pub(crate) open spec fn tag_fields(prefix:Seq<u8>, marker:Seq<u8>, dot:Seq<u8>,
+    nonempty:bool, run:Seq<u8>, attempt:Seq<u8>) -> bool
+{
+    exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+        && nonempty == (i > 0)
+        && roadmap::first_at(prefix.skip(i+marker.len()),dot,run.len() as int)
+        && run == prefix.skip(i+marker.len()).take(run.len() as int)
+        && attempt == prefix.skip(i+marker.len()+run.len()+1)
+}
+
+/// Split the selected line at its first preview marker and then its first dot.
+/// Numeric validation still belongs to identity resolution after the tree read.
+pub(crate) fn prior_fields<'a>(line:&'a [u8], suffix:&[u8])
+    -> (out:Result<(bool,&'a [u8],&'a [u8]),&'static str>)
+    ensures {
+        let end = line.len() - suffix.len();
+        let prefix = line@.take(end);
+        let marker = "-dev.".spec_bytes();
+        let dot = ".".spec_bytes();
+        let valid = identity::segment(line@,end,suffix@);
+        match out {
+            Err(e) => (e == "invalid preview tag" &&
+                (!valid || forall|i:int| !roadmap::marker_at(prefix,marker,i)))
+                || (e == "missing landing identity in preview tag" && valid && missing_attempt(prefix,marker,dot)),
+            Ok((nonempty,run,attempt)) => valid && tag_fields(prefix,marker,dot,nonempty,run@,attempt@),
+        }
+    },
+{
+    if line.len() < suffix.len() { return Err("invalid preview tag"); }
+    let end = line.len()-suffix.len();
+    if !identity::matches_at(line,end,suffix) { return Err("invalid preview tag"); }
+    let prefix = slice_subrange(line,0,end);
+    let marker = "-dev.".as_bytes();
+    let dot = ".".as_bytes();
+    proof { reveal_strlit("-dev."); reveal_strlit("."); }
+    let Some(i) = roadmap::first_marker(prefix,marker) else { return Err("invalid preview tag"); };
+    let ids = slice_subrange(prefix,i+marker.len(),end);
+    assert(ids@ =~= prefix@.skip(i+marker.len()));
+    assert(roadmap::first_at(prefix@,marker@,i as int));
+    let Some(j) = roadmap::first_marker(ids,dot) else {
+        assert(missing_attempt(prefix@,marker@,dot@));
+        assert(prefix@ =~= line@.take(line.len()-suffix.len()));
+        assert(missing_attempt(line@.take(line.len()-suffix.len()),"-dev.".spec_bytes(),".".spec_bytes()));
+        assert(identity::segment(line@,line.len()-suffix.len(),suffix@));
+        return Err("missing landing identity in preview tag");
+    };
+    let run = slice_subrange(ids,0,j);
+    let attempt = slice_subrange(ids,j+1,ids.len());
+    assert(attempt@ =~= prefix@.skip(i+marker.len()+run.len()+1));
+    assert(run@ =~= prefix@.skip(i+marker.len()).take(run.len() as int));
+    assert(roadmap::first_at(ids@,dot@,run.len() as int));
+    assert(tag_fields(prefix@,marker@,dot@,i>0,run@,attempt@));
+    assert(prefix@ =~= line@.take(line.len()-suffix.len()));
+    assert(tag_fields(line@.take(line.len()-suffix.len()),"-dev.".spec_bytes(),".".spec_bytes(),i>0,run@,attempt@));
+    assert(identity::segment(line@,line.len()-suffix.len(),suffix@));
+    Ok((i>0,run,attempt))
+}
+
+pub(crate) fn prior_identity(channel:&identity::Channel, actual:&str, tag:&str, nonempty:bool)
+    -> (out:Result<(),&'static str>)
+    ensures out == if channel is Preview && actual@ == tag@ && nonempty { Ok(()) }
+        else { Err("previous tag differs from its original release recipe") },
+{
+    if matches!(channel,identity::Channel::Preview) && same_text(actual,tag) && nonempty {
+        Ok(())
+    } else {
+        Err("previous tag differs from its original release recipe")
+    }
+}
+
+pub(crate) enum PriorStep<I,B> {
+    Found(I),
+    Advance(B),
+    Stop,
+}
+
+/// Tag lookup and the optional bridge observe the same head in order.
+pub(crate) fn discover_prior<'a,C,I,B,N,P,A>(seen: &mut N, head: &'a str, session: C,
+    prior: P, bridge: A) -> (out: Result<(C,PriorStep<I,B>),String>)
+    where N: Names,
+        P: FnOnce(C,&'a str)->Result<(C,Option<I>),String>,
+        A: FnOnce(C,&'a str)->Result<(C,Option<B>),String>,
+    requires
+        !old(seen).keys().contains(head@) ==> prior.requires((session,head)),
+        forall|c:C| !old(seen).keys().contains(head@)
+            && #[trigger] prior.ensures((session,head),Ok((c,None))) ==> bridge.requires((c,head)),
+    ensures final(seen).keys() == old(seen).keys().insert(head@),
+        if old(seen).keys().contains(head@) {
+            out matches Err(e) && e@ == "repeated intermediate landing"@
+        } else {
+            (out matches Err(e) && prior.ensures((session,head),Err(e)))
+            || (out matches Ok((c,PriorStep::Found(i))) && prior.ensures((session,head),Ok((c,Some(i)))))
+            || exists|c:C| #[trigger] prior.ensures((session,head),Ok((c,None))) && match out {
+                Err(e) => bridge.ensures((c,head),Err(e)),
+                Ok((end,PriorStep::Advance(b))) => bridge.ensures((c,head),Ok((end,Some(b)))),
+                Ok((end,PriorStep::Stop)) => bridge.ensures((c,head),Ok((end,None))),
+                _ => false,
+            }
+        },
+{
+    if !seen.include(head) {
+        return Err("repeated intermediate landing".to_string());
+    }
+    let tag = prior(session,head);
+    assert(prior.ensures((session,head),tag));
+    let (session,found) = tag?;
+    if let Some(identity) = found {
+        return Ok((session,PriorStep::Found(identity)));
+    }
+    let result = bridge(session,head);
+    assert(bridge.ensures((session,head),result));
+    let (session,found) = result?;
+    Ok((session,match found {
+        Some(link) => PriorStep::Advance(link),
+        None => PriorStep::Stop,
+    }))
+}
+
+pub(crate) fn package_for_plan<I,P,N:Names>(previous: Option<I>, package: Option<P>, jobs: &N)
+    -> (out: Result<Option<(I,P)>,&'static str>)
+    ensures out == match (previous,package) {
+        (Some(prior),Some(original)) if jobs.keys() != Set::<Seq<char>>::empty() => Ok(Some((prior,original))),
+        (None,Some(_)) => Err("previous package requires a previous release"),
+        _ => Ok(None),
+    },
+{
+    match (previous,package) {
+        (Some(prior),Some(original)) if !jobs.is_empty() => Ok(Some((prior,original))),
+        (None,Some(_)) => Err("previous package requires a previous release"),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) open spec fn platform_needs_original<N:Names>(plan: &Plan<N>) -> bool {
+    plan.needs_original.keys() != Set::<Seq<char>>::empty()
+}
+
+pub(crate) open spec fn any_platform_needs_original<N:Names>(plans:Seq<(&str,Plan<N>)>) -> bool {
+    exists|i:int| 0 <= i < plans.len() && platform_needs_original(&(#[trigger] plans[i]).1)
+}
+
+/// Only actual original-job sets from finished plans can request the prior package.
+pub(crate) fn prepare_platform_reuse<N:Names,I,T,F>(plans:&[(&str,Plan<N>)], previous:Option<I>, prepare:F)
+    -> (out:Result<Option<T>,String>)
+    where F:FnOnce(I)->Result<Option<T>,String>,
+    requires match previous {
+        Some(prior) if any_platform_needs_original(plans@) => prepare.requires((prior,)),
+        _ => true,
+    },
+    ensures match previous {
+        Some(prior) if any_platform_needs_original(plans@) => prepare.ensures((prior,),out),
+        _ => out == Ok(None),
+    },
+{
+    let Some(prior) = previous else { return Ok(None); };
+    let mut i = 0usize;
+    while i < plans.len()
+        invariant i <= plans.len(), previous == Some(prior),
+            any_platform_needs_original(plans@) ==> prepare.requires((prior,)),
+            forall|j:int| 0 <= j < i ==> !platform_needs_original(&(#[trigger] plans@[j]).1),
+        decreases plans.len()-i,
+    {
+        if !plans[i].1.needs_original.is_empty() {
+            assert(platform_needs_original(&plans@[i as int].1));
+            assert(any_platform_needs_original(plans@));
+            return prepare(prior);
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// The unique completed landing supplies the original run and attempt.
+/// An unselected row cannot fail identity extraction or reach a download.
+pub(crate) type BridgeRun<'a> = (Option<&'a str>,Option<&'a str>,Option<u64>,Option<u64>);
+
+pub(crate) open spec fn bridge_ids(fields:BridgeRun) -> Result<Option<(u64,u64)>,&'static str> {
+    if !delivery::text_pair((fields.0,"completed"))
+        || !delivery::text_pair((fields.1,"success")) { Ok(None) }
+    else { match (fields.2,fields.3) {
+        (None,_) => Err("missing landing run id"),
+        (_,None) => Err("missing landing attempt"),
+        (Some(run),Some(attempt)) => Ok(Some((run,attempt))),
+    }}
+}
+
+pub(crate) fn bridge_run<'a,T,F>(count:Option<u64>, rows:Option<&'a [T]>, observe:F)
+    -> (out:Result<Option<(&'a T,u64,u64)>,&'static str>)
+    where F:FnOnce(&'a T)->BridgeRun<'a>,
+    requires match rows {
+        Some(values) if count == Some(1u64) && values.len() == 1 => observe.requires((&values[0],)),
+        _ => true,
+    },
+    ensures match rows {
+        None => out == Err("missing landing runs"),
+        Some(values) => if count != Some(1u64) || values.len() != 1 { out == Ok(None) }
+            else { exists|fields:BridgeRun<'a>| #[trigger] observe.ensures((&values[0],),fields)
+                && match bridge_ids(fields) {
+                    Ok(None) => out == Ok(None),
+                    Err(e) => out == Err(e),
+                    Ok(Some((run,attempt))) => out == Ok(Some((&values[0],run,attempt))),
+                }
+            },
+    },
+{
+    let rows = rows.ok_or("missing landing runs")?;
+    if !delivery::single_original(count,rows.len()) { return Ok(None); }
+    let row = &rows[0];
+    let fields = observe(row);
+    assert(observe.ensures((row,),fields));
+    if !delivery::text_fields(&[(fields.0,"completed"),(fields.1,"success")]) {
+        return Ok(None);
+    }
+    let run = fields.2.ok_or("missing landing run id")?;
+    let attempt = fields.3.ok_or("missing landing attempt")?;
+    Ok(Some((row,run,attempt)))
+}
+
+/// Prepare an original only when an actual consumer can reuse it.
+pub(crate) fn prepare_reuse<I,T,F>(needed:bool, previous:Option<I>, prepare:F)
+    -> (out:Result<Option<T>,String>)
+    where F:FnOnce(I)->Result<Option<T>,String>,
+    requires match previous {
+        Some(original) if needed => prepare.requires((original,)),
+        _ => true,
+    },
+    ensures match previous {
+        Some(original) if needed => prepare.ensures((original,),out),
+        _ => out == Ok(None),
+    },
+{
+    match previous {
+        Some(original) if needed => prepare(original),
+        _ => Ok(None),
+    }
+}
+
+/// A bridge supplies its own predecessor. Only an unaffected bridge may
+/// resolve a collection path and carry the original run and attempt onward.
+pub(crate) fn bridge_target<F>(unaffected:bool, base:String, run:u64, attempt:u64, path:F)
+    -> (out:Result<Option<(String,InterveningLanding)>,String>)
+    where F:FnOnce()->Result<String,String>,
+    requires unaffected ==> path.requires(()),
+    ensures if !unaffected { out == Ok(None) } else {
+        (out matches Err(e) && path.ensures((),Err(e)))
+        || (out matches Ok(Some((next,link))) && next == base && link.run_id == run
+            && link.attempt == attempt && path.ensures((),Ok(link.collection)))
+    },
+{
+    if !unaffected { return Ok(None); }
+    let collection = path()?;
+    Ok(Some((base,InterveningLanding { collection, run_id:run, attempt })))
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub(crate) struct InterveningLanding {
+    pub collection: String,
+    pub run_id: u64,
+    pub attempt: u64,
+}
+
+/// Pass the one opened handle through serialization to its final consumer.
+pub(crate) fn write_then_finish<'a,H,V,T,W,F>(opened: Result<H,String>, value: &'a V, write: W, finish: F)
+    -> (out: Result<T,String>)
+    where W: FnOnce(H,&'a V)->Result<H,String>, F: FnOnce(H)->Result<T,String>,
+    requires
+        opened matches Ok(h) ==> write.requires((h,value)),
+        forall|h:H,ready:H| opened == Ok(h)
+            && #[trigger] write.ensures((h,value),Ok(ready)) ==> finish.requires((ready,)),
+    ensures match opened {
+        Err(e) => out == Err(e),
+        Ok(h) => (out matches Err(e) && write.ensures((h,value),Err(e)))
+            || exists|ready:H| #[trigger] write.ensures((h,value),Ok(ready)) && finish.ensures((ready,),out),
+    },
+{
+    let handle = opened?;
+    let wrote = write(handle,value);
+    assert(write.ensures((handle,value),wrote));
+    finish(wrote?)
+}
+
+/// Publishing is possible only after flushing the serialized handle.
+pub(crate) fn publish_plan<H,P,F,W>(handle:H, destination:P, flush:F, persist:W)
+    -> (out:Result<(),String>)
+    where F:FnOnce(H)->Result<H,String>, W:FnOnce(H,P)->Result<(),String>,
+    requires flush.requires((handle,)),
+        forall|ready:H| #[trigger] flush.ensures((handle,),Ok(ready)) ==> persist.requires((ready,destination)),
+    ensures (out matches Err(e) && flush.ensures((handle,),Err(e)))
+        || exists|ready:H| #[trigger] flush.ensures((handle,),Ok(ready)) && persist.ensures((ready,destination),out),
+{
+    let flushed = flush(handle);
+    assert(flush.ensures((handle,),flushed));
+    persist(flushed?,destination)
+}
+
+/// A recovered package receives the same selection record first.
+pub(crate) fn write_platform_selection<'a,T,O,P>(record: &'a T, recovered: &[&str], original: O, platform: P)
+    -> (out: Result<(),String>)
+    where O: FnOnce(&'a T)->Result<(),String>, P: FnOnce(&'a T)->Result<(),String>,
+    requires
+        recovered.len() > 0 ==> original.requires((record,)),
+        recovered.len() == 0 || original.ensures((record,),Ok(())) ==> platform.requires((record,)),
+    ensures
+        (out matches Err(e) && recovered.len() > 0 && original.ensures((record,),Err(e)))
+        || ((recovered.len() == 0 || original.ensures((record,),Ok(()))) && platform.ensures((record,),out)),
+{
+    if recovered.len() > 0 {
+        let wrote = original(record);
+        assert(original.ensures((record,),wrote));
+        wrote?;
+    }
+    platform(record)
+}
+
+/// Publish the skip list only after every platform record succeeds in order.
+#[verifier::prophetic]
+pub(crate) open spec fn selection_prefix<'a,C,N,W>(write:W, rows:&'a [(&'a str,Plan<N>)], path:Seq<C>) -> bool
+    where W:Fn(C,&'a str,&'a Plan<N>)->Result<C,String>,
+{
+    0 < path.len() <= rows.len()+1
+        && forall|i:int| 0 <= i < path.len()-1
+            ==> #[trigger] write.ensures((path[i],rows@[i].0,&rows@[i].1),Ok(path[i+1]))
+}
+
+pub(crate) fn write_selections<'a,C,N,W,F>(rows:&'a [(&'a str,Plan<N>)], initial:C, write:W, finish:F)
+    -> (out:Result<(),String>)
+    where W:Fn(C,&'a str,&'a Plan<N>)->Result<C,String>, F:FnOnce(C)->Result<(),String>,
+    requires
+        forall|i:int,c:C| 0 <= i < rows.len() ==> #[trigger] write.requires((c,rows@[i].0,&rows@[i].1)),
+        forall|path:Seq<C>| path.len() == rows.len()+1 && path[0] == initial
+            && #[trigger] selection_prefix(write,rows,path) ==> finish.requires((path.last(),)),
+    ensures exists|path:Seq<C>| path[0] == initial && #[trigger] selection_prefix(write,rows,path)
+        && if path.len() == rows.len()+1 { finish.ensures((path.last(),),out) }
+        else {
+            let i = path.len()-1;
+            out matches Err(e) && write.ensures((path[i],rows@[i].0,&rows@[i].1),Err(e))
+        },
+{
+    let mut state = initial;
+    let ghost mut path = seq![initial];
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), path.len() == i+1, path[0] == initial, path.last() == state,
+            selection_prefix(write,rows,path),
+            forall|j:int,c:C| 0 <= j < rows.len() ==> #[trigger] write.requires((c,rows@[j].0,&rows@[j].1)),
+        decreases rows.len()-i,
+    {
+        let row = &rows[i];
+        let next = write(state,row.0,&row.1);
+        assert(write.ensures((state,row.0,&row.1),next));
+        match next {
+            Err(e) => return Err(e),
+            Ok(next) => {
+                proof {
+                    let longer = path.push(next);
+                    assert(selection_prefix(write,rows,longer));
+                    path = longer;
+                }
+                state = next;
+            },
+        }
+        i += 1;
+    }
+    finish(state)
+}
+
+pub(crate) fn include_skipped<N:Names>(skipped:&mut N, jobs:&[&str])
+    ensures forall|name:Seq<char>| #[trigger] final(skipped).keys().contains(name)
+        <==> old(skipped).keys().contains(name)
+            || (exists|i:int| 0 <= i < jobs.len() && (#[trigger] jobs@[i])@ == name),
+{
+    let mut i = 0usize;
+    while i < jobs.len()
+        invariant i <= jobs.len(),
+            forall|name:Seq<char>| #[trigger] skipped.keys().contains(name)
+                <==> old(skipped).keys().contains(name)
+                    || (exists|j:int| 0 <= j < i && (#[trigger] jobs@[j])@ == name),
+        decreases jobs.len()-i,
+    {
+        let ghost before = skipped.keys();
+        skipped.include(jobs[i]);
+        assert forall|name:Seq<char>| #[trigger] skipped.keys().contains(name)
+            <==> old(skipped).keys().contains(name)
+                || (exists|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name) by {
+            if name == jobs@[i as int]@ {
+                assert(skipped.keys().contains(name));
+            } else {
+                assert(skipped.keys().contains(name) == before.contains(name));
+                if exists|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name {
+                    let j = choose|j:int| 0 <= j <= i && (#[trigger] jobs@[j])@ == name;
+                    assert(j < i);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Keep each original record's returned path with its observation.
+pub(crate) fn write_package_records<'a,V,R,F>(run: (&'a str,&'a V), release: (&'a str,&'a V),
+    artifact: (&'a str,&'a V), write: F) -> (out: Result<(R,R,R),String>)
+    where F: Fn(&'a str,&'a V)->Result<R,String>,
+    requires write.requires(run),
+        forall|p:R| #[trigger] write.ensures(run,Ok(p)) ==> write.requires(release),
+        forall|p:R,q:R| #[trigger] write.ensures(run,Ok(p))
+            && #[trigger] write.ensures(release,Ok(q)) ==> write.requires(artifact),
+    ensures
+        (out matches Err(e) && write.ensures(run,Err(e)))
+        || exists|p:R| #[trigger] write.ensures(run,Ok(p)) && (
+            (out matches Err(e) && write.ensures(release,Err(e)))
+            || exists|q:R| #[trigger] write.ensures(release,Ok(q)) && match out {
+                Err(e) => write.ensures(artifact,Err(e)),
+                Ok((a,b,c)) => a == p && b == q && write.ensures(artifact,Ok(c)),
+            }),
+{
+    let first = write(run.0,run.1);
+    assert(write.ensures(run,first));
+    let run_path = first?;
+    let second = write(release.0,release.1);
+    assert(write.ensures(release,second));
+    let release_path = second?;
+    let third = write(artifact.0,artifact.1);
+    assert(write.ensures(artifact,third));
+    Ok((run_path,release_path,third?))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1956,6 +2466,7 @@ pub use native::{Recovery, select_landing, write_plan};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::InterveningLanding;
     use crate::committed::Committed;
     use crate::registrations::Method;
     use crate::{
@@ -2002,6 +2513,11 @@ mod native {
         // verus-boundary 7ae32f4f54025b064f66a6188d37153904db8710d172a154308438ac0b97281a Look up the exact borrowed name in the native ordered set.
         fn has(&self, key: &str) -> bool {
             self.contains(key)
+        }
+
+        // verus-boundary b079ac8b9af5f45b3dd383143d4c237e0936fea80debf8f08be4118bbbf50e41 Observe whether the original ordered job set is empty.
+        fn is_empty(&self) -> bool {
+            BTreeSet::is_empty(self)
         }
     }
 
@@ -2393,7 +2909,7 @@ mod native {
     }
 
     impl Snapshot {
-        // verus-boundary 9364a64e0ea5b2a04c3ae6eb0517997a4cdf07c2c9352d87d68b50a9d27aaf9b Read the pinned Git snapshot and deserialize the registered recipe.
+        // verus-boundary ce9be779aa6328af01600ba10566d2d0a17d0ea6af3fce41b667afbf4a4b8de6 Read the pinned Git snapshot and deserialize the registered recipe.
         fn read(
             root: &Path,
             workflow_config: &str,
@@ -2421,7 +2937,12 @@ mod native {
                     let mut workflow: Value =
                         serde_yaml_ng::from_slice(&fixed.read(workflow_path)?)
                             .map_err(|e| format!("invalid release workflow: {e}"))?;
-                    let jobs = serde_json::from_value(workflow["jobs"].take())
+                    let jobs = workflow
+                        .as_object_mut()
+                        .and_then(|workflow| workflow.get_mut("jobs"))
+                        .map(Value::take)
+                        .unwrap_or(Value::Null);
+                    let jobs = serde_json::from_value(jobs)
                         .map_err(|e| format!("invalid release workflow jobs: {e}"))?;
                     Ok((workflow, jobs))
                 },
@@ -2538,19 +3059,7 @@ mod native {
         }
     }
 
-    #[derive(Debug, Serialize)]
-    struct Plan {
-        required: BTreeSet<String>,
-        needs_original: BTreeSet<String>,
-    }
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct InterveningLanding {
-        collection: String,
-        run_id: u64,
-        attempt: u64,
-    }
+    type Plan = super::Plan<BTreeSet<String>>;
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2962,7 +3471,7 @@ mod native {
         )
     }
 
-    // verus-boundary 6dbed06c2efd7f715ee8787e64714867ee8476db4d3ae8f073ff2f279f8494fa Persist the original preview record on disk.
+    // verus-boundary 3bc8f773b5c517c7c0636a5b35d74538106ee3874d8137c1a79c79c5d99f7c75 Persist the original preview record on disk.
     fn store_record(
         root: &Path,
         output: &Path,
@@ -2970,20 +3479,30 @@ mod native {
         value: &Value,
     ) -> Result<String, String> {
         let file = output.join(name);
-        let target = fs::OpenOptions::new()
+        let opened = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&file)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_writer(target, value).map_err(|e| e.to_string())?;
-        file.strip_prefix(root)
-            .ok()
-            .and_then(Path::to_str)
-            .map(str::to_owned)
-            .ok_or("selection output outside checkout".into())
+            .map_err(|e| e.to_string());
+        super::write_then_finish(
+            opened.map(|target| (target, file)),
+            value,
+            |(mut target, file), record| {
+                serde_json::to_writer(&mut target, record).map_err(|e| e.to_string())?;
+                Ok((target, file))
+            },
+            |(target, file)| {
+                drop(target);
+                file.strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned)
+                    .ok_or("selection output outside checkout".into())
+            },
+        )
     }
 
-    // verus-boundary 0d2f077b5d9dac5a41674a9a66d135a3cd8a3ab2bc26af3773ea1f2125220c9d Read prior Git tag and tree objects and decode the previous identity.
+    // verus-boundary 9c82fe4908c90b042dd3d04038595c781998ae07d0faa7fb0d3bbac07efc4f34 Read prior Git tag and tree objects and decode the previous identity.
     fn prior_tag(
         root: &Path,
         base: &str,
@@ -2997,22 +3516,14 @@ mod native {
         }
         let text = std::str::from_utf8(&reply.stdout).map_err(|e| e.to_string())?;
         let suffix = format!(".g{base}");
-        let mut versions = text
-            .lines()
-            .filter(|tag| tag.contains("-dev.") && tag.ends_with(&suffix));
-        let Some(version) = versions.next() else {
+        let versions: Vec<_> = text.lines().collect();
+        let Some(index) = super::prior_tag_index(&versions, &suffix) else {
             return Ok(None);
         };
-        if versions.next().is_some() {
-            return Ok(None);
-        }
-        let (core, ids) = version
-            .strip_suffix(&suffix)
-            .and_then(|v| v.split_once("-dev."))
-            .ok_or("invalid preview tag")?;
-        let (run, attempt) = ids
-            .split_once('.')
-            .ok_or("missing landing identity in preview tag")?;
+        let version = versions[index];
+        let (nonempty, run, attempt) = super::prior_fields(version.as_bytes(), suffix.as_bytes())?;
+        let run = std::str::from_utf8(run).map_err(|e| e.to_string())?;
+        let attempt = std::str::from_utf8(attempt).map_err(|e| e.to_string())?;
         let tree_reply = commands.execute(
             "git",
             &[
@@ -3035,89 +3546,114 @@ mod native {
         original.insert("CHRONO_RELEASE_CI_RUN_ID".into(), run.into());
         original.insert("CHRONO_RELEASE_CI_ATTEMPT".into(), attempt.into());
         let id = crate::identity::resolve(&loaded.plan.version, base, tree, &original)?;
-        if id.channel != Channel::Preview || id.version != version || core.is_empty() {
-            return Err("previous tag differs from its original release recipe".into());
-        }
+        super::prior_identity(&id.channel, &id.version, version, nonempty)?;
         Ok(Some(id))
     }
 
     /// 逐个沿落地原件给出的 base 寻址，只跨越没有发布使用方的提交。
-    // verus-boundary 8c2b4a959b6df89f54d1bb608e4d64b408a1fc8f1afba411f9fbc9674b5121bf Follow recorded GitHub runs and download the prior landing for the unaffected check.
+    // verus-boundary f0cb98a81217dd9f58d4118e3c18437ca6a5effe50eed3e5cfe7fd24377de9dd Follow recorded GitHub runs and download the prior landing for the unaffected check.
     fn previous_release(
         root: &Path,
         output: &Path,
         config: &crate::publication::Config,
         evidence: Option<&Evidence>,
         environment: &Environment,
-        commands: &mut impl crate::publication::Commands,
+        mut commands: &mut impl crate::publication::Commands,
     ) -> Result<(Option<Identity>, Vec<InterveningLanding>), String> {
         let mut links = Vec::new();
         let mut visited = BTreeSet::new();
         let mut candidate = evidence.map(|impact| impact.base.clone());
         while let Some(head) = candidate {
-            if !visited.insert(head.clone()) {
-                return Err("repeated intermediate landing".into());
-            }
-            if let Some(previous) = prior_tag(root, &head, environment, commands)? {
-                return Ok((Some(previous), links));
-            }
-            let endpoint = format!(
-                "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
-                config.repository, config.workflow_id
-            );
-            let list = crate::publication::read_api(commands, endpoint)?;
-            let runs = list["workflow_runs"]
-                .as_array()
-                .ok_or("missing landing runs")?;
-            if list["total_count"] != 1 || runs.len() != 1 {
-                break;
-            }
-            let run = &runs[0];
-            if run["status"] != "completed" || run["conclusion"] != "success" {
-                break;
-            }
-            let run_id = run["id"].as_u64().ok_or("missing landing run id")?;
-            let attempt = run["run_attempt"]
-                .as_u64()
-                .ok_or("missing landing attempt")?;
-            crate::publication::verify_landing_run(config, run, &head, run_id, attempt)?;
-            let directory = output.join(format!("landing-{run_id}-{attempt}"));
-            let name = format!("chrono-collection-{run_id}-{attempt}");
-            if crate::delivery::promotion::download(
-                &config.repository,
-                run,
-                &name,
-                &directory,
-                None,
+            let (session, step) = super::discover_prior(
+                &mut visited,
+                &head,
                 commands,
-            )?
-            .is_none()
-            {
-                break;
+                |commands, head| {
+                    let prior = prior_tag(root, head, environment, commands)?;
+                    Ok((commands, prior))
+                },
+                |commands, head| {
+                    let bridge = read_bridge(root, output, config, head, commands)?;
+                    Ok((commands, bridge))
+                },
+            )?;
+            commands = session;
+            match step {
+                super::PriorStep::Found(prior) => return Ok((Some(prior), links)),
+                super::PriorStep::Advance((base, link)) => {
+                    links.push(link);
+                    candidate = Some(base);
+                }
+                super::PriorStep::Stop => break,
             }
-            let Some(bridge) = landing(&directory, &config.repository, run_id, attempt, &head)?
-            else {
-                break;
-            };
-            if !bridge.unaffected() {
-                break;
-            }
-            links.push(InterveningLanding {
-                collection: directory
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_str()
-                    .ok_or("invalid landing path")?
-                    .into(),
-                run_id,
-                attempt,
-            });
-            candidate = Some(bridge.base);
         }
         Ok((None, Vec::new()))
     }
 
-    // verus-boundary f2503dd5a732b76a61dabf0d817ca636783850d93bf67fb33f3e92dce7ea260f Supply platform snapshots and persist the workflow job selections.
+    // verus-boundary f68da609efe1f39f7ee284faffd51d32f67d46c4901142df6cb809cfbac36c47 Read the original GitHub landing run and its pinned collection using the given head.
+    fn read_bridge(
+        root: &Path,
+        output: &Path,
+        config: &crate::publication::Config,
+        head: &str,
+        commands: &mut impl crate::publication::Commands,
+    ) -> Result<Option<(String, InterveningLanding)>, String> {
+        let endpoint = format!(
+            "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
+            config.repository, config.workflow_id
+        );
+        let list = crate::publication::read_api(commands, endpoint)?;
+        let Some((run, run_id, attempt)) = super::bridge_run(
+            list["total_count"].as_u64(),
+            list["workflow_runs"].as_array().map(Vec::as_slice),
+            |row| {
+                (
+                    row["status"].as_str(),
+                    row["conclusion"].as_str(),
+                    row["id"].as_u64(),
+                    row["run_attempt"].as_u64(),
+                )
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        crate::publication::verify_landing_run(config, run, head, run_id, attempt)?;
+        crate::delivery::load_origin(
+            commands,
+            run_id,
+            attempt,
+            |commands, run_id, attempt| {
+                let directory = output.join(format!("landing-{run_id}-{attempt}"));
+                let name = format!("chrono-collection-{run_id}-{attempt}");
+                crate::delivery::promotion::download(
+                    &config.repository,
+                    run,
+                    &name,
+                    &directory,
+                    None,
+                    commands,
+                )
+                .map(|artifact| artifact.map(|_| directory))
+            },
+            |directory, run_id, attempt| {
+                landing(&directory, &config.repository, run_id, attempt, head)
+                    .map(|bridge| bridge.map(|bridge| (directory, bridge)))
+            },
+            |(directory, bridge), run_id, attempt| {
+                super::bridge_target(bridge.unaffected(), bridge.base, run_id, attempt, || {
+                    directory
+                        .strip_prefix(root)
+                        .map_err(|e| e.to_string())?
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or("invalid landing path".into())
+                })
+            },
+        )
+    }
+
+    // verus-boundary 9d801180a062a46e5a6924da1c0126d3087df717cd2e309c5fd58a741aa13584 Supply platform snapshots and persist the workflow job selections.
     pub fn select_landing(
         root: &Path,
         output: &Path,
@@ -3152,7 +3688,7 @@ mod native {
             environment,
             commands,
         )?;
-        let mut request = Request {
+        let request = Request {
             collection: collection.into(),
             platform: String::new(),
             current: current.clone(),
@@ -3160,73 +3696,82 @@ mod native {
             previous_package: None,
             intervening,
         };
-        let mut decisions = BTreeMap::new();
-        for platform in config.packages.keys() {
-            request.platform = platform.clone();
-            decisions.insert(platform, plan(root, config, &request, environment)?);
-        }
-        let origin = match &request.previous {
-            Some(old) if decisions.values().any(|p| !p.needs_original.is_empty()) => {
-                prepare_previous(root, output, config, old, environment, commands)?
-            }
-            _ => None,
-        };
-        let mut skipped = BTreeSet::new();
-        for (platform, decision) in decisions {
-            let mut origins = BTreeMap::new();
-            if let Some(prepared) = &origin {
-                let old = &prepared.identity;
-                let observation = &prepared.observation;
-                let metadata = PreviousPackage {
-                    selection: prepared.selections[platform].clone(),
-                    run: store_record(
+        let platforms: Vec<_> = config.packages.keys().map(String::as_str).collect();
+        let decisions = crate::delivery::read_inventory(&platforms, |platform| {
+            plan(root, config, &request, platform, environment)
+        })?;
+        let origin = super::prepare_platform_reuse(&decisions, request.previous.as_ref(), |old| {
+            prepare_previous(root, output, config, old, environment, commands)
+        })?;
+        super::write_selections(
+            &decisions,
+            BTreeSet::new(),
+            |mut skipped, platform, decision| {
+                let origins = super::prepare_reuse(true, origin.as_ref(), |prepared| {
+                    let observation = &prepared.observation;
+                    let selection = prepared.selections[platform].clone();
+                    let (run, release, artifact) = super::write_package_records(
+                        (&format!("{platform}-run.json"), &observation["run"]),
+                        (
+                            &format!("{platform}-public.json"),
+                            &observation["verified_publication"]["release"],
+                        ),
+                        (
+                            &format!("{platform}-artifact.json"),
+                            &observation["package_artifacts"][platform],
+                        ),
+                        |name, value| store_record(root, output, name, value),
+                    )?;
+                    let metadata = PreviousPackage {
+                        selection,
+                        run,
+                        release,
+                        artifact,
+                    };
+                    retained_origins(
                         root,
-                        output,
-                        &format!("{platform}-run.json"),
-                        &observation["run"],
-                    )?,
-                    release: store_record(
-                        root,
-                        output,
-                        &format!("{platform}-public.json"),
-                        &observation["verified_publication"]["release"],
-                    )?,
-                    artifact: store_record(
-                        root,
-                        output,
-                        &format!("{platform}-artifact.json"),
-                        &observation["package_artifacts"][platform],
-                    )?,
-                };
-                origins = retained_origins(
-                    root,
-                    config,
-                    platform,
-                    old,
-                    &metadata,
-                    &decision,
-                    environment,
-                    Some(&prepared.packages[platform]),
+                        config,
+                        platform,
+                        &prepared.identity,
+                        &metadata,
+                        decision,
+                        environment,
+                        Some(&prepared.packages[platform]),
+                    )
+                    .map(Some)
+                })?
+                .unwrap_or_default();
+                let recovered: Vec<_> = origins.keys().map(String::as_str).collect();
+                super::include_skipped(&mut skipped, &recovered);
+                let report = serde_json::json!({
+                    "schema":"chrono-release-preview-plan/v1","current":current,"previous":request.previous,
+                    "platform":platform,"jobs":decision,"validated_originals":origins,
+                    "recovery_started_ns":started_ns,
+                });
+                super::write_platform_selection(
+                    &report,
+                    &recovered,
+                    |record| {
+                        let prepared = origin.as_ref().ok_or("missing recovered package")?;
+                        let directory = crate::files::no_symlink_parents(
+                            root,
+                            &prepared.packages[platform].directory,
+                        )?;
+                        store_record(root, &directory, "preview.json", record).map(|_| ())
+                    },
+                    |record| {
+                        store_record(root, output, &format!("{platform}.json"), record).map(|_| ())
+                    },
                 )?;
-            }
-            skipped.extend(origins.keys().cloned());
-            let report = serde_json::json!({"schema":"chrono-release-preview-plan/v1","current":current,"previous":request.previous,
-                "platform":platform,"jobs":decision,"validated_originals":origins});
-            let mut report = report;
-            report["recovery_started_ns"] = serde_json::json!(started_ns);
-            if !origins.is_empty() {
-                let prepared = origin.as_ref().ok_or("missing recovered package")?;
-                let directory =
-                    crate::files::no_symlink_parents(root, &prepared.packages[platform].directory)?;
-                store_record(root, &directory, "preview.json", &report)?;
-            }
-            store_record(root, output, &format!("{platform}.json"), &report)?;
-        }
-        store_record(root, output, "skipped.json", &serde_json::json!(skipped))?;
-        Ok(())
+                Ok(skipped)
+            },
+            |skipped| {
+                store_record(root, output, "skipped.json", &serde_json::json!(skipped)).map(|_| ())
+            },
+        )
     }
 
-    // verus-boundary 27a5b32b09cc838322b84c60cdd8555c4cf22ae2023ef6700e3567df3ebc3ccb Serialize the selected preview plan and retained origins.
+    // verus-boundary 265338cfaf38b8946ecc68c381a795e149b3afeaab64ba8f8cc94bf32e5a3323 Serialize the selected preview plan and retained origins.
     pub fn write_plan(
         root: &Path,
         output: &Path,
@@ -3239,22 +3784,23 @@ mod native {
             .map_err(|error| error.to_string())?;
         let request: Request = serde_json::from_value(recipe::read_json(root, request_path)?)
             .map_err(|error| error.to_string())?;
-        let result = plan(root, &config, &request, environment)?;
-        let originals = match (&request.previous_package, &request.previous) {
-            (Some(package), Some(previous)) if !result.needs_original.is_empty() => {
-                retained_origins(
-                    root,
-                    &config,
-                    &request.platform,
-                    previous,
-                    package,
-                    &result,
-                    environment,
-                    None,
-                )?
-            }
-            (Some(_), None) => return Err("previous package requires a previous release".into()),
-            _ => BTreeMap::new(),
+        let result = plan(root, &config, &request, &request.platform, environment)?;
+        let originals = match super::package_for_plan(
+            request.previous.as_ref(),
+            request.previous_package.as_ref(),
+            &result.needs_original,
+        )? {
+            Some((previous, package)) => retained_origins(
+                root,
+                &config,
+                &request.platform,
+                previous,
+                package,
+                &result,
+                environment,
+                None,
+            )?,
+            None => BTreeMap::new(),
         };
         let report = serde_json::json!({
             "schema": "chrono-release-preview-plan/v1", "current": request.current,
@@ -3263,25 +3809,42 @@ mod native {
             "validated_originals": originals,
         });
         let parent = output.parent().ok_or("missing preview output directory")?;
-        let mut staged =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        serde_json::to_writer(staged.as_file_mut(), &report).map_err(|error| error.to_string())?;
-        staged.flush().map_err(|error| error.to_string())?;
-        staged
-            .persist_noclobber(output)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        super::write_then_finish(
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string()),
+            &report,
+            |mut staged, record| {
+                serde_json::to_writer(staged.as_file_mut(), record)
+                    .map_err(|error| error.to_string())?;
+                Ok(staged)
+            },
+            |staged| {
+                super::publish_plan(
+                    staged,
+                    output,
+                    |mut staged| {
+                        staged.flush().map_err(|error| error.to_string())?;
+                        Ok(staged)
+                    },
+                    |staged, output| {
+                        staged
+                            .persist_noclobber(output)
+                            .map_err(|error| error.to_string())?;
+                        Ok(())
+                    },
+                )
+            },
+        )
     }
 
-    // verus-boundary 6c1450e9d951dc60f43dffff471103910204cb584a374081d03491df8e7a33c8 Read both committed registration views and project requires_build decisions onto native job names.
+    // verus-boundary 8fff60b27aa3822f10c94703e489a5260305a37922ed7be8d6f3ed2624afee8d Read both committed registration views and project requires_build decisions onto native job names.
     fn plan(
         root: &Path,
         config: &crate::delivery::Config,
         request: &Request,
+        platform: &str,
         environment: &Environment,
     ) -> Result<Plan, String> {
         let current = &request.current;
-        let platform = &request.platform;
         if current.channel != Channel::Preview {
             return Err("component planning requires a preview identity".into());
         }
