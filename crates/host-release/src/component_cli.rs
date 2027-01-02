@@ -486,6 +486,144 @@ pub fn help_indent(width: usize) -> (indent: usize)
     if width <= 24 { 4 } else if width >= 44 { 24 } else { width - 20 }
 }
 
+pub(crate) fn wrap_usage(first: bool, separate: bool, line: usize, item: usize, width: usize)
+    -> (wrap: bool)
+    ensures wrap == ((first && separate) || line as int + 1 + item as int > width),
+{
+    (first && separate) || line >= width || item > width - line - 1
+}
+
+pub(crate) fn wrap_prose(line: usize, word: usize, width: usize) -> (wrap: bool)
+    ensures wrap == (line != 0 && word <= width && line as int + 1 + word as int > width),
+{
+    line != 0 && word <= width && wrap_usage(false, false, line, word, width)
+}
+
+/// Serde supplies a byte column. At EOF the error points past all input.
+pub(crate) fn json_byte_offset(start: usize, column: usize, len: usize, eof: bool)
+    -> (offset: usize)
+    ensures offset <= len,
+        offset as int == if eof || start as int + (if column == 0 { 0 } else { column as int - 1 }) >= len {
+            len as int
+        } else { start as int + (if column == 0 { 0 } else { column as int - 1 }) },
+{
+    let after_start = if column == 0 { 0 } else { column - 1 };
+    if eof || start >= len || after_start >= len - start { len } else { start + after_start }
+}
+
+pub(crate) fn read_json_input<B, T, E, U, J>(read: Result<B, E>, utf8: U, json: J)
+    -> (out: Result<T, E>)
+    where U: FnOnce(B) -> Result<String, E>, J: FnOnce(String) -> Result<T, E>,
+    requires
+        read matches Ok(bytes) ==> utf8.requires((bytes,)),
+        forall|text:String| #![trigger json.requires((text,))]
+            read matches Ok(bytes) && utf8.ensures((bytes,), Ok(text)) ==> json.requires((text,)),
+    ensures match read {
+        Err(error) => out == Err(error),
+        Ok(bytes) => (out matches Err(error) && utf8.ensures((bytes,), Err(error)))
+            || exists|text:String| #[trigger] utf8.ensures((bytes,), Ok(text)) && json.ensures((text,), out),
+    },
+{
+    let bytes = read?;
+    let decoded = utf8(bytes);
+    assert(utf8.ensures((bytes,), decoded));
+    let text = decoded?;
+    assert(utf8.ensures((bytes,), Ok(text)));
+    json(text)
+}
+
+pub(crate) fn quote_delimiter(single_quote: bool, double_quote: bool) -> (quote: char)
+    ensures quote == if single_quote && !double_quote { '"' } else { '\'' },
+{
+    if single_quote && !double_quote { '"' } else { '\'' }
+}
+
+pub(crate) fn quote_escape(ch: char, quote: char) -> (out: Option<&'static str>)
+    requires quote == '\'' || quote == '"',
+    ensures out == match ch {
+        '\\' => Some("\\\\"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        c if c == quote => if quote == '\'' { Some("\\'") } else { Some("\\\"") },
+        _ => None,
+    },
+{
+    match ch {
+        '\\' => Some("\\\\"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        '\'' if quote == '\'' => Some("\\'"),
+        '"' if quote == '"' => Some("\\\""),
+        _ => None,
+    }
+}
+
+pub(crate) enum IoFailureKind { Missing, Denied, Directory, NotDirectory, Other }
+
+pub(crate) fn io_class(kind: IoFailureKind) -> (class: &'static str)
+    ensures class == match kind {
+        IoFailureKind::Missing => "FileNotFoundError",
+        IoFailureKind::Denied => "PermissionError",
+        IoFailureKind::Directory => "IsADirectoryError",
+        IoFailureKind::NotDirectory => "NotADirectoryError",
+        IoFailureKind::Other => "OSError",
+    },
+{
+    match kind {
+        IoFailureKind::Missing => "FileNotFoundError",
+        IoFailureKind::Denied => "PermissionError",
+        IoFailureKind::Directory => "IsADirectoryError",
+        IoFailureKind::NotDirectory => "NotADirectoryError",
+        IoFailureKind::Other => "OSError",
+    }
+}
+
+pub(crate) enum ChildInput<T> { Json(T), Inherit, Null }
+
+pub(crate) fn child_streams<T>(body: Option<T>, patch: bool) -> (out: (ChildInput<T>, bool))
+    ensures out.1 == patch,
+        match body {
+            Some(value) => out.0 matches ChildInput::Json(v) && v == value,
+            None => if patch { out.0 is Inherit } else { out.0 is Null },
+        },
+{
+    let stdin = match body {
+        Some(value) => ChildInput::Json(value),
+        None if patch => ChildInput::Inherit,
+        None => ChildInput::Null,
+    };
+    (stdin, patch)
+}
+
+pub(crate) enum RunResult<T, E> { Help, Usage(String), Published(T), Rejected(E) }
+
+/// Help and invalid argv terminate before the publication closure is needed.
+pub(crate) fn run_command<R, T, E, F>(request: Result<Option<R>, String>, publish: F)
+    -> (out: (RunResult<T, E>, i32))
+    where F: FnOnce(R) -> Result<T, E>,
+    requires request matches Ok(Some(req)) ==> publish.requires((req,)),
+    ensures match request {
+        Ok(None) => out.0 is Help && out.1 == 0,
+        Err(reason) => out.0 matches RunResult::Usage(message) && message == reason && out.1 == 2,
+        Ok(Some(req)) => match out.0 {
+            RunResult::Published(value) => publish.ensures((req,), Ok(value)) && out.1 == 0,
+            RunResult::Rejected(error) => publish.ensures((req,), Err(error)) && out.1 == 1,
+            _ => false,
+        },
+    },
+{
+    match request {
+        Ok(None) => (RunResult::Help, 0),
+        Err(reason) => (RunResult::Usage(reason), 2),
+        Ok(Some(req)) => match publish(req) {
+            Ok(value) => (RunResult::Published(value), 0),
+            Err(error) => (RunResult::Rejected(error), 1),
+        },
+    }
+}
+
 /// The UTF-8 decoder supplies the valid prefix and the invalid span.
 /// A truncated sequence consumes the rest even if its lead byte looks valid.
 pub(crate) fn utf8_error(lead: u8, length: Option<usize>, remaining: usize)
@@ -587,6 +725,25 @@ pub(crate) mod diagnostic {
             else { self.at("plan.read_event") }
         }
 
+        /// Keep the transport's native diagnostic and the source-facing message.
+        pub(crate) fn http_error(
+            summary: String, request: &str, detail: &str, native: String,
+        ) -> (out: Self)
+            ensures out.class == "urllib.error.HTTPError",
+                out.reason@ == summary@ + request@ + detail@,
+                out.http_reason == Some(summary), out.native == Some(native),
+                out.frames@ == Seq::<&str>::empty(),
+                out.json_source is None, out.child is None, out.undecodable is None,
+        {
+            let mut message = summary.clone();
+            message.push_str(request);
+            message.push_str(detail);
+            let mut out = Self::plain("urllib.error.HTTPError", message);
+            out.http_reason = Some(summary);
+            out.native = Some(native);
+            out
+        }
+
         pub(crate) fn native(self) -> (message: String)
             ensures message == match self.native { Some(s) => s, None => self.reason },
         {
@@ -636,7 +793,7 @@ pub mod host {
             Self::plain(class, reason.into())
         }
 
-        // verus-boundary 58321aebe8d6b27a8f37c0aade2d7f3434cf892e949dab265324ad67d2c3ebe7 Represent native process, HTTP and input failures in the CLI error format.
+        // verus-boundary d1392076202c360d1ce4f11be6216e22b862aa5ab0314119f51e1586411a5918 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn http(
             status: u16,
             reason: &str,
@@ -645,19 +802,12 @@ pub mod host {
             detail: &str,
             native: String,
         ) -> Self {
-            Self {
-                class: "urllib.error.HTTPError",
-                reason: format!(
-                    "HTTP Error {status}: {reason} ({method} {path}): {}",
-                    quoted(detail)
-                ),
-                native: Some(native),
-                frames: Vec::new(),
-                http_reason: Some(format!("HTTP Error {status}: {reason}")),
-                json_source: None,
-                child: None,
-                undecodable: None,
-            }
+            Self::http_error(
+                format!("HTTP Error {status}: {reason}"),
+                &format!(" ({method} {path}): "),
+                &quoted(detail),
+                native,
+            )
         }
 
         // verus-boundary 4bf8272e355fb826e310d7d2cef3041113a8be32e18c3a44a430c17e66a4a343 Represent native process, HTTP and input failures in the CLI error format.
@@ -674,15 +824,16 @@ pub mod host {
             Self::typed("RuntimeError", reason)
         }
 
-        // verus-boundary de4a5182a9c5ac7530175cdf8d85851e7a95408b63561b0b125b1286763ff1e1 Represent native process, HTTP and input failures in the CLI error format.
+        // verus-boundary dd7245827cb611564362b179a21d7ef9369d5978e0dd4c692e4641fc0c6e9532 Represent native process, HTTP and input failures in the CLI error format.
         pub(crate) fn io(error: io::Error, path: &Path) -> Self {
-            let class = match error.kind() {
-                io::ErrorKind::NotFound => "FileNotFoundError",
-                io::ErrorKind::PermissionDenied => "PermissionError",
-                io::ErrorKind::IsADirectory => "IsADirectoryError",
-                io::ErrorKind::NotADirectory => "NotADirectoryError",
-                _ => "OSError",
-            };
+            use super::IoFailureKind;
+            let class = super::io_class(match error.kind() {
+                io::ErrorKind::NotFound => IoFailureKind::Missing,
+                io::ErrorKind::PermissionDenied => IoFailureKind::Denied,
+                io::ErrorKind::IsADirectory => IoFailureKind::Directory,
+                io::ErrorKind::NotADirectory => IoFailureKind::NotDirectory,
+                _ => IoFailureKind::Other,
+            });
             let native = error.to_string();
             let reason = match error.raw_os_error() {
                 Some(code) => {
@@ -738,16 +889,20 @@ pub mod host {
         std::env::var(key).map_err(|_| Failure::key(key))
     }
 
-    // verus-boundary 99e46a0a2bdd3cfba166c30d0fafd8f42c42877301733f73c839e735884cea2d Obtain the caller's environment or serialized event input.
+    // verus-boundary 3cff0b5b0590c36ae7b8e0069c13205d9ed8b5315cfea242eadff9f8132cb103 Obtain the caller's environment or serialized event input.
     pub(crate) fn read_json(path: &Path) -> Result<Value, Failure> {
-        let bytes = std::fs::read(path).map_err(|e| Failure::io(e, path))?;
-        match utf8(&bytes) {
-            Ok(text) => json_input(text),
-            Err(mut failure) => {
-                failure.undecodable = Some(bytes);
-                Err(failure)
-            }
-        }
+        super::read_json_input(
+            std::fs::read(path).map_err(|e| Failure::io(e, path)),
+            |bytes| match String::from_utf8(bytes) {
+                Ok(text) => Ok(text),
+                Err(error) => {
+                    let mut failure = utf8_failure(error.as_bytes(), error.utf8_error());
+                    failure.undecodable = Some(error.into_bytes());
+                    Err(failure)
+                }
+            },
+            |text| json_input(&text),
+        )
     }
 
     /// The caller owns the private output file. Business stdout and subprocess diagnostics
@@ -794,25 +949,27 @@ pub mod host {
         }
     }
 
-    // verus-boundary b131b5a16a5610dfd82836e61ccbb8905ce8f21a4f8ac992b5439afe6a74e1fe Decode CLI bytes and preserve quoting and JSON error locations.
+    // verus-boundary 136834e60132ff06863b3f5d5f685af23b243aed7c91e9c9306c37d9010effc8 Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Failure> {
-        std::str::from_utf8(bytes).map_err(|error| {
-            let start = error.valid_up_to();
-            let (len, reason) =
-                super::utf8_error(bytes[start], error.error_len(), bytes.len() - start);
-            let range = if len == 1 {
-                format!("byte 0x{:02x} in position {start}", bytes[start])
-            } else {
-                format!("bytes in position {start}-{}", start + len - 1)
-            };
-            Failure::typed(
-                "UnicodeDecodeError",
-                format!("'utf-8' codec can't decode {range}: {reason}"),
-            )
-        })
+        std::str::from_utf8(bytes).map_err(|error| utf8_failure(bytes, error))
     }
 
-    // verus-boundary 3635025fd129b8262161a5956999eb1986eda4d3804b7cf61ce9f91523e30f53 Decode CLI bytes and preserve quoting and JSON error locations.
+    // verus-boundary 1ad3c87e3bfb92b99acf80627156588750d1672c3853045bc2a69b62e57e6aa8 Translate the original std UTF-8 error and byte range into the CLI diagnostic.
+    fn utf8_failure(bytes: &[u8], error: std::str::Utf8Error) -> Failure {
+        let start = error.valid_up_to();
+        let (len, reason) = super::utf8_error(bytes[start], error.error_len(), bytes.len() - start);
+        let range = if len == 1 {
+            format!("byte 0x{:02x} in position {start}", bytes[start])
+        } else {
+            format!("bytes in position {start}-{}", start + len - 1)
+        };
+        Failure::typed(
+            "UnicodeDecodeError",
+            format!("'utf-8' codec can't decode {range}: {reason}"),
+        )
+    }
+
+    // verus-boundary 5330848a400add29615d2f551bff4bb2dd298cc9fd2a1d415f51b8229e3a4d63 Decode CLI bytes and preserve quoting and JSON error locations.
     pub(crate) fn json_input(text: &str) -> Result<Value, Failure> {
         serde_json::from_str(text).map_err(|error| {
             // serde_json columns count bytes. Python reports a character column and offset.
@@ -825,13 +982,7 @@ pub mod host {
                 .take(error.line().saturating_sub(1))
                 .map(str::len)
                 .sum::<usize>();
-            let offset = if error.is_eof() {
-                text.len()
-            } else {
-                start
-                    .saturating_add(error.column().saturating_sub(1))
-                    .min(text.len())
-            };
+            let offset = super::json_byte_offset(start, error.column(), text.len(), error.is_eof());
             let prefix = &text[..text.floor_char_boundary(offset)];
             let line = prefix.bytes().filter(|c| *c == b'\n').count() + 1;
             let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
@@ -861,25 +1012,14 @@ pub mod host {
         })
     }
 
-    // verus-boundary 19cf9d01f4eedbab6694aad88099daaf308c0aab56b4db99e3534b50f17dac64 Decode CLI bytes and preserve quoting and JSON error locations.
+    // verus-boundary 3981ff8ed6c2ac8089388bf3bc5f8b4ae34c7dde508976a70e510d22ec2ba74e Decode CLI bytes and preserve quoting and JSON error locations.
     fn quoted(value: &str) -> String {
-        let quote = if value.contains('\'') && !value.contains('"') {
-            '"'
-        } else {
-            '\''
-        };
+        let quote = super::quote_delimiter(value.contains('\''), value.contains('"'));
         let mut result = String::from(quote);
         for ch in value.chars() {
-            match ch {
-                '\\' => result.push_str("\\\\"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                c if c == quote => {
-                    result.push('\\');
-                    result.push(c);
-                }
-                _ => result.push(ch),
+            match super::quote_escape(ch, quote) {
+                Some(escaped) => result.push_str(escaped),
+                None => result.push(ch),
             }
         }
         result.push(quote);
@@ -965,20 +1105,21 @@ pub mod host {
         }
     }
 
-    // verus-boundary df5908746a37a821c6fdb8ad9f4f997cbc69b9631b7defe36fc0cce5a0f6d440 Exchange serialized requests and exit details with the requested component.
+    // verus-boundary 3f50733e9398039c74e3c405779988d91df27a40946445a404c72a307eb3017c Exchange serialized requests and exit details with the requested component.
     fn execute(args: &[String], body: Option<&Value>, patch: bool) -> Result<Output, Failure> {
         // File-backed pipes keep the 60-second deadline independent of buffer size.
         let temporary = |error| Failure::io(error, &std::env::temp_dir());
-        let stdin = match body {
-            Some(body) => {
+        let (input, inherited_patch_output) = super::child_streams(body, patch);
+        let stdin = match input {
+            super::ChildInput::Json(body) => {
                 let mut file = tempfile::tempfile().map_err(temporary)?;
                 file.write_all(body.to_string().as_bytes())
                     .map_err(temporary)?;
                 file.rewind().map_err(temporary)?;
                 Stdio::from(file)
             }
-            None if patch => Stdio::inherit(),
-            None => Stdio::null(),
+            super::ChildInput::Inherit => Stdio::inherit(),
+            super::ChildInput::Null => Stdio::null(),
         };
         let capture = || -> Result<_, Failure> {
             let file = tempfile::tempfile().map_err(temporary)?;
@@ -990,8 +1131,12 @@ pub mod host {
         let mut child = Command::new("gh")
             .args(args)
             .stdin(stdin)
-            .stdout(if patch { Stdio::null() } else { child_stdout })
-            .stderr(if patch {
+            .stdout(if inherited_patch_output {
+                Stdio::null()
+            } else {
+                child_stdout
+            })
+            .stderr(if inherited_patch_output {
                 Stdio::inherit()
             } else {
                 child_stderr
@@ -1070,14 +1215,14 @@ pub mod host {
         ),
     ];
 
-    // verus-boundary 73c1c508b91e0d4876312a7cbdfe14cd36dfb3e628966544d45e627527c65d72 Format the usage and help text for the command line.
+    // verus-boundary 142e0f8d69a36d789fb88b5a5a3bbb7953dfe869f047110531d0e9d040d912c9 Format the usage and help text for the command line.
     pub fn usage(program: &str, width: usize) -> String {
         let mut out = format!("usage: {program}");
         let own_line = out.len() > width.saturating_mul(3) / 4;
         let indent = if own_line { 7 } else { out.len() + 1 };
         let mut line_len = out.len();
         for (index, part) in USAGE_PARTS.iter().enumerate() {
-            if (index == 0 && own_line) || line_len + 1 + part.len() > width {
+            if super::wrap_usage(index == 0, own_line, line_len, part.len(), width) {
                 out.push('\n');
                 out.push_str(&" ".repeat(indent));
                 line_len = indent;
@@ -1092,12 +1237,12 @@ pub mod host {
     }
 
     // All help text is fixed ASCII. Break long words only when the word itself exceeds the column width.
-    // verus-boundary 5e6c8d41164932da35ae634e9be0440279ffd0160f5a0775cd4463ea790ba189 Format the usage and help text for the command line.
+    // verus-boundary 39a167f5e6ad65093961207c45f2d35dc9a4182b5c2806b319fca91790af0201 Format the usage and help text for the command line.
     fn prose(text: &str, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         for mut word in text.split_whitespace() {
-            if !line.is_empty() && line.len() + 1 + word.len() > width && word.len() <= width {
+            if super::wrap_prose(line.len(), word.len(), width) {
                 lines.push(std::mem::take(&mut line));
             }
             if !line.is_empty() && line.len() < width {
@@ -1202,35 +1347,24 @@ pub mod host {
         }))
     }
 
-    // verus-boundary fcbd7593f12a4e2f5ec6bbd4e2cccd50015e3d253cdfef4ed6e70bcb5290a4f4 Connect the argument parser to the command process.
+    // verus-boundary 1664861e04aa6ea6e9c05a3ecfa3d93dee5bbd919713828de3a54135f1a0d8ed Connect the argument parser to the command process.
     pub fn run(path: &Path, columns: usize, args: &[String]) -> i32 {
         let program = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("publish_pin.py");
         let width = columns.saturating_sub(2);
-        match parse(path, args) {
-            Ok(None) => {
-                println!("{}", help(program, width));
-                0
+        let (result, status) = super::run_command(parse(path, args), |request| {
+            publish_component(&mut CopierApi(execute), &request)
+        });
+        match result {
+            super::RunResult::Help => println!("{}", help(program, width)),
+            super::RunResult::Usage(reason) => {
+                eprintln!("{}\n{program}: error: {reason}", usage(program, width))
             }
-            Err(reason) => {
-                eprintln!("{}\n{program}: error: {reason}", usage(program, width));
-                2
-            }
-            Ok(Some(request)) => {
-                let result = publish_component(&mut CopierApi(execute), &request);
-                match result {
-                    Ok(commit) => {
-                        println!("{commit}");
-                        0
-                    }
-                    Err(error) => {
-                        eprintln!("{error}");
-                        1
-                    }
-                }
-            }
+            super::RunResult::Published(commit) => println!("{commit}"),
+            super::RunResult::Rejected(error) => eprintln!("{error}"),
         }
+        status
     }
 }

@@ -2201,6 +2201,153 @@ fn component_tag_mismatch_stops_before_plan_access() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn component_http_error_keeps_native_and_public_text() {
+    use policy::component_cli::diagnostic::Failure;
+    proof {
+        reveal_strlit("HTTP Error 422: Unprocessable Entity");
+        reveal_strlit(" (PATCH git/refs/heads/main): ");
+        reveal_strlit("'update was rejected'");
+    }
+    let failure = Failure::http_error(
+        "HTTP Error 422: Unprocessable Entity".to_string(),
+        " (PATCH git/refs/heads/main): ",
+        "'update was rejected'",
+        "HTTP/2 422 original bytes".to_string(),
+    );
+    assert(failure.class == "urllib.error.HTTPError");
+    assert(failure.reason@ == "HTTP Error 422: Unprocessable Entity"@
+        + " (PATCH git/refs/heads/main): "@ + "'update was rejected'"@);
+    assert(failure.http_reason matches Some(message) && message@ == "HTTP Error 422: Unprocessable Entity"@);
+    let original = failure.native();
+    assert(original@ == "HTTP/2 422 original bytes"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn event_json_stops_at_the_first_unreadable_input(fault:u8) {
+    use policy::component_cli::read_json_input;
+    let read = if fault == 0 { Err(4u8) } else { Ok(7u8) };
+    let result = read_json_input(read,
+        |bytes:u8| -> (out:Result<String,u8>)
+            requires fault != 0, bytes == 7,
+            ensures if fault == 1 { out == Err(5u8) } else { out matches Ok(s) && s@ == "event"@ },
+        { if fault == 1 { Err(5) } else { Ok("event".to_string()) } },
+        |text:String| -> (out:Result<u8,u8>)
+            requires fault > 1, text@ == "event"@,
+            ensures out == if fault == 2 { Err(6u8) } else { Ok(8u8) },
+        { if fault == 2 { Err(6) } else { Ok(8) } },
+    );
+    if fault == 0 { assert(result == Err(4u8)); }
+    else if fault == 1 { assert(result == Err(5u8)); }
+    else if fault == 2 { assert(result == Err(6u8)); }
+    else { assert(result == Ok(8u8)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_contents_keeps_padding_and_rejects_first_invalid_observation() {
+    use policy::component_pin::{ContentsError, compact, contents_digits, public_pin, required_response, text_field, TextFieldError};
+    let rejected = required_response(Err::<Option<u8>, u8>(17), || -> (error:u8) requires false { 99 });
+    assert(rejected == Err(17u8));
+    let missing = required_response(Ok(None::<u8>), || -> (error:u8) ensures error==19 { 19 });
+    assert(missing == Err(19u8));
+    let present = required_response(Ok(Some(31u8)), || -> (error:u8) requires false { 99 });
+    assert(present == Ok(31u8));
+    let missing_key = text_field::<u8,_>(None, |_:&u8| -> (out:Option<&str>) requires false { None });
+    assert(missing_key == Err(TextFieldError::Missing));
+    let wrong_type = text_field(Some(&0u8), |_:&u8| -> (out:Option<&str>) ensures out is None { None });
+    assert(wrong_type == Err(TextFieldError::WrongType));
+    let stable = public_pin(Ok(false), || -> (out:Result<bool,u8>) requires false { Ok(true) }, 22u8);
+    assert(stable == Err(22u8));
+    let wrong_url = public_pin(Ok(true), || -> (out:Result<bool,u8>) ensures out==Ok(false) { Ok(false) }, 22u8);
+    assert(wrong_url == Err(22u8));
+    let admitted = public_pin(Ok(true), || -> (out:Result<bool,u8>) ensures out==Ok(true) { Ok(true) }, 22u8);
+    assert(admitted == Ok(()));
+
+    let padded = [84u8, 81, 33, 61, 61, 90];
+    let missing = [84u8, 81, 61];
+    let extra = [84u8];
+    proof {
+        reveal_with_fuel(compact, 7);
+        assert(compact(padded@, 6) == (seq![84u8,81u8], 2nat, true));
+        assert(compact(missing@, 3) == (seq![84u8,81u8], 1nat, false));
+        assert(compact(extra@, 1) == (seq![84u8], 0nat, false));
+        assert forall|i:int| 0<=i<6 implies #[trigger] padded@[i]<128 by {}
+        assert forall|i:int| 0<=i<3 implies #[trigger] missing@[i]<128 by {}
+        assert(extra@[0]<128);
+    }
+    let digits = contents_digits(&padded);
+    assert(digits matches Ok(bytes) && bytes@ == seq![84u8,81u8]);
+    let error = contents_digits(&missing);
+    assert(error == Err(ContentsError::Padding));
+    let error = contents_digits(&extra);
+    assert(error == Err(ContentsError::ExtraDigit(1)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_render_reads_platform_slots_in_order() {
+    use policy::component_pin::{all_linux_arm, platform_rows};
+    proof {
+        reveal_strlit("first"); reveal_strlit("later");
+        assert("first"@[0] != "later"@[0]);
+    }
+    let names = ["first", "later"];
+    let present = |name:&str| -> (available:bool)
+        ensures available == (name@ == "first"@),
+    { policy::same_text(name,"first") };
+    let partial = all_linux_arm(&names, present);
+    assert(!partial) by {
+        if partial {
+            assert(present.ensures((names@[1],),true));
+            assert(names@[1]@ == "later"@);
+        }
+    }
+    let rows = platform_rows(|index:usize| -> (out:Result<Option<u8>,u8>)
+        requires index < 3,
+        ensures out == if index==1 { Ok(None) } else if index==0 { Ok(Some(17)) } else { Ok(Some(83)) },
+    {
+        if index==1 { Ok(None) } else if index==0 { Ok(Some(17)) } else { Ok(Some(83)) }
+    });
+    assert(rows matches Ok(values) && values[0]==Some(17u8) && values[1].is_none() && values[2]==Some(83u8));
+    let bad = platform_rows(|index:usize| -> (out:Result<Option<u8>,u8>)
+        requires index < 3,
+        ensures out == if index==0 { Ok(Some(17)) } else if index==1 { Err(29) } else { Err(47) },
+    {
+        if index==0 { Ok(Some(17)) } else if index==1 { Err(29) } else { Err(47) }
+    });
+    assert(bad == Err(29u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_cli_keeps_argv_termination_streams_and_boundary_layout() {
+    use policy::component_cli::{ChildInput, RunResult, child_streams, json_byte_offset, quote_delimiter, quote_escape, run_command, wrap_prose, wrap_usage};
+    use policy::component_pin::workflow_arguments;
+    let help = run_command(Ok(None::<u8>), |_:u8| -> (out:Result<u8,u8>) requires false { Ok(0) });
+    assert(help.0 is Help && help.1 == 0);
+    let rejected = run_command(Ok(Some(57u8)), |req:u8| -> (out:Result<u8,u8>)
+        requires req==57,
+        ensures out==Err(41u8), { Err(41) });
+    assert(rejected.0 matches RunResult::Rejected(e) && e==41u8 && rejected.1==1);
+    let (mode, forward) = child_streams(None::<u8>,true);
+    assert(mode is Inherit && forward);
+    let (mode, forward) = child_streams(None::<u8>,false);
+    assert(mode is Null && !forward);
+    let (mode, forward) = child_streams(Some(13u8),false);
+    assert(mode matches ChildInput::Json(n) && n==13u8 && !forward);
+    expect_recipe(!wrap_usage(false, false, 13, 4, 18));
+    expect_recipe(wrap_usage(false, false, 13, 5, 18));
+    expect_recipe(wrap_usage(true, true, 1, 1, 18));
+    expect_recipe(wrap_prose(13, 5, 18));
+    expect_recipe(!wrap_prose(13, 19, 18));
+    expect_recipe(json_byte_offset(2, 7, 10, false)==8);
+    expect_recipe(json_byte_offset(2, 7, 10, true)==10);
+    expect_recipe(quote_delimiter(true,false)=='"');
+    expect_recipe(quote_delimiter(true,true)=='\'');
+    expect_recipe(quote_escape('\n','\'')==Some("\\n"));
+    let args = ["--workflow".to_string(), "setup-component.yml".to_string(), "--refresh-on-dispatch".to_string()];
+    let projected = workflow_arguments(&args);
+    assert(projected matches Some((path, true)) && path@=="setup-component.yml"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retained_component_recipe_does_not_move_the_branch() {
     use policy::component_pin::update_recipe;
     let first = update_recipe(1u8, None, 2u8,
