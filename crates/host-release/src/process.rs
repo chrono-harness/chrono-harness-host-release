@@ -5,6 +5,25 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// The original retention error wins. Never open a stream under a failed directory.
+pub(crate) fn open_retention<P: Copy, T, E, D, O>(
+    root: P, relative: &str, create: D, open: O,
+) -> (out: Result<T, E>)
+    where D: FnOnce(P, &str) -> Result<(), E>,
+        O: FnOnce(P, &str) -> Result<T, E>,
+    requires
+        create.requires((root, "processes")),
+        create.ensures((root, "processes"), Ok(())) ==> open.requires((root, relative)),
+    ensures match out {
+        Ok(_) => create.ensures((root, "processes"), Ok(())) && open.ensures((root, relative), out),
+        Err(e) => create.ensures((root, "processes"), Err(e))
+            || (create.ensures((root, "processes"), Ok(())) && open.ensures((root, relative), out)),
+    },
+{
+    create(root, "processes")?;
+    open(root, relative)
+}
+
 /// Retention and forwarding are independent. Always attempt the second even
 /// when the first fails so an auxiliary error cannot stop the original reader.
 pub fn write_streams<T, U, E, A, B>(file: &mut Option<T>, sink: &mut Option<U>, retain: A, forward: B)
@@ -265,15 +284,20 @@ struct StreamWriter<W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<W: Write> StreamWriter<W> {
-    // verus-boundary 6703b6daa5a7ef30ed041b01f774fe6fce84152683f78c0966f66293c42bf82a Implement native stream capture and retain writer failures.
+    // verus-boundary 35ad4b7d93c1374996ae0b7e7c951117d81087a9576e169256e18fc527389a1e Implement native stream capture and retain writer failures.
     fn new(output: &Path, relative: String, forward: W) -> Self {
         let mut failures = Vec::new();
-        let file = match fs::create_dir_all(output.join("processes")).and_then(|()| {
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(output.join(&relative))
-        }) {
+        let file = match open_retention(
+            output,
+            &relative,
+            |output, parent| fs::create_dir_all(output.join(parent)),
+            |output, relative| {
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(output.join(relative))
+            },
+        ) {
             Ok(file) => Some(file),
             Err(error) => {
                 failures.push(format!("retention: {error}"));

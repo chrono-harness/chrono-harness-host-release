@@ -97,6 +97,32 @@ pub(crate) struct FileIdentity {
     pub mtime_nsec: i64,
 }
 
+/// The second metadata observation belongs to the opened file after its bounded read.
+pub(crate) fn read_observed<F: Copy, B, R, M>(input: F, limit: u64, read: R, observe: M)
+    -> (out: Result<(B, FileIdentity), String>)
+    where R: FnOnce(F, u64) -> Result<B, String>,
+        M: FnOnce(F) -> Result<FileIdentity, String>,
+    requires
+        read.requires((input, limit)),
+        forall|bytes: B| #[trigger] read.ensures((input, limit), Ok(bytes))
+            ==> observe.requires((input,)),
+    ensures match out {
+        Ok((bytes, actual)) => read.ensures((input, limit), Ok(bytes))
+            && observe.ensures((input,), Ok(actual)),
+        Err(e) => read.ensures((input, limit), Err(e))
+            || exists|bytes: B| #[trigger] read.ensures((input, limit), Ok(bytes))
+                && observe.ensures((input,), Err(e)),
+    },
+{
+    let readback = read(input, limit);
+    assert(read.ensures((input, limit), readback));
+    let bytes = readback?;
+    assert(read.ensures((input, limit), Ok(bytes)));
+    let actual = observe(input);
+    assert(observe.ensures((input,), actual));
+    Ok((bytes, actual?))
+}
+
 /// The caller has reserved the observed file size and supplies the actual write and flush.
 pub(crate) fn publish_observed<'a, E, F>(
     before: FileIdentity,
@@ -282,7 +308,7 @@ struct Collector<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Collector<'_> {
-    // verus-boundary 08f803eaf092e74878b85a6256c037ef3f262c06a945bae44e6c1b518f0155b3 Read native file metadata and stream the reserved bytes through publish_observed.
+    // verus-boundary 07a2ea6d47ef3f29e86f621f889ca71d3ad25a6aed1399d46b411a5279b2afed Read native file metadata and stream the reserved bytes through publish_observed.
     fn file(&mut self, root: &Path, file: &Path, destination: &str) -> Value {
         let relative = match file.strip_prefix(root).ok().and_then(Path::to_str) {
             Some(relative) => relative,
@@ -305,16 +331,26 @@ impl Collector<'_> {
                 return Ok(());
             };
             let remaining = BOUND - self.used;
-            let mut input = File::open(file).map_err(|e| e.to_string())?;
-            let mut raw = Vec::new();
-            (&mut input)
-                .take(remaining + 1)
-                .read_to_end(&mut raw)
-                .map_err(|e| e.to_string())?;
-            let after = input.metadata().map_err(|e| e.to_string())?;
+            let input = File::open(file).map_err(|e| e.to_string())?;
+            let (raw, after) = read_observed(
+                &input,
+                remaining + 1,
+                |file, limit| {
+                    let mut raw = Vec::new();
+                    file.take(limit)
+                        .read_to_end(&mut raw)
+                        .map_err(|e| e.to_string())?;
+                    Ok(raw)
+                },
+                |file| {
+                    file.metadata()
+                        .map(|metadata| FileIdentity::from(&metadata))
+                        .map_err(|e| e.to_string())
+                },
+            )?;
             let copied = publish_observed(
                 FileIdentity::from(&metadata),
-                FileIdentity::from(&after),
+                after,
                 &raw,
                 &mut self.used,
                 total,

@@ -5,6 +5,29 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub(crate) fn source_environment() -> (keys: [&'static str; 3])
+    ensures keys[0]@ == "PATH"@, keys[1]@ == "HOME"@, keys[2]@ == "XDG_CONFIG_HOME"@,
+{
+    ["PATH", "HOME", "XDG_CONFIG_HOME"]
+}
+
+pub(crate) fn source_git<D, C, E, Direct, Wrapped>(descriptors: Option<D>, direct: Direct, wrapped: Wrapped)
+    -> (out: Result<C, E>)
+    where Direct: FnOnce() -> Result<C, E>, Wrapped: FnOnce(D) -> Result<C, E>,
+    requires
+        descriptors.is_none() ==> direct.requires(()),
+        descriptors.is_some() ==> wrapped.requires((descriptors.unwrap(),)),
+    ensures match descriptors {
+        None => direct.ensures((), out),
+        Some(fds) => wrapped.ensures((fds,), out),
+    },
+{
+    match descriptors {
+        Some(fds) => wrapped(fds),
+        None => direct(),
+    }
+}
+
 /// rev-parse must return the requested tree, followed by exactly one LF.
 pub fn tree_line(expected: &[u8], line: &[u8]) -> (same: bool)
     ensures same == (line.len() == expected.len() + 1 && line@[expected.len() as int] == 10
@@ -103,25 +126,29 @@ impl<'a> Committed<'a> {
         bind_tree(source, tree.as_bytes(), &line).map_err(str::to_owned)
     }
 
-    // verus-boundary 2eea034dfcfa58ee52995dbe5165a265a4986b8e538e3ec3644b3ee4d8586aa6 Execute Git with the pinned environment and capture its output.
+    // verus-boundary 0ae5816285f5e754e861c9fbc91e2dc1dc7a4e3a94bec5d8ed8651fc8e816ec4 Execute Git with the pinned environment and capture its output.
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let mut git = if let Some(descriptors) = std::env::var_os(crate::observed::DESCRIPTORS) {
-            let search = self.env.get(OsStr::new("PATH")).and_then(|v| v.to_str());
-            let owner = crate::files::resolve_program(self.root, "chrono-harness", search)?;
-            let mut command = Command::new(owner);
-            command.arg("exec-with-descriptors-v1").arg(&self.git);
-            command
-                .env_clear()
-                .env(crate::observed::DESCRIPTORS, descriptors);
-            command
-        } else {
-            let mut command = Command::new(&self.git);
-            command.env_clear();
-            command
-        };
+        let mut git = source_git(
+            std::env::var_os(crate::observed::DESCRIPTORS),
+            || {
+                let mut command = Command::new(&self.git);
+                command.env_clear();
+                Ok(command)
+            },
+            |descriptors| -> Result<Command, String> {
+                let search = self.env.get(OsStr::new("PATH")).and_then(|v| v.to_str());
+                let owner = crate::files::resolve_program(self.root, "chrono-harness", search)?;
+                let mut command = Command::new(owner);
+                command.arg("exec-with-descriptors-v1").arg(&self.git);
+                command
+                    .env_clear()
+                    .env(crate::observed::DESCRIPTORS, descriptors);
+                Ok(command)
+            },
+        )?;
         git.current_dir(self.root)
             .envs(
-                ["PATH", "HOME", "XDG_CONFIG_HOME"]
+                source_environment()
                     .into_iter()
                     .filter_map(|key| self.env.get(OsStr::new(key)).map(|value| (key, value))),
             )
@@ -132,14 +159,16 @@ impl<'a> Committed<'a> {
             ])
             .args(args);
         let result = git.output().map_err(|e| e.to_string())?;
-        if !result.status.success() {
-            return Err(format!(
-                "release source Git failed ({}): {}",
-                result.status,
-                String::from_utf8_lossy(&result.stderr)
-            ));
-        }
-        Ok(result.stdout)
+        crate::delivery::command_output(
+            Ok((result.status.code().unwrap_or(-1), result.stdout)),
+            |_| {
+                format!(
+                    "release source Git failed ({}): {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr)
+                )
+            },
+        )
     }
 
     // verus-boundary e49e5c22d1f64c456d09c18da711dc8496cd56e0eabfeced7cdce98058cd2fe0 Bind the Git handle to a commit checked by valid_release_oid.
