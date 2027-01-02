@@ -15117,6 +15117,395 @@ fn copier_failure_reports_the_python_class_and_reason_before_any_write() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn component_cli_preserves_the_publisher_streams_and_first_rejected_response() {
+    const REPO: &str = "owner/tool";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const TAG: &str = "v1.2.3";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    let replay = |calls: &[Value], args: &[&str], input: &[u8]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = cli(root, "publish-component-action", args, input);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        out
+    };
+    let copier = [
+        "--copier-cli",
+        "pin.py",
+        "80",
+        "--repository",
+        REPO,
+        "--source-sha",
+        SHA,
+        "--tag",
+        TAG,
+    ];
+    let path = |tail: &str| format!("repos/{REPO}/{tail}");
+    let read = |tail: &str, stdout: Value| json!({"program":"gh","args":["api",path(tail)],"stdout":stdout.to_string()});
+    let tag = read(
+        "git/ref/tags/v1.2.3",
+        json!({"object":{"sha":SHA,"type":"commit"}}),
+    );
+    let required_absent = json!({"program":"gh","args":["api",path("git/ref/tags/v1.2.3")],"stdout":"","stderr":"gh: Not Found (HTTP 404)\n","exit":1});
+    let out = replay(&[required_absent], &copier, b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"RuntimeError: GitHub rejected repos/owner/tool/git/ref/tags/v1.2.3: gh: Not Found (HTTP 404)\n");
+    let contents = format!(".chrono-harness/release.json?ref={SHA}");
+    let plan = |content: Value| read(&format!("contents/{contents}"), content);
+    let encoded = encode_content(br#"{"kind":"binary","binary":"chrono-tool"}"#);
+    for (document, message) in [
+        (json!({"other":encoded}), "KeyError: 'content'"),
+        (
+            json!({"content":7,"other":encoded}),
+            "TypeError: content must be a string",
+        ),
+        (
+            json!({"content":"äTQ=="}),
+            "ValueError: string argument should contain only ASCII characters",
+        ),
+        (
+            json!({"content":"TQ="}),
+            "binascii.Error: Incorrect padding",
+        ),
+        (
+            json!({"content":"TQ!!=\n=garbage","other":encoded}),
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+        ),
+    ] {
+        let out = replay(&[tag.clone(), plan(document)], &copier, b"");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{message}\n")
+        );
+    }
+    let invalid_utf8 = json!({"program":"gh","args":["api",path("git/ref/tags/v1.2.3")],"stdout_bytes":[123,226,152],"stderr":"later response","exit":8});
+    let out = replay(&[invalid_utf8], &copier, b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 1-2: unexpected end of data\n");
+    let invalid_json = json!({"program":"gh","args":["api",path("git/ref/tags/v1.2.3")],"stdout":"[\n\"é\",!]","stderr":""});
+    let out = replay(&[invalid_json], &copier, b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"json.decoder.JSONDecodeError: Expecting value: line 2 column 5 (char 6)\n"
+    );
+
+    let asset = |suffix: &str, digit: &str| {
+        let name = format!("chrono-tool-{suffix}");
+        json!({"name":name,"state":"uploaded","browser_download_url":format!("https://github.com/{REPO}/releases/download/{TAG}/{name}"),"digest":format!("sha256:{}",digit.repeat(64))})
+    };
+    let release = json!({"tag_name":TAG,"draft":false,"prerelease":false,"published_at":"2026-12-11T00:00:00Z","html_url":"https://github.com/owner/tool/releases/tag/v1.2.3","assets":[asset("linux-aarch64","e"),asset("macos-aarch64","d"),asset("linux-x86_64","c")]});
+    let publish_plan = plan(json!({"content":encoded}));
+    let mut wrong_release = release.clone();
+    wrong_release["prerelease"] = json!(true);
+    wrong_release.as_object_mut().unwrap().remove("html_url");
+    let mut wrong_url = release.clone();
+    wrong_url["html_url"] = json!("https://github.com/owner/other/releases/tag/v1.2.3");
+    for rejected in [wrong_release, wrong_url] {
+        let out = replay(
+            &[
+                tag.clone(),
+                publish_plan.clone(),
+                read("releases/tags/v1.2.3", rejected),
+            ],
+            &copier,
+            b"",
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            b"ValueError: expected the public stable release from the component repository\n"
+        );
+    }
+    let mut companion_release = release.clone();
+    for (suffix, digit) in [("linux-x86_64", "f"), ("macos-aarch64", "a")] {
+        let mut row = asset(suffix, digit);
+        for field in ["name", "browser_download_url"] {
+            row[field] = json!(
+                row[field]
+                    .as_str()
+                    .unwrap()
+                    .replace("chrono-tool", "chrono-other")
+            );
+        }
+        companion_release["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(row);
+    }
+    let release = read("releases/tags/v1.2.3", release);
+    let missing_action = replay(
+        &[tag.clone(), publish_plan.clone(), release.clone()],
+        &copier,
+        b"",
+    );
+    assert_eq!(missing_action.status.code(), Some(1));
+    assert!(missing_action.stdout.is_empty());
+    assert_eq!(
+        missing_action.stderr,
+        b"FileNotFoundError: [Errno 2] No such file or directory: 'setup-component.yml'\n"
+    );
+    fs::write(
+        root.join("setup-component.yml"),
+        b"uses COMPONENT_NAME\r\n# kept\r",
+    )
+    .unwrap();
+    let absent = json!({"program":"gh","args":["api",path("git/ref/heads/component-actions/stable")],"stdout":"","stderr":"gh: Not Found (HTTP 404)\n","exit":1});
+    let post = |tail: &str, body: Value, stdout: Value| json!({"program":"gh","args":["api",path(tail),"--method","POST","--input","-"],"input":body,"stdout":stdout.to_string()});
+    let mise = format!(
+        concat!(
+            "[tools.\"http:chrono-tool\"]\nversion = \"1.2.3\"\nbin = \"chrono-tool\"\n",
+            "[tools.\"http:chrono-tool\".platforms]\n",
+            "linux-x64 = {{ url = \"https://github.com/owner/tool/releases/download/v1.2.3/chrono-tool-linux-x86_64\", checksum = \"sha256:{}\" }}\n",
+            "macos-arm64 = {{ url = \"https://github.com/owner/tool/releases/download/v1.2.3/chrono-tool-macos-aarch64\", checksum = \"sha256:{}\" }}\n",
+            "linux-arm64 = {{ url = \"https://github.com/owner/tool/releases/download/v1.2.3/chrono-tool-linux-aarch64\", checksum = \"sha256:{}\" }}\n",
+        ),
+        "c".repeat(64),
+        "d".repeat(64),
+        "e".repeat(64),
+    );
+    let tree = json!({"tree":[
+        {"path":"mise.toml","mode":"100644","type":"blob","content":mise},
+        {"path":"action.yml","mode":"100644","type":"blob","content":"uses chrono-tool\n# kept\n"},
+    ]});
+    let calls = [
+        tag.clone(),
+        publish_plan,
+        release,
+        absent,
+        post("git/trees", tree, json!({"sha":TREE,"id":"wrong tree"})),
+        post(
+            "git/commits",
+            json!({"message":"Pin chrono-tool v1.2.3","tree":TREE,"parents":[]}),
+            json!({"sha":COMMIT,"id":"wrong commit"}),
+        ),
+        post(
+            "git/refs",
+            json!({"ref":"refs/heads/component-actions/stable","sha":COMMIT}),
+            json!({}),
+        ),
+    ];
+    let out = replay(
+        &calls,
+        &copier,
+        b"never pass this caller stdin to GET or POST",
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
+    assert!(out.stderr.is_empty());
+    let mut partial_calls = calls.clone();
+    partial_calls[2] = read("releases/tags/v1.2.3", companion_release);
+    let first_tool = mise
+        .lines()
+        .filter(|line| !line.starts_with("linux-arm64"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let second_tool = format!(
+        concat!(
+            "[tools.\"http:chrono-other\"]\nversion = \"1.2.3\"\nbin = \"chrono-other\"\n",
+            "[tools.\"http:chrono-other\".platforms]\n",
+            "linux-x64 = {{ url = \"https://github.com/owner/tool/releases/download/v1.2.3/chrono-other-linux-x86_64\", checksum = \"sha256:{}\" }}\n",
+            "macos-arm64 = {{ url = \"https://github.com/owner/tool/releases/download/v1.2.3/chrono-other-macos-aarch64\", checksum = \"sha256:{}\" }}\n",
+        ),
+        "f".repeat(64),
+        "a".repeat(64),
+    );
+    partial_calls[4]["input"]["tree"][0]["content"] =
+        json!(format!("{first_tool}\n\n{second_tool}"));
+    let companion = [copier.as_slice(), &["--companion", "chrono-other"]].concat();
+    let out = replay(&partial_calls, &companion, b"");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
+    assert!(out.stderr.is_empty());
+    let parent = "dddddddddddddddddddddddddddddddddddddddd";
+    let prior_recipe = mise.replace("1.2.3", "1.2.2");
+    let mut update = calls[..3].to_vec();
+    update.push(read(
+        "git/ref/heads/component-actions/stable",
+        json!({"object":{"sha":parent}}),
+    ));
+    update.push(read(
+        &format!("contents/mise.toml?ref={parent}"),
+        json!({"content":encode_content(prior_recipe.as_bytes())}),
+    ));
+    update.push(calls[4].clone());
+    let mut commit = calls[5].clone();
+    commit["input"]["parents"] = json!([parent]);
+    update.push(commit);
+    update.push(json!({"program":"gh","args":["api","--method","PATCH",path("git/refs/heads/component-actions/stable"),"-f",format!("sha={COMMIT}"),"-F","force=false"],"raw_stdin":"original patch stdin","stdout":"suppressed patch output\n","stderr":"original patch diagnostic\n"}));
+    let out = replay(&update, &copier, b"original patch stdin");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
+    assert_eq!(out.stderr, b"original patch diagnostic\n");
+    update.last_mut().unwrap()["exit"] = json!(7);
+    let out = replay(&update, &copier, b"original patch stdin");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "original patch diagnostic\nsubprocess.CalledProcessError: Command '['gh', 'api', '--method', 'PATCH', 'repos/owner/tool/git/refs/heads/component-actions/stable', '-f', 'sha={COMMIT}', '-F', 'force=false']' returned non-zero exit status 7.\n"
+        )
+    );
+    for (reply, error) in [
+        (json!({"id":TREE}), "KeyError: 'sha'"),
+        (
+            json!({"sha":2,"id":TREE}),
+            "TypeError: sha must be a string",
+        ),
+    ] {
+        let mut broken = calls[..5].to_vec();
+        broken[4]["stdout"] = json!(reply.to_string());
+        let out = replay(&broken, &copier, b"");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("{error}\n").as_bytes());
+    }
+    let absent_native = json!({"program":"gh","args":["api","--method","GET",path("git/ref/heads/component-actions/stable")],"stdout":"{\"status\":\"404\",\"message\":\"Not Found\"}","exit":1});
+    let native_tag = json!({"program":"gh","args":["api","--method","GET",path("git/ref/tags/v1.2.3")],"stdout":tag["stdout"]});
+    let old = "f".repeat(40);
+    let mut vars = [
+        ("GITHUB_REPOSITORY", REPO),
+        ("TAG", TAG),
+        ("GITHUB_EVENT_NAME", "push"),
+        ("GITHUB_SHA", old.as_str()),
+        ("BINARY", "chrono-tool"),
+    ];
+    let run_workflow = |args: &[&str], vars: &[(&str, &str)], calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(root, "publish-component-action", args, b"", vars);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        out
+    };
+    let workflow = ["--workflow", "setup-component.yml", "--refresh-on-dispatch"];
+    let out = run_workflow(
+        &["--workflow", "setup-component.yml", "--misspelled"],
+        &vars,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"expected --workflow ACTION_TEMPLATE [--refresh-on-dispatch]\n"
+    );
+    let out = run_workflow(&workflow, &vars, &[native_tag.clone()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"release tag differs from the push source\n");
+    vars[3].1 = SHA;
+    let mut native_calls = vec![native_tag.clone(), native_tag];
+    let mut release = calls[2].clone();
+    release["args"] = json!(["api", "--method", "GET", path("releases/tags/v1.2.3")]);
+    native_calls.extend([release, absent_native]);
+    for (index, tail) in ["git/trees", "git/commits", "git/refs"].iter().enumerate() {
+        let mut call = calls[4 + index].clone();
+        call["args"] = json!(["api", "--method", "POST", path(tail), "--input", "<input>"]);
+        native_calls.push(call);
+    }
+    let out = run_workflow(&workflow, &vars, &native_calls);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
+    assert!(out.stderr.is_empty());
+    let explicit = [
+        "--repository",
+        REPO,
+        "--source-sha",
+        SHA,
+        "--tag",
+        TAG,
+        "--binary",
+        "chrono-tool",
+        "--action-template",
+        "setup-component.yml",
+    ];
+    let out = replay(&native_calls[1..], &explicit, b"");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
+    assert!(out.stderr.is_empty());
+    for (args, diagnostic) in [
+        (
+            &["--repository", REPO, "--repository"][..],
+            "expected value for --repository",
+        ),
+        (
+            &["--repository", REPO, "--repository", "other/repo"][..],
+            "duplicate option: --repository",
+        ),
+        (
+            &["--refresh-action", "--refresh-action"][..],
+            "unexpected component publisher argument: --refresh-action",
+        ),
+        (
+            &["--source-sha", SHA, "--tag", TAG][..],
+            "missing --repository",
+        ),
+    ] {
+        let out = replay(&[], args, b"");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("{diagnostic}\n").as_bytes());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_copier_help_and_usage_keep_the_narrow_cli_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(root.join("mock.json"), "[]").unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let help = cli(
+        root,
+        "publish-component-action",
+        &["--copier-cli", "bin/pin.py", "27", "--help"],
+        b"",
+    );
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stderr.is_empty());
+    let usage = concat!(
+        "usage: pin.py [-h]\n",
+        "              --repository REPOSITORY\n",
+        "              --source-sha SOURCE_SHA\n",
+        "              --tag TAG\n",
+        "              [--binary BINARY]\n",
+        "              [--companion COMPANION]\n",
+        "              [--refresh-action]",
+    );
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.starts_with(&format!("{usage}\n\nPublish a fixed mise\nrecipe in the component's\nown repository.\n\noptions:\n")), "{text}");
+    let failure = cli(
+        root,
+        "publish-component-action",
+        &["--copier-cli", "bin/pin.py", "27", "--help=a'\"\\\n"],
+        b"",
+    );
+    assert_eq!(failure.status.code(), Some(2));
+    assert!(failure.stdout.is_empty());
+    assert_eq!(failure.stderr, format!("{usage}\npin.py: error: argument -h/--help: ignored explicit argument 'a\\'\"\\\\\\n'\n").as_bytes());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"0");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn copier_publisher_accepts_the_existing_recovery_command() {
     use chrono_host_release::verified_recipe::component_cli::host::parse;
     use std::path::Path;

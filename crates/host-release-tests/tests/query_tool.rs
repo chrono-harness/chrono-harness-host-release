@@ -39,7 +39,6 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     use std::path::Path;
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
-    assert!(input.is_empty());
     let program = env::current_exe().unwrap();
     let program = program.file_name().unwrap().to_str().unwrap();
     assert!(matches!(program, "git" | "gh" | "sha256sum"));
@@ -62,20 +61,38 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     };
     let body = match args.as_mut_slice() {
         [.., flag, path] if program == "gh" && flag == "--input" => {
-            let bytes = fs::read(&path).unwrap();
-            *path = "<input>".to_owned();
+            let bytes = if path == "-" {
+                std::mem::take(&mut input)
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                *path = "<input>".to_owned();
+                bytes
+            };
             Some(serde_json::from_slice::<Value>(&bytes).unwrap())
         }
         _ => None,
     };
     let reply = next_call(calls, program, &args);
+    if let Some(expected) = reply["raw_stdin"].as_str() {
+        assert_eq!(input, expected.as_bytes());
+    } else {
+        assert!(input.is_empty());
+    }
     if let Some(body) = body {
         assert_eq!(body, reply["input"]);
     }
     if let Some(boundary) = reply["shallow"].as_str() {
         fs::write(directory.unwrap().join("shallow"), boundary).unwrap();
     }
-    print!("{}", reply["stdout"].as_str().unwrap());
+    if let Some(bytes) = reply["stdout_bytes"].as_array() {
+        let bytes = bytes
+            .iter()
+            .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        std::io::stdout().write_all(&bytes).unwrap();
+    } else {
+        print!("{}", reply["stdout"].as_str().unwrap());
+    }
     eprint!("{}", reply["stderr"].as_str().unwrap_or_default());
     if reply["abort"] == true {
         assert!(reply["exit"].is_null());

@@ -64,6 +64,237 @@ pub fn workflow_source(push: bool, same_revision: bool) -> (accepted: bool)
     ensures accepted == (!push || same_revision),
 { !push || same_revision }
 
+pub(crate) fn workflow_arguments(args: &[String]) -> (out: Option<(&String, bool)>)
+    ensures match out {
+        Some((path, refresh)) => (args.len() == 2 || args.len() == 3 && args@[2]@ == "--refresh-on-dispatch"@)
+            && path@ == args@[1]@ && refresh == (args.len() == 3),
+        None => !(args.len() == 2 || args.len() == 3 && args@[2]@ == "--refresh-on-dispatch"@),
+    },
+{
+    if args.len() == 2 { Some((&args[1], false)) }
+    else if args.len() == 3 && super::same_text(args[2].as_str(), "--refresh-on-dispatch") {
+        Some((&args[1], true))
+    } else { None }
+}
+
+pub(crate) enum PinOption { Refresh, Field(usize), Unexpected }
+
+pub(crate) fn pin_option(name: &str, refreshed: bool) -> (out: PinOption)
+    ensures
+        (out is Refresh) == (name@ == "--refresh-action"@ && !refreshed),
+        (out matches PinOption::Field(index) && index == 0) == (name@ == "--repository"@),
+        (out matches PinOption::Field(index) && index == 1) == (name@ == "--source-sha"@),
+        (out matches PinOption::Field(index) && index == 2) == (name@ == "--tag"@),
+        (out matches PinOption::Field(index) && index == 3) == (name@ == "--binary"@),
+        (out matches PinOption::Field(index) && index == 4) == (name@ == "--companion"@),
+        (out matches PinOption::Field(index) && index == 5) == (name@ == "--action-template"@),
+        out matches PinOption::Field(index) ==> index < 6,
+{
+    use super::same_text;
+    if !refreshed && same_text(name, "--refresh-action") { PinOption::Refresh }
+    else if same_text(name, "--repository") { PinOption::Field(0) }
+    else if same_text(name, "--source-sha") { PinOption::Field(1) }
+    else if same_text(name, "--tag") { PinOption::Field(2) }
+    else if same_text(name, "--binary") { PinOption::Field(3) }
+    else if same_text(name, "--companion") { PinOption::Field(4) }
+    else if same_text(name, "--action-template") { PinOption::Field(5) }
+    else { PinOption::Unexpected }
+}
+
+pub(crate) enum PinValueError { Missing, Duplicate }
+
+pub(crate) fn pin_value<T>(next: Option<T>, duplicate: bool) -> (out: Result<T, PinValueError>)
+    ensures match next {
+        None => out == Err(PinValueError::Missing),
+        Some(value) => if duplicate { out == Err(PinValueError::Duplicate) } else { out == Ok(value) },
+    },
+{
+    let Some(value) = next else { return Err(PinValueError::Missing); };
+    if duplicate { Err(PinValueError::Duplicate) } else { Ok(value) }
+}
+
+pub(crate) fn required_response<T, E, F>(response: Result<Option<T>, E>, missing: F)
+    -> (out: Result<T, E>)
+    where F: FnOnce() -> E,
+    requires response matches Ok(None) ==> missing.requires(()),
+    ensures match response {
+        Err(error) => out == Err(error),
+        Ok(Some(value)) => out == Ok(value),
+        Ok(None) => out matches Err(error) && missing.ensures((), error),
+    },
+{
+    match response {
+        Err(error) => Err(error),
+        Ok(None) => Err(missing()),
+        Ok(Some(value)) => Ok(value),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TextFieldError { Missing, WrongType }
+
+pub(crate) fn text_field<'a, T, F>(field: Option<&'a T>, text: F)
+    -> (out: Result<&'a str, TextFieldError>)
+    where F: FnOnce(&'a T) -> Option<&'a str>,
+    requires field matches Some(value) ==> text.requires((value,)),
+    ensures match field {
+        None => out == Err(TextFieldError::Missing),
+        Some(value) => match out {
+            Ok(s) => text.ensures((value,), Some(s)),
+            Err(error) => error == TextFieldError::WrongType && text.ensures((value,), None),
+        },
+    },
+{
+    let Some(value) = field else { return Err(TextFieldError::Missing); };
+    match text(value) {
+        Some(s) => Ok(s),
+        None => Err(TextFieldError::WrongType),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContentsError { NonAscii, ExtraDigit(usize), Padding }
+
+pub(crate) open spec fn alphabet_byte(b: u8) -> bool {
+    (65 <= b <= 90) || (97 <= b <= 122) || (48 <= b <= 57) || b == 43 || b == 47
+}
+
+pub(crate) open spec fn compact(s: Seq<u8>, n: nat) -> (Seq<u8>, nat, bool)
+    decreases n,
+{
+    if n == 0 { (Seq::empty(), 0, false) } else {
+        let (digits, padding, done) = compact(s, (n - 1) as nat);
+        let b = s[n - 1];
+        if done { (digits, padding, true) }
+        else if alphabet_byte(b) { (digits.push(b), 0, false) }
+        else if b == 61 && digits.len() % 4 >= 2 {
+            (digits, padding + 1, digits.len() % 4 + padding + 1 == 4)
+        } else { (digits, padding, false) }
+    }
+}
+
+/// Preserve permissive GitHub contents decoding before handing bytes to base64.
+pub(crate) fn contents_digits(bytes: &[u8]) -> (out: Result<Vec<u8>, ContentsError>)
+    ensures {
+        let (digits, padding, _) = compact(bytes@, bytes.len() as nat);
+        if exists|i:int| 0 <= i < bytes.len() && #[trigger] bytes@[i] >= 128 {
+            out == Err(ContentsError::NonAscii)
+        } else if digits.len() % 4 == 1 {
+            out == Err(ContentsError::ExtraDigit(digits.len() as usize))
+        } else if digits.len() % 4 > 1 && digits.len() % 4 + padding < 4 {
+            out == Err(ContentsError::Padding)
+        } else {
+            out matches Ok(value) && value@ == digits
+        }
+    },
+{
+    let mut pos = 0;
+    while pos < bytes.len()
+        invariant pos <= bytes.len(),
+            forall|i:int| 0 <= i < pos ==> #[trigger] bytes@[i] < 128,
+        decreases bytes.len() - pos,
+    {
+        if bytes[pos] >= 128 { return Err(ContentsError::NonAscii); }
+        pos += 1;
+    }
+    let mut digits = Vec::new();
+    let mut padding = 0usize;
+    let mut done = false;
+    let mut pos = 0;
+    while pos < bytes.len()
+        invariant pos <= bytes.len(), padding <= 2,
+            digits.len() <= pos,
+            !done && digits.len() % 4 >= 2 ==> digits.len() % 4 + padding < 4,
+            compact(bytes@, pos as nat) == (digits@, padding as nat, done),
+            forall|i:int| 0 <= i < bytes.len() ==> #[trigger] bytes@[i] < 128,
+        decreases bytes.len() - pos,
+    {
+        let b = bytes[pos];
+        let ghost before = compact(bytes@, pos as nat);
+        if !done {
+            if (65 <= b && b <= 90) || (97 <= b && b <= 122)
+                || (48 <= b && b <= 57) || b == 43 || b == 47 {
+                padding = 0;
+                digits.push(b);
+            } else if b == 61 && digits.len() % 4 >= 2 {
+                padding += 1;
+                done = digits.len() % 4 + padding == 4;
+            }
+        }
+        pos += 1;
+        assert(compact(bytes@, pos as nat) == (digits@, padding as nat, done)) by {
+            reveal_with_fuel(compact, 2);
+        }
+    }
+    let remainder = digits.len() % 4;
+    if remainder == 1 { Err(ContentsError::ExtraDigit(digits.len())) }
+    else if remainder > 1 && remainder + padding < 4 { Err(ContentsError::Padding) }
+    else { Ok(digits) }
+}
+
+/// Only an admitted public tag may reach the install resolver.
+pub(crate) fn public_pin<E, F>(stable: Result<bool, E>, read_url: F, rejected: E)
+    -> (out: Result<(), E>)
+    where F: FnOnce() -> Result<bool, E>,
+    requires stable matches Ok(true) ==> read_url.requires(()),
+    ensures match stable {
+        Err(error) => out == Err(error),
+        Ok(false) => out == Err(rejected),
+        Ok(true) => match out {
+            Ok(()) => read_url.ensures((), Ok(true)),
+            Err(error) => read_url.ensures((), Err(error))
+                || (error == rejected && read_url.ensures((), Ok(false))),
+        },
+    },
+    (stable == Ok(true) && read_url.ensures((), Ok(true))
+        && !read_url.ensures((), Ok(false))
+        && (forall|error:E| !#[trigger] read_url.ensures((), Err(error)))) ==> out == Ok(()),
+{
+    if !stable? || !read_url()? { Err(rejected) } else { Ok(()) }
+}
+
+pub(crate) fn platform_rows<T, E, F>(get: F) -> (out: Result<[Option<T>; 3], E>)
+    where F: Fn(usize) -> Result<Option<T>, E>,
+    requires forall|i:usize| i < 3 ==> get.requires((i,)),
+    ensures match out {
+        Ok(rows) => get.ensures((0usize,), Ok(rows[0]))
+            && get.ensures((1usize,), Ok(rows[1])) && get.ensures((2usize,), Ok(rows[2])),
+        Err(error) => get.ensures((0usize,), Err(error))
+            || exists|a:Option<T>| get.ensures((0usize,), Ok(a)) && (
+                get.ensures((1usize,), Err(error))
+                || exists|b:Option<T>| get.ensures((1usize,), Ok(b))
+                    && get.ensures((2usize,), Err(error))
+            ),
+    },
+{
+    let linux = get(0)?;
+    let macos = get(1)?;
+    let arm = get(2)?;
+    Ok([linux, macos, arm])
+}
+
+pub(crate) fn all_linux_arm<'a, F>(names: &[&'a str], present: F) -> (out: bool)
+    where F: Fn(&'a str) -> bool,
+    requires forall|i:int| 0 <= i < names.len() ==> present.requires((#[trigger] names@[i],)),
+    ensures if out {
+        forall|i:int| 0 <= i < names.len() ==> #[trigger] present.ensures((names@[i],), true)
+    } else {
+        exists|i:int| 0 <= i < names.len() && #[trigger] present.ensures((names@[i],), false)
+    },
+{
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(),
+            forall|j:int| 0 <= j < names.len() ==> present.requires((#[trigger] names@[j],)),
+            forall|j:int| 0 <= j < i ==> #[trigger] present.ensures((names@[j],), true),
+        decreases names.len() - i,
+    {
+        if !present(names[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Update { Retain, ChangedComponentSet, CompareAction, Publish }
 
@@ -176,7 +407,9 @@ pub(crate) fn install_commit<C, P, T, E, A, B>(tree: Result<(C, T), E>,
 
 #[cfg(not(verus_keep_ghost))]
 pub mod host {
-    use super::{PlatformStatus, Update, platform_status, select_update};
+    use super::{
+        ContentsError, PlatformStatus, TextFieldError, Update, platform_status, select_update,
+    };
     use crate::publication::{Commands, api, peel_tag, read_api};
     use crate::verified_recipe::component_cli::host::{Failure, json_input, utf8};
     use crate::verified_recipe::{delivery, version_order};
@@ -214,15 +447,16 @@ pub mod host {
             optional: bool,
         ) -> Result<Option<Value>, Failure>;
 
-        // verus-boundary defe27125590dce2ff850d53246e5d92a9a848f40d8fb0e4f2b3423f3edbbeba Extract a required pin field from the decoded request.
+        // verus-boundary 605ce23397bb4963e7b7e81301e6ebe2ced6e76fb178ac370829ece7051a445a Extract a required pin field from the decoded request.
         fn required(
             &mut self,
             method: &str,
             endpoint: String,
             body: Option<Value>,
         ) -> Result<Value, Failure> {
-            self.request(method, endpoint, body, false)?
-                .ok_or_else(|| Failure::runtime("missing GitHub result"))
+            super::required_response(self.request(method, endpoint, body, false), || {
+                Failure::runtime("missing GitHub result")
+            })
         }
     }
 
@@ -245,11 +479,14 @@ pub mod host {
         row.get(key).ok_or_else(|| Failure::key(key))
     }
 
-    // verus-boundary b716884e9a0afb162445cba9560f98a315b18b451e20e2d2dc99f6ee6319e130 Extract a required pin field from the decoded request.
+    // verus-boundary 4fc2acfb22266366f997e5d28e4cfaaef9f0fb1e76b81e5337db45f21c058ad6 Extract a required pin field from the decoded request.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str, Failure> {
-        item(row, key)?
-            .as_str()
-            .ok_or_else(|| Failure::typed("TypeError", format!("{key} must be a string")))
+        super::text_field(row.get(key), Value::as_str).map_err(|reason| match reason {
+            TextFieldError::Missing => Failure::key(key),
+            TextFieldError::WrongType => {
+                Failure::typed("TypeError", format!("{key} must be a string"))
+            }
+        })
     }
 
     // verus-boundary 39b7fc783d60d0965d3d18fbe0197ded29a75a6ee06892192df501153108561d Decode the component version and rendered action reference.
@@ -283,41 +520,19 @@ pub mod host {
         decode(doc).map_err(|err| err.native())
     }
 
-    // verus-boundary 70340923d38cce57da074aa4491e2817e262e9662e44ad0315ff8b5ae103474a Read GitHub contents and decode the source document.
+    // verus-boundary c5892c381df8980ccea6eb5348526e0a4ed37ce6941dba7341fd48e02732a831 Read GitHub contents and decode the source document.
     pub(crate) fn decode(doc: &Value) -> Result<String, Failure> {
         let content = field(doc, "content")?;
-        if !content.is_ascii() {
-            return Err("string argument should contain only ASCII characters".into());
-        }
-        // Non-strict b64decode ignores unrelated ASCII and stops at a complete padded quartet.
-        let mut digits = Vec::new();
-        let mut padding = 0;
-        for byte in content.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') {
-                padding = 0;
-                digits.push(byte);
-            } else if byte == b'=' && digits.len() % 4 >= 2 {
-                padding += 1;
-                if digits.len() % 4 + padding == 4 {
-                    break;
-                }
-            }
-        }
-        let len = digits.len();
-        match len % 4 {
-            1 => {
-                return Err(Failure::typed(
-                    "binascii.Error",
-                    format!(
-                        "Invalid base64-encoded string: number of data characters ({len}) cannot be 1 more than a multiple of 4"
-                    ),
-                ));
-            }
-            2 | 3 if padding + len % 4 < 4 => {
-                return Err(Failure::typed("binascii.Error", "Incorrect padding"));
-            }
-            _ => {}
-        }
+        let digits = super::contents_digits(content.as_bytes()).map_err(|reason| match reason {
+            ContentsError::NonAscii => "string argument should contain only ASCII characters".into(),
+            ContentsError::ExtraDigit(len) => Failure::typed(
+                "binascii.Error",
+                format!(
+                    "Invalid base64-encoded string: number of data characters ({len}) cannot be 1 more than a multiple of 4"
+                ),
+            ),
+            ContentsError::Padding => Failure::typed("binascii.Error", "Incorrect padding"),
+        })?;
         let decoder = GeneralPurpose::new(
             &alphabet::STANDARD,
             NO_PAD.with_decode_allow_trailing_bits(true),
@@ -328,7 +543,7 @@ pub mod host {
         Ok(utf8(&bytes)?.to_owned())
     }
 
-    // verus-boundary 666dbb9cea407b687fc4ee7e26139239ae9bb9c20ff00fb72cca291b1a236e4f Decode the component version and rendered action reference.
+    // verus-boundary e8d71f85d1ba5ad0608ea2d4d2bd1c32241f14c822b15510b56958d09ac65153 Decode the component version and rendered action reference.
     fn resolved(
         repo: &str,
         name: &str,
@@ -336,12 +551,14 @@ pub mod host {
         release: &Value,
         arm: bool,
     ) -> Result<Value, Failure> {
-        if item(release, "prerelease")? != false
-            || item(release, "html_url")?
-                != &format!("https://github.com/{repo}/releases/tag/{tag}")
-        {
-            return Err("expected the public stable release from the component repository".into());
-        }
+        super::public_pin(
+            item(release, "prerelease").map(|value| value == false),
+            || {
+                Ok(item(release, "html_url")?
+                    == &format!("https://github.com/{repo}/releases/tag/{tag}"))
+            },
+            "expected the public stable release from the component repository".into(),
+        )?;
         let select = |linux: &str| {
             let request = json!({"repository":repo,"selector":tag,"assets":{"linux-x64":format!("{name}-{linux}"),"macos-arm64":format!("{name}-macos-aarch64")},"releases":[release]});
             crate::template_run::resolve_install(request.to_string().as_bytes())
@@ -392,21 +609,24 @@ pub mod host {
         Ok(tool)
     }
 
-    // verus-boundary c79633efeb48135bb91832b12b9989d86d94c4fae2f565b2b5a45ec534a4752d Serialize the component pin into its workflow or recipe representation.
+    // verus-boundary 018ba688c60a4c2365c120041dc35bc0de565db40366fa2937c308b405fad77f Serialize the component pin into its workflow or recipe representation.
     fn render(name: &str, tool: &Value) -> Result<String, Failure> {
         let key = format!("tools.\"http:{name}\"");
         let mut out = format!(
             "[{key}]\nversion = \"{}\"\nbin = \"{name}\"\n[{key}.platforms]\n",
             field(tool, "version")?
         );
-        for (platform, _) in PLATFORMS {
-            if let Some(row) = tool["platforms"].get(platform) {
-                out.push_str(&format!(
-                    "{platform} = {{ url = \"{}\", checksum = \"{}\" }}\n",
-                    field(row, "url")?,
-                    field(row, "checksum")?
-                ));
-            }
+        let rows = super::platform_rows(|index| -> Result<_, Failure> {
+            let (platform, _) = PLATFORMS[index];
+            tool["platforms"]
+                .get(platform)
+                .map(|row| Ok((platform, field(row, "url")?, field(row, "checksum")?)))
+                .transpose()
+        })?;
+        for (platform, url, digest) in rows.into_iter().flatten() {
+            out.push_str(&format!(
+                "{platform} = {{ url = \"{url}\", checksum = \"{digest}\" }}\n"
+            ));
         }
         Ok(out)
     }
@@ -492,7 +712,7 @@ pub mod host {
         publish_component(&mut NativeApi(commands), request).map_err(|error| error.native())
     }
 
-    // verus-boundary 12de21cca3ddd2f86f75390e1ccab41fa1e6258a7807d7e6f9b1649fa893880e Bind parsed release rows, template bytes and GitHub requests to component_name, component_commands, component_release, update_recipe and install_commit.
+    // verus-boundary 3b9f70f7e63df1a3944d25c8d30ba3818c2c068dd63c7fb576c56135ce6ab8b3 Bind parsed release rows, template bytes and GitHub requests to component_name, component_commands, component_release, update_recipe and install_commit.
     pub fn publish_component(
         commands: &mut impl ComponentApi,
         request: &Request,
@@ -564,9 +784,9 @@ pub mod host {
             .flatten()
             .map(|row| field(row, "name"))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-        let arm = names
-            .iter()
-            .all(|n| asset_names.contains(format!("{n}-linux-aarch64").as_str()));
+        let arm = super::all_linux_arm(&names, |n| {
+            asset_names.contains(format!("{n}-linux-aarch64").as_str())
+        });
         let mut target = BTreeMap::new();
         let mut rendered = Vec::new();
         for &cmd in &names {
@@ -690,18 +910,11 @@ pub mod host {
         })
     }
 
-    // verus-boundary e6277dc96376499bf19c47cd854a9b69c03d897de8535d8a786606e9b658ea3c Translate the component CLI environment and signed event into the publication request.
+    // verus-boundary 9b9fe09996c0c2e5030d1d297642121ccd60a5b52b614ca1123058e6357811d0 Translate the component CLI environment and signed event into the publication request.
     pub fn run(args: &[String]) -> Result<String, String> {
         if args.first().map(String::as_str) == Some("--workflow") {
-            let (path, refresh) = match args {
-                [_, path] => (path, false),
-                [_, path, option] if option == "--refresh-on-dispatch" => (path, true),
-                _ => {
-                    return Err(
-                        "expected --workflow ACTION_TEMPLATE [--refresh-on-dispatch]".into(),
-                    );
-                }
-            };
+            let (path, refresh) = super::workflow_arguments(args)
+                .ok_or("expected --workflow ACTION_TEMPLATE [--refresh-on-dispatch]")?;
             let mut commands = crate::publication::content::component_commands()?;
             let env = [
                 "GITHUB_REPOSITORY",
@@ -717,45 +930,38 @@ pub mod host {
             let request = workflow_request(&mut commands, &env, PathBuf::from(path), refresh)?;
             return publish(&mut commands, &request);
         }
-        let mut options = BTreeMap::new();
+        let mut options = [None; 6];
         let mut refresh = false;
         let mut tokens = args.iter();
         while let Some(flag) = tokens.next() {
-            if flag == "--refresh-action" && !refresh {
-                refresh = true;
-                continue;
-            }
-            if !matches!(
-                flag.as_str(),
-                "--repository"
-                    | "--source-sha"
-                    | "--tag"
-                    | "--binary"
-                    | "--companion"
-                    | "--action-template"
-            ) {
-                return Err(format!("unexpected component publisher argument: {flag}"));
-            }
-            let value = tokens
-                .next()
-                .ok_or_else(|| format!("expected value for {flag}"))?;
-            if options.insert(flag.as_str(), value.as_str()).is_some() {
-                return Err(format!("duplicate option: {flag}"));
-            }
+            use super::{PinOption, PinValueError};
+            let index = match super::pin_option(flag, refresh) {
+                PinOption::Refresh => {
+                    refresh = true;
+                    continue;
+                }
+                PinOption::Field(index) => index,
+                PinOption::Unexpected => {
+                    return Err(format!("unexpected component publisher argument: {flag}"));
+                }
+            };
+            let value =
+                super::pin_value(tokens.next(), options[index].is_some()).map_err(|reason| {
+                    match reason {
+                        PinValueError::Missing => format!("expected value for {flag}"),
+                        PinValueError::Duplicate => format!("duplicate option: {flag}"),
+                    }
+                })?;
+            options[index] = Some(value);
         }
-        let required = |key| {
-            options
-                .get(key)
-                .copied()
-                .ok_or_else(|| format!("missing {key}"))
-        };
+        let [repository, source, tag, binary, companion, template] = options;
         let request = Request {
-            repository: required("--repository")?.into(),
-            source: required("--source-sha")?.into(),
-            tag: required("--tag")?.into(),
-            binary: options.get("--binary").map(|s| s.to_string()),
-            companion: options.get("--companion").map(|s| s.to_string()),
-            action_template: PathBuf::from(required("--action-template")?),
+            repository: repository.ok_or("missing --repository")?.to_owned(),
+            source: source.ok_or("missing --source-sha")?.to_owned(),
+            tag: tag.ok_or("missing --tag")?.to_owned(),
+            binary: binary.cloned(),
+            companion: companion.cloned(),
+            action_template: PathBuf::from(template.ok_or("missing --action-template")?),
             refresh,
         };
         publish(
