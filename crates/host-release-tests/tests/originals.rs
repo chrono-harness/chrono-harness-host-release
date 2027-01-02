@@ -13822,6 +13822,15 @@ fn template_binary_cli_reads_only_the_selected_environment_prefix() {
     assert!(root.join("runner/dist").is_dir());
     assert_eq!(fs::read(&output).unwrap(), b"prior=value\n");
 
+    let config = root.join(".chrono-harness/release.json");
+    let original = fs::read(&config).unwrap();
+    fs::write(&config, br#"{"build":"build-probe","binary":false}"#).unwrap();
+    let silent = run_cli(&root, "record-template-artifact", &[], b"", &vars);
+    assert_eq!(silent.status.code(), Some(1), "{silent:?}");
+    assert!(silent.stdout.is_empty() && silent.stderr.is_empty());
+    assert_eq!(fs::read(&output).unwrap(), b"prior=value\n");
+    fs::write(config, original).unwrap();
+
     let missing = run_cli(&root, "record-template-artifact", &[], b"", &vars);
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty());
@@ -13892,6 +13901,203 @@ fn template_script_cli_validates_arity_then_keeps_the_first_build_exit() {
         assert_eq!(result.stdout, b"compile\n");
         assert_eq!(result.stderr, stderr.as_bytes());
         assert!(!root.join("output").exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_cargo_entrypoints_keep_operands_streams_and_the_first_failed_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = [
+        "--script",
+        "launcher",
+        "manifest path",
+        "script-tool",
+        "macos-aarch64",
+        "artifact path",
+    ];
+    let vars = [("CARGO_TARGET_DIR", "target path")];
+    let program = "target path/release/script-tool";
+    let run_script = || run_cli(root, "build-template-binary", &script, b"", &vars);
+
+    let out = run_script();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"launcher: line 5: cargo: command not found\n");
+
+    let cargo = [
+        "build",
+        "--release",
+        "--locked",
+        "--manifest-path",
+        "manifest path",
+    ];
+    let compiled =
+        json!({"program":"cargo","stdout":"compiled\n","stderr":"compiler diagnostic\n"});
+    mock(root, "cargo");
+    replies(root, &[(&cargo, compiled.clone())]);
+    let out = run_script();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    assert_eq!(out.stdout, b"compiled\n");
+    assert_eq!(out.stderr, b"compiler diagnostic\nlauncher: line 6: target path/release/script-tool: No such file or directory\n");
+
+    fs::create_dir_all(root.join(program)).unwrap();
+    let out = run_script();
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    assert_eq!(out.stdout, b"compiled\n");
+    assert_eq!(
+        out.stderr,
+        b"compiler diagnostic\nlauncher: line 6: target path/release/script-tool: Is a directory\n"
+    );
+
+    fs::rename(root.join(program), root.join("original-directory")).unwrap();
+    mock(root, program);
+    let help = json!({"program":"script-tool","stdout":"help\n","stderr":"help diagnostic\n"});
+    replies(
+        root,
+        &[(&cargo, compiled.clone()), (&["--help"], help.clone())],
+    );
+    let out = run_script();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    assert_eq!(out.stdout, b"compiled\nhelp\n");
+    assert_eq!(
+        out.stderr,
+        b"compiler diagnostic\nhelp diagnostic\nlauncher: line 7: cp: command not found\n"
+    );
+
+    mock(root, "cp");
+    let copy =
+        |code| json!({"program":"cp","stdout":"copy\n","stderr":"copy diagnostic\n","exit":code});
+    let script_copy = [program, "artifact path/script-tool-macos-aarch64"];
+    for (help_exit, copy_exit) in [(23, 0), (0, 29), (0, 0)] {
+        let mut help = help.clone();
+        help["exit"] = json!(help_exit);
+        let mut calls = vec![(&cargo[..], compiled.clone()), (&["--help"][..], help)];
+        if help_exit == 0 {
+            calls.push((&script_copy, copy(copy_exit)));
+        }
+        replies(root, &calls);
+        let out = run_script();
+        assert_eq!(
+            out.status.code(),
+            Some(if help_exit == 0 { copy_exit } else { help_exit }),
+            "{out:?}"
+        );
+        assert_eq!(
+            out.stdout,
+            if help_exit == 0 {
+                &b"compiled\nhelp\ncopy\n"[..]
+            } else {
+                b"compiled\nhelp\n"
+            }
+        );
+        assert_eq!(
+            out.stderr,
+            if help_exit == 0 {
+                &b"compiler diagnostic\nhelp diagnostic\ncopy diagnostic\n"[..]
+            } else {
+                b"compiler diagnostic\nhelp diagnostic\n"
+            }
+        );
+        assert!(!root.join("artifact path").exists());
+    }
+
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::create_dir(root.join("runner")).unwrap();
+    fs::write(
+        root.join(".chrono-harness/release.json"),
+        br#"{"build":{"cargo_manifest":"manifest path"},"binary":"script-tool"}"#,
+    )
+    .unwrap();
+    replies(
+        root,
+        &[
+            (&cargo, compiled),
+            (&["--help"], help),
+            (&[program, "runner/dist/script-tool-linux-x86_64"], copy(0)),
+        ],
+    );
+    let out = run_cli(
+        root,
+        "build-template-binary",
+        &[],
+        b"",
+        &[
+            vars[0],
+            ("RUNNER_TEMP", "runner"),
+            ("PLATFORM", "linux-x86_64"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"compiled\nhelp\ncopy\n");
+    assert_eq!(
+        out.stderr,
+        b"compiler diagnostic\nhelp diagnostic\ncopy diagnostic\n"
+    );
+    assert!(root.join("runner/dist").is_dir());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_script_diagnostics_distinguish_the_explicit_bash_mode() {
+    use chrono_host_release::verified_recipe::template_build::host::script_build_for_bash;
+    use std::{ffi::OsStr, io};
+
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path();
+    let program = target.join("release/tool");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    for directory in [false, true] {
+        if directory {
+            fs::create_dir(&program).unwrap();
+        }
+        for bash3 in [false, true] {
+            let mut stderr = Vec::new();
+            let mut calls = 0;
+            let code = script_build_for_bash(
+                OsStr::new("launcher"),
+                OsStr::new("manifest"),
+                OsStr::new("tool"),
+                OsStr::new("platform"),
+                OsStr::new("output"),
+                Some(target.as_os_str()),
+                bash3,
+                &mut |name, args| {
+                    calls += 1;
+                    if calls == 1 {
+                        assert_eq!(name, "cargo");
+                        assert_eq!(
+                            args,
+                            [
+                                "build",
+                                "--release",
+                                "--locked",
+                                "--manifest-path",
+                                "manifest"
+                            ]
+                        );
+                        return Ok(0);
+                    }
+                    assert_eq!(name, program.as_os_str());
+                    assert_eq!(args, ["--help"]);
+                    Err(io::Error::from_raw_os_error(if directory { 13 } else { 2 }))
+                },
+                &mut stderr,
+            );
+            assert_eq!(calls, 2);
+            let (expected, reason) = match (directory, bash3) {
+                (true, true) => (126, "is a directory"),
+                (true, false) => (126, "Is a directory"),
+                (false, true) => (1, "No such file or directory"),
+                (false, false) => (127, "No such file or directory"),
+            };
+            assert_eq!(code, expected);
+            assert_eq!(
+                stderr,
+                format!("launcher: line 6: {}: {reason}\n", program.display()).as_bytes()
+            );
+        }
     }
 }
 
@@ -15463,6 +15669,42 @@ fn self_release_cli_reads_only_the_selected_environment_and_dispatches() {
     assert_eq!(fs::read(&manifest).unwrap(), b"old manifest\n");
     assert!(!work.join("dist").exists());
 
+    replies(
+        work,
+        &[
+            (
+                &[],
+                json!({"program":"chrono-host-release","stdout":"probe success\n","stderr":"probe original\n","exit":2}),
+            ),
+            (
+                &[
+                    "run",
+                    "--locked",
+                    "--quiet",
+                    "--manifest-path",
+                    "crates/host-release-tests/Cargo.toml",
+                    "--example",
+                    "release_observation",
+                    "--",
+                    "2",
+                    stderr.to_str().unwrap(),
+                ],
+                json!({"program":"cargo","stdout":"observed\n","stderr":"observer diagnostic\n","exit":0}),
+            ),
+        ],
+    );
+    let out = run_cli(work, "stage-self-release", &[], b"", &stage);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"observed\n");
+    assert_eq!(out.stderr, b"observer diagnostic\n");
+    assert_eq!(fs::read(&stdout).unwrap(), b"probe success\n");
+    assert_eq!(fs::read(&stderr).unwrap(), b"probe original\n");
+    assert_eq!(
+        fs::read(work.join("dist/chrono-host-release-linux-x86_64")).unwrap(),
+        fs::read(target.join("release/chrono-host-release")).unwrap()
+    );
+    assert_eq!(fs::read_dir(work.join("dist")).unwrap().count(), 1);
+
     let names = [
         "chrono-host-release-macos-aarch64",
         "chrono-host-release-linux-x86_64",
@@ -15505,8 +15747,8 @@ fn self_release_cli_reads_only_the_selected_environment_and_dispatches() {
             "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d  chrono-host-release-linux-aarch64\n"
         )
     );
-    assert_eq!(fs::read(&stdout).unwrap(), b"probe output\n");
-    assert_eq!(fs::read(&stderr).unwrap(), b"probe diagnostic\n");
+    assert_eq!(fs::read(&stdout).unwrap(), b"probe success\n");
+    assert_eq!(fs::read(&stderr).unwrap(), b"probe original\n");
 }
 
 #[cfg(not(verus_keep_ghost))]
