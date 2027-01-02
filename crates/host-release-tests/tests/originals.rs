@@ -268,7 +268,12 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                 }
                 9 => {
                     get("actions/runs/11/attempts/3");
-                    json!({"id":11,"run_attempt":3,"workflow_id":1,"path":".github/workflows/check.yml",
+                    let attempt = if self.fault == "landing-attempt" {
+                        11
+                    } else {
+                        3
+                    };
+                    json!({"id":11,"run_attempt":attempt,"workflow_id":1,"path":".github/workflows/check.yml",
                         "repository":{"full_name":"x/y"},"head_branch":"dev","event":"push",
                         "head_sha":SOURCE,"status":"completed","conclusion":"success"})
                 }
@@ -281,6 +286,12 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                     if self.fault == "replaced" {
                         current["id"] = json!(42);
                     }
+                    if self.fault == "public-draft" {
+                        current["draft"] = json!(true);
+                    }
+                    if self.fault == "public-draft-type" {
+                        current["draft"] = json!("false");
+                    }
                     current
                 }
                 11 => {
@@ -291,7 +302,18 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
                     if self.fault == "incomplete" {
                         self.public.pop();
                     }
-                    json!(self.public)
+                    let mut rows = self.public.clone();
+                    for row in &mut rows {
+                        row["checksum"] = row["digest"].clone();
+                    }
+                    if self.fault == "public-digest" {
+                        let row = rows
+                            .iter_mut()
+                            .find(|r| r["name"] == "tool-linux-x64")
+                            .unwrap();
+                        row["digest"] = json!(format!("SHA256:{}", digest(b"bytes")));
+                    }
+                    json!(rows)
                 }
                 12 => {
                     get(&format!("git/ref/tags/{tag}"));
@@ -572,6 +594,26 @@ fn promotion_reads_the_selected_attempt_and_rechecks_the_public_inventory() {
             "incomplete",
             11,
             "origin must remain a complete public release",
+        ),
+        (
+            "landing-attempt",
+            9,
+            "original landing CI does not qualify this fixed source",
+        ),
+        (
+            "public-draft",
+            10,
+            "origin must remain a complete public release",
+        ),
+        (
+            "public-draft-type",
+            10,
+            "existing release has another source, tag or channel",
+        ),
+        (
+            "public-digest",
+            11,
+            "remote asset identity conflicts: tool-linux-x64",
         ),
         (
             "public-source",
@@ -8726,6 +8768,58 @@ fn publication_template_routes_http_diagnostics_and_preserves_a_signalled_child(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn publication_template_enforces_the_http_deadline_in_both_cli_modes() {
+    use std::time::{Duration, Instant};
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let run = |copier: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mock(root, "gh");
+        let calls = [
+            json!({"program":"gh","args":["api",format!("repos/org/repo/contents/.chrono-harness/release.json?ref={SHA}")],
+                "stdout":json!({"content":encode_content(br#"{"kind":"copier"}"#)}).to_string(),
+                "stderr":"fixed config diagnostic\n"}),
+            json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/tags/v1.2.3-alpha.1","--include"],
+                "stdout":"HTTP/2 403 Forbidden\r\n\r\n{","stderr":"HTTP child diagnostic\n","hold_seconds":56}),
+        ];
+        fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let args: &[&str] = if copier { &["--copier-cli"] } else { &[] };
+        let vars = [
+            ("MODE", "preview"),
+            ("TAG", "v1.2.3-alpha.1"),
+            ("SOURCE_SHA", SHA),
+            ("GITHUB_REPOSITORY", "org/repo"),
+            ("GH_TOKEN", "fixture"),
+            ("DIST", "dist"),
+        ];
+        let start = Instant::now();
+        let out = run_cli(root, "publish-template-release", args, b"", &vars);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(44) && elapsed < Duration::from_secs(55),
+            "{elapsed:?}: {out:?}"
+        );
+        assert_eq!(out.status.code(), Some(if copier { 1 } else { 2 }));
+        assert!(out.stdout.is_empty());
+        let expected = if copier {
+            "fixed config diagnostic\nValueError: E_RELEASE_PUBLICATION: GitHub command timed out after 45 seconds\n"
+        } else {
+            "fixed config diagnostic\nHTTP child diagnostic\nE_RELEASE_PUBLICATION: GitHub command timed out after 45 seconds\n"
+        };
+        assert_eq!(out.stderr, expected.as_bytes());
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"2");
+        assert_publication_child_reaped(root);
+    };
+    std::thread::scope(|scope| {
+        let native = scope.spawn(|| run(false));
+        run(true);
+        native.join().unwrap();
+    });
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn publication_asset_and_qualification_cli_keep_their_payloads_and_owned_target() {
     const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const PIN: &str = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d";
@@ -8811,6 +8905,186 @@ fn publication_asset_and_qualification_cli_keep_their_payloads_and_owned_target(
         fs::read(root.join("ownership.jsonl")).unwrap(),
         log.as_bytes()
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_download_failure_precedes_validation_and_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    fs::write(root.join("pack.zip"), b"fixture").unwrap();
+    let release = json!({"id":47,"tag_name":"content-123","draft":false});
+    let calls = [
+        json!({"program":"gh","args":["api","--method","POST","graphql","--input","<input>"],
+            "input":{"query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+                "variables":{"owner":"org","repo":"repo","tag":"content-123"}},
+            "stdout":"{\"data\":{\"repository\":{\"release\":{\"databaseId\":47}}}}"}),
+        json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/47"],"stdout":release.to_string()}),
+        json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/tags/content-123"],"stdout":release.to_string()}),
+        json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/47/assets?per_page=100"],
+            "stdout":json!([{"id":9,"name":"pack.zip","state":"uploaded","size":7,
+                "digest":"sha256:f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"}]).to_string()}),
+        json!({"program":"gh","args":["api","repos/org/repo/releases/assets/9","-H","Accept: application/octet-stream"],
+            "stdout":"partial","stderr":"original download error\n","exit":23}),
+    ];
+    let args = [
+        "org/repo",
+        "content-123",
+        "dev",
+        "pack.zip",
+        "--",
+        "unreachable-validator",
+        "{dir}",
+    ];
+    let out = scripted_cli(root, "publish-assets", &args, b"", &calls);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"original download error\nE_RELEASE_PUBLICATION: asset download failed: exit status: 23\n"
+    );
+    assert_eq!(fs::read(root.join("pack.zip")).unwrap(), b"fixture");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_qualification_and_cleanup_cli_bind_the_recorded_target() {
+    const TARGET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CONSUMER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const REF_OID: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const PIN: &str = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d";
+    const TAG: &str = "qualify-123-7";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mock(root, "gh");
+    mock(root, "git");
+    fs::create_dir(root.join("payload")).unwrap();
+    mock(&root.join("payload"), "tool");
+    let intent = json!({"event":"draft-create-requested","repository":"org/repo","tag":TAG,"target_commit":TARGET});
+    let created = json!({"event":"draft-created","repository":"org/repo","tag":TAG,"target_commit":TARGET,"release_id":47});
+    let reference = json!({"event":"tag-created","repository":"org/repo","tag":TAG,"target_commit":TARGET,"release_id":47,"ref_oid":REF_OID});
+    let log = format!("{intent}\n{created}\n{reference}\n");
+    let journal = root.join("ownership.jsonl");
+    fs::write(&journal, &log).unwrap();
+    let vars = [
+        ("GITHUB_REPOSITORY", "org/repo"),
+        ("ASSET", "tool"),
+        ("PREFIX", "qualify"),
+        ("SHA256", PIN),
+        ("TAG", TAG),
+        ("TARGET_COMMIT", TARGET),
+        ("GITHUB_SHA", CONSUMER),
+    ];
+    let run = |step: &str, env: &[(&str, &str)], calls: &[Value]| {
+        fs::write(root.join("mock.json"), serde_json::to_vec(calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(root, "qualify-publication", &[step], b"", env);
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), log.as_bytes());
+        out
+    };
+    let asset =
+        json!({"id":6,"name":"tool","state":"uploaded","size":7,"digest":format!("sha256:{PIN}")});
+    let release = json!({"id":47,"tag_name":TAG,"draft":false,"assets":[asset]});
+    let metadata = json!({"program":"gh","args":["api","repos/org/repo/releases/47"],
+        "stdout":release.to_string(),"stderr":"release observation\n"});
+    let download = json!({"program":"gh","args":["api","-H","Accept: application/octet-stream","repos/org/repo/releases/assets/6"],
+        "stdout":"fixture","stderr":"download observation\n"});
+    let missing = run("readback", &vars[..5], &[]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(
+        missing.stderr,
+        b"E_RELEASE_PUBLICATION: environment variable not found\n"
+    );
+    assert!(!root.join("release.json").exists());
+    let mut failed = metadata.clone();
+    failed["exit"] = json!(27);
+    failed["stdout"] = json!("partial release document");
+    let out = run("readback", &vars, &[failed]);
+    assert_eq!(out.status.code(), Some(27));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"release observation\n");
+    assert_eq!(
+        fs::read(root.join("release.json")).unwrap(),
+        b"partial release document"
+    );
+    assert!(!root.join("downloaded").exists());
+    let out = run("readback", &vars, &[metadata, download]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        format!("downloaded: OK\nasset_id=6 sha256={PIN} consumer={CONSUMER}\n").as_bytes()
+    );
+    assert_eq!(out.stderr, b"release observation\ndownload observation\n");
+    assert_eq!(fs::read(root.join("downloaded")).unwrap(), b"fixture");
+    let cleanup_child = json!({"program":"payload/tool","args":["cleanup-created-assets","./ownership.jsonl","org/repo","qualify",TARGET],
+        "stdout":"cleanup outcome\n","stderr":"cleanup child diagnostic\n","exit":8});
+    let out = run("cleanup", &vars, &[cleanup_child]);
+    assert_eq!(out.status.code(), Some(8), "{out:?}");
+    assert_eq!(out.stdout, format!("{log}cleanup outcome\n").as_bytes());
+    assert_eq!(out.stderr, b"cleanup child diagnostic\n");
+
+    let read = |endpoint: &str, row: Value| json!({"program":"gh","args":["api","--method","GET",endpoint],"stdout":row.to_string()});
+    let absent = |endpoint: &str| json!({"program":"gh","args":["api","--method","GET",endpoint],"stdout":"{\"status\":\"404\",\"message\":\"Not Found\"}","exit":1});
+    let lookup = |row: Value| {
+        json!({"program":"gh","args":["api","--method","POST","graphql","--input","<input>"],
+            "input":{"query":"query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}",
+                "variables":{"owner":"org","repo":"repo","tag":TAG}},
+            "stdout":json!({"data":{"repository":{"release":row}}}).to_string()})
+    };
+    let release_path = "repos/org/repo/releases/47";
+    let tag_path = "repos/org/repo/git/ref/tags/qualify-123-7";
+    let candidate =
+        json!({"id":47,"tag_name":TAG,"target_commitish":TARGET,"draft":false,"prerelease":true});
+    let cleanup = ["ownership.jsonl", "org/repo", "qualify", TARGET];
+    let mut malformed = candidate.clone();
+    malformed["draft"] = json!("false");
+    let out = scripted_cli(
+        root,
+        "cleanup-created-assets",
+        &cleanup,
+        b"",
+        &[
+            lookup(json!({"databaseId":47})),
+            read(release_path, malformed),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"E_RELEASE_PUBLICATION: invalid release visibility\n"
+    );
+    let trace = vec![
+        lookup(json!({"databaseId":47})),
+        read(release_path, candidate.clone()),
+        read(release_path, candidate),
+        json!({"program":"gh","args":["api","--method","DELETE",release_path],"stdout":""}),
+        absent(release_path),
+        lookup(Value::Null),
+        read(
+            tag_path,
+            json!({"ref":"refs/tags/qualify-123-7","object":{"type":"tag","sha":REF_OID}}),
+        ),
+        read(
+            &format!("repos/org/repo/git/tags/{REF_OID}"),
+            json!({"tag":TAG,"sha":REF_OID,"object":{"type":"commit","sha":TARGET},"message":"Verified assets for GitHub release 47\n"}),
+        ),
+        json!({"program":"git","args":["init","--quiet","--bare","<history>"],"stdout":""}),
+        json!({"program":"git","args":["-C","<history>","-c","credential.helper=","-c","credential.helper=!gh auth git-credential",
+            "push",format!("--force-with-lease=refs/tags/qualify-123-7:{REF_OID}"),"https://github.com/org/repo.git",":refs/tags/qualify-123-7"],"stdout":""}),
+        absent(tag_path),
+    ];
+    let out = scripted_cli(root, "cleanup-created-assets", &cleanup, b"", &trace);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(fs::read(journal).unwrap(), log.as_bytes());
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]
@@ -15731,6 +16005,33 @@ fn component_cli_preserves_the_publisher_streams_and_first_rejected_response() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, format!("{COMMIT}\n").as_bytes());
     assert!(out.stderr.is_empty());
+    let scratch = tempfile::tempdir().unwrap();
+    let mut blocked = native_calls[1..4].to_vec();
+    blocked.last_mut().unwrap()["block_request_file"] = json!(true);
+    fs::write(
+        root.join("mock.json"),
+        serde_json::to_vec(&blocked).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("calls"), "0").unwrap();
+    let out = run_cli(
+        root,
+        "publish-component-action",
+        &explicit,
+        b"",
+        &[("TMPDIR", scratch.path().to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        format!(
+            "E_RELEASE_PUBLICATION: {}\n",
+            std::io::Error::from_raw_os_error(21)
+        )
+        .as_bytes()
+    );
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"3");
     for (args, diagnostic) in [
         (
             &["--repository", REPO, "--repository"][..],

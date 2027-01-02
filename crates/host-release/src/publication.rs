@@ -102,6 +102,24 @@ pub(crate) fn read_child<T, E, F>(exit: Option<i32>, read: F) -> (out: Result<(i
     Ok((code, output?))
 }
 
+pub(crate) fn prepare_request_body<T, P, E, W>(body: Option<T>, write: W) -> (out: Result<Option<P>, E>)
+    where W: FnOnce(T) -> Result<P, E>,
+    requires body is Some ==> write.requires((body.unwrap(),)),
+    ensures match body {
+        None => out == Ok(None),
+        Some(value) => match out {
+            Ok(Some(path)) => write.ensures((value,), Ok(path)),
+            Err(reason) => write.ensures((value,), Err(reason)),
+            Ok(None) => false,
+        },
+    },
+{
+    match body {
+        None => Ok(None),
+        Some(value) => Ok(Some(write(value)?)),
+    }
+}
+
 pub(crate) open spec fn legal_name(bytes: Seq<u8>) -> bool {
     bytes.len() > 0 && bytes != seq![46u8] && bytes != seq![46u8,46]
         && forall|i:int| 0 <= i < bytes.len() ==> policy::name_byte(#[trigger] bytes[i])
@@ -693,26 +711,28 @@ pub(crate) struct ReleaseHeader<'a> {
 
 /// Both drafts and public records need a matching identity before their ID can be used.
 pub(crate) fn release_header_id(row: ReleaseHeader<'_>, version: &str, source: &str,
-    channel: &identity::Channel) -> (out: Result<u64, &'static str>)
+    channel: &identity::Channel) -> (out: Result<(u64, bool), &'static str>)
     ensures
         out == if !policy::text_pair((row.tag, version)) || !policy::text_pair((row.target, source))
             || row.prerelease != Some(channel is Preview) || row.draft is None {
             Err("existing release has another source, tag or channel")
         } else if policy::positive_spec(row.id) {
-            Ok(row.id.unwrap())
+            Ok((row.id.unwrap(), row.draft.unwrap()))
         } else {
             Err("missing release ID")
         },
 {
     let preview = matches!(channel, identity::Channel::Preview);
+    let Some(draft) = row.draft else {
+        return Err("existing release has another source, tag or channel");
+    };
     if !policy::text_fields(&[(row.tag, version), (row.target, source)])
         || !policy::boolean_fields(&[(row.prerelease, preview)])
-        || policy::draft_state(row.draft, 0) == 2
     {
         return Err("existing release has another source, tag or channel");
     }
     match row.id {
-        Some(id) if policy::positive(row.id) => Ok(id),
+        Some(id) if policy::positive(row.id) => Ok((id, draft)),
         _ => Err("missing release ID"),
     }
 }
@@ -1495,7 +1515,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eda5e7434c594983ccdb591afc5b62c1154bb78bc7b37af896046dff7bbe3c52 Execute a GitHub API request and decode the original response.
+// verus-boundary 0a32451c0b1273af3783ee2d8a8ce39c6bc0f13ea61242e65ec558abf434bdbb Execute a GitHub API request and decode the original response.
 pub(crate) fn api(
     commands: &mut impl Commands,
     method: &str,
@@ -1503,10 +1523,7 @@ pub(crate) fn api(
     body: Option<Value>,
     absent: bool,
 ) -> Result<Option<Value>, String> {
-    let prepared = body
-        .as_ref()
-        .map(|value| commands.body(value))
-        .transpose()?;
+    let prepared = prepare_request_body(body.as_ref(), |value| commands.body(value))?;
     api_with_body_path(commands, method, endpoint, prepared, absent)
 }
 
@@ -1565,7 +1582,7 @@ pub(crate) fn read_api(commands: &mut impl Commands, endpoint: String) -> Result
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 23500629b8163de1fda8a85b0869f92eea1c1b1245dc4a7c869e786ad0933a97 Format the tag endpoint, call GitHub and project the checked header and draft flag into previous_record.
+// verus-boundary 2a0d58f45081490e449ea64a7933af6fee6d924bd58c1f0aaaebf99d55acbc66 Format the tag endpoint, call GitHub and project the checked header and draft flag into previous_record.
 pub(crate) fn existing_preview(
     commands: &mut impl Commands,
     config: &Config,
@@ -1583,7 +1600,10 @@ pub(crate) fn existing_preview(
                 absent,
             )
         },
-        |value| (release_header(value, identity), value["draft"].as_bool()),
+        |value| match release_header(value, identity) {
+            Ok((id, draft)) => (Ok(id), Some(draft)),
+            Err(reason) => (Err(reason), None),
+        },
     )
 }
 
@@ -1721,16 +1741,22 @@ fn verify_stable_branch(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1ec4f7d6bf26640d4bdfc0ce2b422f94a1a41ffd4be922aa6292c925cd1caac3 Project GitHub release fields and the requested identity into release_header_id.
-fn release_header(release: &Value, identity: &Identity) -> Result<u64, String> {
+// verus-boundary 0f3e390bf050dd347e85791599e31fdbf995f8ea92d80aecb7bac7760c6c967b Project typed fields from the same GitHub release response.
+fn observe_release_header(release: &Value) -> ReleaseHeader<'_> {
+    ReleaseHeader {
+        tag: release["tag_name"].as_str(),
+        target: release["target_commitish"].as_str(),
+        prerelease: release["prerelease"].as_bool(),
+        draft: release["draft"].as_bool(),
+        id: release["id"].as_u64(),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ff9d95b6974903a694547018552b9e203372df50323d8b591008d7c22e9b8be Project GitHub release fields and the requested identity into release_header_id.
+fn release_header(release: &Value, identity: &Identity) -> Result<(u64, bool), String> {
     release_header_id(
-        ReleaseHeader {
-            tag: release["tag_name"].as_str(),
-            target: release["target_commitish"].as_str(),
-            prerelease: release["prerelease"].as_bool(),
-            draft: release["draft"].as_bool(),
-            id: release["id"].as_u64(),
-        },
+        observe_release_header(release),
         &identity.version,
         &identity.source_commit,
         &identity.channel,
@@ -1932,7 +1958,7 @@ pub(crate) fn peel_tag<E: From<String>>(
 
 /// 对已公开版本只读复核；晋升不得续传或修补作为来源的测试版。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6434c1672f1a05cf84eb6da41498eeda21f6ca1ea2b1df005e0cd438f0f8fca Fetch the released tag and record for the publication readback.
+// verus-boundary 3da196b6d42e9a8b7d14521c8abb6945d9bdffb6af148dccc9494e1741f2d95c Fetch the released tag and record for the publication readback.
 pub(crate) fn verify_published(
     config: &Config,
     identity: &Identity,
@@ -1947,8 +1973,7 @@ pub(crate) fn verify_published(
             config.repository, identity.version
         ),
     )?;
-    let id = release_header(&release, identity)?;
-    let draft = release["draft"] != false;
+    let (id, draft) = release_header(&release, identity)?;
     let release = inspect_public(
         Ok((commands, release, id, draft)),
         error("origin must remain a complete public release"),
@@ -2004,7 +2029,7 @@ fn release_by_pending_tag(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8dce80661edc8bf34c5e34ae426139e33c2da5901c9bc8161434abe1ce044423 Project GitHub records, asset paths and command results into pending_release, select_draft, update_draft, upload_missing, finish_draft and confirm_public.
+// verus-boundary 61c333da674f25dd59da7b196482517123c7067190c494ba8699e5b5518889ce Project GitHub records, asset paths and command results into pending_release, select_draft, update_draft, upload_missing, finish_draft and confirm_public.
 pub fn publish(
     config: &Config,
     identity: &Identity,
@@ -2085,10 +2110,10 @@ pub fn publish(
             .ok_or_else(|| "missing created draft".to_string())
         },
     )?;
-    let id = release_header(&release, identity)?;
+    let (id, draft) = release_header(&release, identity)?;
     let missing = remote_assets(config, id, assets, commands)?;
     let release = update_draft(
-        release["draft"].as_bool(),
+        Some(draft),
         missing.len(),
         release,
         error("published version has missing assets; cannot repair a public version"),
@@ -2149,12 +2174,13 @@ pub fn publish(
     )?;
     // 重新读取实际公开状态；PATCH 成功不能代替落地核验。
     let observed = api(commands, "GET", endpoint, None, false)?.ok_or("missing public release")?;
+    let (observed_id, observed_draft) = release_header(&observed, identity)?;
     confirm_public(
         commands,
         id,
-        release_header(&observed, identity)?,
+        observed_id,
         release["draft"].as_bool(),
-        observed["draft"].as_bool(),
+        Some(observed_draft),
         |session, id| {
             let remaining = remote_assets(config, id, assets, session)?;
             Ok((session, remaining.len()))
@@ -2542,15 +2568,10 @@ pub mod content {
         Ok(entries)
     }
 
-    // verus-boundary 52bf7282d7fbf9be576dc0fa79c3329623cdb2b490f9bad3cce27ebb6ec7e5f4 Decode the required tag, numeric ID and draft flag from a release response.
+    // verus-boundary 5bffbbe72a5be864dc11dfb15798b8d6e95e694f9c527d91e3705d8c6bdec995 Decode the required tag, numeric ID and draft flag from a release response.
     fn header(record: &Value, tag: &str) -> Result<(u64, bool), String> {
-        publication_header(
-            tag,
-            record["tag_name"].as_str(),
-            record["id"].as_u64(),
-            record["draft"].as_bool(),
-        )
-        .map_err(error)
+        let fields = observe_release_header(record);
+        publication_header(tag, fields.tag, fields.id, fields.draft).map_err(error)
     }
 
     // verus-boundary b39b094bcc13ce5e5b9c104570c2e844434a359c2e5d15e4fe0828c36b0330fd Serialize an ownership observation to the event log.

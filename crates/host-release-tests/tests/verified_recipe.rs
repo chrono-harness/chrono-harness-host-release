@@ -2310,6 +2310,22 @@ fn publication_reads_the_owned_inventory_before_the_tag() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_body_keeps_the_original_value_and_write_error() {
+    use policy::publication::prepare_request_body;
+    let absent = prepare_request_body(None::<u8>,
+        |_:u8| -> (out:Result<u8,u8>) requires false { Err(99) });
+    assert(absent == Ok(None));
+    let saved = prepare_request_body(Some(17u8),
+        |value:u8| -> (out:Result<u8,u8>) requires value == 17
+            ensures out == Ok(38u8) { Ok(38) });
+    assert(saved == Ok(Some(38u8)));
+    let failed = prepare_request_body(Some(17u8),
+        |value:u8| -> (out:Result<u8,u8>) requires value == 17
+            ensures out == Err(72u8) { Err(72) });
+    assert(failed == Err(72u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn component_http_error_keeps_native_and_public_text() {
     use policy::component_cli::diagnostic::Failure;
     proof {
