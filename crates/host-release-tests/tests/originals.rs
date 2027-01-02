@@ -3804,7 +3804,7 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 calls.push(call(
                     "rustup",
                     &["which", "--toolchain", "1.100.1", name],
-                    root.join(name).to_str().unwrap(),
+                    &format!(" {}\n", root.join(name).display()),
                 ));
             }
             for name in ["cargo", "rustc"] {
@@ -3925,6 +3925,14 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             }
             calls.extend([clean, id, tree]);
         }
+        if dir == "empty-run-binding" {
+            calls.truncate(3);
+        }
+        if dir == "selector-failed" {
+            calls.truncate(5);
+            calls[4]["exit"] = json!(37);
+            calls[4]["stderr"] = json!("original selector failure");
+        }
         let path =
             std::env::join_paths([root.join("first"), root.clone(), root.join("last")]).unwrap();
         let path = path.to_str().unwrap();
@@ -3936,7 +3944,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         let deps = dependencies.to_string();
         let vars = [
             ("CHRONO_RELEASE_LOCAL", "1"),
-            ("CHRONO_RELEASE_RUN", "42"),
+            (
+                "CHRONO_RELEASE_RUN",
+                if dir == "empty-run-binding" { "" } else { "42" },
+            ),
             ("CHRONO_RELEASE_ATTEMPT", "1"),
             ("CHRONO_RELEASE_JOB", job),
             ("CHRONO_RELEASE_DEPENDENCIES", &deps),
@@ -4001,6 +4012,25 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
             json!({"result":"success","outputs":{"artifact_id":digest,"run_id":"42","attempt":"1"}}),
         )
     };
+    let (empty, _) = run("build", "empty-run-binding", &json!({}), "0", 2, false);
+    assert_eq!(empty["failure"]["phase"], "source-clean");
+    assert_eq!(
+        empty["failure"]["message"],
+        "E_RELEASE_EXECUTION: missing original CHRONO_RELEASE_RUN binding"
+    );
+    assert!(
+        !root
+            .join("empty-run-binding/dependency-context.json")
+            .exists()
+    );
+    let (bad, _) = run("build", "selector-failed", &json!({}), "0", 37, false);
+    assert_eq!(bad["failure"]["phase"], "compiler-executable");
+    assert_eq!(bad["failure"]["exit_code"], 37);
+    assert_eq!(
+        fs::read(root.join("selector-failed/processes/4.stderr")).unwrap(),
+        b"original selector failure"
+    );
+    assert!(!root.join("selector-failed/executable.tar").exists());
     let (blocked, _) = run("build", "occupied", &json!({}), "0", 2, false);
     let path = root.join("occupied/executable.tar");
     let error = fs::File::create_new(&path).unwrap_err();
@@ -4013,6 +4043,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     assert!(blocked.get("transport").is_none());
     assert_eq!(fs::read(path).unwrap(), b"prior");
     let (first_receipt, first) = run("build", "build-out", &json!({}), "0", 0, false);
+    let raw_receipt = fs::read(root.join("build-out/receipt.json")).unwrap();
+    let mut expected_receipt = serde_json::to_vec_pretty(&first_receipt).unwrap();
+    expected_receipt.push(b'\n');
+    assert_eq!(raw_receipt, expected_receipt);
     let archive = fs::read(root.join("build-out/executable.tar")).unwrap();
     assert_eq!(
         first_receipt["assets"],
