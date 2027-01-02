@@ -14,6 +14,111 @@ use vstd::std_specs::iter::IteratorSpec;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// gh's accepted response uses the first CRLF separator if one exists,
+/// even when an LF separator occurs earlier in the captured bytes.
+pub(crate) fn http_separator(raw: &[u8]) -> (out: Option<(usize, usize)>)
+    ensures ({
+        let crlf = seq![13u8, 10, 13, 10];
+        let lf = seq![10u8, 10];
+        let no_crlf = forall|i:int| !super::roadmap::marker_at(raw@, crlf, i);
+        match out {
+            Some((at, width)) =>
+                at + width <= raw.len()
+                && (width == 4 && super::roadmap::first_at(raw@, crlf, at as int)
+                    || width == 2 && no_crlf && super::roadmap::first_at(raw@, lf, at as int)),
+            None => no_crlf && forall|i:int| !super::roadmap::marker_at(raw@, lf, i),
+        }
+    }),
+{
+    let crlf = [13u8, 10, 13, 10];
+    let lf = [10u8, 10];
+    assert(crlf@ =~= seq![13u8,10,13,10]);
+    assert(lf@ =~= seq![10u8,10]);
+    if let Some(at) = super::roadmap::first_marker(raw, &crlf) {
+        return Some((at, 4));
+    }
+    if let Some(at) = super::roadmap::first_marker(raw, &lf) {
+        Some((at, 2))
+    } else {
+        None
+    }
+}
+
+pub(crate) enum Request<'a, T> {
+    Get,
+    Optional,
+    Write(&'a str, T),
+}
+
+pub(crate) fn request_parts<'a, T>(request: Request<'a, T>) -> (out: (&'a str, Option<T>, bool))
+    ensures match request {
+        Request::Get => out.0@ == "GET"@ && out.1 == None && !out.2,
+        Request::Optional => out.0@ == "GET"@ && out.1 == None && out.2,
+        Request::Write(method, value) => out == (method, Some(value), false),
+    },
+{
+    match request {
+        Request::Get => ("GET", None, false),
+        Request::Optional => ("GET", None, true),
+        Request::Write(method, value) => (method, Some(value), false),
+    }
+}
+
+pub(crate) fn http_args(method: &str, repo: &str, tail: &str, input: Option<String>)
+    -> (args: Vec<String>)
+    ensures
+        args.len() == if input.is_some() { 7usize } else { 5usize },
+        args@[0]@ == "api"@ && args@[1]@ == "--method"@ && args@[2]@ == method@,
+        args@[3]@ == "repos/"@ + repo@ + "/"@ + tail@ && args@[4]@ == "--include"@,
+        input is Some ==> args@[5]@ == "--input"@ && args@[6] == input.unwrap(),
+{
+    let mut path = "repos/".to_string();
+    path.push_str(repo);
+    path.push_str("/");
+    path.push_str(tail);
+    let mut args = Vec::new();
+    args.push("api".to_string());
+    args.push("--method".to_string());
+    args.push(method.to_string());
+    args.push(path);
+    args.push("--include".to_string());
+    if let Some(path) = input {
+        args.push("--input".to_string());
+        args.push(path);
+    }
+    args
+}
+
+pub(crate) fn release_args(args: &[String], repo: &str) -> (argv: Vec<String>)
+    ensures
+        argv.len() == args.len() + 3,
+        argv@[0]@ == "release"@,
+        forall|i:int| 0 <= i < args.len() ==> (#[trigger] argv@[i + 1])@ == args@[i]@,
+        argv@[args.len() + 1]@ == "--repo"@ && argv@[args.len() + 2]@ == repo@,
+{
+    let mut argv = Vec::new();
+    argv.push("release".to_string());
+    let mut i = 0;
+    while i < args.len()
+        invariant i <= args.len(), argv.len() == i + 1, argv@[0]@ == "release"@,
+            forall|j:int| 0 <= j < i ==> (#[trigger] argv@[j + 1])@ == args@[j]@,
+        decreases args.len() - i,
+    {
+        argv.push(args[i].as_str().to_string());
+        i += 1;
+    }
+    argv.push("--repo".to_string());
+    argv.push(repo.to_string());
+    argv
+}
+
+pub(crate) fn download_args(tag: &str, directory: &str) -> (args: [String; 4])
+    ensures args@[0]@ == "download"@ && args@[1]@ == tag@
+        && args@[2]@ == "--dir"@ && args@[3]@ == directory@,
+{
+    ["download".to_string(), tag.to_string(), "--dir".to_string(), directory.to_string()]
+}
+
 pub(crate) enum Judge {
     Publication,
     Release,
@@ -1036,30 +1141,18 @@ pub mod host {
         Ok(())
     }
 
-    // verus-boundary 93dee60a8ccde9a2707d17ec374b2ad27a518835a0498db8c23ce62824b2b25b Decode HTTP response parts or encode a repository API path.
+    // verus-boundary c77a2468a06f055c26ce5ed43cdeb0e1c8fd30cf5832a2cffd90c1ddf7c208c9 Decode HTTP response parts or encode a repository API path.
     pub(crate) fn http_parts<'a>(
         reply: &'a crate::publication::Reply,
         method: &str,
         tail: &str,
     ) -> Result<(u16, &'a str, &'a [u8]), String> {
-        let separator = reply
-            .stdout
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|n| (n, 4))
-            .or_else(|| {
-                reply
-                    .stdout
-                    .windows(2)
-                    .position(|w| w == b"\n\n")
-                    .map(|n| (n, 2))
-            })
-            .ok_or_else(|| {
-                format!(
-                    "gh api {method} {tail} exited {} without an HTTP response",
-                    reply.exit
-                )
-            })?;
+        let separator = super::http_separator(&reply.stdout).ok_or_else(|| {
+            format!(
+                "gh api {method} {tail} exited {} without an HTTP response",
+                reply.exit
+            )
+        })?;
         let header =
             std::str::from_utf8(&reply.stdout[..separator.0]).map_err(|e| e.to_string())?;
         let status_line = header.lines().next().ok_or("missing HTTP status")?;
@@ -1086,24 +1179,17 @@ pub mod host {
         fn path(&self, tail: &str) -> String {
             format!("repos/{}/{tail}", self.repo)
         }
-        // verus-boundary f9803e3a9219ab3adddd1d28d13b9a96cf76c8c5e944cc2284803c5dce494587 Execute the GitHub transport and return the original response.
+        // verus-boundary d594730c404e7be4a127af63fb991c2682fca91ab85adb42f6441e2517fe7056 Execute the GitHub transport and return the original response.
         fn request(
             &mut self,
-            method: &str,
             tail: &str,
-            data: Option<Value>,
-            optional: bool,
+            request: super::Request<'_, Value>,
         ) -> Result<Value, Failure> {
-            let mut args = vec![
-                "api".into(),
-                "--method".into(),
-                method.into(),
-                self.path(tail),
-                "--include".into(),
-            ];
-            if let Some(data) = data {
-                args.extend(["--input".into(), self.commands.body(&data)?]);
-            }
+            let (method, data, optional) = super::request_parts(request);
+            let input = crate::publication::prepare_request_body(data.as_ref(), |data| {
+                self.commands.body(data)
+            })?;
+            let args = super::http_args(method, self.repo, tail, input);
             let reply = self.commands.execute("gh", &args)?;
             // gh includes the transport status even for an HTTP error without a JSON body.
             let (status, status_line, body) = http_parts(&reply, method, tail)?;
@@ -1121,33 +1207,33 @@ pub mod host {
             }
             Ok(codec::json(body)?)
         }
-        // verus-boundary 54ffe5aaa73fe76e17873c4b42eb76b7e0f7ff5fdedd8fadc44fb266d3071247 Execute the GitHub transport and return the original response.
+        // verus-boundary 7ff66af35ecbf1a8b44013c054939caac830af1268203fb487c23499beb0f884 Execute the GitHub transport and return the original response.
         fn get(&mut self, tail: &str) -> Result<Value, Failure> {
-            self.request("GET", tail, None, false)
+            self.request(tail, super::Request::Get)
         }
-        // verus-boundary 2e9fa545f960f56db8caf511f850c69034a20d6c195c3b3d595f4f24feea7e7c Execute the GitHub transport and return the original response.
+        // verus-boundary ae62807dd77ada7a62e5f881b99d712a7e577f91e1f1e2d3c04d7d9d5d3c1060 Execute the GitHub transport and return the original response.
         fn optional(&mut self, tail: &str) -> Result<Value, Failure> {
-            self.request("GET", tail, None, true)
+            self.request(tail, super::Request::Optional)
                 .map_err(|e| e.at("optional.request"))
         }
-        // verus-boundary 09779628f49a84902431db6630f7d5218a3b49d977fd86b490040382b1a263d4 Execute the GitHub transport and return the original response.
+        // verus-boundary 6735feb5af9641a2a31d09d19810ae97f3360a97e8f8aed6bb83459a11a895b4 Execute the GitHub transport and return the original response.
         fn write(&mut self, method: &str, tail: &str, data: Value) -> Result<Value, Failure> {
-            self.request(method, tail, Some(data), false)
+            self.request(tail, super::Request::Write(method, data))
         }
-        // verus-boundary c1e5f619d95a1f53a6b191e3a6f0465a5c2c4389211f7033188e983eae963f01 Execute the GitHub transport and return the original response.
+        // verus-boundary 578d35f1b1c88b70ba614a97c5796cf6d811627a9e0351df85fcf394a2a16dfb Execute the GitHub transport and return the original response.
         fn release_command(&mut self, args: &[String]) -> Result<(), String> {
-            let mut argv = vec!["release".to_owned()];
-            argv.extend_from_slice(args);
-            argv.extend(["--repo".to_owned(), self.repo.to_owned()]);
-            let reply = self.commands.execute("gh", &argv)?;
             use std::io::Write;
-            std::io::stdout()
-                .lock()
-                .write_all(&reply.stdout)
-                .map_err(|e| e.to_string())?;
-            require(
-                reply.exit == 0,
-                &format!("gh release exited {}", reply.exit),
+            let argv = super::release_args(args, self.repo);
+            crate::publication::transfer_asset(
+                self.commands.execute("gh", &argv),
+                |reply| {
+                    std::io::stdout()
+                        .lock()
+                        .write_all(&reply.stdout)
+                        .map_err(|e| e.to_string())?;
+                    Ok((reply.exit, reply.exit == 0))
+                },
+                |code| format!("gh release exited {code}"),
             )
         }
         // verus-boundary c33a36a87c05dacb781d408d5e100e08b1a3b9bd19de7d35921ddf53ef5ff657 Execute the GitHub transport and return the original response.
@@ -1442,21 +1528,14 @@ pub mod host {
         judge.judge("template-publication-v1",json!({"kind":"draft","release":release,"origins":true,"verify":verify,"expected":expected}))?
             .as_bool().ok_or_else(||"invalid draft decision".into())
     }
-    // verus-boundary 8b21d38d9f3a2054c41781d021a0d39cc5d1f5f4e759985e5cbf7dfa48db7dc1 Invoke the release asset transfer process.
+    // verus-boundary fb629a3766ab4b948cad7733991ccf5ae847b97ee19126fd66e00b5e125b65f4 Invoke the release asset transfer process.
     fn asset_command<C: Commands>(
         gh: &mut Github<C>,
         tag: &str,
         directory: &Path,
     ) -> Result<(), String> {
-        gh.release_command(&[
-            "download".into(),
-            tag.into(),
-            "--dir".into(),
-            directory
-                .to_str()
-                .ok_or("invalid release directory")?
-                .into(),
-        ])
+        let directory = directory.to_str().ok_or("invalid release directory")?;
+        gh.release_command(&super::download_args(tag, directory))
     }
 
     // verus-boundary b1e69749fe89c54bd0acee9cc31b790ab2d713372713811ecff2f473e621bef5 Bind template or component CLI inputs and the selected GitHub transport.
@@ -1743,9 +1822,10 @@ pub mod host {
             },
         )
     }
-    // verus-boundary 62eadf09793020c5a67d17016d3be72cb2a68445b1208da8733b316138e5db15 Bind template or component CLI inputs and the selected GitHub transport.
+    // verus-boundary 99445cadac1bd3858e7d225dd1063de4d716aaf2c99206410700d126d7289a5a Bind template or component CLI inputs and the selected GitHub transport.
     pub fn run() -> Result<(), Failure> {
-        run_mode(false)
+        let mut commands = crate::publication::content::template_commands()?;
+        run_from(&mut commands, &mut TemplateJudge, false, false)
     }
 
     // verus-boundary 2a0dd1fe4248d1775b1e1b372c19e9b0f47351d349ddccb615ad0ba22d275ada Bind template or component CLI inputs and the selected GitHub transport.

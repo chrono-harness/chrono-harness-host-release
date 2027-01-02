@@ -8838,6 +8838,143 @@ fn publication_template_enforces_the_http_deadline_in_both_cli_modes() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn template_publication_preserves_separator_priority_and_the_http_first_error() {
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    mock(root, "gh");
+    let config = json!({"program":"gh","args":["api",format!("repos/org/repo/contents/.chrono-harness/release.json?ref={SHA}")],
+        "stdout":json!({"content":encode_content(br#"{"kind":"copier"}"#)}).to_string()});
+    let vars = [
+        ("MODE", "preview"),
+        ("TAG", "v1.2.3-alpha.7"),
+        ("SOURCE_SHA", SHA),
+        ("DIST", "dist"),
+        ("GITHUB_REPOSITORY", "org/repo"),
+        ("GH_TOKEN", "fixture"),
+    ];
+    let get = |endpoint: &str, stdout: &str, exit| {
+        json!({"program":"gh","args":["api","--method","GET",format!("repos/org/repo/{endpoint}"),"--include"],
+            "stdout":stdout,"exit":exit})
+    };
+    let tag = "releases/tags/v1.2.3-alpha.7";
+    let cases = [
+        (
+            vec![get(
+                tag,
+                "HTTP/2 403 Forbidden\n\nignored header\r\n\r\nchosen\r\n\r\ntail",
+                1,
+            )],
+            "HTTP/2 403 Forbidden (GET releases/tags/v1.2.3-alpha.7): \"chosen\\r\\n\\r\\ntail\"\n",
+        ),
+        (
+            vec![get(tag, "HTTP/2 200 OK\n\nnot json", 17)],
+            "HTTP/2 200 OK (GET releases/tags/v1.2.3-alpha.7): \"not json\"\n",
+        ),
+        (
+            vec![get(tag, "no HTTP delimiter", 23)],
+            "gh api GET releases/tags/v1.2.3-alpha.7 exited 23 without an HTTP response\n",
+        ),
+        (
+            vec![
+                get(tag, "HTTP/2 404 Not Found\n\nnot json", 1),
+                get(
+                    "releases?per_page=100&page=1",
+                    "HTTP/2 404 Not Found\r\n\r\nrequired page",
+                    1,
+                ),
+            ],
+            "HTTP/2 404 Not Found (GET releases?per_page=100&page=1): \"required page\"\n",
+        ),
+    ];
+    for (calls, diagnostic) in cases {
+        let calls = [vec![config.clone()], calls].concat();
+        fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(root, "publish-template-release", &[], b"", &vars);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, diagnostic.as_bytes());
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{out:?}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn template_promotion_downloads_only_the_checked_preview_and_preserves_transfer_failure() {
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PREVIEW: &str = "v1.2.3-alpha.7";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    mock(root, "gh");
+    let config = json!({"program":"gh","args":["api",format!("repos/org/repo/contents/.chrono-harness/release.json?ref={SHA}")],
+        "stdout":json!({"content":encode_content(br#"{"kind":"binary","binary":"product"}"#)}).to_string()});
+    let include = |path: &str, status: &str, body: Value, exit: i32| {
+        json!({"program":"gh","args":["api","--method","GET",format!("repos/org/repo/{path}"),"--include"],
+            "stdout":format!("HTTP/2 {status}\r\n\r\n{body}"),"exit":exit})
+    };
+    let prefix = [
+        config,
+        include("releases/tags/v1.2.3", "404 Not Found", Value::Null, 1),
+        include("releases?per_page=100&page=1", "200 OK", json!([]), 0),
+    ];
+    let vars = [
+        ("MODE", "stable"),
+        ("TAG", "v1.2.3"),
+        ("PREVIEW", PREVIEW),
+        ("SOURCE_SHA", SHA),
+        ("DIST", "dist"),
+        ("GITHUB_REPOSITORY", "org/repo"),
+        ("GH_TOKEN", "fixture"),
+    ];
+    let reference = |sha: &str| {
+        include(
+            "git/ref/tags/v1.2.3-alpha.7",
+            "200 OK",
+            json!({"ref":"refs/tags/v1.2.3-alpha.7","object":{"type":"commit","sha":sha}}),
+            0,
+        )
+    };
+    for (sha, expected) in [
+        (
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "reference refs/tags/v1.2.3-alpha.7 does not identify the selected commit\n",
+        ),
+        (SHA, "transport diagnostic\ngh release exited 23\n"),
+    ] {
+        let mut calls = prefix.to_vec();
+        calls.push(reference(sha));
+        if sha == SHA {
+            calls.push(json!({"program":"gh","args":["release","download",PREVIEW,"--dir","dist","--repo","org/repo"],
+                "stdout":"partial download\n","stderr":"transport diagnostic\n","exit":23}));
+        }
+        fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(root, "publish-template-release", &[], b"", &vars);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(out.stderr, expected.as_bytes());
+        assert_eq!(
+            out.stdout,
+            if sha == SHA {
+                &b"partial download\n"[..]
+            } else {
+                &b""[..]
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string()
+        );
+        assert!(fs::read_dir(root.join("dist")).unwrap().next().is_none());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn publication_asset_and_qualification_cli_keep_their_payloads_and_owned_target() {
     const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const PIN: &str = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d";
@@ -11709,6 +11846,26 @@ mod dependency_landing {
             ));
         }
 
+        fn cli_calls(&self) -> Vec<Value> {
+            let mut bodies = self.bodies.iter();
+            let calls = self.calls.iter().map(|(tool, argv, reply)| {
+                let mut argv = argv.clone();
+                let expected_body = if let Some(file) = argv.last_mut().filter(|arg| *arg == "mock-request") {
+                    *file = "<input>".into();
+                    Some(bodies.next().expect("missing expected JSON body"))
+                } else {
+                    None
+                };
+                let mut call = json!({"program":tool,"args":argv,"exit":reply.exit,"stdout_bytes":reply.stdout});
+                if let Some(body) = expected_body {
+                    call["input"] = body.clone();
+                }
+                call
+            }).collect();
+            assert!(bodies.next().is_none());
+            calls
+        }
+
         fn release_http(
             &mut self,
             method: &str,
@@ -12534,6 +12691,42 @@ Build origins
                     &release(BODY, false, &uploaded),
                     Some(json!({"draft":false})),
                 );
+            }
+            let cli = tempfile::tempdir().unwrap();
+            let root = cli.path();
+            super::mock(root, "gh");
+            let calls = r.cli_calls();
+            let mut vars = env
+                .0
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>();
+            vars.extend([("GITHUB_REPOSITORY", REPO), ("GH_TOKEN", "fixture")]);
+            for (args, rejected) in [(&[][..], 2), (&["--copier-cli"][..], 1)] {
+                fs::write(root.join("mock.json"), serde_json::to_vec(&calls).unwrap()).unwrap();
+                fs::write(root.join("calls"), "0").unwrap();
+                let out = super::run_cli(root, "publish-template-release", args, b"", &vars);
+                assert_eq!(
+                    fs::read_to_string(root.join("calls")).unwrap(),
+                    calls.len().to_string(),
+                    "{out:?}",
+                );
+                assert!(out.stdout.is_empty());
+                match &expected {
+                    Ok(_) => {
+                        assert_eq!(out.status.code(), Some(0), "{out:?}");
+                        assert!(out.stderr.is_empty());
+                    }
+                    Err(reason) => {
+                        assert_eq!(out.status.code(), Some(rejected), "{out:?}");
+                        let diagnostic = if args.is_empty() {
+                            format!("{reason}\n")
+                        } else {
+                            format!("ValueError: {reason}\n")
+                        };
+                        assert_eq!(out.stderr, diagnostic.as_bytes());
+                    }
+                }
             }
             let mut github = Github {
                 commands: &mut r,
