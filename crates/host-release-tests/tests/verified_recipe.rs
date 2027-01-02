@@ -2350,8 +2350,8 @@ fn frontend_metadata_checks_the_named_original_before_inserting_or_copying() {
         requires *row == 7u8
         ensures result matches Err(e) && e@ == "failed original"@
         { Err("failed original".to_string()) };
-    let no_insert = |_: &str, _: &u8| -> bool requires false { false };
-    let out = record_metadata(Some("metadata"), &7u8, validate, no_insert);
+    let no_insert = |_: String, _: u8| -> bool requires false { false };
+    let out = record_metadata(Some("metadata".to_string()), 7u8, validate, no_insert);
     assert(out matches Err(e) && e@ == "failed original"@);
 
     let no_create = || -> Result<(),String> requires false { Ok(()) };

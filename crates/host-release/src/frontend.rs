@@ -51,16 +51,16 @@ pub(crate) fn frontend_job<'a, T>(rows: &[(&str, &'a T)], job: &str) -> (out: Op
 }
 
 /// An original is validated before it can claim its destination name.
-pub(crate) fn record_metadata<'a, 'b, T, V, I>(name: Option<&'b str>, row: &'a T, validate: V, insert: I)
+pub(crate) fn record_metadata<T, V, I>(name: Option<String>, row: T, validate: V, insert: I)
     -> (out: Result<(), String>)
-    where V: FnOnce(&'a T) -> Result<(), String>,
-        I: FnOnce(&'b str, &'a T) -> bool,
-    requires name is Some ==> validate.requires((row,)),
-        name is Some && validate.ensures((row,),Ok(())) ==> insert.requires((name.unwrap(),row)),
+    where V: FnOnce(&T) -> Result<(), String>,
+        I: FnOnce(String, T) -> bool,
+    requires name is Some ==> validate.requires((&row,)),
+        name is Some && validate.ensures((&row,),Ok(())) ==> insert.requires((name.unwrap(),row)),
     ensures match name {
         None => out matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing path"@,
-        Some(expected) => (out matches Err(e) && validate.ensures((row,),Err(e)))
-            || (validate.ensures((row,),Ok(())) && (
+        Some(expected) => (out matches Err(e) && validate.ensures((&row,),Err(e)))
+            || (validate.ensures((&row,),Ok(())) && (
                 (insert.ensures((expected,row),true) && out == Ok(()))
                 || (insert.ensures((expected,row),false) && (out matches Err(e)
                     && e@ == "E_RELEASE_FRONTEND: duplicate frontend metadata path"@)))),
@@ -69,8 +69,8 @@ pub(crate) fn record_metadata<'a, 'b, T, V, I>(name: Option<&'b str>, row: &'a T
     let Some(expected) = name else {
         return Err("E_RELEASE_FRONTEND: missing path".to_string());
     };
-    let checked = validate(row);
-    assert(validate.ensures((row,),checked));
+    let checked = validate(&row);
+    assert(validate.ensures((&row,),checked));
     checked?;
     let inserted = insert(expected,row);
     assert(insert.ensures((expected,row),inserted));
@@ -668,7 +668,7 @@ pub fn validate(
 
 /// 逐个列出原元数据；不扫描目录，也不复制二进制或其归档。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2702e809471473be2eaacf048d9120fcfc9fa56e2de99c559d5f8ffd6be8547c Read and copy the retained frontend metadata files.
+// verus-boundary 85a26f1a71e1fafa0b79ff2e29b8ab1a916d1cc81630b10ec4620666106e0b3d Read and copy the retained frontend metadata files.
 pub fn metadata_files(
     directory: &Path,
     timeout_seconds: u64,
@@ -687,12 +687,12 @@ pub fn metadata_files(
         "frontend.json".into(),
         json!({"path":"frontend.json","sha256":sha256,"size":size}),
     )]);
-    for record in std::iter::once(&manifest["bootstrap"]).chain(&streams) {
+    for record in std::iter::once(manifest["bootstrap"].clone()).chain(streams) {
         record_metadata(
-            record["path"].as_str(),
+            record["path"].as_str().map(str::to_owned),
             record,
             |row| receipt::original(directory, row).map(drop),
-            |name, row| files.insert(name.to_owned(), row.clone()).is_none(),
+            |name, row| files.insert(name, row).is_none(),
         )?;
     }
     Ok(files)
