@@ -1,8 +1,8 @@
 //! 本地发布驱动：固定 Git 源、独立检出、有限并发和原生阻塞完成通道。
 #[cfg(verus_keep_ghost)]
-use super::delivery;
+use super::{delivery, same_content};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::delivery;
+use crate::verified_recipe::{delivery, same_content};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -46,6 +46,283 @@ pub(crate) fn handoff_member(directory: bool, regular: bool) -> (out: HandoffMem
     if directory { HandoffMember::Directory }
     else if regular { HandoffMember::File }
     else { HandoffMember::Unsupported }
+}
+
+pub(crate) fn handoff_directory(directory: bool) -> (out: Result<(), String>)
+    ensures if directory { out == Ok(()) }
+        else { out matches Err(e) && e@ == "E_RELEASE_LOCAL: release handoff source is not a regular directory"@ },
+{
+    if directory { Ok(()) }
+    else { Err("E_RELEASE_LOCAL: release handoff source is not a regular directory".to_string()) }
+}
+
+pub(crate) open spec fn original_matches(a:(String,u64), b:(String,u64)) -> bool {
+    a.0@ == b.0@ && a.1 == b.1
+}
+
+/// Compare the observed copy first, then the target and source bytes, then
+/// the original source mode. An earlier mismatch must stop further reads.
+pub(crate) fn check_handoff<P:Copy,T,S,M>(expected: &(String,u64), actual: &(String,u64),
+    target_path:P, source_path:P, mode:u32, target:T, source:S, source_mode:M)
+    -> (out:Result<(),String>)
+    where T:FnOnce(P)->Result<(String,u64),String>,
+        S:FnOnce(P)->Result<(String,u64),String>, M:FnOnce(P)->Result<u32,String>,
+    requires
+        original_matches(*expected,*actual) ==> target.requires((target_path,)),
+        forall|id:(String,u64)| original_matches(*expected,*actual)
+            && #[trigger] target.ensures((target_path,),Ok(id)) && original_matches(*expected,id)
+            ==> source.requires((source_path,)),
+        forall|a:(String,u64),b:(String,u64)| original_matches(*expected,*actual)
+            && #[trigger] target.ensures((target_path,),Ok(a)) && original_matches(*expected,a)
+            && #[trigger] source.ensures((source_path,),Ok(b)) && original_matches(*expected,b)
+            ==> source_mode.requires((source_path,)),
+    ensures
+        if !original_matches(*expected,*actual) {
+            out matches Err(e) && e@ == "E_RELEASE_LOCAL: local release handoff changed during transport"@
+        } else {
+            (out matches Err(e) && target.ensures((target_path,),Err(e)))
+            || exists|a:(String,u64)| #[trigger] target.ensures((target_path,),Ok(a))
+                && if !original_matches(*expected,a) {
+                    out matches Err(e) && e@ == "E_RELEASE_LOCAL: local release handoff changed during transport"@
+                } else {
+                    (out matches Err(e) && source.ensures((source_path,),Err(e)))
+                    || exists|b:(String,u64)| #[trigger] source.ensures((source_path,),Ok(b))
+                        && if !original_matches(*expected,b) {
+                            out matches Err(e) && e@ == "E_RELEASE_LOCAL: local release handoff changed during transport"@
+                        } else {
+                            (out matches Err(e) && source_mode.ensures((source_path,),Err(e)))
+                            || exists|now:u32| #[trigger] source_mode.ensures((source_path,),Ok(now))
+                                && if now == mode { out == Ok(()) }
+                                else { out matches Err(e) && e@ == "E_RELEASE_LOCAL: local release handoff changed during transport"@ }
+                        }
+                }
+        },
+{
+    if !same_content(&actual.0,actual.1,&expected.0,expected.1) {
+        return Err("E_RELEASE_LOCAL: local release handoff changed during transport".to_string());
+    }
+    let got_target = target(target_path);
+    assert(target.ensures((target_path,),got_target));
+    let a = got_target?;
+    if !same_content(&a.0,a.1,&expected.0,expected.1) {
+        return Err("E_RELEASE_LOCAL: local release handoff changed during transport".to_string());
+    }
+    let got_source = source(source_path);
+    assert(source.ensures((source_path,),got_source));
+    let b = got_source?;
+    if !same_content(&b.0,b.1,&expected.0,expected.1) {
+        return Err("E_RELEASE_LOCAL: local release handoff changed during transport".to_string());
+    }
+    let got_mode = source_mode(source_path);
+    assert(source_mode.ensures((source_path,),got_mode));
+    let now = got_mode?;
+    if now != mode {
+        Err("E_RELEASE_LOCAL: local release handoff changed during transport".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Local commands have a platform-wide start and a per-command unit cap.
+/// The exact platform endpoint gives a distinct error from an overrun.
+pub(crate) fn local_budget(unit:u64, platform:u64, elapsed:u64, nanos:u32)
+    -> (out:Result<super::execution::Budget,String>)
+    requires nanos < 1000000000,
+    ensures
+        if elapsed * 1000000000int + nanos > platform * 1000000000int {
+            out matches Err(e) && e@ == "E_RELEASE_LOCAL: registered local release platform span exceeded"@
+        } else if unit == 0 || elapsed * 1000000000int + nanos == platform * 1000000000int {
+            out matches Err(e) && e@ == "E_RELEASE_LOCAL: registered local release span exhausted"@
+        } else {
+            out matches Ok(b) && b.nanos < 1000000000 &&
+                b.seconds * 1000000000int + b.nanos == (if unit * 1000000000int < platform * 1000000000int - elapsed * 1000000000int - nanos {
+                    unit * 1000000000int
+                } else { platform * 1000000000int - elapsed * 1000000000int - nanos })
+                && b.ceiling == b.seconds + (if b.nanos > 0 { 1int } else { 0int })
+        },
+{
+    if elapsed > platform || (elapsed == platform && nanos > 0) {
+        return Err("E_RELEASE_LOCAL: registered local release platform span exceeded".to_string());
+    }
+    if elapsed == platform || unit == 0 {
+        return Err("E_RELEASE_LOCAL: registered local release span exhausted".to_string());
+    }
+    let remaining = platform - elapsed;
+    let (seconds, fraction) = if nanos == 0 { (remaining,0u32) } else { (remaining-1,1000000000u32-nanos) };
+    let (seconds,nanos) = if unit <= seconds { (unit,0u32) } else { (seconds,fraction) };
+    let ceiling = seconds + if nanos != 0 { 1 } else { 0 };
+    Ok(super::execution::Budget { seconds,nanos,ceiling })
+}
+
+/// Preserve the descriptor exclusion ahead of the value observation.
+pub(crate) fn local_environment<'a>(key:Option<&'a str>, value:Option<&'a str>, descriptors:&str)
+    -> (out:Result<Option<(&'a str,&'a str)>,String>)
+    ensures match key {
+        None => out matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment name"@,
+        Some(k) => if k@ == descriptors@ { out == Ok(None) } else { match value {
+            None => out matches Err(e) && e@ == "E_RELEASE_LOCAL: non UTF-8 environment value"@,
+            Some(v) => out == Ok(Some((k,v))),
+        }},
+    },
+{
+    let Some(k) = key else {
+        return Err("E_RELEASE_LOCAL: non UTF-8 environment name".to_string());
+    };
+    if str::eq(k,descriptors) { return Ok(None); }
+    let Some(v) = value else {
+        return Err("E_RELEASE_LOCAL: non UTF-8 environment value".to_string());
+    };
+    Ok(Some((k,v)))
+}
+
+/// Keep Local's budget and environment diagnostics ahead of empty argv,
+/// then retain the two actual clock observations around the launched child.
+pub(crate) fn launch_local<'a,E,T,V,S,R,F>(budget:Result<super::execution::Budget,String>,
+    argv:&'a [String], environment:V, started:S, run:R, finished:F)
+    -> (out:Result<(u128,T,u128),String>)
+    where V:FnOnce()->Result<E,String>, S:FnOnce()->Result<u128,String>,
+        R:FnOnce(&'a String,&'a [String],&super::execution::Budget,E)->Result<T,String>,
+        F:FnOnce()->Result<u128,String>,
+    requires
+        budget is Ok ==> environment.requires(()),
+        forall|env:E| budget is Ok && argv.len() > 0
+            && #[trigger] environment.ensures((),Ok(env)) ==> started.requires(()),
+        forall|env:E,tail:&'a [String]| budget is Ok && argv.len() > 0
+            && environment.ensures((),Ok(env)) && tail@ == argv@.skip(1)
+            ==> #[trigger] run.requires((&argv@[0],tail,&budget.unwrap(),env)),
+        forall|env:E,tail:&'a [String],child:T| budget is Ok && argv.len() > 0
+            && environment.ensures((),Ok(env)) && tail@ == argv@.skip(1)
+            && #[trigger] run.ensures((&argv@[0],tail,&budget.unwrap(),env),Ok(child))
+            ==> finished.requires(()),
+    ensures match budget {
+        Err(e) => out == Err(e),
+        Ok(b) => (out matches Err(e) && environment.ensures((),Err(e)))
+            || exists|env:E| #[trigger] environment.ensures((),Ok(env)) &&
+                if argv.len() == 0 {
+                    out matches Err(e) && e@ == "E_RELEASE_LOCAL: empty local release command"@
+                } else {
+                    (out matches Err(e) && started.ensures((),Err(e)))
+                    || exists|from:u128, tail:&'a [String]| #[trigger] started.ensures((),Ok(from))
+                        && #[trigger] tail@
+                        == argv@.skip(1) && (
+                            (out matches Err(e) && run.ensures((&argv@[0],tail,&b,env),Err(e)))
+                            || exists|child:T| #[trigger] run.ensures((&argv@[0],tail,&b,env),Ok(child))
+                                && match out {
+                                    Err(e) => finished.ensures((),Err(e)),
+                                    Ok((a,t,z)) => a == from && t == child && finished.ensures((),Ok(z)),
+                                })
+                },
+    },
+{
+    let budget = budget?;
+    let variables = environment()?;
+    if argv.len() == 0 {
+        return Err("E_RELEASE_LOCAL: empty local release command".to_string());
+    }
+    let from = started()?;
+    let args = vstd::slice::slice_subrange(argv,1,argv.len());
+    assert(args@ =~= argv@.skip(1));
+    let child = run(&argv[0],args,&budget,variables)?;
+    let to = finished()?;
+    Ok((from,child,to))
+}
+
+/// A stream's write failure keeps the original bytes available. A successful
+/// write must still yield its original relative path.
+pub(crate) fn local_stream<P,W,T>(relative:Result<P,String>, write:W, text:T)
+    -> (out:Result<Result<String,String>,String>)
+    where W:FnOnce()->Result<(),String>, T:FnOnce(P)->Result<String,String>,
+    requires
+        relative is Ok ==> write.requires(()),
+        relative is Ok && write.ensures((),Ok::<(),String>(())) ==> text.requires((relative.unwrap(),)),
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(path) => (exists|e:String| #[trigger] write.ensures((),Err(e)) && out == Ok(Err(e)))
+            || (write.ensures((),Ok::<(),String>(())) && match out {
+                Err(e) => text.ensures((path,),Err(e)),
+                Ok(Ok(name)) => text.ensures((path,),Ok(name)),
+                Ok(Err(_)) => false,
+            }),
+    },
+{
+    let path = relative?;
+    assert(relative == Ok(path));
+    let written = write();
+    assert(write.ensures((),written));
+    match written {
+        Ok(done) => {
+            assert(written == Ok(done));
+            assert(done == ());
+            assert(write.ensures((),Ok(done)));
+            let named = text(path);
+            assert(text.ensures((path,),named));
+            match named {
+                Ok(name) => Ok(Ok(name)),
+                Err(e) => Err(e),
+            }
+        },
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+/// Stdout is retained before stderr. After both observations, record both
+/// results and the ordered retention failures before returning the child result.
+pub(crate) fn local_streams<'a,S,O>(stdout:&'a [u8],stderr:&'a [u8], observe:O)
+    -> (out:Result<((S,S),Vec<String>),String>)
+    where O:Fn(&'static str,&'a [u8])->Result<(S,Option<String>),String>,
+    requires
+        observe.requires(("stdout",stdout)),
+        forall|a:S,f:Option<String>| #[trigger] observe.ensures(("stdout",stdout),Ok((a,f)))
+                ==> observe.requires(("stderr",stderr)),
+    ensures
+        (out matches Err(e) && observe.ensures(("stdout",stdout),Err(e)))
+        || exists|a:S,f:Option<String>| #[trigger] observe.ensures(("stdout",stdout),Ok((a,f)))
+            && ((out matches Err(e) && observe.ensures(("stderr",stderr),Err(e)))
+                || exists|b:S,g:Option<String>| #[trigger] observe.ensures(("stderr",stderr),Ok((b,g)))
+                    && (out matches Ok(result) && result.0 == (a,b)
+                    && result.1@ == (if f is Some { seq![f.unwrap()] } else { Seq::<String>::empty() })
+                        + (if g is Some { seq![g.unwrap()] } else { Seq::<String>::empty() }))),
+{
+    let first = observe("stdout",stdout);
+    assert(observe.ensures(("stdout",stdout),first));
+    let (a,f) = first?;
+    let second = observe("stderr",stderr);
+    assert(observe.ensures(("stderr",stderr),second));
+    let (b,g) = second?;
+    let mut failures = Vec::new();
+    if let Some(e) = f { failures.push(e); }
+    if let Some(e) = g { failures.push(e); }
+    Ok(((a,b),failures))
+}
+
+pub(crate) enum LocalProcessFailure<E> {
+    Child(i32, Option<E>),
+    Retention(Vec<String>),
+}
+
+pub(crate) fn complete_local<S,E,T,R>(retained:Result<((S,S),Vec<String>),String>,
+    exit:i32, child:Option<E>, stdout:T, record:R)
+    -> (out:Result<Result<T,LocalProcessFailure<E>>,String>)
+    where R:FnOnce(S,S,&Vec<String>),
+    requires retained is Ok ==> {
+        let ((a,b),failures) = retained.unwrap();
+        record.requires((a,b,&failures))
+    },
+    ensures match retained {
+        Err(e) => out == Err(e),
+        Ok(((a,b),failures)) => record.ensures((a,b,&failures),())
+            && if exit != 0 || child is Some { out == Ok(Err(LocalProcessFailure::Child(exit,child))) }
+            else if failures.len() != 0 { out == Ok(Err(LocalProcessFailure::Retention(failures))) }
+            else { out == Ok(Ok(stdout)) },
+    },
+{
+    let ((a,b),failures) = retained?;
+    record(a,b,&failures);
+    Ok(match process_result(exit,child.is_some(),!failures.is_empty()) {
+        ProcessResult::ChildFailure => Err(LocalProcessFailure::Child(exit,child)),
+        ProcessResult::RetentionFailure => Err(LocalProcessFailure::Retention(failures)),
+        ProcessResult::Passed => Ok(stdout),
+    })
 }
 
 pub fn worker_slot(index: usize, pending: usize, active: usize, limit: usize) -> (start: bool)
@@ -235,19 +512,17 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// 只运输本次实际产生的普通文件；复制原字节、权限并核对原始摘要。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1cce65db441da374c4a8a8906842feb90700a45a6407a289afa20a3121ee4ee2 Copy filesystem entries into the local handoff directory.
+// verus-boundary 1d4de9c36e4b36f720f6944748e6a07748b933d461e6d36a746a7a0a2132671a Copy filesystem entries into the local handoff directory.
 fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(source).map_err(error)?;
-    if !metadata.is_dir() {
-        return Err(error("release handoff source is not a regular directory"));
-    }
+    handoff_directory(metadata.is_dir())?;
     fs::create_dir(target).map_err(error)?;
     let mut entries = fs::read_dir(source)
         .map_err(error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(error)?;
     entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    crate::recipe::check_rows(&entries, |_, entry| {
         let source = entry.path();
         let target = target.join(entry.file_name());
         let metadata = fs::symlink_metadata(&source).map_err(error)?;
@@ -264,14 +539,16 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
                 let actual = crate::files::copy_hashed(input, &mut output)?;
                 output.flush().map_err(error)?;
                 fs::set_permissions(&target, metadata.permissions()).map_err(error)?;
-                if actual != expected
-                    || file_identity(&target)? != expected
-                    || file_identity(&source)? != expected
-                    || fs::metadata(&source).map_err(error)?.permissions().mode()
-                        != metadata.permissions().mode()
-                {
-                    return Err(error("local release handoff changed during transport"));
-                }
+                check_handoff(
+                    &expected,
+                    &actual,
+                    &target,
+                    &source,
+                    metadata.permissions().mode(),
+                    |path| file_identity(path),
+                    |path| file_identity(path),
+                    |path| Ok(fs::metadata(path).map_err(error)?.permissions().mode()),
+                )?;
             }
             HandoffMember::Unsupported => {
                 return Err(error(
@@ -279,8 +556,8 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
                 ));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -298,7 +575,7 @@ struct Driver<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Driver<'_> {
-    // verus-boundary d53e83992cc429a5c7e17e8b0b8cdee97351858c98a184618203739220a14476 Launch the local child and record its streams and exit.
+    // verus-boundary 462416a34c1bc3a6c90c5dc332f1ac74c3be01c8e3e1942e7117e02416019594 Launch the local child and record its streams and exit.
     fn process(
         &self,
         root: &Path,
@@ -307,84 +584,95 @@ impl Driver<'_> {
         argv: Vec<String>,
         environment: &Environment,
     ) -> Result<Vec<u8>, String> {
-        let remaining = Duration::from_secs(self.loaded.recipe.limits.platform_seconds)
-            .checked_sub(self.started.elapsed())
-            .ok_or_else(|| error("registered local release platform span exceeded"))?;
-        let timeout = remaining.min(Duration::from_secs(self.loaded.recipe.limits.unit_seconds));
-        if timeout.is_zero() {
-            return Err(error("registered local release span exhausted"));
-        }
-        let env = environment
-            .iter()
-            .filter(|(key, _)| {
-                key.as_os_str() != std::ffi::OsStr::new(crate::observed::DESCRIPTORS)
-            })
-            .map(|(key, value)| {
-                Ok((
-                    key.to_str()
-                        .ok_or_else(|| error("non UTF-8 environment name"))?
-                        .to_owned(),
-                    value
-                        .to_str()
-                        .ok_or_else(|| error("non UTF-8 environment value"))?
-                        .to_owned(),
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
-        let (program, args) = argv
-            .split_first()
-            .ok_or_else(|| error("empty local release command"))?;
-        let spec = CommandSpec {
-            program: program.clone(),
-            args: args.to_vec(),
-            env,
-            timeout_seconds: timeout
-                .as_secs()
-                .saturating_add(u64::from(timeout.subsec_nanos() != 0))
-                .max(1),
-            output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
-        };
-        let started = timestamp()?;
-        let observed = crate::observed::run_process_observed_for(
-            root,
-            &spec,
-            &[],
-            &file_identity(Path::new(program))?.0,
-            timeout,
+        let elapsed = self.started.elapsed();
+        let (started, (observed, timeout_ns, output_limit_bytes), finished) = launch_local(
+            local_budget(
+                self.loaded.recipe.limits.unit_seconds,
+                self.loaded.recipe.limits.platform_seconds,
+                elapsed.as_secs(),
+                elapsed.subsec_nanos(),
+            ),
+            &argv,
+            || {
+                environment
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        local_environment(
+                            key.to_str(),
+                            value.to_str(),
+                            crate::observed::DESCRIPTORS,
+                        )
+                        .map(|entry| entry.map(|(key, value)| (key.to_owned(), value.to_owned())))
+                        .transpose()
+                    })
+                    .collect()
+            },
+            timestamp,
+            |program, args, budget, env| {
+                let timeout = Duration::new(budget.seconds, budget.nanos);
+                let spec = CommandSpec {
+                    program: program.clone(),
+                    args: args.to_vec(),
+                    env,
+                    timeout_seconds: budget.ceiling,
+                    output_limit_bytes: crate::observed::MAX_OUTPUT_BYTES,
+                };
+                let observed = crate::observed::run_process_observed_for(
+                    root,
+                    &spec,
+                    &[],
+                    &file_identity(Path::new(program))?.0,
+                    timeout,
+                )?;
+                Ok((observed, timeout.as_nanos(), spec.output_limit_bytes))
+            },
+            timestamp,
         )?;
         let index = records.len();
-        let mut record = json!({"argv":observed.argv,"cwd":observed.cwd,"pid":observed.child_pid,"launcher_pid":observed.launcher_pid,"executable":observed.executable,"sha256":observed.sha256,"environment_digest":observed.environment_digest,"started_ns":started,"finished_ns":timestamp()?,"exit_code":observed.exit_code,"failure":observed.failure,"timeout_ns":timeout.as_nanos(),"output_limit_bytes":spec.output_limit_bytes});
-        let mut failures = Vec::new();
-        for (stream, bytes) in [
-            ("stdout", &observed.stdout_bytes),
-            ("stderr", &observed.stderr_bytes),
-        ] {
-            let path = logs.join(format!("{index}.{stream}"));
-            let relative = path.strip_prefix(&self.output).map_err(error)?;
-            let mut declaration = json!({"size":bytes.len(),"sha256":crate::files::sha256(bytes)});
-            match write(&path, bytes) {
-                Ok(()) => declaration["path"] = json!(text(relative)?),
-                Err(failure) => {
-                    declaration["status"] = json!("unavailable");
-                    declaration["bytes"] = json!(bytes);
-                    failures.push(failure);
-                }
-            }
-            record[stream] = declaration;
-        }
-        record["retention_failures"] = json!(failures);
-        records.push(record);
-        match process_result(
+        let mut record = json!({"argv":observed.argv,"cwd":observed.cwd,"pid":observed.child_pid,"launcher_pid":observed.launcher_pid,"executable":observed.executable,"sha256":observed.sha256,"environment_digest":observed.environment_digest,"started_ns":started,"finished_ns":finished,"exit_code":observed.exit_code,"failure":observed.failure,"timeout_ns":timeout_ns,"output_limit_bytes":output_limit_bytes});
+        let retained = local_streams(
+            &observed.stdout_bytes,
+            &observed.stderr_bytes,
+            |stream, bytes| {
+                let path = logs.join(format!("{index}.{stream}"));
+                let mut declaration =
+                    json!({"size":bytes.len(),"sha256":crate::files::sha256(bytes)});
+                let failure = match local_stream(
+                    path.strip_prefix(&self.output).map_err(error),
+                    || write(&path, bytes),
+                    text,
+                )? {
+                    Ok(relative) => {
+                        declaration["path"] = json!(relative);
+                        None
+                    }
+                    Err(failure) => {
+                        declaration["status"] = json!("unavailable");
+                        declaration["bytes"] = json!(bytes);
+                        Some(failure)
+                    }
+                };
+                Ok((declaration, failure))
+            },
+        );
+        match complete_local(
+            retained,
             observed.exit_code,
-            observed.failure.is_some(),
-            !failures.is_empty(),
-        ) {
-            ProcessResult::ChildFailure => Err(error(format!(
+            observed.failure,
+            observed.stdout_bytes,
+            |stdout, stderr, failures| {
+                record["stdout"] = stdout;
+                record["stderr"] = stderr;
+                record["retention_failures"] = json!(failures);
+                records.push(record);
+            },
+        )? {
+            Err(LocalProcessFailure::Child(exit, failure)) => Err(error(format!(
                 "original local release process failed: exit {}, {:?}",
-                observed.exit_code, observed.failure
+                exit, failure
             ))),
-            ProcessResult::RetentionFailure => Err(error(failures.join("; "))),
-            ProcessResult::Passed => Ok(observed.stdout_bytes),
+            Err(LocalProcessFailure::Retention(failures)) => Err(error(failures.join("; "))),
+            Ok(stdout) => Ok(stdout),
         }
     }
 

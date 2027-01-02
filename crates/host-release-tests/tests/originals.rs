@@ -5114,6 +5114,69 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn unit_and_collect_stop_before_opening_a_scope_on_load_or_output_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut loaded = release_inputs();
+    loaded.recipe.tools.insert("git".into(), "git".into());
+    let methods = recipe_files(&root, loaded);
+    mock(&root, "chrono-judge-registration");
+    mock(&root, "git");
+    mock(&root, "unused");
+    let query = json!({"sequence":[{"program":"chrono-judge-registration",
+        "args":["execution-methods"], "stdin":{}, "stdout":methods.to_string(), "stderr":"", "exit":0}]});
+    fs::write(root.join("mock.json"), query.to_string()).unwrap();
+
+    for (id, mode) in [
+        ("unit", &["--unit", "verify"][..]),
+        ("collect", &["--collect"][..]),
+    ] {
+        let missing = format!("{id}-before-load");
+        let occupied = format!("{id}-before-context");
+        let prior = root.join(&occupied);
+        fs::create_dir(&prior).unwrap();
+        fs::write(prior.join("prior"), b"original\x00output\n").unwrap();
+        let run = |output| {
+            fs::write(root.join("calls"), "0").unwrap();
+            let args = [output]
+                .into_iter()
+                .chain(mode.iter().copied())
+                .collect::<Vec<_>>();
+            let out = run_cli(&root, ".", &args, b"", &[]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            out
+        };
+
+        fs::rename(root.join("registry"), root.join("held-registry")).unwrap();
+        let absent = run(&missing);
+        assert!(
+            String::from_utf8_lossy(&absent.stderr).starts_with(&format!(
+                "E_RELEASE_RECIPE: {}: ",
+                root.join("registry").display()
+            )),
+            "{absent:?}"
+        );
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"0");
+        assert!(!root.join(&missing).exists());
+        fs::rename(root.join("held-registry"), root.join("registry")).unwrap();
+
+        let blocked = run(&occupied);
+        assert_eq!(
+            blocked.stderr,
+            b"E_RELEASE_EXECUTION: release output already exists\n"
+        );
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"1");
+        assert_eq!(
+            fs::read(prior.join("prior")).unwrap(),
+            b"original\x00output\n"
+        );
+        assert_eq!(fs::read_dir(prior).unwrap().count(), 1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn recipe_files(host: &Path, mut loaded: chrono_host_release::recipe::Loaded) -> Value {
     loaded.recipe.tools.insert("check".into(), "unused".into());
     for id in ["build", "verify", "collect"] {

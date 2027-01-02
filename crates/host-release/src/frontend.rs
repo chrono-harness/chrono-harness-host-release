@@ -7,6 +7,7 @@ use super::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_recipe::{same_content, same_executable, same_text};
+use std::collections::VecDeque;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -50,32 +51,213 @@ pub(crate) fn frontend_job<'a, T>(rows: &[(&str, &'a T)], job: &str) -> (out: Op
     None
 }
 
-/// An original is validated before it can claim its destination name.
-pub(crate) fn record_metadata<T, V, I>(name: Option<String>, row: T, validate: V, insert: I)
-    -> (out: Result<(), String>)
-    where V: FnOnce(&T) -> Result<(), String>,
-        I: FnOnce(String, T) -> bool,
-    requires name is Some ==> validate.requires((&row,)),
-        name is Some && validate.ensures((&row,),Ok(())) ==> insert.requires((name.unwrap(),row)),
-    ensures match name {
-        None => out matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing path"@,
-        Some(expected) => (out matches Err(e) && validate.ensures((&row,),Err(e)))
-            || (validate.ensures((&row,),Ok(())) && (
-                (insert.ensures((expected,row),true) && out == Ok(()))
-                || (insert.ensures((expected,row),false) && (out matches Err(e)
-                    && e@ == "E_RELEASE_FRONTEND: duplicate frontend metadata path"@)))),
-    },
+#[verifier::prophetic]
+pub(crate) open spec fn metadata_record<M,T,N,V,I>(
+    files:M, row:T, name:N, validate:V, insert:I, out:Result<M,String>) -> bool
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
 {
-    let Some(expected) = name else {
+    match out {
+        Ok(next) => exists|key:String| #[trigger] name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(())) && insert.ensures((files,key,row),(next,true)),
+        Err(e) => (name.ensures((&row,),None) && e@ == "E_RELEASE_FRONTEND: missing path"@)
+            || exists|key:String| #[trigger] name.ensures((&row,),Some(key)) && (
+                validate.ensures((&row,),Err(e))
+                || (validate.ensures((&row,),Ok(()))
+                    && e@ == "E_RELEASE_FRONTEND: duplicate frontend metadata path"@
+                    && exists|next:M| #[trigger] insert.ensures((files,key,row),(next,false)))),
+    }
+}
+
+/// An original is validated before it can claim its destination name.
+pub(crate) fn record_metadata<M,T,N,V,I>(files:M, row:T, name:&N, validate:&V, insert:&I)
+    -> (out: Result<M, String>)
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+    requires
+        name.requires((&row,)),
+        validate.requires((&row,)),
+        forall|key:String| #[trigger] name.ensures((&row,),Some(key))
+            ==> insert.requires((files,key,row)),
+    ensures metadata_record(files,row,*name,*validate,*insert,out),
+{
+    let Some(expected) = name(&row) else {
         return Err("E_RELEASE_FRONTEND: missing path".to_string());
     };
+    assert(name.ensures((&row,),Some(expected)));
     let checked = validate(&row);
     assert(validate.ensures((&row,),checked));
     checked?;
-    let inserted = insert(expected,row);
-    assert(insert.ensures((expected,row),inserted));
-    if inserted { Ok(()) }
+    let (next, inserted) = insert(files,expected,row);
+    assert(insert.ensures((files,expected,row),(next,inserted)));
+    if inserted { Ok(next) }
     else { Err("E_RELEASE_FRONTEND: duplicate frontend metadata path".to_string()) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn metadata_prefix<M,T,N,V,I>(
+    rows:Seq<T>, states:Seq<M>, name:N, validate:V, insert:I) -> bool
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+{
+    states.len() > 0 && states.len() <= rows.len() + 1
+        && forall|i:int| 0 <= i < states.len() - 1 ==>
+            #[trigger] metadata_record(states[i],rows[i],name,validate,insert,Ok(states[i+1]))
+}
+
+/// Traverse the actual bootstrap row and then each stream in response order.
+/// Move records through the table and stop on the first failed record.
+pub(crate) fn collect_metadata<M,T,N,V,I>(seed:M, bootstrap:T, streams:VecDeque<T>,
+    name:N, validate:V, insert:I) -> (out:Result<M,String>)
+    where N:Fn(&T)->Option<String>, V:Fn(&T)->Result<(),String>,
+        I:Fn(M,String,T)->(M,bool),
+    requires
+        forall|row:&T| #[trigger] name.requires((row,)),
+        forall|row:&T| #[trigger] validate.requires((row,)),
+        forall|files:M,key:String,row:T| #[trigger] insert.requires((files,key,row)),
+    ensures
+        exists|states:Seq<M>| #[trigger] metadata_prefix(seq![bootstrap] + streams@,states,name,validate,insert)
+            && states[0] == seed
+            && match out {
+                Ok(files) => states.len() as int == streams@.len() as int + 2 && states.last() == files,
+                Err(e) => states.len() as int <= streams@.len() as int + 1
+                    && metadata_record(states.last(),(seq![bootstrap] + streams@)[states.len()-1],
+                        name,validate,insert,Err(e)),
+            },
+{
+    let ghost rows = seq![bootstrap] + streams@;
+    let ghost count = streams@.len();
+    let ghost mut prefix = seq![seed];
+    let first = record_metadata(seed,bootstrap,&name,&validate,&insert);
+    let mut files = match first {
+        Ok(next) => next,
+        Err(e) => {
+            assert(metadata_prefix(rows,prefix,name,validate,insert));
+            assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+            return Err(e);
+        },
+    };
+    proof {
+        prefix = prefix.push(files);
+        assert(metadata_prefix(rows,prefix,name,validate,insert));
+    }
+    let mut pending = streams;
+    while pending.len() != 0
+        invariant
+            metadata_prefix(rows,prefix,name,validate,insert),
+            prefix[0] == seed, prefix.last() == files,
+            rows == seq![bootstrap] + streams@,
+            count == streams@.len(),
+            pending@ == rows.skip(prefix.len() - 1),
+            forall|row:&T| #[trigger] name.requires((row,)),
+            forall|row:&T| #[trigger] validate.requires((row,)),
+            forall|state:M,key:String,row:T| #[trigger] insert.requires((state,key,row)),
+        decreases pending.len(),
+    {
+        let ghost i = prefix.len() - 1;
+        let row = pending.pop_front().unwrap();
+        assert(row == rows[i]);
+        let result = record_metadata(files,row,&name,&validate,&insert);
+        assert(metadata_record(files,row,name,validate,insert,result));
+        let next = match result {
+            Ok(next) => next,
+            Err(e) => {
+                assert(metadata_prefix(rows,prefix,name,validate,insert));
+                assert(prefix.len() <= count + 1);
+                assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+                let failed = Err(e);
+                assert(exists|states:Seq<M>| #[trigger] metadata_prefix(seq![bootstrap] + streams@,states,name,validate,insert)
+                    && states[0] == seed && match failed {
+                        Ok(files) => states.len() as int == streams@.len() as int + 2 && states.last() == files,
+                        Err(diagnostic) => states.len() as int <= streams@.len() as int + 1
+                            && metadata_record(states.last(),(seq![bootstrap] + streams@)[states.len()-1],
+                                name,validate,insert,Err(diagnostic)),
+                    }) by {
+                    assert(rows == seq![bootstrap] + streams@);
+                    assert(failed == Err(e));
+                    assert(metadata_prefix(seq![bootstrap] + streams@,prefix,name,validate,insert));
+                    assert(metadata_record(prefix.last(),rows[prefix.len()-1],name,validate,insert,Err(e)));
+                }
+                return failed;
+            },
+        };
+        proof {
+            let more = prefix.push(next);
+            assert forall|j:int| 0 <= j < more.len() - 1 implies
+                #[trigger] metadata_record(more[j],rows[j],name,validate,insert,Ok(more[j+1])) by {
+                if j < i {
+                    assert(metadata_record(prefix[j],rows[j],name,validate,insert,Ok(prefix[j+1])));
+                }
+            }
+            prefix = more;
+            assert(pending@ =~= rows.skip(prefix.len()-1));
+        }
+        files = next;
+    }
+    assert(metadata_prefix(rows,prefix,name,validate,insert));
+    assert(prefix.len() == count + 2);
+    Ok(files)
+}
+
+/// The manifest must be identified before decoding it, and the original
+/// bootstrap bytes are the only input permitted to supply its stream list.
+pub(crate) fn metadata_sources<H,T,M,B,Q>(identity:Result<H,String>, manifest:M, bootstrap:B, query:Q)
+    -> (out:Result<(H,T,VecDeque<T>),String>)
+    where M:FnOnce()->Result<T,String>, B:FnOnce(&T)->Result<Vec<u8>,String>,
+        Q:FnOnce(Vec<u8>)->Result<VecDeque<T>,String>,
+    requires
+        identity is Ok ==> manifest.requires(()),
+        forall|row:T| identity is Ok && #[trigger] manifest.ensures((),Ok(row))
+            ==> bootstrap.requires((&row,)),
+        forall|row:T,raw:Vec<u8>| identity is Ok && #[trigger] manifest.ensures((),Ok(row))
+            && #[trigger] bootstrap.ensures((&row,),Ok(raw)) ==> query.requires((raw,)),
+    ensures match identity {
+        Err(e) => out == Err(e),
+        Ok(id) => (out matches Err(e) && manifest.ensures((),Err(e)))
+            || exists|row:T| #[trigger] manifest.ensures((),Ok(row))
+                && ((out matches Err(e) && bootstrap.ensures((&row,),Err(e)))
+                    || exists|raw:Vec<u8>| #[trigger] bootstrap.ensures((&row,),Ok(raw))
+                        && match out {
+                            Err(e) => query.ensures((raw,),Err(e)),
+                            Ok(triple) => triple.0 == id && triple.1 == row
+                                && query.ensures((raw,),Ok(triple.2)),
+                        }),
+    },
+{
+    let id = identity?;
+    let manifest = manifest();
+    let row = manifest?;
+    let raw = bootstrap(&row);
+    assert(bootstrap.ensures((&row,),raw));
+    let raw = raw?;
+    let streams = query(raw);
+    assert(query.ensures((raw,),streams));
+    Ok((id,row,streams?))
+}
+
+/// A missing parent wins before inspecting the filename. No filesystem
+/// identity may be observed without both components of the original path.
+pub(crate) fn observe_frontend<P,N,T,F,R>(parent:Option<P>, name:F, read:R)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Option<N>, R:FnOnce(P,N)->Result<T,String>,
+    requires
+        parent is Some ==> name.requires(()),
+        forall|n:N| parent is Some && #[trigger] name.ensures((),Some(n))
+            ==> read.requires((parent.unwrap(),n)),
+    ensures match parent {
+        None => out matches Err(e) && e@ == "missing frontend parent"@,
+        Some(parent) => (name.ensures((),None) && (out matches Err(e) && e@ == "invalid frontend filename"@))
+            || exists|n:N| #[trigger] name.ensures((),Some(n)) && read.ensures((parent,n),out),
+    },
+{
+    let Some(parent) = parent else {
+        return Err("missing frontend parent".to_string());
+    };
+    let name = name();
+    let Some(name) = name else {
+        return Err("invalid frontend filename".to_string());
+    };
+    read(parent,name)
 }
 
 pub(crate) fn retain_list<T, D, C>(listed: Result<T,String>, create: D, copy: C)
@@ -347,14 +529,13 @@ fn write(directory: &Path, relative: &str, raw: &[u8]) -> Result<Value, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ee83a98f16b86f32ce7a1f39c7d01ceedcaf666d69fe3390fa5da0e9a3e15523 Read the installed executable metadata from disk.
+// verus-boundary a7e69439901b8c936f5bd37058ffa7a7af42f0d083e3c6a438b43a903ce6aca9 Read the installed executable metadata from disk.
 fn actual(path: &Path) -> Result<ExecutableIdentity, String> {
-    let parent = path.parent().ok_or("missing frontend parent")?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("invalid frontend filename")?;
-    transport::observe(parent, name)
+    observe_frontend(
+        path.parent(),
+        || path.file_name().and_then(|s| s.to_str()),
+        transport::observe,
+    )
 }
 
 /// 只导出已经成功构建并安装、且实际正在执行的工具；最后才发布清单。
@@ -668,34 +849,43 @@ pub fn validate(
 
 /// 逐个列出原元数据；不扫描目录，也不复制二进制或其归档。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 85a26f1a71e1fafa0b79ff2e29b8ab1a916d1cc81630b10ec4620666106e0b3d Read and copy the retained frontend metadata files.
+// verus-boundary c972aacbfcd1d2154f5972ab5bf24cce9f10b291574c406d3d826cd44ea45666 Read and copy the retained frontend metadata files.
 pub fn metadata_files(
     directory: &Path,
     timeout_seconds: u64,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let path = crate::files::no_symlink_parents(directory, "frontend.json")?;
-    let (sha256, size) = crate::files::file_identity(&path)?;
-    let manifest = crate::recipe::read_json(directory, "frontend.json")?;
-    let raw = fs::read(receipt::original(directory, &manifest["bootstrap"])?).map_err(error)?;
-    let streams: Vec<Value> = bootstrap::query(
-        directory,
-        &std::env::vars_os().collect(),
-        &json!({"operation":"streams","report":std::str::from_utf8(&raw).map_err(error)?}),
-        timeout_seconds,
+    let ((sha256, size), original, streams) = metadata_sources(
+        crate::files::no_symlink_parents(directory, "frontend.json")
+            .and_then(|path| crate::files::file_identity(&path)),
+        || {
+            crate::recipe::read_json(directory, "frontend.json")
+                .map(|manifest| manifest["bootstrap"].clone())
+        },
+        |row| fs::read(receipt::original(directory, row)?).map_err(error),
+        |raw| {
+            bootstrap::query(
+                directory,
+                &std::env::vars_os().collect(),
+                &json!({"operation":"streams","report":std::str::from_utf8(&raw).map_err(error)?}),
+                timeout_seconds,
+            )
+        },
     )?;
-    let mut files = BTreeMap::from([(
+    let files = BTreeMap::from([(
         "frontend.json".into(),
         json!({"path":"frontend.json","sha256":sha256,"size":size}),
     )]);
-    for record in std::iter::once(manifest["bootstrap"].clone()).chain(streams) {
-        record_metadata(
-            record["path"].as_str().map(str::to_owned),
-            record,
-            |row| receipt::original(directory, row).map(drop),
-            |name, row| files.insert(name, row).is_none(),
-        )?;
-    }
-    Ok(files)
+    collect_metadata(
+        files,
+        original,
+        streams,
+        |record: &Value| record["path"].as_str().map(str::to_owned),
+        |row| receipt::original(directory, row).map(drop),
+        |mut files, name, row| {
+            let new = files.insert(name, row).is_none();
+            (files, new)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
