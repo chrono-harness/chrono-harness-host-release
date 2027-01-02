@@ -8911,6 +8911,154 @@ fn roadmap_cli_rejects_failed_pages_even_with_complete_json() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn roadmap_cli_uses_the_plan_and_release_tag_and_rejects_unreadable_plans() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    mock(root, "gh");
+    let plan = root.join("plan.json");
+    fs::write(&plan, b"{").unwrap();
+    let out = scripted_cli(
+        root,
+        "sync-roadmap",
+        &["a/b", "plan.json", "v4.3.2"],
+        b"",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"EOF while parsing an object at line 1 column 1\n"
+    );
+
+    fs::create_dir(root.join("directory")).unwrap();
+    let out = scripted_cli(
+        root,
+        "sync-roadmap",
+        &["a/b", "directory", "v4.3.2"],
+        b"",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        format!("{}\n", std::io::Error::from_raw_os_error(21)).as_bytes()
+    );
+
+    fs::write(plan, br#"{"version":"2.0.0"}"#).unwrap();
+    let pages = |endpoint: &str, data: Value| {
+        json!({
+            "program":"gh","args":["api","--paginate","--slurp",endpoint],"stdout":data.to_string(),
+        })
+    };
+    let api = |verb: &str, endpoint: &str, reply: Value, body: Option<Value>| {
+        let mut args = vec!["api", "--method", verb, endpoint];
+        if body.is_some() {
+            args.extend(["--input", "<input>"]);
+        }
+        json!({"program":"gh","args":args,"stdout":reply.to_string(),"input":body})
+    };
+    let calls = [
+        pages(
+            "repos/a/b/releases?per_page=100",
+            json!([[{"tag_name":"v7.1.0","draft":false,"prerelease":false,
+                "published_at":"2027-01-02","html_url":"https://example/v7.1.0"}],
+                [{"tag_name":"v4.3.2","draft":false,"prerelease":false,
+                "published_at":"2027-01-01","html_url":"https://example/v4.3.2"}]]),
+        ),
+        pages("repos/a/b/milestones?state=all&per_page=100", json!([[]])),
+        pages(
+            "repos/a/b/issues?state=open&milestone=none&per_page=100",
+            json!([[{"number":31,"state":"open"}]]),
+        ),
+        api(
+            "POST",
+            "repos/a/b/milestones",
+            json!({"number":8,"title":"v2.0.0"}),
+            Some(json!({"title":"v2.0.0"})),
+        ),
+        api(
+            "PATCH",
+            "repos/a/b/issues/31",
+            json!({}),
+            Some(json!({"milestone":8})),
+        ),
+        api(
+            "POST",
+            "repos/a/b/milestones",
+            json!({"number":9,"title":"v4.3.2"}),
+            Some(json!({"title":"v4.3.2"})),
+        ),
+        api(
+            "GET",
+            "repos/a/b/milestones/9",
+            json!({"number":9,"open_issues":0,"state":"open","description":"keep"}),
+            None,
+        ),
+        api(
+            "PATCH",
+            "repos/a/b/milestones/9",
+            json!({}),
+            Some(json!({"state":"closed",
+            "description":"keep\n\n<!-- chrono-harness release -->\nStable release [v4.3.2](https://example/v4.3.2)\n<!-- /chrono-harness release -->"})),
+        ),
+    ];
+    let mut failed = calls[..5].to_vec();
+    failed[4]["exit"] = json!(23);
+    failed[4]["stderr"] = json!("write failed\n");
+    let args = ["a/b", "plan.json", "v4.3.2"];
+    let out = scripted_cli(root, "sync-roadmap", &args, b"", &failed);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr,b"write failed\nE_RELEASE_PUBLICATION: original GitHub API exited 23: repos/a/b/issues/31\n");
+    let out = scripted_cli(root, "sync-roadmap", &args, b"", &calls);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn release_issue_cli_binds_the_label_race_and_stops_at_the_original_recheck_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    mock(root, "gh");
+    let label = json!({"name":"release-failure","color":"b60205","description":"Failed product release run"});
+    let lookup = |status: u16| {
+        json!({"program":"gh",
+        "args":["api","--include","--method","GET","repos/a/b/labels/release-failure"],
+        "stdout":format!("HTTP/2.0 {status}\r\n\r\n{{}}"),"exit":if status==200 {0} else {1}})
+    };
+    let calls = [
+        json!({"program":"gh","args":["api","--method","GET","repos/a/b/actions/runs/31"],
+            "stdout":json!({"status":"completed","conclusion":"failure","name":"Publish","run_number":7,
+                "run_attempt":2,"html_url":"https://github.com/a/b/actions/runs/31","head_sha":"abc"}).to_string()}),
+        json!({"program":"gh","args":["api","--paginate","--slurp","repos/a/b/issues?labels=release-failure&state=all&per_page=100"],"stdout":"[[],[]]"}),
+        lookup(404),
+        json!({"program":"gh","args":["api","--include","--method","POST","repos/a/b/labels","--input","<input>"],
+            "stdout":"HTTP/2.0 422\r\n\r\n{}","exit":1,"input":label}),
+        lookup(200),
+        json!({"program":"gh","args":["api","--method","POST","repos/a/b/issues","--input","<input>"],
+            "stdout":"{\"number\":8}","input":{"labels":["release-failure"],"title":"Release failed · Publish #7",
+                "body":"<!-- chrono-harness release-run 31 -->\n\nAttempt 2 finished with `failure` at commit `abc`. A successful retry of this run closes the issue. If a later release fixes it, link this issue from the fix and retain the original run.\n\n[View release run](https://github.com/a/b/actions/runs/31/attempts/2)"}}),
+    ];
+    let out = scripted_cli(root, "sync-release-issue", &["a/b", "31"], b"", &calls);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    let mut failed = calls[..5].to_vec();
+    failed[4] = lookup(403);
+    failed[4]["stderr"] = json!("recheck denied\n");
+    let out = scripted_cli(root, "sync-release-issue", &["a/b", "31"], b"", &failed);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"recheck denied\nrelease-failure label request returned HTTP 403, exit 1\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod github_roadmap {
     use chrono_host_release::{
         publication::{Commands, Reply},
@@ -15115,6 +15263,52 @@ mod injected_roadmap {
             .collect::<Result<Vec<Value>, _>>()
             .unwrap();
         (result, frames)
+    }
+
+    #[test]
+    fn roadmap_client_keeps_each_response_line_and_the_first_wire_error() {
+        let root = tempfile::tempdir().unwrap();
+        let start = r#"{"operation":"sync-roadmap","repo":{"owner":"a","repo":"b"},"plan":null}"#;
+        let request = b"{\"method\":\"listReleases\",\"namespace\":\"repos\",\"paginate\":true,\"params\":{\"owner\":\"a\",\"per_page\":100,\"repo\":\"b\"}}\n";
+        for (suffix, stderr) in [
+            ("", "roadmap client closed the response stream\n"),
+            ("\n", "EOF while parsing a value at line 2 column 0\n"),
+            ("!\n", "expected value at line 1 column 1\n"),
+        ] {
+            let input = format!("{start}\n{suffix}");
+            let out = run_cli(root.path(), "roadmap-client-v1", &[], input.as_bytes(), &[]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert_eq!(out.stdout, request);
+            assert_eq!(out.stderr, stderr.as_bytes());
+        }
+        let input = format!("{start}\n{{\"data\":[]}}\n{{\"data\":[]}}\n{{\"data\":[]}}");
+        let out = run_cli(root.path(), "roadmap-client-v1", &[], input.as_bytes(), &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout, [
+            &request[..],
+            b"{\"method\":\"listMilestones\",\"namespace\":\"issues\",\"paginate\":true,\"params\":{\"owner\":\"a\",\"per_page\":100,\"repo\":\"b\",\"state\":\"all\"},\"result_ref\":\"milestones\"}\n",
+            b"{\"method\":\"listForRepo\",\"namespace\":\"issues\",\"paginate\":true,\"params\":{\"milestone\":\"none\",\"owner\":\"a\",\"per_page\":100,\"repo\":\"b\",\"state\":\"open\"}}\n",
+            b"{\"done\":true}\n",
+        ].concat());
+    }
+
+    #[test]
+    fn roadmap_client_preserves_the_decision_error_when_reporting_fails() {
+        use std::io::{self, Write};
+        struct RejectWrite;
+        impl Write for RejectWrite {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("diagnostic writer failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("flush after write failure")
+            }
+        }
+        let input = b"{\"operation\":\"sync-roadmap\",\"plan\":{\"version\":\"bad\"}}\n";
+        let normal = run(&input[..], Vec::new(), false).unwrap_err();
+        assert!(normal.contains("Expected version"), "{normal}");
+        assert_eq!(run(&input[..], RejectWrite, false).unwrap_err(), normal);
     }
 
     #[test]

@@ -60,7 +60,18 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
     } else {
         None
     };
+    let body = match args.as_mut_slice() {
+        [.., flag, path] if program == "gh" && flag == "--input" => {
+            let bytes = fs::read(&path).unwrap();
+            *path = "<input>".to_owned();
+            Some(serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+        _ => None,
+    };
     let reply = next_call(calls, program, &args);
+    if let Some(body) = body {
+        assert_eq!(body, reply["input"]);
+    }
     if let Some(boundary) = reply["shallow"].as_str() {
         fs::write(directory.unwrap().join("shallow"), boundary).unwrap();
     }

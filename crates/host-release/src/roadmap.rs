@@ -381,6 +381,38 @@ pub fn release_issue(
     IssueAction::None
 }
 
+/// A missing plan selects the existing release-only path. Other open and
+/// parse errors stop reconciliation before the client is constructed.
+pub(crate) fn reconcile_plan<F,V,R,D>(opened:Result<Option<F>,String>, read:R, dispatch:D)
+    -> (out:Result<(),String>)
+    where R:FnOnce(F)->Result<Option<V>,String>, D:FnOnce(Option<V>)->Result<(),String>,
+    requires
+        opened is Ok && opened->Ok_0 is None ==> dispatch.requires((None,)),
+        opened is Ok && opened->Ok_0 is Some ==> read.requires((opened->Ok_0->Some_0,)),
+        forall|v:Option<V>| opened is Ok && opened->Ok_0 is Some
+            && #[trigger] read.ensures((opened->Ok_0->Some_0,),Ok(v))
+            ==> dispatch.requires((v,)),
+    ensures match opened {
+        Err(e) => out == Err(e),
+        Ok(None) => dispatch.ensures((None,),out),
+        Ok(Some(file)) => (out matches Err(e) && read.ensures((file,),Err(e)))
+            || exists|v:Option<V>| #[trigger] read.ensures((file,),Ok(v)) && dispatch.ensures((v,),out),
+    },
+{
+    match opened? {
+        None => dispatch(None),
+        Some(file) => {
+            let parsed = read(file);
+            assert(read.ensures((file,),parsed));
+            let plan = parsed?;
+            assert(read.ensures((file,),Ok(plan)));
+            let result = dispatch(plan);
+            assert(dispatch.ensures((plan,),result));
+            result
+        }
+    }
+}
+
 /// Both clients request releases before milestones. Preserve the session returned
 /// by each successful read, including any Octokit result references.
 pub(crate) fn read_catalog<C, T, R>(client: C, read: R) -> (out: Result<(C, T, T), String>)
@@ -1329,23 +1361,32 @@ fn reconcile_with<'a, C: Client>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba19fc0308c15b17382b19ab3350947d0680d4a2cfd92a2578ad5cfa73904936 Connect roadmap requests, the GitHub client and CLI output.
+// verus-boundary c4e63014061a3c0398883a16fdd590944c1e5e48f7f818287266e4802ec6726b Connect roadmap requests, the GitHub client and CLI output.
 pub fn run_reconcile(
     repo: &str,
     plan: &std::path::Path,
     event_tag: Option<&str>,
     english: bool,
 ) -> Result<(), String> {
-    let plan = match std::fs::File::open(plan) {
-        Ok(file) => serde_json::from_reader(file).map_err(|err| err.to_string())?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.to_string()),
+    let opened = match std::fs::File::open(plan) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
     };
-    reconcile(
-        &mut crate::publication::content::roadmap_commands()?,
-        repo,
-        plan.as_ref(),
-        event_tag,
-        english,
+    reconcile_plan(
+        opened,
+        |file| {
+            serde_json::from_reader::<_, Option<serde_json::Value>>(file)
+                .map_err(|err| err.to_string())
+        },
+        |plan| {
+            reconcile(
+                &mut crate::publication::content::roadmap_commands()?,
+                repo,
+                plan.as_ref(),
+                event_tag,
+                english,
+            )
+        },
     )
 }
