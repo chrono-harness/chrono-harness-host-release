@@ -18510,7 +18510,7 @@ mod preview_native {
             (
                 "producer attempt",
                 Some(
-                    "E_RELEASE_PROMOTION: required original preview run or artifact is unavailable",
+                    "E_RELEASE_PROMOTION: original preview workflow attempt is not successful or has another identity",
                 ),
             ),
             (
