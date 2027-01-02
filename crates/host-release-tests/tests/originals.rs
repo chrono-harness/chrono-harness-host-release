@@ -6638,7 +6638,20 @@ mod landing_publication {
             self.get(INVENTORY, json!([asset("c"), asset("a"), asset("b")]));
             self.get(REFERENCE, tag(SOURCE));
         }
-        fn run(mut self, stable: bool) -> Result<Value, String> {
+        fn run(self, stable: bool) -> Result<Value, String> {
+            self.run_with_ci(
+                stable,
+                Some(VerifiedCi {
+                    run_id: 81,
+                    attempt: 2,
+                }),
+            )
+        }
+        fn run_with_ci(
+            mut self,
+            stable: bool,
+            verified_ci: Option<VerifiedCi>,
+        ) -> Result<Value, String> {
             let config = Config {
                 repository: "org/project".into(),
                 workflow_id: 11,
@@ -6655,10 +6668,7 @@ mod landing_publication {
                 version: TAG.into(),
                 source_commit: SOURCE.into(),
                 source_tree: "b".repeat(40),
-                verified_ci: Some(VerifiedCi {
-                    run_id: 81,
-                    attempt: 2,
-                }),
+                verified_ci,
             };
             let assets = ["c", "a", "b"]
                 .into_iter()
@@ -6681,6 +6691,14 @@ mod landing_publication {
             );
             result
         }
+    }
+
+    #[test]
+    fn publication_without_the_original_ci_identity_stops_before_github() {
+        assert_eq!(
+            Github::default().run_with_ci(false, None).unwrap_err(),
+            "E_RELEASE_PUBLICATION: publication needs original CI identity",
+        );
     }
 
     #[test]
@@ -8921,7 +8939,6 @@ fn publication_download_failure_precedes_validation_and_readback() {
                 "variables":{"owner":"org","repo":"repo","tag":"content-123"}},
             "stdout":"{\"data\":{\"repository\":{\"release\":{\"databaseId\":47}}}}"}),
         json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/47"],"stdout":release.to_string()}),
-        json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/tags/content-123"],"stdout":release.to_string()}),
         json!({"program":"gh","args":["api","--method","GET","repos/org/repo/releases/47/assets?per_page=100"],
             "stdout":json!([{"id":9,"name":"pack.zip","state":"uploaded","size":7,
                 "digest":"sha256:f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"}]).to_string()}),
