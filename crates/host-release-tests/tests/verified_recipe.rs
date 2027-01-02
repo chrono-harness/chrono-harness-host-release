@@ -53,6 +53,142 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn pinned_git_chooses_the_descriptor_route_only_when_supplied(capability: bool) {
+    use policy::committed::source_git;
+    let fds = if capability { Some(71u8) } else { None };
+    let invoke = source_git(
+        fds,
+        || -> (r: Result<u8, u8>)
+            requires !capability,
+            ensures r == Ok(11u8),
+        { Ok(11) },
+        |original: u8| -> (r: Result<u8, u8>)
+            requires capability, original == 71,
+            ensures r == Err(13u8),
+        { Err(13) },
+    );
+    assert(invoke == if capability { Err(13u8) } else { Ok(11u8) });
+}
+
+#[cfg(verus_keep_ghost)]
+fn update_cli_passes_only_the_inputs_after_the_original_event(fault: u8) {
+    use policy::compatible_update::update_inputs;
+    let input = update_inputs(
+        |key: &'static str| -> (r: Result<String, String>)
+            requires key == "GITHUB_EVENT_PATH" || (fault != 0 && key == "UPDATES")
+                || (fault > 1 && key == "GITHUB_REPOSITORY"),
+            ensures if key == "GITHUB_EVENT_PATH" { r matches Ok(v) && v@ == "event"@ }
+                else if key == "UPDATES" { fault > 0 && (r matches Ok(v) && v@ == "updates"@) }
+                else { fault > 1 && (r matches Ok(v) && v@ == "org/repo"@) },
+        {
+            if key == "GITHUB_EVENT_PATH" { Ok("event".to_string()) }
+            else if key == "UPDATES" { Ok("updates".to_string()) }
+            else { Ok("org/repo".to_string()) }
+        },
+        |path: String| -> (r: Result<u8, String>)
+            requires path@ == "event"@,
+            ensures if fault == 0 { r matches Err(e) && e@ == "pull error"@ } else { r == Ok(41u8) },
+        { if fault == 0 { Err("pull error".to_string()) } else { Ok(41) } },
+        |raw: String| -> (r: Result<u8, String>)
+            requires fault > 0, raw@ == "updates"@,
+            ensures if fault == 1 { r matches Err(e) && e@ == "update error"@ } else { r == Ok(42u8) },
+        { if fault == 1 { Err("update error".to_string()) } else { Ok(42) } },
+    );
+    if fault == 0 {
+        assert(input matches Err(e) && e@ == "pull error"@);
+    } else if fault == 1 {
+        assert(input matches Err(e) && e@ == "update error"@);
+    } else {
+        assert(input matches Ok((r, p, u)) && r@ == "org/repo"@ && p == 41 && u == 42);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_stream_open_requires_the_original_parent(fault: u8) {
+    use policy::process::open_retention;
+    let opened = open_retention(
+        21u8,
+        "processes/3.stderr",
+        |root: u8, dir: &str| -> (r: Result<(), u8>)
+            requires root == 21, dir@ == "processes"@,
+            ensures r == if fault == 0 { Err(5u8) } else { Ok(()) },
+        { if fault == 0 { Err(5) } else { Ok(()) } },
+        |root: u8, path: &str| -> (r: Result<u8, u8>)
+            requires fault > 0, root == 21, path@ == "processes/3.stderr"@,
+            ensures r == if fault == 1 { Err(17u8) } else { Ok(9u8) },
+        { if fault == 1 { Err(17) } else { Ok(9) } },
+    );
+    assert(opened == if fault == 0 { Err(5u8) } else if fault == 1 { Err(17u8) } else { Ok(9u8) });
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_read_checks_the_returned_file_and_subsecond_identity(fault: u8) {
+    use policy::evidence::{FileIdentity, publish_observed, read_observed};
+    let before = FileIdentity { dev: 1, ino: 20, len: 2, mtime: 4, mtime_nsec: 100 };
+    let after = FileIdentity { mtime_nsec: 300, ..before };
+    let read = read_observed(
+        7u8,
+        19,
+        |file: u8, limit: u64| -> (r: Result<&[u8], String>)
+            requires file == 7, limit == 19,
+            ensures if fault == 0 { r matches Err(e) && e@ == "read error"@ }
+                else { r matches Ok(bytes) && bytes@ == seq![2u8, 3u8] },
+        { if fault == 0 { Err("read error".to_string()) } else { Ok(&[2, 3]) } },
+        |file: u8| -> (r: Result<FileIdentity, String>)
+            requires fault != 0, file == 7,
+            ensures if fault == 1 { r matches Err(e) && e@ == "metadata error"@ } else { r == Ok(after) },
+        { if fault == 1 { Err("metadata error".to_string()) } else { Ok(after) } },
+    );
+    match read {
+        Err(error) => {
+            assert(fault < 2);
+            assert(error@ == if fault == 0 { "read error"@ } else { "metadata error"@ });
+        },
+        Ok((body, actual)) => {
+            assert(fault > 1 && actual == after && body@ == seq![2u8, 3u8]);
+            let mut used = 4u64;
+            let copied = publish_observed(before, actual, body, &mut used, 6,
+                |_: &[u8]| -> (r: Result<(), u8>) requires false, ensures r == Ok(()), { Ok(()) });
+            assert(copied == Ok(false) && used == 4);
+        },
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn http_observations_keep_the_signed_magnitude_and_first_line() {
+    use policy::release_document::{header_break, http_line, http_status_prefix, unix_seconds};
+    let before = unix_seconds(Err(1));
+    let after = unix_seconds(Ok(1));
+    let epoch = unix_seconds(Err(0));
+    let limit = unix_seconds(Err(u64::MAX));
+    assert(before == -1 && after == 1 && epoch == 0 && limit == -(u64::MAX as int));
+    let raw = [b'H', b'\n', b'\r', b'\n', 255u8, 0u8, b'\n'];
+    let at = http_line(&raw);
+    assert(at == 2) by {
+        if at < 2 { assert(raw@[at as int - 1] != 10); }
+        if at > 2 { assert(raw@[1] == 10); }
+    }
+    let crlf_input = [13u8, 10u8];
+    let lf_input = [10u8];
+    let space_input = [32u8, 10u8];
+    let valid_input = [72u8, 84u8, 84u8, 80u8, 47u8, 50u8];
+    let invalid_input = [72u8, 84u8, 84u8, 80u8, 50u8];
+    let crlf = header_break(&crlf_input);
+    let lf = header_break(&lf_input);
+    let space = header_break(&space_input);
+    let valid = http_status_prefix(&valid_input);
+    let invalid = http_status_prefix(&invalid_input);
+    assert(crlf_input@ =~= seq![13u8, 10u8]);
+    assert(lf_input@ =~= seq![10u8]);
+    assert(valid_input@.take(5) =~= seq![72u8, 84u8, 84u8, 80u8, 47u8]);
+    assert(crlf);
+    assert(lf);
+    assert(!space);
+    assert(valid);
+    assert(!invalid);
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_origins_query_keeps_the_check_prefix_and_original_values(fault: u8) {
     use policy::component_cli::diagnostic::Failure;
     use policy::template_publish::{OriginsQuery, read_origins_query};
@@ -4581,7 +4717,7 @@ fn history_final_source_never_reads<H: policy::source_history::History>(stream: 
     match result {
         Ok(done) => {
             assert(!done);
-            assert(stream.trace() == before.push(Event::Line("tip"@, Ok(()))));
+            assert(stream.trace() =~= before.push(Event::Line("tip"@, Ok(()))));
         }
         Err(e) => assert(stream.trace() == before.push(Event::Line("tip"@, Err(e)))),
     }

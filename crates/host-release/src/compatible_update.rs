@@ -8,6 +8,135 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) trait BumpSyntax {
+    spec fn edge_spec<'a>(&self, text: &'a str, mark: &str, suffix: bool) -> Option<&'a str>;
+    spec fn split_spec<'a>(&self, text: &'a str, mark: &str, right: bool)
+        -> Option<(&'a str, &'a str)>;
+    spec fn whitespace_spec(&self, text: &str) -> bool;
+
+    fn edge<'a>(&self, text: &'a str, mark: &str, suffix: bool) -> (out: Option<&'a str>)
+        ensures out == self.edge_spec(text, mark, suffix);
+    fn split<'a>(&self, text: &'a str, mark: &str, right: bool)
+        -> (out: Option<(&'a str, &'a str)>)
+        ensures out == self.split_spec(text, mark, right);
+    fn whitespace(&self, text: &str) -> (out: bool)
+        ensures out == self.whitespace_spec(text);
+}
+
+pub(crate) open spec fn word_spec<S: BumpSyntax>(syntax: &S, text: &str) -> bool {
+    text@.len() > 0 && !syntax.whitespace_spec(text)
+}
+
+fn word<S: BumpSyntax>(syntax: &S, text: &str) -> (out: bool)
+    ensures out == word_spec(syntax, text),
+{
+    !text.is_empty() && !syntax.whitespace(text)
+}
+
+pub(crate) open spec fn link_name<'a, S: BumpSyntax>(syntax: &S, subject: &'a str) -> Option<&'a str> {
+    match syntax.edge_spec(subject, "[", false) {
+        Some(text) => match syntax.split_spec(text, "](", false) {
+            Some((name, link)) => if name@.len() != 0 && syntax.split_spec(name, "]", false).is_none()
+                && (syntax.edge_spec(link, ")", true) matches Some(url) && word_spec(syntax, url))
+            { Some(name) } else { None },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn markdown_name<'a, S: BumpSyntax>(syntax: &S, subject: &'a str) -> (out: Option<&'a str>)
+    ensures out == link_name(syntax, subject),
+{
+    let text = syntax.edge(subject, "[", false)?;
+    let (name, link) = syntax.split(text, "](", false)?;
+    if name.is_empty() || syntax.split(name, "]", false).is_some() { return None; }
+    let url = syntax.edge(link, ")", true)?;
+    if word(syntax, url) { Some(name) } else { None }
+}
+
+pub(crate) open spec fn bump_spec<'a, S: BumpSyntax>(syntax: &S, line: &'a str)
+    -> Option<(&'a str, &'a str, &'a str)>
+{
+    let start = syntax.edge_spec(line, "Bumps ", false);
+    let text = if start.is_some() { syntax.edge_spec(start.unwrap(), ".", true) } else { None };
+    let to = if text.is_some() { syntax.split_spec(text.unwrap(), " to ", true) } else { None };
+    let from = if to.is_some() { syntax.split_spec(to.unwrap().0, " from ", true) } else { None };
+    match (from, to) {
+        (Some((subject, from)), Some((_, to))) if word_spec(syntax, from) && word_spec(syntax, to) => {
+            match link_name(syntax, subject) {
+                Some(name) => Some((name, from, to)),
+                None => if word_spec(syntax, subject) { Some((subject, from, to)) } else { None },
+            }
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_bump<'a, S: BumpSyntax>(syntax: &S, line: &'a str)
+    -> (out: Option<(&'a str, &'a str, &'a str)>)
+    ensures out == bump_spec(syntax, line),
+{
+    let start = syntax.edge(line, "Bumps ", false)?;
+    let text = syntax.edge(start, ".", true)?;
+    let (prefix, to) = syntax.split(text, " to ", true)?;
+    let (subject, from) = syntax.split(prefix, " from ", true)?;
+    if !word(syntax, from) || !word(syntax, to) { return None; }
+    if let Some(name) = markdown_name(syntax, subject) {
+        return Some((name, from, to));
+    }
+    if word(syntax, subject) { Some((subject, from, to)) } else { None }
+}
+
+/// The event and pull request must exist before updates or repository are read.
+pub(crate) fn update_inputs<T, U, R, P, D>(read: R, pull_request: P, decode: D)
+    -> (out: Result<(String, T, U), String>)
+    where R: Fn(&'static str) -> Result<String, String>,
+        P: FnOnce(String) -> Result<T, String>, D: FnOnce(String) -> Result<U, String>,
+    requires
+        read.requires(("GITHUB_EVENT_PATH",)),
+        forall|p: String| #[trigger] read.ensures(("GITHUB_EVENT_PATH",), Ok(p))
+            ==> pull_request.requires((p,)),
+        forall|p: String,t: T| read.ensures(("GITHUB_EVENT_PATH",), Ok(p))
+            && #[trigger] pull_request.ensures((p,), Ok(t)) ==> read.requires(("UPDATES",)),
+        forall|p: String,t: T,u: String|
+            #![trigger pull_request.ensures((p,), Ok(t)), read.ensures(("UPDATES",), Ok(u))]
+            read.ensures(("GITHUB_EVENT_PATH",), Ok(p)) && pull_request.ensures((p,), Ok(t))
+                && read.ensures(("UPDATES",), Ok(u)) ==> decode.requires((u,)),
+        forall|u: String,v: U| read.ensures(("UPDATES",), Ok(u))
+            && #[trigger] decode.ensures((u,), Ok(v)) ==> read.requires(("GITHUB_REPOSITORY",)),
+    ensures
+        out matches Ok((repo, pull, updates)) ==> read.ensures(("GITHUB_REPOSITORY",), Ok(repo))
+            && (exists|p: String| #[trigger] read.ensures(("GITHUB_EVENT_PATH",), Ok(p))
+                && pull_request.ensures((p,), Ok(pull)))
+            && (exists|u: String| #[trigger] read.ensures(("UPDATES",), Ok(u))
+                && decode.ensures((u,), Ok(updates))),
+        out matches Err(error) ==> (
+            read.ensures(("GITHUB_EVENT_PATH",), Err(error))
+            || exists|p: String| #[trigger] read.ensures(("GITHUB_EVENT_PATH",), Ok(p))
+                && (pull_request.ensures((p,), Err(error))
+                    || exists|t: T| #[trigger] pull_request.ensures((p,), Ok(t))
+                        && (read.ensures(("UPDATES",), Err(error))
+                            || exists|u: String| #[trigger] read.ensures(("UPDATES",), Ok(u))
+                                && (decode.ensures((u,), Err(error))
+                                    || exists|v: U| #[trigger] decode.ensures((u,), Ok(v))
+                                        && read.ensures(("GITHUB_REPOSITORY",), Err(error)))))
+        ),
+{
+    let event_result = read("GITHUB_EVENT_PATH");
+    assert(read.ensures(("GITHUB_EVENT_PATH",), event_result));
+    let event = event_result?;
+    let pull_result = pull_request(event);
+    assert(pull_request.ensures((event,), pull_result));
+    let pull = pull_result?;
+    let raw = read("UPDATES");
+    assert(read.ensures(("UPDATES",), raw));
+    let raw_updates = raw?;
+    let updates = decode(raw_updates)?;
+    let repo = read("GITHUB_REPOSITORY")?;
+    Ok((repo, pull, updates))
+}
+
 pub fn invoked(args: &[String]) -> (yes: bool)
     ensures yes == (args.len() == 1 && args@[0]@ == "classify-compatible-update"@),
 {
@@ -235,22 +364,37 @@ pub mod host {
 
     pub const NOTICE: &str = "::notice::Leave this update open for agent review. Check the signed commit, versions and changed files.";
 
-    // The signed release summary may use either a bare package or a Markdown link.
-    // verus-boundary 5e2bff08dccba602e056996f843d2c4196cc00cac99f0daf9ab428b4fafe242a Decode the signed Dependabot message into dependency and version fields.
-    fn bump(line: &str) -> Option<(&str, &str, &str)> {
-        let text = line.strip_prefix("Bumps ")?.strip_suffix('.')?;
-        let (prefix, to) = text.rsplit_once(" to ")?;
-        let (subject, from) = prefix.rsplit_once(" from ")?;
-        let word = |s: &str| !s.is_empty() && !s.chars().any(char::is_whitespace);
-        if !word(from) || !word(to) {
-            return None;
-        }
-        if let Some((name, link)) = subject.strip_prefix('[').and_then(|s| s.split_once("](")) {
-            if !name.is_empty() && !name.contains(']') && link.strip_suffix(')').is_some_and(word) {
-                return Some((name, from, to));
+    struct Syntax;
+
+    impl super::BumpSyntax for Syntax {
+        // verus-boundary 808032f2b1a1a5ad8b5d61b2f19d722987eb4968fbe4c0c6174464dcfab2de54 Observe a standard string prefix or suffix.
+        fn edge<'a>(&self, text: &'a str, mark: &str, suffix: bool) -> Option<&'a str> {
+            if suffix {
+                text.strip_suffix(mark)
+            } else {
+                text.strip_prefix(mark)
             }
         }
-        word(subject).then_some((subject, from, to))
+
+        // verus-boundary 83345f5a7301af8e7dda2c9606b9e861b529a543f024844c1aa25a66d837cabc Observe the exact leftmost or rightmost delimiter.
+        fn split<'a>(&self, text: &'a str, mark: &str, right: bool) -> Option<(&'a str, &'a str)> {
+            if right {
+                text.rsplit_once(mark)
+            } else {
+                text.split_once(mark)
+            }
+        }
+
+        // verus-boundary 24dbfddf26e21d11e84aacb7ff913241b87a514a65ffe9c3f5fd211bc5f3a5ea Use the standard Unicode whitespace classification.
+        fn whitespace(&self, text: &str) -> bool {
+            text.chars().any(char::is_whitespace)
+        }
+    }
+
+    // The signed release summary may use either a bare package or a Markdown link.
+    // verus-boundary f6912ac4bd7657dfdbddeebfa6fa785c38b4b284119e64aef63708d1de66f87f Decode the signed Dependabot message into dependency and version fields.
+    fn bump(line: &str) -> Option<(&str, &str, &str)> {
+        super::parse_bump(&Syntax, line)
     }
 
     // verus-boundary b2f7ad4cf8c4b00cbda051b70b1532932868ca44232af6ee354c67f0aa819cb9 Split the dependency path into the API file fields.
@@ -374,16 +518,25 @@ pub mod host {
         .map_err(|e| e.to_string())
     }
 
-    // verus-boundary 8c52050bbd9c4a379f5c7f50ad6afbb321788c128f0cfd907253c05a9e836dda Decode GitHub update inputs and render the admission result.
+    // verus-boundary 2e4507a3367484a2061643b080024f2fed5155f061319aa8ad3a32a9df38fd2d Decode GitHub update inputs and render the admission result.
     pub fn run() -> Result<(), String> {
         let read = |key| env::var(key).map_err(|e| format!("{key}: {e}"));
-        let event = fs::read(read("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?;
-        let event: Value = serde_json::from_slice(&event).map_err(|e| e.to_string())?;
-        let pull = event.get("pull_request").ok_or("missing pull_request")?;
-        let updates = serde_json::from_str(&read("UPDATES")?).map_err(|e| e.to_string())?;
+        let (repo, pull, updates) = super::update_inputs(
+            read,
+            |path| {
+                let bytes = fs::read(path).map_err(|e| e.to_string())?;
+                let event: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                match event {
+                    Value::Object(mut object) => object.remove("pull_request"),
+                    _ => None,
+                }
+                .ok_or_else(|| "missing pull_request".to_owned())
+            },
+            |raw: String| serde_json::from_str(&raw).map_err(|e| e.to_string()),
+        )?;
         classify(
-            &read("GITHUB_REPOSITORY")?,
-            pull,
+            &repo,
+            &pull,
             &updates,
             &mut landing_commands()?,
             || read("GITHUB_OUTPUT").map(PathBuf::from),

@@ -1822,6 +1822,65 @@ fn compatible_update_binds_commit_and_exact_output() {
     assert!(admit(&root_pull, &root, &root_update));
     root["files"][0]["filename"] = json!("/Cargo.lock");
     assert!(!admit(&root_pull, &root, &root_update));
+
+    let mut literal_subject = commit.clone();
+    let mut literal_update = updates.clone();
+    literal_update[0]["dependencyName"] = json!("[foo](broken");
+    literal_subject["commit"]["message"] =
+        json!("Bumps [foo](broken from 1.9.9 to 1.10.0.\n- dependency-name: [foo](broken");
+    assert!(admit(&pull, &literal_subject, &literal_update));
+    literal_subject["commit"]["message"] =
+        json!("Bumps [foo](broken from 1.9.9\u{a0} to 1.10.0.\n- dependency-name: [foo](broken");
+    assert!(!admit(&pull, &literal_subject, &literal_update));
+    literal_subject["commit"]["message"] = json!(
+        "Bumps [foo from partial to word](url) from 1.9.9 to 1.10.0.\n- dependency-name: different"
+    );
+    literal_update[0]["dependencyName"] = json!("foo from partial to word");
+    assert!(admit(&pull, &literal_subject, &literal_update));
+
+    let cli_root = tmp.path();
+    mock(cli_root, "gh");
+    let event = cli_root.join("event");
+    fs::write(&event, b"{}").unwrap();
+    fs::write(cli_root.join("calls"), b"0").unwrap();
+    let invoke =
+        |vars: &[(&str, &str)]| run_cli(cli_root, "classify-compatible-update", &[], b"", vars);
+    let before_updates = invoke(&[("GITHUB_EVENT_PATH", "event")]);
+    assert_eq!(before_updates.status.code(), Some(1));
+    assert_eq!(before_updates.stderr, b"missing pull_request\n");
+    assert!(before_updates.stdout.is_empty());
+    assert_eq!(fs::read(cli_root.join("calls")).unwrap(), b"0");
+    fs::write(event, json!({"pull_request":pull}).to_string()).unwrap();
+    let raw_updates = updates.to_string();
+    let mut vars = [
+        ("GITHUB_EVENT_PATH", "event"),
+        ("UPDATES", raw_updates.as_str()),
+        ("GITHUB_REPOSITORY", "o/r"),
+        ("GITHUB_OUTPUT", "output"),
+    ];
+    let responses = [json!({
+        "program":"gh","args":["api","repos/o/r/commits/abcdef"],"stdout":commit.to_string()
+    })];
+    fs::write(
+        cli_root.join("mock.json"),
+        serde_json::to_vec(&responses).unwrap(),
+    )
+    .unwrap();
+    let allowed = invoke(&vars);
+    assert_eq!(allowed.status.code(), Some(0), "{allowed:?}");
+    assert!(allowed.stdout.is_empty() && allowed.stderr.is_empty());
+    assert_eq!(fs::read(cli_root.join("calls")).unwrap(), b"1");
+    assert_eq!(
+        fs::read(cli_root.join("output")).unwrap(),
+        b"previous\neligible=true\neligible=true\n"
+    );
+    vars[1].1 = "[]";
+    fs::write(cli_root.join("calls"), b"0").unwrap();
+    let denied = invoke(&vars[..3]);
+    assert_eq!(denied.status.code(), Some(0), "{denied:?}");
+    assert_eq!(denied.stdout, format!("{NOTICE}\n").as_bytes());
+    assert!(denied.stderr.is_empty());
+    assert_eq!(fs::read(cli_root.join("calls")).unwrap(), b"1");
     for count in [Value::Null, json!("1"), json!(1.5), json!(-1)] {
         let mut wrong_count = pull.clone();
         wrong_count["changed_files"] = count;
@@ -2125,7 +2184,15 @@ fn bootstrap_report_rejects_changed_or_incomplete_process_evidence() {
 fn release_reads_only_a_regular_file_from_the_requested_git_tree() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let env = mock(root, "git");
+    let mut env = mock(root, "git");
+    env.insert("HOME".into(), "source-home".into());
+    env.insert("XDG_CONFIG_HOME".into(), "source-config".into());
+    env.insert("GIT_DIR".into(), "foreign-git-dir".into());
+    let reply = |stdout: &str, exit: u8| {
+        json!({"stdout":stdout,"exit":exit,"stderr":if exit == 0 { "" } else { "original Git failure" },
+            "cwd":root,
+            "environment":{"PATH":root,"HOME":"source-home","XDG_CONFIG_HOME":"source-config","GIT_DIR":null}})
+    };
     let commit = "1".repeat(40);
     let tree = "2".repeat(40);
     let path = "inputs/[literal] with spaces";
@@ -2143,6 +2210,11 @@ fn release_reads_only_a_regular_file_from_the_requested_git_tree() {
     ]
     .concat();
     let blob = [flags.as_slice(), &["cat-file", "blob", &object]].concat();
+    replies(root, &[(&rev, reply(&format!("{tree}\n"), 9))]);
+    assert_eq!(
+        Committed::new(root, &env, &commit, &tree).err().unwrap(),
+        "release source Git failed (exit status: 9): original Git failure"
+    );
     for output in [format!("{commit}\n"), tree.clone(), format!("{tree}\n\n")] {
         replies(root, &[(&rev, json!({"stdout":output}))]);
         assert_eq!(
@@ -2154,12 +2226,12 @@ fn release_reads_only_a_regular_file_from_the_requested_git_tree() {
         "", "120000\n", "160000\n", "040000\n", "100644\n", "100755\n",
     ] {
         let mut commands = vec![
-            (rev.as_slice(), json!({"stdout":format!("{tree}\n")})),
-            (list.as_slice(), json!({"stdout":mode})),
+            (rev.as_slice(), reply(&format!("{tree}\n"), 0)),
+            (list.as_slice(), reply(mode, 0)),
         ];
         let regular = matches!(mode, "100644\n" | "100755\n");
         if regular {
-            commands.push((blob.as_slice(), json!({"stdout":"fixed bytes\n"})));
+            commands.push((blob.as_slice(), reply("fixed bytes\n", 0)));
         }
         replies(root, &commands);
         let reader = Committed::new(root, &env, &commit, &tree).unwrap();
@@ -3862,6 +3934,10 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
                 "verify-retention" => {
                     tracking["occupied_archive"] = json!("verify-retention/processes/9.stderr");
                 }
+                "verify-retention-directory" => {
+                    tracking["retention_directory_leaf"] =
+                        json!("verify-retention-directory/processes");
+                }
                 "changed-metadata-blocked" => {
                     tracking["block_receipt"] = json!(format!("{dir}/dependency-file.json"))
                 }
@@ -4222,10 +4298,25 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     snapshots(&changed, "verification", false);
     let (ok, verify) = run("verify", "verify-out", &selected, "0", 0, false);
     snapshots(&ok, "verification", true);
+    let parent_unix_ns = || {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("verify-retention parent wall clock is before the Unix epoch")
+            .as_nanos()
+    };
+    let before_ns = parent_unix_ns();
     let (failed, _) = run("verify", "verify-retention", &selected, "0", 23, false);
+    let after_ns = parent_unix_ns();
     snapshots(&failed, "verification", true);
     let rows = failed["processes"].as_array().unwrap();
     assert_eq!(rows.len(), 10);
+    for field in ["started_ns", "finished_ns"] {
+        let observed_ns = u128::from(rows[9][field].as_u64().unwrap());
+        assert!(
+            (before_ns..=after_ns).contains(&observed_ns),
+            "verify-retention processes[9].{field} = {observed_ns} is outside the parent Unix nanosecond window [{before_ns}, {after_ns}]"
+        );
+    }
     let argv = [
         root.join("unused").to_str().unwrap().to_owned(),
         "--assets".into(),
@@ -4265,6 +4356,35 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
     let streams = root.join("verify-retention/processes");
     assert_eq!(fs::read(streams.join("9.stdout")).unwrap(), b"check output");
     assert_eq!(fs::read(streams.join("9.stderr")).unwrap(), b"prior");
+    let (blocked, _) = run(
+        "verify",
+        "verify-retention-directory",
+        &selected,
+        "0",
+        23,
+        false,
+    );
+    let streams = root.join("verify-retention-directory/processes");
+    let directory_error = fs::create_dir_all(&streams).unwrap_err();
+    let reported = format!("retention: {directory_error}");
+    assert_eq!(blocked["failure"], failed["failure"]);
+    let child = &blocked["processes"][9];
+    assert_eq!(child["exit_code"], 23);
+    for (stream, bytes) in [
+        ("stdout", b"check output".as_slice()),
+        ("stderr", b"child error"),
+    ] {
+        assert_eq!(child[stream]["status"], "unavailable");
+        assert_eq!(child[stream]["error"], reported);
+        assert_eq!(child[stream]["bytes"], json!(bytes));
+        assert!(child[stream].get("path").is_none());
+    }
+    assert_eq!(fs::read(streams).unwrap(), b"directory leaf");
+    assert!(
+        !root
+            .join("verify-retention-directory/processes-before/9.stdout")
+            .exists()
+    );
     selected["verify"] = verify;
     // Finish the selected run after both package failures. Independent
     // fault cases reuse its originals but have their own output directories.
@@ -6282,6 +6402,17 @@ fn install_page_errors_distinguish_access_from_rate_limits() {
     );
     assert_eq!(install_page_error("HTTP/2 500\n\n"), None);
     assert_eq!(install_page_error(""), None);
+    assert_eq!(
+        install_page_error(
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nx-ratelimit-remaining: 9\r\n\r\n"
+        ),
+        limited
+    );
+    assert_eq!(
+        install_page_error("HTTP/2 403\nx-ratelimit-remaining: 9\nX-RateLimit-Remaining: 0\n\n"),
+        denied
+    );
+    assert_eq!(install_page_error("HTTP/2 403\n \n\n"), None);
 }
 
 #[test]
@@ -9490,13 +9621,40 @@ fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries(
         "stdout":json!({"protected":protected,"commit":{"sha":tip}}).to_string()})
     };
     let run = |prefix, input: &[u8], calls: &[Value]| {
-        scripted_cli(
+        let mut expected = calls.to_vec();
+        for call in &mut expected {
+            if call["args"][0] == "-C" {
+                call["environment"] = json!({
+                    "GIT_DIR":null,"GIT_COMMON_DIR":null,"GIT_WORK_TREE":null,
+                    "HISTORY_TEST_ENV":"preserved"
+                });
+            }
+        }
+        fs::write(
+            root.join("mock.json"),
+            serde_json::to_vec(&expected).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("calls"), "0").unwrap();
+        let out = run_cli(
             root,
             "source-tag-history",
             &["example/host", "dev", prefix],
             input,
-            calls,
-        )
+            &[
+                ("TMPDIR", root.to_str().unwrap()),
+                ("GIT_DIR", "unrelated.git"),
+                ("GIT_COMMON_DIR", "unrelated-common"),
+                ("GIT_WORK_TREE", "unrelated-tree"),
+                ("HISTORY_TEST_ENV", "preserved"),
+            ],
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls.len().to_string(),
+            "{out:?}"
+        );
+        out
     };
     let mut calls = advertised("cache-", &listing);
     calls.push(branch(true));
@@ -9627,10 +9785,36 @@ fn source_tag_history_follows_the_pinned_first_parent_across_shallow_boundaries(
     let failed = calls.last_mut().unwrap();
     failed["exit"] = json!(23);
     failed["stderr"] = json!("fetch refused");
+    failed["stdout"] = json!(format!("{first}\n"));
     let partial = run("cache-", b"\n", &calls);
     assert_eq!(partial.status.code(), Some(2));
     assert_eq!(partial.stdout, first_only.stdout);
     assert!(partial.stderr.ends_with(b"fetch refused\n"));
+    let mut undecodable = calls[..calls.len() - 1].to_vec();
+    undecodable.extend([fetch(256), history(&chain)]);
+    undecodable.last_mut().unwrap()["stdout_bytes"] = json!([255]);
+    let out = run("cache-", b"\n", &undecodable);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stdout, first_only.stdout);
+    assert_eq!(
+        out.stderr,
+        b"invalid utf-8 sequence of 1 bytes from index 0\n"
+    );
+    let missing_git = tempfile::tempdir().unwrap();
+    let launch = run_cli(
+        missing_git.path(),
+        "source-tag-history",
+        &["example/host", "dev", "cache-"],
+        b"",
+        &[],
+    );
+    assert_eq!(launch.status.code(), Some(2), "{launch:?}");
+    assert!(launch.stdout.is_empty());
+    let missing = std::io::Error::from_raw_os_error(2);
+    assert!(
+        launch.stderr.ends_with(format!(": {missing}\n").as_bytes()),
+        "{launch:?}"
+    );
     let mut unprotected = advertised("cache-", &listing);
     unprotected.push(branch(false));
     let refused = run("cache-", b"", &unprotected);
@@ -9706,6 +9890,36 @@ fn release_document_observes_status_time_and_tag_on_the_cli() {
             "HTTP/2.0 429 Rate limit\nRetry-After: 50\n\n{}",
             "",
             over_budget,
+        ),
+        (
+            1,
+            "HTTP/2.0 429 Rate limit\nRetry-After: 50\nretry-after: bad\n\n{}",
+            "",
+            over_budget,
+        ),
+        (
+            0,
+            "not HTTP\nHTTP/2.0 200\n\n{}",
+            "",
+            "invalid GitHub response status\n",
+        ),
+        (
+            0,
+            "HTTP/2.0 200\n \n\n{}",
+            "",
+            "invalid GitHub response header\n",
+        ),
+        (
+            0,
+            "HTTP/2.0 200\nHeader: value\n",
+            "",
+            "incomplete GitHub response headers\n",
+        ),
+        (
+            0,
+            "HTTP/2.0 200\r\nHeader: \tvalue \r\n\n \t{\"tag_name\":\"r/v1\"}\r\n",
+            " \t{\"tag_name\":\"r/v1\"}\r\n",
+            "",
         ),
         (
             1,
@@ -9979,6 +10193,12 @@ fn release_issue_cli_binds_the_label_race_and_stops_at_the_original_recheck_erro
         out.stderr,
         b"recheck denied\nrelease-failure label request returned HTTP 403, exit 1\n"
     );
+    failed[4]["stdout"] = json!("HTTP/2.0 200\r\n \r\n\r\n");
+    failed[4]["stderr"] = json!("");
+    let out = scripted_cli(root, "sync-release-issue", &["a/b", "31"], b"", &failed);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"invalid GitHub response header\n");
 }
 
 #[cfg(not(verus_keep_ghost))]

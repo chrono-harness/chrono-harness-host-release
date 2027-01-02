@@ -21,6 +21,12 @@ use verus_builtin_macros::verus;
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub(crate) fn history_environment() -> (keys: [&'static str; 3])
+    ensures keys[0]@ == "GIT_DIR"@, keys[1]@ == "GIT_COMMON_DIR"@, keys[2]@ == "GIT_WORK_TREE"@,
+{
+    ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"]
+}
+
 pub fn deeper_history(depth: u64, shallow: bool) -> (next: Result<Option<u64>, ()>)
     ensures
         (next == Ok(None)) == !shallow,
@@ -216,17 +222,20 @@ pub(crate) fn next_page(depth: u64, rows: &[&str], boundary: Result<Option<&[&st
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0907a3df0125ba2c1028584d5f36a5cab4fa7c8e58624acabd09c8475328bb77 Read tag and commit observations from Git output at the selected revision.
+// verus-boundary ebcc976df78596fc163010b03fca6b765b2712c3c928eeb0481405f42f480e37 Read tag and commit observations from Git output at the selected revision.
 fn output(cmd: &mut Command) -> Result<String, String> {
     let result = cmd.output().map_err(|err| format!("{cmd:?}: {err}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "{cmd:?}: {}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        ));
-    }
-    String::from_utf8(result.stdout).map_err(|err| err.to_string())
+    let bytes = crate::delivery::command_output(
+        Ok((result.status.code().unwrap_or(-1), result.stdout)),
+        |_| {
+            format!(
+                "{cmd:?}: {}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            )
+        },
+    )?;
+    String::from_utf8(bytes).map_err(|err| err.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -263,15 +272,13 @@ fn source_tags(endpoint: &str, prefix: &str) -> Result<BTreeSet<String>, String>
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 93a0c1bd810b32980badf8fcb31a57ece5304ffa83736c5e95add36faeef50cb Read tag and commit observations from Git output at the selected revision.
+// verus-boundary 5ee9374710b07d9cba100a646e82180b9bd320c33bd0533208b6e4d180bed66a Read tag and commit observations from Git output at the selected revision.
 fn git_at(path: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .arg("-C")
-        .arg(path)
-        .args(args);
+    for key in history_environment() {
+        cmd.env_remove(key);
+    }
+    cmd.arg("-C").arg(path).args(args);
     output(&mut cmd)
 }
 

@@ -95,6 +95,7 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         _ => None,
     };
     let reply = next_call(calls, program, &args);
+    check_environment(reply);
     if let Some(expected) = reply["raw_stdin"].as_str() {
         assert_eq!(input, expected.as_bytes());
     } else {
@@ -152,6 +153,25 @@ fn history(calls: &[Value], mut args: Vec<String>) -> ExitCode {
         std::process::abort();
     }
     ExitCode::from(reply["exit"].as_u64().unwrap_or(0) as u8)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_environment(reply: &Value) {
+    if let Some(cwd) = reply["cwd"].as_str() {
+        assert_eq!(
+            env::current_dir().unwrap(),
+            std::path::Path::new(cwd).canonicalize().unwrap()
+        );
+    }
+    if let Some(environment) = reply["environment"].as_object() {
+        for (key, value) in environment {
+            assert_eq!(
+                env::var_os(key),
+                value.as_str().map(std::ffi::OsString::from),
+                "{key}"
+            );
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -661,6 +681,10 @@ fn main() -> ExitCode {
         if let Some(path) = reply["occupied_archive"].as_str() {
             fs::write(path, b"prior").unwrap();
         }
+        if let Some(path) = reply["retention_directory_leaf"].as_str() {
+            fs::rename(path, format!("{path}-before")).unwrap();
+            fs::write(path, b"directory leaf").unwrap();
+        }
         let mut wire = Vec::new();
         let stdout = if reply["bulk"] == true {
             use chrono_bulk::{ENV, MAX_BYTES, Receiver};
@@ -802,6 +826,7 @@ fn main() -> ExitCode {
     if let Some(program) = reply["program"].as_str() {
         assert_eq!(env::current_exe().unwrap().file_name().unwrap(), program);
     }
+    check_environment(reply);
     if let Some(bytes) = input {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
