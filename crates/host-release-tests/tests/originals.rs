@@ -3928,10 +3928,13 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         if dir == "empty-run-binding" {
             calls.truncate(3);
         }
-        if dir == "selector-failed" {
+        if matches!(dir, "selector-failed" | "selector-blocked-receipt") {
             calls.truncate(5);
             calls[4]["exit"] = json!(37);
             calls[4]["stderr"] = json!("original selector failure");
+            if dir == "selector-blocked-receipt" {
+                calls[4]["occupied_archive"] = json!(format!("{dir}/receipt.json"));
+            }
         }
         let path =
             std::env::join_paths([root.join("first"), root.clone(), root.join("last")]).unwrap();
@@ -3973,6 +3976,35 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         }
         let out = run_cli(&root, ".", &args, b"", &vars);
         let err = String::from_utf8(out.stderr).unwrap();
+        if dir == "selector-blocked-receipt" {
+            let target = root.join(dir).join("receipt.json");
+            let io = fs::File::create_new(&target).unwrap_err();
+            let failure = format!("E_RELEASE_EXECUTION: {io}");
+            assert_eq!(out.status.code(), Some(37));
+            assert_eq!(fs::read(target).unwrap(), b"prior");
+            assert_eq!(fs::read(root.join("calls")).unwrap(), b"5");
+            assert_eq!(
+                fs::read(root.join(dir).join("processes/4.stderr")).unwrap(),
+                b"original selector failure"
+            );
+            let stdout: String = calls
+                .iter()
+                .map(|c| c["stdout"].as_str().unwrap())
+                .collect();
+            assert_eq!(out.stdout, stdout.as_bytes());
+            let argv = [
+                root.join("rustup").to_str().unwrap().to_owned(),
+                "which".into(),
+                "--toolchain".into(),
+                "1.100.1".into(),
+                "cargo".into(),
+            ];
+            let main = format!(
+                "E_RELEASE_EXECUTION: original compiler-executable process exited 37: {argv:?}"
+            );
+            assert!(err.contains(&format!("{main}\nrelease unit receipt publication failed: {failure}\ncannot retain release unit evidence: {failure}\n")), "{err}");
+            return (Value::Null, Value::Null);
+        }
         let bytes = fs::read(root.join(dir).join("receipt.json"))
             .unwrap_or_else(|_| panic!("{dir}: {err}"));
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
@@ -4031,6 +4063,14 @@ fn units_check_each_producer_before_staging_and_each_consumer_after_execution() 
         b"original selector failure"
     );
     assert!(!root.join("selector-failed/executable.tar").exists());
+    run(
+        "build",
+        "selector-blocked-receipt",
+        &json!({}),
+        "0",
+        37,
+        false,
+    );
     let (blocked, _) = run("build", "occupied", &json!({}), "0", 2, false);
     let path = root.join("occupied/executable.tar");
     let error = fs::File::create_new(&path).unwrap_err();
@@ -5201,7 +5241,7 @@ fn local_release_keeps_failed_checkouts_and_accepts_only_its_own_receipts() {
                 "{change} {id}: {unit}"
             );
             assert_eq!(checkout.exists(), rejected);
-            if change == "handoff-link" && id == "verify" {
+            if change == "handoff-link" && id != "build" {
                 assert_eq!(unit["processes"].as_array().unwrap().len(), 2);
                 assert_eq!(unit["outputs"], json!({}));
                 assert_eq!(unit["retained_root"], json!(checkout));
