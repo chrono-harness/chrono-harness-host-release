@@ -53,6 +53,215 @@ mod tool_fixture;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn install_input_uses_only_the_successfully_read_bytes(bad_read: bool, bad_json: bool) {
+    use policy::template_run::decode_input;
+    let mut bytes = Vec::new();
+    bytes.push(42u8);
+    let input = if bad_read { Err("stream error".to_string()) } else { Ok(bytes) };
+    let decoded = decode_input(
+        input,
+        |bytes: Vec<u8>| -> (out: Result<u8,String>)
+            requires !bad_read, bytes@ == seq![42u8],
+            ensures if bad_json { out matches Err(e) && e@ == "JSON error"@ } else { out == Ok(17u8) },
+        { if bad_json { Err("JSON error".to_string()) } else { Ok(17) } },
+    );
+    if bad_read { assert(decoded matches Err(e) && e@ == "stream error"@); }
+    else if bad_json { assert(decoded matches Err(e) && e@ == "JSON error"@); }
+    else { assert(decoded == Ok(17u8)); }
+}
+
+#[cfg(verus_keep_ghost)]
+struct InstallSyntaxFixture {
+    sample: u8,
+}
+
+#[cfg(verus_keep_ghost)]
+impl policy::template_run::InstallTagSyntax for InstallSyntaxFixture {
+    type Pre = u8;
+
+    closed spec fn prefix_spec<'a>(&self, tag:&'a str) -> Option<&'a str> {
+        if self.sample == 0 { None } else { Some("2.0.0-rc.7+build") }
+    }
+    closed spec fn split_spec<'a>(&self, text:&'a str, delimiter:char) -> Option<(&'a str,&'a str)> {
+        if text@ == "2.0.0-rc.7+build"@ && delimiter == '+' {
+            Some(("2.0.0-rc.7", if self.sample == 1 { "" } else { "build" }))
+        } else if text@ == "2.0.0-rc.7"@ && delimiter == '-' && self.sample != 6 {
+            Some(("2.0.0", if self.sample == 3 { "" } else { "rc.7" }))
+        } else { None }
+    }
+    closed spec fn build_spec(&self, text:&str) -> bool { text@ == "build"@ && self.sample != 2 }
+    closed spec fn pre_spec(&self, text:&str) -> Option<u8> {
+        if text@ == "rc.7"@ && self.sample != 4 { Some(7u8) } else { None }
+    }
+
+    fn prefix<'a>(&self, tag:&'a str) -> Option<&'a str> {
+        if self.sample == 0 { None } else { Some("2.0.0-rc.7+build") }
+    }
+    fn split<'a>(&self, text:&'a str, delimiter:char) -> Option<(&'a str,&'a str)> {
+        if policy::same_text(text,"2.0.0-rc.7+build") && delimiter == '+' {
+            Some(("2.0.0-rc.7", if self.sample == 1 { "" } else { "build" }))
+        } else if policy::same_text(text,"2.0.0-rc.7") && delimiter == '-' && self.sample != 6 {
+            Some(("2.0.0", if self.sample == 3 { "" } else { "rc.7" }))
+        } else { None }
+    }
+    fn build(&self, text:&str) -> bool { policy::same_text(text,"build") && self.sample != 2 }
+    fn pre(&self, text:&str) -> Option<u8> {
+        if policy::same_text(text,"rc.7") && self.sample != 4 { Some(7) } else { None }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn install_tag_preserves_the_build_and_prerelease_decisions(sample: u8) {
+    use policy::template_run::{InstallTagSyntax, build_core, install_tag};
+    let syntax = InstallSyntaxFixture { sample };
+    let tag = install_tag(&syntax, "v2.0.0-rc.7+build", 0u8);
+    assert(syntax.prefix_spec("v2.0.0-rc.7+build") == if sample == 0 { None } else { Some("2.0.0-rc.7+build") });
+    if sample <= 4 { assert(tag.is_none()); }
+    else {
+        assert(syntax.split_spec("2.0.0-rc.7+build", '+') == Some(("2.0.0-rc.7", "build")));
+        proof { reveal_strlit("build"); reveal_strlit("rc.7"); }
+        assert(syntax.build_spec("build"));
+        assert(build_core(&syntax,"2.0.0-rc.7+build") == Some("2.0.0-rc.7"));
+        assert(syntax.split_spec("2.0.0-rc.7", '-') ==
+            if sample == 6 { None } else { Some(("2.0.0", "rc.7")) });
+        if sample == 6 {
+            assert(tag matches Some((core,0u8)) && core@ == "2.0.0-rc.7"@);
+        } else {
+            assert(syntax.pre_spec("rc.7") == Some(7u8));
+            assert(tag matches Some((core,7u8)) && core@ == "2.0.0"@);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+struct InstallRowFixture {
+    sample: u8,
+    rows: &'static [u8],
+}
+
+#[cfg(verus_keep_ghost)]
+impl policy::template_run::InstallRow for InstallRowFixture {
+    type Asset = u8;
+    closed spec fn tag_spec(&self) -> Option<&str> {
+        if self.sample == 1 { None } else { Some("v2.0.0") }
+    }
+    closed spec fn assets_spec(&self) -> Option<&[u8]> {
+        if self.sample == 2 { None } else { Some(self.rows) }
+    }
+    closed spec fn asset_names(rows: &[u8]) -> Seq<Option<&str>> { seq![Some("named"), None] }
+    fn tag(&self) -> Option<&str> {
+        if self.sample == 1 { None } else { Some("v2.0.0") }
+    }
+    fn assets(&self) -> Option<&[u8]> {
+        if self.sample == 2 { None } else { Some(self.rows) }
+    }
+    fn names(rows:&[u8]) -> Vec<Option<&str>> {
+        let mut names = Vec::new();
+        names.push(Some("named"));
+        names.push(None);
+        names
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn install_assets_come_from_the_selected_row_in_platform_order(sample: u8) {
+    use policy::template_run::resolve_assets;
+    let row = InstallRowFixture { sample, rows: &[11u8, 19u8] };
+    let selected = if sample == 0 { Err("selection".to_string()) } else { Ok(&row) };
+    let assets = resolve_assets(
+        selected, "x/y", "linux-bin", "mac-bin",
+        |repo:&str, tag:&str, name:&str, rows:&[u8], names:&[Option<&str>]| -> (out:Result<u8,String>)
+            requires repo@ == "x/y"@, tag@ == "v2.0.0"@, rows@ == seq![11u8,19u8],
+                names@ == seq![Some("named"),None], sample > 2,
+                name@ == "linux-bin"@ || (sample > 3 && name@ == "mac-bin"@),
+            ensures if name@ == "linux-bin"@ {
+                if sample == 3 { out matches Err(e) && e@ == "linux first"@ } else { out == Ok(11u8) }
+            } else if sample == 4 { out matches Err(e) && e@ == "mac second"@ } else { out == Ok(19u8) },
+        {
+            if policy::same_text(name,"linux-bin") {
+                if sample == 3 { Err("linux first".to_string()) } else { Ok(11) }
+            } else if sample == 4 { Err("mac second".to_string()) } else { Ok(19) }
+        },
+    );
+    if sample == 0 { assert(assets matches Err(e) && e@ == "selection"@); }
+    else if sample == 1 { assert(assets matches Err(e) && e@ == "missing release tag"@); }
+    else if sample == 2 { assert(assets matches Err(e) && e@ == "missing release assets array"@); }
+    else if sample == 3 { assert(assets matches Err(e) && e@ == "linux first"@); }
+    else if sample == 4 { assert(assets matches Err(e) && e@ == "mac second"@); }
+    else { assert(assets matches Ok((tag,11,19)) && tag@ == "v2.0.0"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn install_login_cannot_replace_an_explicit_result_or_decode_a_failed_exit(sample: u8) {
+    use policy::template_run::{LoginToken, page_credentials};
+    let token = page_credentials(
+        |key:&'static str| -> (out:Option<u8>)
+            requires key == "GITHUB_TOKEN" || (key == "GH_TOKEN" && sample > 0),
+            ensures if key == "GITHUB_TOKEN" { out == if sample == 0 { Some(1u8) } else { None } }
+                else { out == if sample == 1 { Some(2u8) } else { None } },
+        {
+            if policy::same_text(key,"GITHUB_TOKEN") {
+                if sample == 0 { Some(1) } else { None }
+            } else if sample == 1 { Some(2) } else { None }
+        },
+        || -> (out:LoginToken<u8>)
+            requires sample > 1,
+            ensures out == if sample == 2 { LoginToken::Absent }
+                else if sample == 3 { LoginToken::Unavailable }
+                else if sample == 4 { LoginToken::Output(Some(1),7u8) }
+                else if sample == 5 { LoginToken::Output(Some(2),7u8) }
+                else { LoginToken::Output(Some(0),7u8) },
+        {
+            if sample == 2 { LoginToken::Absent }
+            else if sample == 3 { LoginToken::Unavailable }
+            else if sample == 4 { LoginToken::Output(Some(1),7) }
+            else if sample == 5 { LoginToken::Output(Some(2),7) }
+            else { LoginToken::Output(Some(0),7) }
+        },
+        |value:u8| -> (out:Result<Option<String>,String>)
+            requires (sample == 0 && value == 1) || (sample == 1 && value == 2),
+            ensures if value == 1 { out matches Err(e) && e@ == "explicit invalid"@ }
+                else { out matches Ok(Some(v)) && v@ == "explicit valid"@ },
+        { if value == 1 { Err("explicit invalid".to_string()) } else { Ok(Some("explicit valid".to_string())) } },
+        |value:u8| -> (out:Result<Option<String>,String>)
+            requires value == 7,
+            ensures out matches Ok(Some(v)) && v@ == "login stdout"@,
+        { Ok(Some("login stdout".to_string())) },
+    );
+    if sample == 0 { assert(token matches Err(e) && e@ == "explicit invalid"@); }
+    else if sample == 1 { assert(token matches Ok(Some(v)) && v@ == "explicit valid"@); }
+    else if sample == 2 || sample == 4 { assert(token == Ok(None)); }
+    else if sample == 3 { assert(token matches Err(e) && e@ == "could not run gh auth token"@); }
+    else if sample == 5 { assert(token matches Err(e) && e@ == "gh auth token failed"@); }
+    else { assert(token matches Ok(Some(v)) && v@ == "login stdout"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn install_curl_reaps_and_prioritizes_the_child_observation(sample: u8, write_error: bool) {
+    use policy::template_run::finish_page_curl;
+    let wrote = if write_error { Err(17u8) } else { Ok(()) };
+    let status = finish_page_curl(wrote, || -> (out:Result<(Option<i32>,Option<i32>),u8>)
+        ensures out == if sample == 0 { Err(29u8) }
+            else if sample == 1 { Ok((Some(23i32),None)) }
+            else if sample == 2 { Ok((None,Some(6i32))) }
+            else if sample == 3 { Ok((None,None)) }
+            else { Ok((Some(0i32),None)) },
+    {
+        if sample == 0 { Err(29) }
+        else if sample == 1 { Ok((Some(23),None)) }
+        else if sample == 2 { Ok((None,Some(6))) }
+        else if sample == 3 { Ok((None,None)) }
+        else { Ok((Some(0),None)) }
+    });
+    assert(status == if sample == 0 { Err(29u8) }
+        else if sample == 1 { Ok(23i32) }
+        else if sample == 2 { Ok(134i32) }
+        else if sample == 3 { Ok(2i32) }
+        else if write_error { Err(17u8) }
+        else { Ok(0i32) });
+}
+
+#[cfg(verus_keep_ghost)]
 fn pinned_git_chooses_the_descriptor_route_only_when_supplied(capability: bool) {
     use policy::committed::source_git;
     let fds = if capability { Some(71u8) } else { None };
@@ -4769,9 +4978,14 @@ fn component_refresh_requires_the_existing_component_set_and_digests() {
 fn history_final_source_never_reads<H: policy::source_history::History>(stream: &mut H)
     requires old(stream).pending() == set!["tip"@],
 {
-    use policy::source_history::{scan, Event};
+    use policy::source_history::{continued, remaining, scan, Event};
+    let rows = ["tip"];
+    let ghost pending = stream.pending();
     let ghost before = stream.trace();
-    let result = scan(stream, &["tip"]);
+    let result = scan(stream, &rows);
+    assert(pending.contains("tip"@));
+    assert(remaining(pending, rows@, 0) == pending);
+    assert(continued(pending, rows@, before, 0) == before);
     assert(set!["tip"@].remove("tip"@) =~= Set::<Seq<char>>::empty());
     match result {
         Ok(done) => {

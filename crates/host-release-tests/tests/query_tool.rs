@@ -324,41 +324,74 @@ fn main() -> ExitCode {
     }
     if env::current_exe().unwrap().file_name().unwrap() == "curl" {
         assert_eq!(
-            &args[..9],
+            &args[..6],
             [
                 "--disable",
                 "--proto",
                 "=https",
                 "--fail",
                 "--silent",
-                "--show-error",
-                "-H",
-                "@-",
-                "-D"
+                "--show-error"
             ]
         );
-        assert_eq!(args.len(), 13);
-        assert_eq!(args[10], "-o");
+        let rest = if replies["anonymous"] == true {
+            &args[6..]
+        } else {
+            assert_eq!(&args[6..8], ["-H", "@-"]);
+            &args[8..]
+        };
+        let [header_flag, headers, body_flag, body, url] = rest else {
+            panic!("unexpected curl arguments: {args:?}");
+        };
+        assert_eq!(header_flag, "-D");
+        assert_eq!(body_flag, "-o");
         assert_eq!(
-            args[12],
+            url,
             "https://api.github.com/repos/x/y/releases?per_page=100&page=1"
         );
         assert!(env::var_os("GH_TOKEN").is_none() && env::var_os("GITHUB_TOKEN").is_none());
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
-        assert_eq!(input, "Authorization: Bearer example\n");
-        let headers = std::path::Path::new(&args[9]);
-        let body = std::path::Path::new(&args[11]);
+        let expected = if replies["anonymous"] == true {
+            ""
+        } else {
+            replies["authorization"]
+                .as_str()
+                .unwrap_or("Authorization: Bearer example\n")
+        };
+        assert_eq!(input, expected);
+        let headers = std::path::Path::new(headers);
+        let body = std::path::Path::new(body);
         assert_eq!(headers.parent(), body.parent());
         assert_eq!(headers.file_name().unwrap(), "00000000000000000001.headers");
         assert_eq!(body.file_name().unwrap(), "00000000000000000001.json");
-        if replies["exit"] == 23 {
+        fs::write("curl-called", b"yes").unwrap();
+        if replies["exit"] == 23 || replies["curl_abort"] == true {
+            print!("{}", replies["curl_stdout"].as_str().unwrap_or_default());
             eprintln!("transfer failed");
+            if replies["curl_abort"] == true {
+                std::io::stdout().flush().unwrap();
+                std::io::stderr().flush().unwrap();
+                std::process::abort();
+            }
             return ExitCode::from(23);
         }
         fs::write(headers, b"HTTP/2 200\r\n\r\n").unwrap();
         fs::write(body, b"[]").unwrap();
         return ExitCode::SUCCESS;
+    }
+    if env::current_exe().unwrap().file_name().unwrap() == "gh"
+        && replies.get("install_login").is_some()
+    {
+        assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
+        assert_eq!(env::var("GH_HOST").unwrap(), "unrelated.example.invalid");
+        assert!(env::var_os("GH_TOKEN").is_none() && env::var_os("GITHUB_TOKEN").is_none());
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        fs::write("login-called", b"yes").unwrap();
+        let login = &replies["install_login"];
+        print!("{}", login["stdout"].as_str().unwrap());
+        eprint!("{}", login["stderr"].as_str().unwrap());
+        return ExitCode::from(u8::try_from(login["status"].as_u64().unwrap()).unwrap());
     }
     if env::current_exe().unwrap().file_name().unwrap() == "validate-pack" {
         let [mode, directory] = args.as_slice() else {
