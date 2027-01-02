@@ -6318,6 +6318,204 @@ fn install_cli_stdin_returns_one_json_line_with_platform_identity() {
     );
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_cli_uses_one_selected_row_and_reports_the_first_platform_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let viable = |tag| {
+        let assets = [("linux-bin", "a"), ("mac-bin", "b")].map(|(name, hex)| json!({
+            "name":name, "state":"uploaded", "digest":format!("sha256:{}", hex.repeat(64)),
+            "browser_download_url":format!("https://github.com/x/y/releases/download/{tag}/{name}")
+        }));
+        json!({"tag_name":tag, "published_at":"2026-02-10", "draft":false,
+            "prerelease":false, "assets":assets})
+    };
+    let request = |selector, chosen: Value| {
+        json!({"repository":"x/y", "selector":selector,
+            "assets":{"linux-x64":"linux-bin","macos-arm64":"mac-bin"},
+            "releases":[viable("v3.0.0+"), viable("v1.0.0"), chosen]})
+    };
+    let tag = "v2.0.0+valid.01";
+    let chosen = viable(tag);
+    let good = install_cli(
+        root,
+        &[],
+        request("stable", chosen.clone()).to_string().as_bytes(),
+    );
+    assert_eq!(good.status.code(), Some(0), "{good:?}");
+    assert!(good.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&good.stdout).unwrap(),
+        json!({
+            "tag":tag, "version":"2.0.0+valid.01",
+            "platforms":{
+                "linux-x64":{"url":format!("https://github.com/x/y/releases/download/{tag}/linux-bin"),
+                    "checksum":format!("sha256:{}", "a".repeat(64))},
+                "macos-arm64":{"url":format!("https://github.com/x/y/releases/download/{tag}/mac-bin"),
+                    "checksum":format!("sha256:{}", "b".repeat(64))}
+            }
+        })
+    );
+    let exact = install_cli(
+        root,
+        &[],
+        request("v3.0.0+", chosen.clone()).to_string().as_bytes(),
+    );
+    assert_eq!(exact.status.code(), Some(0), "{exact:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exact.stdout).unwrap()["tag"],
+        "v3.0.0+"
+    );
+    for (linux, expected) in [
+        (false, "missing download URL for linux-bin"),
+        (true, "missing SHA-256 for mac-bin"),
+    ] {
+        let mut bad = chosen.clone();
+        bad["assets"][1]["digest"] = Value::Null;
+        if !linux {
+            bad["assets"][0]["browser_download_url"] = Value::Null;
+        }
+        let bad = install_cli(root, &[], request("stable", bad).to_string().as_bytes());
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+        assert_eq!(bad.stderr, format!("{tag}: {expected}\n").as_bytes());
+    }
+    let mut absent = chosen;
+    absent["assets"] = Value::Null;
+    let no_assets = install_cli(root, &[], request("stable", absent).to_string().as_bytes());
+    assert_eq!(no_assets.status.code(), Some(2));
+    assert!(no_assets.stdout.is_empty());
+    assert_eq!(no_assets.stderr, b"missing release assets array\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_page_file_decode_reports_the_original_first_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let args = [
+        "--mise-tool",
+        "tool",
+        "x/y",
+        "stable",
+        "linux",
+        "mac",
+        "first.json",
+        "absent.json",
+    ];
+    for (bytes, expected) in [
+        (
+            br#"{"name":1,"name":2}"#.as_slice(),
+            "duplicate JSON member name at line 1 column ",
+        ),
+        (b"[?".as_slice(), "expected value at line 1 column 2\n"),
+        (b"{}".as_slice(), "invalid type: map, expected a sequence\n"),
+    ] {
+        fs::write(root.join("first.json"), bytes).unwrap();
+        let failed = install_cli(root, &args, b"");
+        assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+        assert!(failed.stdout.is_empty());
+        let stderr = String::from_utf8(failed.stderr).unwrap();
+        if expected.ends_with('\n') {
+            assert_eq!(stderr, expected);
+        } else {
+            let column = stderr
+                .strip_prefix(expected)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            assert!(column.parse::<u32>().unwrap() > 0);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn install_download_uses_only_eligible_login_stdout_and_preserves_curl_streams() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    mock(root, "gh");
+    mock(root, "curl");
+    let cases = [
+        (0, "synthetic-login\r\n", 23, None, true),
+        (0, "synthetic-login\n", 134, None, true),
+        (1, "ignored\n", 0, None, true),
+        (3, "ignored\n", 0, Some("gh auth token failed\n"), true),
+        (
+            0,
+            "synthetic-login\n\n",
+            0,
+            Some("invalid GitHub authentication header\n"),
+            true,
+        ),
+        (
+            0,
+            "synthetic-login\n",
+            0,
+            Some("invalid GitHub authentication header\n"),
+            false,
+        ),
+    ];
+    for (index, (login_status, stdout, curl, error, call_login)) in cases.into_iter().enumerate() {
+        let dir = format!("pages-{index}");
+        let login_called = root.join("login-called");
+        let curl_called = root.join("curl-called");
+        for marker in [&login_called, &curl_called] {
+            if marker.exists() {
+                fs::remove_file(marker).unwrap();
+            }
+        }
+        let mock_data = json!({
+            "install_login":{"status":login_status,"stdout":stdout,"stderr":"synthetic diagnostic\n"},
+            "anonymous":login_status == 1, "exit":curl, "curl_abort":curl == 134,
+            "authorization":"Authorization: Bearer synthetic-login\n", "curl_stdout":"curl stdout\n"
+        });
+        fs::write(root.join("mock.json"), mock_data.to_string()).unwrap();
+        let mut environment = vec![
+            ("GH_HOST", "unrelated.example.invalid"),
+            ("TMPDIR", root.to_str().unwrap()),
+        ];
+        if !call_login {
+            environment.extend([
+                ("GITHUB_TOKEN", "invalid\nvalue"),
+                ("GH_TOKEN", "later-explicit"),
+            ]);
+        }
+        let out = run_cli(
+            root,
+            "resolve-install-v1",
+            &["--download-pages", "x/y", &dir],
+            b"",
+            &environment,
+        );
+        assert_eq!(login_called.exists(), call_login);
+        assert_eq!(curl_called.exists(), error.is_none());
+        assert_eq!(
+            out.status.code(),
+            Some(if error.is_some() { 2 } else { curl }),
+            "{out:?}"
+        );
+        if let Some(error) = error {
+            assert_eq!(out.stderr, error.as_bytes());
+            assert!(out.stdout.is_empty());
+        } else if curl != 0 {
+            assert_eq!(
+                out.stderr,
+                b"transfer failed\nFailed to read releases for x/y (page 1).\n"
+            );
+            assert_eq!(out.stdout, b"curl stdout\n");
+        } else {
+            assert!(out.stderr.is_empty() && out.stdout.is_empty());
+            assert_eq!(
+                fs::read(root.join(&dir).join("00000000000000000001.json")).unwrap(),
+                b"[]"
+            );
+        }
+        assert_eq!(root.join(dir).exists(), error.is_none() && curl == 0);
+    }
+}
+
 #[test]
 fn downloaded_install_pages_feed_the_existing_release_resolver() {
     use chrono_host_release::template_run::resolve_mise_tool;

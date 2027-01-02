@@ -1,8 +1,8 @@
 //! Read the selected GitHub run and its expected identity from the publisher.
 #[cfg(verus_keep_ghost)]
-use super::{delivery, same_text};
+use super::{delivery, graphic_token, same_text, template_build};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_recipe::{delivery, same_text};
+use crate::verified_recipe::{delivery, graphic_token, same_text, template_build};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -217,6 +217,257 @@ pub fn collect_install_pages<E, R: InstallPageReader<E>>(reader: &mut R) -> (end
     }
 }
 
+/// A read error belongs to the input stream. Decode only the complete bytes.
+pub(crate) fn decode_input<T,D>(read:Result<Vec<u8>,String>, decode:D)
+    -> (out:Result<T,String>)
+    where D:FnOnce(Vec<u8>)->Result<T,String>,
+    requires read matches Ok(bytes) ==> decode.requires((bytes,)),
+    ensures match read {
+        Err(error) => out == Err(error),
+        Ok(bytes) => decode.ensures((bytes,),out),
+    },
+{
+    decode(read?)
+}
+
+pub(crate) trait InstallTagSyntax {
+    type Pre;
+
+    spec fn prefix_spec<'a>(&self, tag:&'a str) -> Option<&'a str>;
+    spec fn split_spec<'a>(&self, text:&'a str, delimiter:char) -> Option<(&'a str, &'a str)>;
+    spec fn build_spec(&self, text:&str) -> bool;
+    spec fn pre_spec(&self, text:&str) -> Option<Self::Pre>;
+
+    fn prefix<'a>(&self, tag:&'a str) -> (out:Option<&'a str>)
+        ensures out == self.prefix_spec(tag);
+    fn split<'a>(&self, text:&'a str, delimiter:char) -> (out:Option<(&'a str,&'a str)>)
+        ensures out == self.split_spec(text,delimiter);
+    fn build(&self, text:&str) -> (out:bool)
+        ensures out == self.build_spec(text);
+    fn pre(&self, text:&str) -> (out:Option<Self::Pre>)
+        ensures out == self.pre_spec(text);
+}
+
+pub(crate) open spec fn build_core<'a,S:InstallTagSyntax>(syntax:&S, version:&'a str)
+    -> Option<&'a str>
+{
+    match syntax.split_spec(version, '+') {
+        Some((raw, build)) if build@.len() != 0 && syntax.build_spec(build) => Some(raw),
+        Some(_) => None,
+        None => Some(version),
+    }
+}
+
+pub(crate) open spec fn install_tag_spec<'a,S:InstallTagSyntax>(syntax:&S, tag:&'a str, empty:S::Pre)
+    -> Option<(&'a str, S::Pre)>
+{
+    match syntax.prefix_spec(tag) {
+        Some(version) => match build_core(syntax,version) {
+            Some(raw) => match syntax.split_spec(raw, '-') {
+                Some((core, suffix)) if suffix@.len() != 0 => match syntax.pre_spec(suffix) {
+                    Some(pre) => Some((core, pre)),
+                    None => None,
+                },
+                Some(_) => None,
+                None => Some((raw, empty)),
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Compose the original first-delimiter observations with the SemVer checks.
+pub(crate) fn install_tag<'a,S:InstallTagSyntax>(syntax:&S, tag:&'a str, empty:S::Pre)
+    -> (out:Option<(&'a str, S::Pre)>)
+    ensures out == install_tag_spec(syntax,tag,empty),
+{
+    let version = syntax.prefix(tag)?;
+    let version = match syntax.split(version, '+') {
+        Some((raw, build)) => {
+            if build.is_empty() || !syntax.build(build) { return None; }
+            raw
+        },
+        None => version,
+    };
+    let (core, pre) = match syntax.split(version, '-') {
+        Some((core, suffix)) => {
+            if suffix.is_empty() { return None; }
+            (core, syntax.pre(suffix)?)
+        },
+        None => (version, empty),
+    };
+    Some((core, pre))
+}
+
+pub(crate) trait InstallRow {
+    type Asset;
+
+    spec fn tag_spec(&self) -> Option<&str>;
+    spec fn assets_spec(&self) -> Option<&[Self::Asset]>;
+    spec fn asset_names(rows:&[Self::Asset]) -> Seq<Option<&str>>;
+
+    fn tag(&self) -> (out:Option<&str>) ensures out == self.tag_spec();
+    fn assets(&self) -> (out:Option<&[Self::Asset]>) ensures out == self.assets_spec();
+    fn names(rows:&[Self::Asset]) -> (out:Vec<Option<&str>>)
+        ensures out@ == Self::asset_names(rows);
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn install_asset_result<'a,R,T,F>(
+    row:&'a R, repo:&'a str, linux:&'a str, macos:&'a str, read:F, out:Result<(&'a str,T,T),String>,
+) -> bool
+    where R:InstallRow, F:Fn(&str,&'a str,&str,&'a [R::Asset],&[Option<&str>])->Result<T,String>,
+{
+    match (row.tag_spec(), row.assets_spec()) {
+        (None, _) => out matches Err(e) && e@ == "missing release tag"@,
+        (_, None) => out matches Err(e) && e@ == "missing release assets array"@,
+        (Some(tag), Some(rows)) =>
+            exists|names:&[Option<&str>]| names@ == R::asset_names(rows) && (
+                (out matches Err(e) && read.ensures((repo,tag,linux,rows,names),Err(e)))
+                || exists|first:T| #[trigger] read.ensures((repo,tag,linux,rows,names),Ok(first))
+                    && match out {
+                        Err(e) => read.ensures((repo,tag,macos,rows,names),Err(e)),
+                        Ok((actual,l,m)) => actual == tag && l == first
+                            && read.ensures((repo,tag,macos,rows,names),Ok(m)),
+                    }
+            ),
+    }
+}
+
+/// The already-selected row supplies the tag and both asset observations.
+pub(crate) fn resolve_assets<'a,R,T,F>(
+    selected:Result<&'a R,String>, repo:&'a str, linux:&'a str, macos:&'a str, read:F,
+) -> (out:Result<(&'a str,T,T),String>)
+    where R:InstallRow, F:Fn(&str,&'a str,&str,&'a [R::Asset],&[Option<&str>])->Result<T,String>,
+    requires
+        forall|tag:&str, rows:&[R::Asset], names:&[Option<&str>]|
+            selected matches Ok(row) && row.tag_spec() == Some(tag) && row.assets_spec() == Some(rows)
+            && names@ == R::asset_names(rows)
+            ==> #[trigger] read.requires((repo,tag,linux,rows,names)),
+        forall|tag:&str, rows:&[R::Asset], names:&[Option<&str>], first:T|
+            selected matches Ok(row) && row.tag_spec() == Some(tag) && row.assets_spec() == Some(rows)
+            && names@ == R::asset_names(rows) && #[trigger] read.ensures((repo,tag,linux,rows,names),Ok(first))
+            ==> #[trigger] read.requires((repo,tag,macos,rows,names)),
+    ensures match selected {
+        Err(error) => out == Err(error),
+        Ok(row) => install_asset_result(row,repo,linux,macos,read,out),
+    },
+{
+    let row = selected?;
+    let Some(tag) = row.tag() else { return Err("missing release tag".to_string()); };
+    let Some(rows) = row.assets() else { return Err("missing release assets array".to_string()); };
+    let names = R::names(rows);
+    let names = names.as_slice();
+    let first = read(repo,tag,linux,rows,names);
+    assert(read.ensures((repo,tag,linux,rows,names),first));
+    let linux_asset = first?;
+    let second = read(repo,tag,macos,rows,names);
+    assert(read.ensures((repo,tag,macos,rows,names),second));
+    Ok((tag,linux_asset,second?))
+}
+
+pub(crate) enum LoginToken<T> {
+    Absent,
+    Unavailable,
+    Output(Option<i32>, T),
+}
+
+fn checked_token(token: Result<&str,&str>) -> (out:Result<Option<String>,String>)
+    ensures match token {
+        Err(error) => out matches Err(e) && e@ == error@,
+        Ok(raw) => if raw.spec_bytes().len() > 0 && (forall|i:int| 0 <= i < raw.spec_bytes().len()
+            ==> 33 <= #[trigger] raw.spec_bytes()[i] <= 126) {
+            out matches Ok(Some(s)) && s@ == raw@
+        } else { out matches Err(e) && e@ == "invalid GitHub authentication header"@ },
+    },
+{
+    let raw = match token {
+        Ok(raw) => raw,
+        Err(error) => return Err(error.to_string()),
+    };
+    if !graphic_token(raw.as_bytes()) {
+        return Err("invalid GitHub authentication header".to_string());
+    }
+    Ok(Some(raw.to_string()))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn credential_result<V,B,U,G,D,H>(
+    env:U, gh:G, explicit:D, stdout:H, out:Result<Option<String>,String>
+) -> bool
+    where U:Fn(&'static str)->Option<V>, G:FnOnce()->LoginToken<B>,
+        D:FnOnce(V)->Result<Option<String>,String>, H:FnOnce(B)->Result<Option<String>,String>,
+{
+    (exists|v:V| #[trigger] env.ensures(("GITHUB_TOKEN",),Some(v)) && explicit.ensures((v,),out))
+    || (env.ensures(("GITHUB_TOKEN",),None) &&
+        ((exists|v:V| #[trigger] env.ensures(("GH_TOKEN",),Some(v)) && explicit.ensures((v,),out))
+        || (env.ensures(("GH_TOKEN",),None) && (
+            (gh.ensures((),LoginToken::<B>::Absent) && out == Ok(None))
+            || (gh.ensures((),LoginToken::<B>::Unavailable)
+                && (out matches Err(e) && e@ == "could not run gh auth token"@))
+            || (exists|code:Option<i32>, bytes:B| #[trigger] gh.ensures((),LoginToken::Output(code,bytes))
+                && if code == Some(1) { out == Ok(None) }
+                else if code == Some(0) { stdout.ensures((bytes,),out) }
+                else { out matches Err(e) && e@ == "gh auth token failed"@ })
+        ))))
+}
+
+/// The first nonempty environment value is authoritative even when invalid.
+pub(crate) fn page_credentials<V,B,U,G,D,H>(env:U, gh:G, explicit:D, stdout:H)
+    -> (out:Result<Option<String>,String>)
+    where U:Fn(&'static str)->Option<V>, G:FnOnce()->LoginToken<B>,
+        D:FnOnce(V)->Result<Option<String>,String>, H:FnOnce(B)->Result<Option<String>,String>,
+    requires
+        env.requires(("GITHUB_TOKEN",)),
+        env.ensures(("GITHUB_TOKEN",),None) ==> env.requires(("GH_TOKEN",)),
+        forall|v:V| #[trigger] env.ensures(("GITHUB_TOKEN",),Some(v)) ==> explicit.requires((v,)),
+        forall|v:V| env.ensures(("GITHUB_TOKEN",),None) && #[trigger] env.ensures(("GH_TOKEN",),Some(v))
+            ==> explicit.requires((v,)),
+        env.ensures(("GITHUB_TOKEN",),None) && env.ensures(("GH_TOKEN",),None) ==> gh.requires(()),
+        forall|bytes:B| #[trigger] gh.ensures((),LoginToken::Output(Some(0),bytes))
+            ==> stdout.requires((bytes,)),
+    ensures credential_result(env,gh,explicit,stdout,out),
+{
+    let first = env("GITHUB_TOKEN");
+    assert(env.ensures(("GITHUB_TOKEN",),first));
+    if let Some(value) = first { return explicit(value); }
+    let second = env("GH_TOKEN");
+    assert(env.ensures(("GH_TOKEN",),second));
+    if let Some(value) = second { return explicit(value); }
+    let login = gh();
+    assert(gh.ensures((),login));
+    match login {
+        LoginToken::Absent | LoginToken::Output(Some(1),_) => Ok(None),
+        LoginToken::Unavailable => Err("could not run gh auth token".to_string()),
+        LoginToken::Output(Some(0),value) => stdout(value),
+        LoginToken::Output(_,_) => Err("gh auth token failed".to_string()),
+    }
+}
+
+/// Once curl has spawned, keep the write result and always observe its exit.
+pub(crate) fn finish_page_curl<E,W>(wrote:Result<(),E>, wait:W)
+    -> (out:Result<i32,E>)
+    where W:FnOnce()->Result<(Option<i32>,Option<i32>),E>,
+    requires wait.requires(()),
+        forall|code:Option<i32>,signal:Option<i32>| #[trigger] wait.ensures((),Ok((code,signal)))
+            ==> template_build::valid_exit(code,signal),
+    ensures
+        (out matches Err(e) && wait.ensures((),Err(e))) ||
+        exists|code:Option<i32>,signal:Option<i32>| #[trigger] wait.ensures((),Ok((code,signal)))
+            && out == if code == Some(0) && wrote is Err {
+                Err(wrote.unwrap_err())
+            } else if code is None && signal is None { Ok(2) }
+            else { Ok(template_build::build_exit(code,signal)) },
+{
+    let waited = wait();
+    assert(wait.ensures((),waited));
+    let (code,signal) = waited?;
+    if code == Some(0) { wrote?; }
+    if code.is_none() && signal.is_none() { return Ok(2); }
+    Ok(template_build::build_status(code,signal))
+}
+
 pub fn merged_pr_head(head: &str, checked: &str, first: &str, second: &str) -> (ok: bool)
     ensures ok == (head@ == checked@ && head@ == second@ && first@ != second@),
 {
@@ -258,11 +509,14 @@ struct Acceptance {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8b7b7e0e3cb06218fbd123951a7ca4f2e6f26f390fcdd20d0dc2ff6c34c46e63 Deserialize the input stream into the requested type.
+// verus-boundary e15a43c690a4ac160edbece204da8a9bec5d1f11cc8efeb677391d2ccc34bdde Deserialize the input stream into the requested type.
 fn read<T: serde::de::DeserializeOwned>(mut input: impl Read) -> Result<T, String> {
     let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    serde_json::from_value(crate::codec::json(&bytes)?).map_err(|e| e.to_string())
+    let read = input
+        .read_to_end(&mut bytes)
+        .map(|_| bytes)
+        .map_err(|e| e.to_string());
+    decode_input(read, |bytes| crate::codec::decode(&bytes))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -731,24 +985,38 @@ struct InstallVersion<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct SemverSyntax;
+
+#[cfg(not(verus_keep_ghost))]
+impl InstallTagSyntax for SemverSyntax {
+    type Pre = semver::Prerelease;
+
+    // verus-boundary fc53dc46df54b923d0142a5a86333f1c6f658fdb00c916fb429883f68ad6d1d8 Observe the standard version prefix.
+    fn prefix<'a>(&self, tag: &'a str) -> Option<&'a str> {
+        tag.strip_prefix('v')
+    }
+
+    // verus-boundary 2d038cc457c362d1e4d2ba231b395542c441f44e7bfc545031dac9ca46326581 Observe the first delimiter of the original version.
+    fn split<'a>(&self, text: &'a str, delimiter: char) -> Option<(&'a str, &'a str)> {
+        text.split_once(delimiter)
+    }
+
+    // verus-boundary 1447aa9b02636884bc4041ce0c6fb60f63b9bd11d6f0e1c6016951718c2a217e Use SemVer's metadata parser.
+    fn build(&self, text: &str) -> bool {
+        semver::BuildMetadata::new(text).is_ok()
+    }
+
+    // verus-boundary 46812efde941a11985ea4646625918431e2833e8b33a11dc2fefeed4d4de019a Use SemVer's prerelease parser.
+    fn pre(&self, text: &str) -> Option<Self::Pre> {
+        semver::Prerelease::new(text).ok()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl<'a> InstallVersion<'a> {
-    // verus-boundary ed75c6957add0a232afcc5efee1151f62f4858a7e02973dbd98908005b49bad9 Decode release versions, call the version policy and format its result.
+    // verus-boundary 42ac7b9d039741b1b95af631e18ee97c9c780ccf93dd784f939ed36348beb494 Decode release versions, call the version policy and format its result.
     fn from_tag(tag: &'a str) -> Option<Self> {
-        let version = tag.strip_prefix('v')?;
-        let version = if let Some((raw, build)) = version.split_once('+') {
-            if build.is_empty() {
-                return None;
-            }
-            semver::BuildMetadata::new(build).ok()?;
-            raw
-        } else {
-            version
-        };
-        let (core, pre) = match version.split_once('-') {
-            Some((_, "")) => return None,
-            Some((core, suffix)) => (core, semver::Prerelease::new(suffix).ok()?),
-            None => (version, semver::Prerelease::EMPTY),
-        };
+        let (core, pre) = install_tag(&SemverSyntax, tag, semver::Prerelease::EMPTY)?;
         Some(Self {
             core: components(core).ok()?,
             pre,
@@ -882,27 +1150,34 @@ struct SelectedInstall<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e32f6f133b225a62cad89c654fed04c627033b2be5c638bc47cadc2573a959a3 Deserialize the installer request and render resolved release data.
+impl InstallRow for Value {
+    type Asset = Value;
+
+    // verus-boundary ae5d3ab6724d9ddd9afe0af1ed188f03655c93e85095cfe4d335f6d21973e2b6 Observe the selected release tag.
+    fn tag(&self) -> Option<&str> {
+        self["tag_name"].as_str()
+    }
+
+    // verus-boundary b309d468088fd7638235643ef9d899e6f1afd5a4b1ceb292897132646899a42b Observe the selected release asset array.
+    fn assets(&self) -> Option<&[Value]> {
+        self["assets"].as_array().map(Vec::as_slice)
+    }
+
+    // verus-boundary 8dca31ec9f208206f8940f8398479e879a294fc403949ed69f05ced09e443678 Observe names of the selected array in provider order.
+    fn names(rows: &[Value]) -> Vec<Option<&str>> {
+        row_names(rows)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary cdb9327757d387235056b2747195b26b5ea4b602a043b5c7198d984113bf2518 Render the resolved platforms from the selected release row.
 fn resolve_request(request: &InstallRequest) -> Result<SelectedInstall<'_>, String> {
-    let row = install_release(&request.selector, &request.releases)?;
-    let tag = row["tag_name"].as_str().ok_or("missing release tag")?;
-    let assets = row["assets"]
-        .as_array()
-        .ok_or("missing release assets array")?;
-    let names = row_names(assets);
-    let linux = install_asset(
+    let (tag, linux, macos) = resolve_assets(
+        install_release(&request.selector, &request.releases),
         &request.repository,
-        tag,
         &request.assets.linux,
-        assets,
-        &names,
-    )?;
-    let macos = install_asset(
-        &request.repository,
-        tag,
         &request.assets.macos,
-        assets,
-        &names,
+        install_asset,
     )?;
     Ok(SelectedInstall {
         tag,
@@ -1682,45 +1957,49 @@ impl<E, F: FnMut(u64) -> Result<bool, E>> InstallPageReader<E> for F {
 /// Only the public GitHub API is used for installation. Do not use GH_HOST or
 /// forward gh diagnostics, since either stream might contain credential material.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 78f17f6e07c8c7cf5fb216529ece96ee12d37818e7b16a711abf45c58c58711e Read credentials from the host environment or gh and apply graphic_token.
+// verus-boundary 3f6121268ae3d059c7a0d280eec68974be5c707d34b8202584ef5eababd03f4d Supply native environment, process and UTF-8 observations to page_credentials.
 pub fn install_page_token(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     run: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Output>,
 ) -> Result<Option<String>, String> {
+    page_credentials(
+        |key| env(key).filter(|v| !v.is_empty()),
+        || observe_login(run),
+        |value: std::ffi::OsString| {
+            checked_token(value.to_str().ok_or("invalid GitHub token encoding"))
+        },
+        |bytes: Vec<u8>| checked_token(gh_token_text(&bytes)),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a8e59194c4fc0d377af5ebc8539d80beedb1ed10ed4f79cc129f5a1f3e37c8e Observe the public-host command exit and stdout with discarded stderr.
+fn observe_login(
+    run: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Output>,
+) -> LoginToken<Vec<u8>> {
     use std::{
         io::ErrorKind,
         process::{Command, Stdio},
     };
-    // verus-boundary f5f3e42dff7c45b9ab0c9d59ecdc21a070b04418ec6af5f2dcb898789154d04c Map the graphic_token verdict to CLI text.
-    fn checked(value: &str) -> Result<Option<String>, String> {
-        if !crate::verified_recipe::graphic_token(value.as_bytes()) {
-            return Err("invalid GitHub authentication header".into());
-        }
-        Ok(Some(value.to_owned()))
-    }
-    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Some(value) = env(key).filter(|v| !v.is_empty()) {
-            return checked(value.to_str().ok_or("invalid GitHub token encoding")?);
-        }
-    }
     let mut gh = Command::new("gh");
     gh.args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    let output = match run(gh) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("could not run gh auth token".into()),
-        Ok(output) if output.status.code() == Some(1) => return Ok(None),
-        Ok(output) if output.status.success() => output,
-        Ok(_) => return Err("gh auth token failed".into()),
-    };
-    let token = std::str::from_utf8(&output.stdout).map_err(|_| "invalid gh token encoding")?;
-    checked(
-        token
-            .strip_suffix("\r\n")
-            .or_else(|| token.strip_suffix('\n'))
-            .unwrap_or(token),
-    )
+    match run(gh) {
+        Err(e) if e.kind() == ErrorKind::NotFound => LoginToken::Absent,
+        Err(_) => LoginToken::Unavailable,
+        Ok(output) => LoginToken::Output(output.status.code(), output.stdout),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2123b83f6f554f9467b4450f94e81a50be643497a866a501003aa06084cfb4e8 Decode stdout and observe at most one terminal CRLF or LF.
+fn gh_token_text(bytes: &[u8]) -> Result<&str, &'static str> {
+    let token = std::str::from_utf8(bytes).map_err(|_| "invalid gh token encoding")?;
+    Ok(token
+        .strip_suffix("\r\n")
+        .or_else(|| token.strip_suffix('\n'))
+        .unwrap_or(token))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1837,7 +2116,7 @@ pub fn download_install_pages(
 /// Pass the optional authentication header on stdin. Always join curl so its
 /// transport failure takes precedence when the child exited before reading it.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d034639f3a2c54c833032b7c6f40e0d87ca43c6fc9356511afecf9b9f7c89e5d Run curl with the supplied native stdin and capture its status.
+// verus-boundary c2ddfed8ea2d8134e433a872b27c7856fbd68399b589018efcf084161d12fd3d Run curl with the supplied native stdin and capture its status.
 pub fn run_page_curl(mut command: std::process::Command, input: &[u8]) -> Result<i32, String> {
     use std::{io::Write, os::unix::process::ExitStatusExt, process::Stdio};
     let mut child = command
@@ -1852,13 +2131,10 @@ pub fn run_page_curl(mut command: std::process::Command, input: &[u8]) -> Result
         .stdin
         .take()
         .map(|mut pipe| pipe.write_all(input))
-        .transpose();
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        wrote.map_err(|e| e.to_string())?;
-    }
-    Ok(status
-        .code()
-        .or_else(|| status.signal().map(|s| 128 + s))
-        .unwrap_or(2))
+        .unwrap_or(Ok(()));
+    finish_page_curl(wrote, || {
+        let status = child.wait()?;
+        Ok((status.code(), status.signal()))
+    })
+    .map_err(|e| e.to_string())
 }
