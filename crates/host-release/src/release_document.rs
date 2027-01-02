@@ -9,6 +9,9 @@ use vstd::slice::slice_subrange;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct ResponseTrace<'a>(std::marker::PhantomData<&'a ()>);
+
 verus! {
 /// Convert an observed whole-second magnitude without moving fractional
 /// pre-epoch timestamps toward the previous second.
@@ -99,6 +102,7 @@ pub(crate) open spec fn first_value<H: ResponseHeaders>(
 }
 
 /// Successful observations in byte order, with the table after each insertion.
+#[cfg(verus_keep_ghost)]
 pub(crate) ghost struct HeaderRow<'a> {
     pub(crate) line: &'a [u8],
     pub(crate) end: int,
@@ -107,6 +111,7 @@ pub(crate) ghost struct HeaderRow<'a> {
     pub(crate) table: Map<Seq<char>, String>,
 }
 
+#[cfg(verus_keep_ghost)]
 pub(crate) ghost struct ResponseTrace<'a> {
     pub(crate) status: Option<(&'a [u8], Result<u16, String>)>,
     pub(crate) rows: Seq<HeaderRow<'a>>,
