@@ -76,8 +76,10 @@ pub(crate) fn record_metadata<M,T,N,V,I>(files:M, row:T, name:&N, validate:&V, i
         I:Fn(M,String,T)->(M,bool),
     requires
         name.requires((&row,)),
-        validate.requires((&row,)),
         forall|key:String| #[trigger] name.ensures((&row,),Some(key))
+            ==> validate.requires((&row,)),
+        forall|key:String| #[trigger] name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(()))
             ==> insert.requires((files,key,row)),
     ensures metadata_record(files,row,*name,*validate,*insert,out),
 {
@@ -113,8 +115,10 @@ pub(crate) fn collect_metadata<M,T,N,V,I>(seed:M, bootstrap:T, streams:VecDeque<
         I:Fn(M,String,T)->(M,bool),
     requires
         forall|row:&T| #[trigger] name.requires((row,)),
-        forall|row:&T| #[trigger] validate.requires((row,)),
-        forall|files:M,key:String,row:T| #[trigger] insert.requires((files,key,row)),
+        forall|row:&T,key:String| #[trigger] name.ensures((row,),Some(key))
+            ==> validate.requires((row,)),
+        forall|files:M,key:String,row:T| name.ensures((&row,),Some(key))
+            && validate.ensures((&row,),Ok(())) ==> #[trigger] insert.requires((files,key,row)),
     ensures
         exists|states:Seq<M>| #[trigger] metadata_prefix(seq![bootstrap] + streams@,states,name,validate,insert)
             && states[0] == seed
@@ -150,8 +154,10 @@ pub(crate) fn collect_metadata<M,T,N,V,I>(seed:M, bootstrap:T, streams:VecDeque<
             count == streams@.len(),
             pending@ == rows.skip(prefix.len() - 1),
             forall|row:&T| #[trigger] name.requires((row,)),
-            forall|row:&T| #[trigger] validate.requires((row,)),
-            forall|state:M,key:String,row:T| #[trigger] insert.requires((state,key,row)),
+            forall|row:&T,key:String| #[trigger] name.ensures((row,),Some(key))
+                ==> validate.requires((row,)),
+            forall|state:M,key:String,row:T| name.ensures((&row,),Some(key))
+                && validate.ensures((&row,),Ok(())) ==> #[trigger] insert.requires((state,key,row)),
         decreases pending.len(),
     {
         let ghost i = prefix.len() - 1;

@@ -2357,6 +2357,11 @@ fn frontend_metadata_checks_the_named_original_before_inserting_or_copying() {
         { (42u8,true) };
     let out = record_metadata(0u8, 7u8, &name, &validate, &insert);
     assert(out matches Err(e) && e@ == "failed original"@);
+    let missing_name = |_: &u8| -> (out:Option<String>) ensures out is None { None };
+    let no_validate = |_: &u8| -> Result<(),String> requires false { Ok(()) };
+    let no_insert = |_: u8, _: String, _: u8| -> (u8,bool) requires false { (0,false) };
+    let unnamed = record_metadata(0u8, 7u8, &missing_name, &no_validate, &no_insert);
+    assert(unnamed matches Err(e) && e@ == "E_RELEASE_FRONTEND: missing path"@);
 
     let no_create = || -> Result<(),String> requires false { Ok(()) };
     let no_copy = |_: &u8| -> Result<(),String> requires false { Ok(()) };
