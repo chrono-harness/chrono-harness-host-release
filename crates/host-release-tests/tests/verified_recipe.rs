@@ -8843,21 +8843,106 @@ fn preview_discovery_keeps_the_head_and_stops_at_the_fixed_tag() {
 fn preview_predecessor_keeps_the_first_marker_and_original_attempt() {
     use policy::recipe::preview::{prior_fields,prior_identity};
     use policy::workflow_identity::Channel;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.3.gsource"); reveal_strlit("-dev.17.3.gsource");
+        reveal_strlit(".gsource"); reveal_strlit("-dev."); reveal_strlit(".");
+        reveal_strlit("17"); reveal_strlit("3"); reveal_strlit("3.9");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.3.gsource"));
+        assert(vstd::string::is_ascii("-dev.17.3.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii("."));
+        assert(vstd::string::is_ascii("17") && vstd::string::is_ascii("3"));
+        let marker = "-dev.".spec_bytes();
+        let dot = ".".spec_bytes();
+        let prefix = "v1.2.3-dev.17.3.gsource".spec_bytes().take(15);
+        let short = "-dev.17.3.gsource".spec_bytes().take(9);
+        assert(prefix.subrange(6,11) =~= marker);
+        assert(short.subrange(0,5) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert(policy::roadmap::first_at(short,marker,0));
+        assert(prefix.skip(11) =~= short.skip(5));
+        let ids = prefix.skip(11);
+        assert(ids.subrange(2,3) =~= dot);
+        assert(ids.subrange(0,1)[0] != dot[0]);
+        assert(ids.subrange(1,2)[0] != dot[0]);
+        assert(policy::roadmap::first_at(ids,dot,2));
+        assert(prefix.skip(11).take(2) =~= "17".spec_bytes());
+        assert(prefix.skip(11).skip(3) =~= "3".spec_bytes());
+    }
     let tag = "v1.2.3-dev.17.3.gsource";
     let fields = prior_fields(tag.as_bytes(),".gsource".as_bytes());
     let coreless = prior_fields("-dev.17.3.gsource".as_bytes(),".gsource".as_bytes());
-    let extra = prior_fields("v1.2.3-dev.17.3.9.gsource".as_bytes(),".gsource".as_bytes());
     assert(fields matches Ok((true,run,attempt))
         && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
     assert(coreless matches Ok((false,run,attempt))
         && run@ == "17".spec_bytes() && attempt@ == "3".spec_bytes());
+    let matched = prior_identity(&Channel::Preview,tag,tag,true);
+    assert(matched == Ok(()));
+    let mismatch = prior_identity(&Channel::Preview,"v1.2.3-dev.17.7.gsource",tag,true);
+    assert(mismatch == Err("previous tag differs from its original release recipe"));
+}
+
+fn preview_predecessor_preserves_the_rest_of_the_attempt() {
+    use policy::recipe::preview::prior_fields;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.3.9.gsource"); reveal_strlit(".gsource");
+        reveal_strlit("-dev."); reveal_strlit("."); reveal_strlit("17"); reveal_strlit("3.9");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.3.9.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii(".") && vstd::string::is_ascii("17") && vstd::string::is_ascii("3.9"));
+        let prefix = "v1.2.3-dev.17.3.9.gsource".spec_bytes().take(17);
+        assert(policy::workflow_identity::segment("v1.2.3-dev.17.3.9.gsource".spec_bytes(),17,".gsource".spec_bytes()));
+        let marker = "-dev.".spec_bytes();
+        assert(prefix.subrange(6,11) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        let ids = prefix.skip(11);
+        assert(ids.subrange(2,3) =~= ".".spec_bytes());
+        assert(ids.subrange(0,1)[0] != ".".spec_bytes()[0]);
+        assert(ids.subrange(1,2)[0] != ".".spec_bytes()[0]);
+        assert(ids.take(2) =~= "17".spec_bytes());
+        assert(ids.skip(3) =~= "3.9".spec_bytes());
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert(policy::roadmap::first_at(ids,".".spec_bytes(),2));
+    }
+    let extra = prior_fields("v1.2.3-dev.17.3.9.gsource".as_bytes(),".gsource".as_bytes());
     assert(extra matches Ok((true,run,attempt))
         && run@ == "17".spec_bytes() && attempt@ == "3.9".spec_bytes());
-    assert(prior_fields("v1.2.3-dev.17.gsource".as_bytes(),".gsource".as_bytes())
-        matches Err(e) && e@ == "missing landing identity in preview tag"@);
-    assert(prior_identity(&Channel::Preview,tag,tag,true) == Ok(()));
-    assert(prior_identity(&Channel::Preview,"v1.2.3-dev.17.7.gsource",tag,true)
-        matches Err(e) && e@ == "previous tag differs from its original release recipe"@);
+}
+
+fn preview_predecessor_requires_a_separator_before_the_tree_read() {
+    use policy::recipe::preview::prior_fields;
+    proof {
+        reveal_strlit("v1.2.3-dev.17.gsource"); reveal_strlit(".gsource");
+        reveal_strlit("-dev."); reveal_strlit(".");
+        assert(vstd::string::is_ascii("v1.2.3-dev.17.gsource"));
+        assert(vstd::string::is_ascii("-dev.") && vstd::string::is_ascii(".gsource"));
+        assert(vstd::string::is_ascii("."));
+        let prefix = "v1.2.3-dev.17.gsource".spec_bytes().take(13);
+        assert(policy::workflow_identity::segment("v1.2.3-dev.17.gsource".spec_bytes(),13,".gsource".spec_bytes()));
+        let marker = "-dev.".spec_bytes();
+        assert(prefix.subrange(6,11) =~= marker);
+        assert forall|i:int| 0 <= i < 6 implies !policy::roadmap::marker_at(prefix,marker,i) by {
+            assert(prefix[i] != marker[0]);
+            assert(prefix.subrange(i,i+5)[0] != marker[0]);
+        }
+        let ids = prefix.skip(11);
+        assert(ids.subrange(0,1)[0] != ".".spec_bytes()[0]);
+        assert(ids.subrange(1,2)[0] != ".".spec_bytes()[0]);
+        assert(policy::roadmap::first_at(prefix,marker,6));
+        assert forall|i:int| !policy::roadmap::marker_at(ids,".".spec_bytes(),i) by {
+            if 0 <= i < 2 { assert(i == 0 || i == 1); }
+        }
+        assert(policy::recipe::preview::missing_attempt(prefix,marker,".".spec_bytes()));
+    }
+    let missing = prior_fields("v1.2.3-dev.17.gsource".as_bytes(),".gsource".as_bytes());
+    assert(missing == Err("missing landing identity in preview tag"));
 }
 
 fn preview_hands_on_the_bridge_base_and_the_selected_attempt() {

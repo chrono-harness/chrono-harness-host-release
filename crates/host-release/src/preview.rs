@@ -2028,6 +2028,21 @@ pub(crate) fn prior_tag_index(lines: &[&str], suffix: &str) -> (out: Option<usiz
     first
 }
 
+pub(crate) open spec fn missing_attempt(prefix:Seq<u8>, marker:Seq<u8>, dot:Seq<u8>) -> bool {
+    exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+        && forall|j:int| !#[trigger] roadmap::marker_at(prefix.skip(i+marker.len()),dot,j)
+}
+
+pub(crate) open spec fn tag_fields(prefix:Seq<u8>, marker:Seq<u8>, dot:Seq<u8>,
+    nonempty:bool, run:Seq<u8>, attempt:Seq<u8>) -> bool
+{
+    exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
+        && nonempty == (i > 0)
+        && roadmap::first_at(prefix.skip(i+marker.len()),dot,run.len() as int)
+        && run == prefix.skip(i+marker.len()).take(run.len() as int)
+        && attempt == prefix.skip(i+marker.len()+run.len()+1)
+}
+
 /// Split the selected line at its first preview marker and then its first dot.
 /// Numeric validation still belongs to identity resolution after the tree read.
 pub(crate) fn prior_fields<'a>(line:&'a [u8], suffix:&[u8])
@@ -2039,18 +2054,10 @@ pub(crate) fn prior_fields<'a>(line:&'a [u8], suffix:&[u8])
         let dot = ".".spec_bytes();
         let valid = identity::segment(line@,end,suffix@);
         match out {
-            Err(e) => if e@ == "invalid preview tag"@ {
-                !valid || forall|i:int| !roadmap::marker_at(prefix,marker,i)
-            } else {
-                e@ == "missing landing identity in preview tag"@ && valid
-                && exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
-                    && forall|j:int| !roadmap::marker_at(prefix.skip(i+marker.len()),dot,j)
-            },
-            Ok((nonempty,run,attempt)) => valid && exists|i:int| #[trigger] roadmap::first_at(prefix,marker,i)
-                && nonempty == (i > 0)
-                && roadmap::first_at(prefix.skip(i+marker.len()),dot,run.len() as int)
-                && run@ == prefix.skip(i+marker.len()).take(run.len() as int)
-                && attempt@ == prefix.skip(i+marker.len()+run.len()+1),
+            Err(e) => (e == "invalid preview tag" &&
+                (!valid || forall|i:int| !roadmap::marker_at(prefix,marker,i)))
+                || (e == "missing landing identity in preview tag" && valid && missing_attempt(prefix,marker,dot)),
+            Ok((nonempty,run,attempt)) => valid && tag_fields(prefix,marker,dot,nonempty,run@,attempt@),
         }
     },
 {
@@ -2064,10 +2071,23 @@ pub(crate) fn prior_fields<'a>(line:&'a [u8], suffix:&[u8])
     let Some(i) = roadmap::first_marker(prefix,marker) else { return Err("invalid preview tag"); };
     let ids = slice_subrange(prefix,i+marker.len(),end);
     assert(ids@ =~= prefix@.skip(i+marker.len()));
-    let Some(j) = roadmap::first_marker(ids,dot) else { return Err("missing landing identity in preview tag"); };
+    assert(roadmap::first_at(prefix@,marker@,i as int));
+    let Some(j) = roadmap::first_marker(ids,dot) else {
+        assert(missing_attempt(prefix@,marker@,dot@));
+        assert(prefix@ =~= line@.take(line.len()-suffix.len()));
+        assert(missing_attempt(line@.take(line.len()-suffix.len()),"-dev.".spec_bytes(),".".spec_bytes()));
+        assert(identity::segment(line@,line.len()-suffix.len(),suffix@));
+        return Err("missing landing identity in preview tag");
+    };
     let run = slice_subrange(ids,0,j);
     let attempt = slice_subrange(ids,j+1,ids.len());
     assert(attempt@ =~= prefix@.skip(i+marker.len()+run.len()+1));
+    assert(run@ =~= prefix@.skip(i+marker.len()).take(run.len() as int));
+    assert(roadmap::first_at(ids@,dot@,run.len() as int));
+    assert(tag_fields(prefix@,marker@,dot@,i>0,run@,attempt@));
+    assert(prefix@ =~= line@.take(line.len()-suffix.len()));
+    assert(tag_fields(line@.take(line.len()-suffix.len()),"-dev.".spec_bytes(),".".spec_bytes(),i>0,run@,attempt@));
+    assert(identity::segment(line@,line.len()-suffix.len(),suffix@));
     Ok((i>0,run,attempt))
 }
 
@@ -3451,7 +3471,7 @@ mod native {
         )
     }
 
-    // verus-boundary 3589d7ef61e5a6fba5aaf1b922522491be13434d02ff7b283b2989f2327fae70 Persist the original preview record on disk.
+    // verus-boundary 3bc8f773b5c517c7c0636a5b35d74538106ee3874d8137c1a79c79c5d99f7c75 Persist the original preview record on disk.
     fn store_record(
         root: &Path,
         output: &Path,
@@ -3482,7 +3502,7 @@ mod native {
         )
     }
 
-    // verus-boundary b891ccee3279a78d62b70b27e399577a64644055ce7c50f8294a791f5588568f Read prior Git tag and tree objects and decode the previous identity.
+    // verus-boundary 9c82fe4908c90b042dd3d04038595c781998ae07d0faa7fb0d3bbac07efc4f34 Read prior Git tag and tree objects and decode the previous identity.
     fn prior_tag(
         root: &Path,
         base: &str,
@@ -3570,7 +3590,7 @@ mod native {
         Ok((None, Vec::new()))
     }
 
-    // verus-boundary 68dbfcedf3a92cb518019d4df5dafa0f7b3eff2b931422d681c948cc118e8631 Read the original GitHub landing run and its pinned collection using the given head.
+    // verus-boundary f68da609efe1f39f7ee284faffd51d32f67d46c4901142df6cb809cfbac36c47 Read the original GitHub landing run and its pinned collection using the given head.
     fn read_bridge(
         root: &Path,
         output: &Path,
@@ -3751,7 +3771,7 @@ mod native {
         )
     }
 
-    // verus-boundary 3b7aacdb3cccd8a94632c78a6cca9e66c0ae1ef5dd5811b204200c017d572bb9 Serialize the selected preview plan and retained origins.
+    // verus-boundary 265338cfaf38b8946ecc68c381a795e149b3afeaab64ba8f8cc94bf32e5a3323 Serialize the selected preview plan and retained origins.
     pub fn write_plan(
         root: &Path,
         output: &Path,
